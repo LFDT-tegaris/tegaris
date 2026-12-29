@@ -7,13 +7,64 @@ pub fn provider_profile_admission_enabled(profile: &ProviderProfileV1) -> bool {
     match profile.lifecycle {
         ProfileLifecycle::Qualified | ProfileLifecycle::Active => true,
         ProfileLifecycle::BoundedQa => {
-            std::env::var("OPENPC_PROVIDER_BOUNDED_QA_SOURCE_DIGEST")
-                .ok()
-                .as_deref()
-                == Some(profile.configuration_digest.as_str())
+            let Ok(primary) = std::env::var("OPENPC_PROVIDER_BOUNDED_QA_SOURCE_DIGEST") else {
+                return false;
+            };
+            let additional =
+                match std::env::var("OPENPC_PROVIDER_BOUNDED_QA_ADDITIONAL_SOURCE_DIGESTS") {
+                    Ok(value) => Some(value),
+                    Err(std::env::VarError::NotPresent) => None,
+                    Err(std::env::VarError::NotUnicode(_)) => return false,
+                };
+            bounded_qa_source_selected(
+                &profile.configuration_digest,
+                &primary,
+                additional.as_deref(),
+            )
         }
         _ => false,
     }
+}
+
+/// Retained signed profiles may coexist with an explicitly configured successor.
+/// This deployment-only QA admission never changes signed bytes, request-block
+/// bounds or provider qualification class. Malformed opt-ins fail closed.
+fn bounded_qa_source_selected(
+    configuration: &str,
+    primary: &str,
+    additional: Option<&str>,
+) -> bool {
+    let valid = |value: &str| {
+        value.len() == 71
+            && value.starts_with("sha256:")
+            && value.as_bytes()[7..]
+                .iter()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+    };
+    if !valid(primary) || !valid(configuration) {
+        return false;
+    }
+    let Some(raw) = additional else {
+        return configuration == primary;
+    };
+    if raw.len() > 2048 {
+        return false;
+    }
+    // Canonical comma-separated exact digests need no new dependency or
+    // permissive JSON/string coercion. Whitespace and empty entries are invalid.
+    let values = raw.split(',').collect::<Vec<_>>();
+    if values.is_empty() || values.len() > 16 {
+        return false;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    seen.insert(primary);
+    if values
+        .iter()
+        .any(|value| !valid(value) || !seen.insert(*value))
+    {
+        return false;
+    }
+    seen.contains(configuration)
 }
 
 pub fn validate_provider_profile(profile: &ProviderProfileV1) -> Result<(), ProviderContractError> {
@@ -60,6 +111,17 @@ pub fn validate_provider_profile(profile: &ProviderProfileV1) -> Result<(), Prov
         || profile.timeout_budget_millis == 0
         || !provider_profile_admission_enabled(profile)
         || !canonical_set(&profile.evidence_refs)
+        || (profile.idempotency == IdempotencyClass::StatefulSession
+            && (profile.profile_version != STATEFUL_PROVIDER_PROFILE_VERSION
+                || profile.read_retry_budget != 0
+                || profile.route_plan != RoutePlanDraftV1::SingleExact
+                || profile.method_data_classes.len() != EVENT_SESSION_METHOD_CLASSES.len()
+                || EVENT_SESSION_METHOD_CLASSES.iter().any(|(method, class)| {
+                    !profile
+                        .method_data_classes
+                        .iter()
+                        .any(|entry| entry.method == *method && entry.data_class == *class)
+                })))
     {
         return Err(invalid("exact provider profile"));
     }
@@ -199,4 +261,46 @@ pub(in crate::validation) fn canonicalize_provider_collections(profile: &mut Pro
         (&left.method, &left.data_class).cmp(&(&right.method, &right.data_class))
     });
     profile.evidence_refs.sort();
+}
+
+#[cfg(test)]
+mod bounded_qa_rollover_tests {
+    use super::bounded_qa_source_selected;
+    #[test]
+    fn preserves_single_source_and_explicit_finite_rollover_without_foreign_admission() {
+        let old = format!("sha256:{}", "ab".repeat(32));
+        let new = format!("sha256:{}", "cd".repeat(32));
+        let foreign = format!("sha256:{}", "ef".repeat(32));
+        assert!(bounded_qa_source_selected(&old, &old, None));
+        assert!(!bounded_qa_source_selected(&new, &old, None));
+        let extra = new.clone();
+        for source in [&old, &new] {
+            assert!(bounded_qa_source_selected(source, &old, Some(&extra)));
+        }
+        assert!(!bounded_qa_source_selected(&foreign, &old, Some(&extra)));
+        assert!(!bounded_qa_source_selected(&new, "", Some(&extra)));
+    }
+    #[test]
+    fn malformed_duplicate_wildcard_and_unbounded_opt_ins_fail_closed_even_for_primary() {
+        let old = format!("sha256:{}", "ab".repeat(32));
+        let new = format!("sha256:{}", "cd".repeat(32));
+        let too_many = (0..17)
+            .map(|i| format!("sha256:{i:064x}"))
+            .collect::<Vec<_>>();
+        for bad in [
+            "null".into(),
+            "[]".into(),
+            "{}".into(),
+            "[1]".into(),
+            "[\"*\"]".into(),
+            "[\"latest\"]".into(),
+            old.clone(),
+            format!("{new},{new}"),
+            too_many.join(","),
+            "[".repeat(2049),
+        ] {
+            assert!(!bounded_qa_source_selected(&old, &old, Some(&bad)), "{bad}");
+        }
+        assert!(!bounded_qa_source_selected("sha256:AB", &old, None));
+    }
 }

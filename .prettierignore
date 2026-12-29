@@ -2,8 +2,6 @@
 node_modules/
 # Explicit administration CLI owners are deferred to the R1.1 opt-in quality gate.
 apps/admin-cli/
-tests/integration/local-runtime/transaction-cli.mjs
-tests/integration/local-runtime/administration-cli-readback.mjs
 coverage/
 dist/
 target/
@@ -13,26 +11,21 @@ schemas/
 proto/
 tests/conformance/bootstrap/fixtures/
 tests/conformance/bootstrap/test-obligations.yaml
-tests/conformance/assertion-resolution/fixtures/
 config/profiles/
 deploy/
-deploy/compose/local/secrets/*.txt
-deploy/compose/local/volumes/**
 pnpm-lock.yaml
 # Drizzle-owned metadata is byte-preserved and validated by the owning db:generate commands.
 migrations/postgres/*/meta/*.json
-# Baseline output is generated, authenticated, and consumed byte for byte.
-migrations/postgres/baseline-v1/*.sql
-migrations/postgres/baseline-v1/*.json
-migrations/postgres/baseline-v1/CHECKSUMS
 
-# Installation schema is consumed verbatim by the installer.
+# C17 installation schema is consumed verbatim by the installer.
 config/schema/effective-configuration.schema.json
 
-# Source custody metadata is consumed by the installation source authenticator.
+# Authenticated configuration and module inputs must retain their original bytes.
+policies/modules/product/
+tests/conformance/modules/generated-source-index.json
 config/source-authentication/
 
-# Public module source inputs are pinned byte for byte by their versioned baseline.
-policies/modules/source/definitions/
-policies/modules/source/authority-catalog.json
-policies/modules/source/baseline.json
+# Installation digests and historical signatures depend on the original bytes.
+config/toolchain/artifact-lock.json
+config/qualification/i09-local-*.json
+config/qualification/i04-local/public/

@@ -8,6 +8,12 @@ import {
   identityEnvelopeSigningProfileDigest,
 } from './generated.js';
 import { decodeIdentityAuthorityEnvelope } from './codec.js';
+import { envelopeContextForBytes } from './contexts.js';
+import {
+  participantEnvelopeContext,
+  participantEnvelopeSigningProfile,
+  participantEnvelopeSigningProfileDigest,
+} from './participant-generated.js';
 import type { BusinessSigningTrust } from '../business-transition/signing-trust.js';
 
 /** Unsigned, generated admission metadata. Neither an envelope nor a receipt. */
@@ -22,8 +28,10 @@ export {
 export interface IdentityEnvelopeSigningTrust extends Omit<BusinessSigningTrust, 'grants'> {
   readonly workloadParticipantEpoch: bigint;
   readonly workloadPrincipalEpoch: bigint;
-  readonly purpose: 'pc.cose.identity-authority-envelope.v1';
-  readonly profileId: 'pc.identity.authority-envelope.v1';
+  readonly purpose:
+    'pc.cose.identity-authority-envelope.v1' | 'pc.cose.participant-authority-envelope.v1';
+  readonly profileId:
+    'pc.identity.authority-envelope.v1' | 'pc.identity.participant-authority-envelope.v1';
   readonly profileVersion: 1;
   readonly profileDigest: string;
 }
@@ -54,6 +62,13 @@ function number(value: unknown, min = 0n): bigint {
   return value;
 }
 export function identityEnvelopeSigningTrustPreimage(trust: IdentityEnvelopeSigningTrust): Buffer {
+  const participant = trust.purpose === participantEnvelopeContext.purpose;
+  const context = participant ? participantEnvelopeContext : identityEnvelopeContext;
+  const profile = participant ? participantEnvelopeSigningProfile : identityEnvelopeSigningProfile;
+  const profileDigest = participant
+    ? participantEnvelopeSigningProfileDigest
+    : identityEnvelopeSigningProfileDigest;
+
   const keys = [
     'participantId',
     'privacyDomainId',
@@ -90,10 +105,10 @@ export function identityEnvelopeSigningTrustPreimage(trust: IdentityEnvelopeSign
   )
     return reject();
   if (
-    trust.purpose !== identityEnvelopeContext.purpose ||
-    trust.profileId !== identityEnvelopeSigningProfile.profileId ||
+    trust.purpose !== context.purpose ||
+    trust.profileId !== profile.profileId ||
     trust.profileVersion !== 1 ||
-    trust.profileDigest !== identityEnvelopeSigningProfileDigest ||
+    trust.profileDigest !== profileDigest ||
     trust.signerId !== evidenceKeyId(trust.publicKeySpkiDer) ||
     trust.secretClass !== 'SECRET-SIGNING-KEY' ||
     !isExactSigningSecretReference(trust.secretReference, trust.secretVersion) ||
@@ -125,16 +140,16 @@ export function identityEnvelopeSigningTrustPreimage(trust: IdentityEnvelopeSign
     trust.secretClass,
     text(trust.secretReference, 331),
     text(trust.secretVersion, 96),
-    identityEnvelopeContext.schemaId,
-    identityEnvelopeContext.schemaVersion,
-    identityEnvelopeContext.purposeCode,
-    Buffer.from(identityEnvelopeContext.definitionDigest.slice(7), 'hex'),
+    context.schemaId,
+    context.schemaVersion,
+    context.purposeCode,
+    Buffer.from(context.definitionDigest.slice(7), 'hex'),
     [
       trust.profileId,
       trust.profileVersion,
       Buffer.from(trust.profileDigest.slice(7), 'hex'),
-      identityEnvelopeSigningProfile.actionIntentId,
-      identityEnvelopeSigningProfile.catalogOperationId,
+      profile.actionIntentId,
+      profile.catalogOperationId,
     ],
   ];
   return encodeCbor(values);
@@ -153,6 +168,7 @@ export function assertIdentityEnvelopeSigningTrust(
   const artifact = decodeIdentityAuthorityEnvelope(payload);
   const signer = artifact.signer;
   if (
+    envelopeContextForBytes(payload).purpose !== trust.purpose ||
     signer.trustContextDigest !== trustDigest ||
     signer.participantId !== trust.participantId ||
     signer.privacyDomainId !== trust.privacyDomainId ||

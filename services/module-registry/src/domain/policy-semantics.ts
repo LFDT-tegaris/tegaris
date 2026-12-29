@@ -1,14 +1,38 @@
-import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
+import type { WithdrawalSimulationSource } from './event-withdrawal-simulation.js';
+import type { EventTopicEncoding } from '../../../../packages/security-kernel/src/event-visibility.js';
+import { coreCommand } from './policy-core-command.js';
+import type { PtvSubjectReference } from '../../../../packages/security-kernel/src/ptv-audience.js';
+import type { HumanPolicyPredictionInput } from '../../../identity-service/src/domain/human-policy-prediction.js';
 import { z } from 'zod';
 
-import { ContractError } from './errors.js';
+import { ContractError, PolicyDocumentRejection, policyErrors } from './errors.js';
 import type { EvaluationResult } from './policy-evaluator.js';
 import type { AdmittedVisibilityResource, VisibilityPolicy } from './visibility-policy.js';
+import {
+  isPolicySemanticSchemaDigest,
+  policySemanticSchemaDigest,
+  type PolicySemanticSchemaVersion,
+} from './policy-semantic-schema.js';
+export { policySemanticSchemaDigest } from './policy-semantic-schema.js';
 
 // Wire projections only. The Rust policy core owns validation and semantic identity.
 export interface PolicySemanticDocument {
+  readonly eventComposition?: {
+    readonly ownerPolicyId: string;
+    readonly kind?: 'UPSERT' | 'WITHDRAW';
+    readonly identity?: {
+      readonly runtimeBindingId: string;
+      readonly bindingRevision: string;
+      readonly abiDigest: string;
+      readonly roleId: string;
+    };
+    readonly sourcePolicyVersionId?: string;
+    readonly predecessor: {
+      readonly generationId: string;
+      readonly generationDigest: string;
+      readonly policyVersionId: string;
+    } | null;
+  };
   readonly visibilityPolicies?: readonly VisibilityPolicy[];
   readonly factConditions?: readonly (
     | {
@@ -40,7 +64,7 @@ export interface PolicySemanticDocument {
         readonly condition: string;
       }
   )[];
-  readonly schemaVersion: '1.0.0';
+  readonly schemaVersion: PolicySemanticSchemaVersion;
   readonly participantId: string;
   readonly privacyDomainId: string;
   readonly moduleBindings: readonly {
@@ -50,7 +74,12 @@ export interface PolicySemanticDocument {
     readonly configurationDigest: string;
   }[];
   readonly rpcPolicies: readonly {
-    readonly schemaVersion: '1.0.0';
+    readonly schemaVersion: PolicySemanticSchemaVersion;
+    readonly eventScope?: {
+      readonly ownerPolicyId: string;
+      readonly runtimeBindingId: string;
+      readonly roleId: string;
+    };
     readonly participantId: string;
     readonly privacyDomainId: string;
     readonly rules: readonly {
@@ -60,6 +89,7 @@ export interface PolicySemanticDocument {
     }[];
   }[];
   readonly contractPolicies: readonly {
+    readonly ptvSource?: { readonly contractMethodPolicyId: string; readonly revision: string };
     readonly contractMethodPolicyId: string;
     readonly revision: string;
   }[];
@@ -101,21 +131,6 @@ export interface PolicySemanticDocument {
   }[];
 }
 
-function coreCommand(command: string, value: unknown): Record<string, unknown> {
-  const executable =
-    process.env.OPENPC_POLICY_CORE_BIN ??
-    fileURLToPath(new URL('../../../../target/debug/openpc-policy-evaluator', import.meta.url));
-  return JSON.parse(
-    execFileSync(executable, [], {
-      encoding: 'utf8',
-      input: JSON.stringify({ command, value }),
-      timeout: 10_000,
-      maxBuffer: 4 * 1024 * 1024,
-      windowsHide: true,
-    }),
-  ) as Record<string, unknown>;
-}
-
 export function compilePolicySemantics(
   document: PolicySemanticDocument,
   admitted: readonly unknown[],
@@ -136,7 +151,7 @@ export function compilePolicySemantics(
     if (output.identity !== 'PC-CONTRACT-COMPILER-1/PC-CBOR-1')
       throw new Error('policy compilation rejected');
   } catch {
-    throw new ContractError('PC-POLICY-2003', 'policy compilation rejected');
+    throw new ContractError(policyErrors.invalidSemantics, 'policy compilation rejected');
   }
 }
 
@@ -160,7 +175,14 @@ export function validatePolicySemantics(
       document: PolicySemanticDocument;
       bytes: string;
       digest: string;
+      code?: unknown;
     };
+    if (
+      command === 'SEMANTICS' &&
+      output.code === 'PC-POLICY-2003' &&
+      Object.keys(output).length === 1
+    )
+      throw new PolicyDocumentRejection();
     if (
       output.identity !== 'PC-POLICY-SEMANTICS-1/PC-CBOR-1' ||
       !/^(?:[0-9a-f]{2})+$/.test(output.bytes) ||
@@ -172,15 +194,10 @@ export function validatePolicySemantics(
       bytes: Buffer.from(output.bytes, 'hex'),
       digest: Buffer.from(output.digest, 'hex'),
     };
-  } catch {
-    throw new ContractError('PC-POLICY-2003', 'policy semantic document rejected');
+  } catch (error) {
+    if (error instanceof PolicyDocumentRejection) throw error;
+    throw new ContractError(policyErrors.invalidSemantics, 'policy semantic document rejected');
   }
-}
-
-export function policySemanticSchemaDigest(): Buffer {
-  return createHash('sha256')
-    .update('OpenPC typed RPC/contract/argument policy semantic document v1')
-    .digest();
 }
 
 /** A legacy compiled generation supplies no typed visibility readback. Keep
@@ -194,15 +211,24 @@ export function readActiveVisibilityDocument(
   try {
     document = validatePolicySemantics(Array.from(bytes), 'DECODE_SEMANTICS').document;
   } catch (error) {
-    if (schemaDigest.equals(policySemanticSchemaDigest())) throw error;
+    if (isPolicySemanticSchemaDigest(schemaDigest)) throw error;
     throw new ContractError('PC-POLICY-2001', 'typed visibility policy unavailable');
   }
   if (!document.visibilityPolicies?.some((policy) => policy.policyId === policyId))
     throw new ContractError('PC-POLICY-2001', 'active visibility policy unavailable');
+  if (!policySemanticSchemaDigest(document.schemaVersion).equals(schemaDigest))
+    throw new ContractError(
+      policyErrors.invalidSemantics,
+      'visibility semantic schema identity mismatch',
+    );
   return document;
 }
 
 export interface ContractSimulationRequest {
+  readonly privateFor?: readonly PtvSubjectReference[];
+  readonly humanIdentitySubjectId?: string;
+  readonly walletBindingId?: string;
+  readonly unsignedTransaction?: string;
   readonly contractMethodPolicyId: string;
   readonly method: 'eth_call' | 'eth_sendRawTransaction';
   readonly calldata: string;
@@ -216,6 +242,19 @@ export interface DeploymentSimulationRequest {
   readonly deploymentPolicyId: string;
   readonly method: 'eth_sendRawTransaction';
   readonly signedTransaction: string;
+  readonly workloadId?: string;
+  readonly runtimeTargetId?: string;
+}
+
+/** Owner-resolved prospective context. It carries no connection lease, runtime
+ * authorization, readiness assertion or permission to execute a transaction. */
+export interface DeploymentSimulationContext {
+  readonly mode: 'PROSPECTIVE_SIMULATION';
+  readonly runtimeTargetId: string;
+  readonly sourceDigest: string;
+  readonly riskClass: 'HIGH';
+  readonly providerArtifactCbor: readonly number[];
+  readonly providerArtifactDigest: string;
 }
 export interface IndexerSimulationRequest {
   readonly indexerProfileId: string;
@@ -234,6 +273,18 @@ export type PolicySimulationRequest =
   | VisibilitySimulationRequest;
 
 export interface VisibilitySimulationRequest {
+  readonly humanIdentitySubjectId?: string;
+  readonly assignmentId?: string;
+  readonly eventSample?: { readonly blockNumber: string } & (
+    | { readonly topics: readonly string[] }
+    | {
+        readonly values: readonly {
+          readonly inputIndex: number;
+          readonly encoding: EventTopicEncoding;
+          readonly value: string;
+        }[];
+      }
+  );
   readonly visibilityPolicyId: string;
   readonly purpose: string;
   readonly dimensions: VisibilityPolicy['dimensions'];
@@ -259,6 +310,7 @@ export function simulateContractSemantics(
     readonly participantId: string;
     readonly privacyDomainId: string;
     readonly principalId: string;
+    readonly humanIdentitySubjectId?: string;
     readonly workloadId?: string;
     readonly assignmentId: string;
     readonly roles: readonly string[];
@@ -271,6 +323,10 @@ export function simulateContractSemantics(
   indexerInputs: readonly IndexerCompilationInput[] = [],
   workloadPrediction?: WorkloadPolicyPrediction,
   visibilityInputs: readonly AdmittedVisibilityResource[] = [],
+  deploymentContext?: DeploymentSimulationContext,
+  humanPrediction?: HumanPolicyPredictionInput,
+  ptvRecipientPredictions: readonly HumanPolicyPredictionInput[] = [],
+  withdrawalSource?: WithdrawalSimulationSource,
 ): EvaluationResult & { readonly factGenerationDigest: string } {
   try {
     const deployment = 'deploymentPolicyId' in request;
@@ -289,18 +345,29 @@ export function simulateContractSemantics(
             contractMethodPolicyId: request.contractMethodPolicyId,
             method: request.method,
             calldata: request.calldata,
+            ...(request.privateFor === undefined ? {} : { privateFor: request.privateFor }),
+            ...(request.unsignedTransaction === undefined
+              ? {}
+              : { unsignedTransaction: request.unsignedTransaction }),
+            ...(request.walletBindingId === undefined
+              ? {}
+              : { walletBindingId: request.walletBindingId }),
           }
         : request;
     const result = coreCommand(command, {
       document,
+      ...(visibility && withdrawalSource ? { withdrawalSource } : {}),
       admitted,
       actor,
       request: evaluatorRequest,
       facts,
+      ...(humanPrediction === undefined ? {} : { humanPrediction }),
+      ...(ptvRecipientPredictions.length === 0 ? {} : { ptvRecipientPredictions }),
       deployments,
       ...(indexer || indexerInputs.length > 0 ? { indexerInputs } : {}),
-      ...(indexer || visibility ? { workloadPrediction } : {}),
-      ...(visibility ? { visibilityInputs } : {}),
+      ...(indexer || visibility || deployment ? { workloadPrediction } : {}),
+      ...(deployment ? { deploymentContext } : {}),
+      ...(!indexer && !deployment ? { visibilityInputs } : {}),
       ...(deployment ? { evaluatedAtMs } : {}),
     });
     if (
@@ -340,6 +407,6 @@ export function simulateContractSemantics(
       })
       .parse(result.evaluation);
   } catch {
-    throw new ContractError('PC-POLICY-2003', 'typed simulation rejected');
+    throw new ContractError(policyErrors.invalidSemantics, 'typed simulation rejected');
   }
 }

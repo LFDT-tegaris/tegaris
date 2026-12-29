@@ -91,44 +91,20 @@ export const authenticationOccurrences = control
           and ${t.operationId}=openpc.current_operation_id()
           and current_setting('openpc.action_intent_id',true)='ACT-IDENTITY_UPDATE_STEP_UP-V1'`,
       }),
-      // A caller-selected setting is never a capability. The operator-installed
-      // finite profile, stored enrollment marker and exact OIDC subject must agree.
+      // First self-enrollment reads only this session's minimized OIDC receipt.
+      // It does not open historical authentication evidence to administration.
       pgPolicy('authentication_occurrence_initial_enrollment_source', {
         for: 'select',
-        to: [controlRuntimeRole, controlPlatformRuntimeRole],
-        using: sql`openpc.matches_participant(${t.participantId})
-          and openpc.matches_privacy(${t.privacyDomainId})
-          and current_setting('openpc.action_intent_id',true)='ACT-IDENTITY_UPDATE_STEP_UP-V1'
+        to: [controlRuntimeRole],
+        using: sql`openpc.matches_participant(${t.participantId}) and openpc.matches_privacy(${t.privacyDomainId})
           and ${t.method}='OIDC_CODE_PKCE_S256' and ${t.contextMode}='PLATFORM'
-          and current_setting('openpc.local_qa_runtime',true)='1'
           and ${t.sessionId}::text=current_setting('openpc.initial_enrollment_session_id',true)
           and ${t.principalId}::text=current_setting('openpc.initial_enrollment_principal_id',true)
-          and exists (select 1 from control.webauthn_enrollment enrollment
-            join control.session session on session.participant_id=enrollment.participant_id
-              and session.session_id=enrollment.session_id and session.principal_id=enrollment.principal_id
-            join control.governed_initial_enrollment_profile profile
-              on profile.participant_id=enrollment.participant_id
-              and profile.profile_digest=enrollment.governed_initial_profile_digest
-              and profile.privacy_domain_id=${t.privacyDomainId}
-              and profile.state='ACTIVE' and profile.valid_from<=clock_timestamp()
-              and profile.valid_until>clock_timestamp()
-              and 'sha256:'||encode(profile.profile_digest,'hex')=current_setting('openpc.initial_enrollment_profile_digest',true)
-              and profile.document->>'origin'=enrollment.origin
-            join control.credential credential on credential.participant_id=${t.participantId}
-              and credential.credential_id=${t.credentialId} and credential.principal_id=${t.principalId}
-              and credential.kind='OIDC_SUBJECT' and credential.state='ACTIVE'
-            cross join lateral jsonb_array_elements(profile.document->'accounts') account
-            where enrollment.participant_id=${t.participantId}
-              and enrollment.principal_id=${t.principalId} and enrollment.session_id=${t.sessionId}
-              and enrollment.enrollment_id::text=current_setting('openpc.initial_enrollment_id',true)
-              and account->>'principalId'=${t.principalId}::text
-              and account->>'issuer'=credential.issuer and account->>'subject'=credential.subject
-              and account->>'audience'=credential.audience
-              and enrollment.replaced_credential_id is null and enrollment.consumed_at is null
-              and enrollment.expires_at>clock_timestamp()
-              and session.state='ACTIVE' and session.context_mode='PLATFORM'
-              and session.step_up_verified_at is null
-              and session.idle_expires_at>clock_timestamp() and session.absolute_expires_at>clock_timestamp())`,
+          and current_setting('openpc.action_intent_id',true)='ACT-IDENTITY_UPDATE_STEP_UP-V1'
+          and exists(select 1 from control.session s join control.principal p on p.participant_id=s.participant_id and p.principal_id=s.principal_id
+            where s.participant_id=${t.participantId} and s.session_id=${t.sessionId} and s.principal_id=${t.principalId}
+              and s.state='ACTIVE' and s.context_mode='PLATFORM' and s.authority_epoch=p.authority_epoch and p.state='ACTIVE' and p.kind='USER'
+              and s.step_up_verified_at is null and s.idle_expires_at>clock_timestamp() and s.absolute_expires_at>clock_timestamp())`,
       }),
       pgPolicy('authentication_occurrence_protected_source', {
         for: 'select',

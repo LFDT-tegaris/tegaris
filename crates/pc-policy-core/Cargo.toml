@@ -7,6 +7,8 @@ license.workspace = true
 publish = false
 
 [dependencies]
+base64ct.workspace = true
+k256 = { workspace = true, features = ["ecdsa"] }
 ciborium.workspace = true
 pc-runtime-types = { path = "../pc-runtime-types" }
 pc-module-sdk = { path = "../pc-module-sdk" }

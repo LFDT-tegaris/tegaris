@@ -1,4 +1,4 @@
-//! Primary runtime schemas. Compatibility identities 3202/3204
+//! Accepted C17 primary runtime schemas. Compatibility identities 3202/3204
 //! are not aliases for these signed objects.
 use ciborium::value::Value;
 use pc_policy_core::pc_cbor_1;

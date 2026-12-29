@@ -1,9 +1,5 @@
 import { createHash } from 'node:crypto';
 import type { PoolClient } from 'pg';
-import type {
-  IdentityEnvelopeRecoveryEnrollment,
-  IdentityEnvelopeRecoveryLease,
-} from '../contracts/identity-envelope-recovery.js';
 import {
   canonicalAuthorizationDigest,
   canonicalAuthorizationDigestBytes,
@@ -20,10 +16,6 @@ import {
 } from '../domain/identity-envelope-recovery-evidence.js';
 import { readIdentityEnvelopeRecoveryReceipt } from './identity-envelope-recovery-readback.js';
 import { readRecoveryEnrollmentPurpose } from './recovery-enrollment-purpose.js';
-import {
-  recoveryRotationSubject,
-  type RecoveryRotationContext,
-} from './identity-envelope-recovery-rotation-context.js';
 
 /** Resolve the original server reservation under authenticated custody. The
  * caller ends this read transaction before opening the actual operation. */
@@ -47,119 +39,10 @@ export async function resolveIdentityEnvelopeRecoveryRotationOperation(
     recoveryId,
     localQaEnabled,
     signer,
-    'CUSTODY_ONLY',
   );
   if (!read.receipt.lease || actor.principalId !== read.receipt.lease.executorPrincipalId)
     throw new PlatformRecoveryError();
   return read.receipt.lease.creationOperationId;
-}
-
-/** Verifies only the original signed creation. Callers own custody and any
- * current-authority checks needed for new work. Missing history never creates a
- * rotation, signs evidence or supplies current authority. */
-export async function authenticateIdentityEnvelopeRecoveryRotationCreation(
-  client: PoolClient,
-  context: RecoveryRotationContext,
-  enrollment: IdentityEnvelopeRecoveryEnrollment,
-  lease: IdentityEnvelopeRecoveryLease,
-  operationId: string,
-  signer: IdentityRuntimeEvidenceSigner,
-) {
-  const actor = recoveryRotationSubject(context, enrollment, lease);
-  if (
-    operationId !== lease.creationOperationId ||
-    lease.enrollmentDigest !== canonicalAuthorizationDigest(enrollment) ||
-    lease.oldTrustDigest !== enrollment.oldTrustDigest ||
-    lease.executorPrincipalId !== enrollment.recoveryPrincipal.principalId
-  )
-    throw new PlatformRecoveryError();
-  const prior = await client.query<{
-    request: unknown;
-    recoveryId: string;
-    candidateDigest: Buffer;
-    maker: string;
-    approvalId: string | null;
-    approvedOperationId: string;
-    createdAt: Date;
-  }>(
-    `select r.request,r.recovery_case_id::text as "recoveryId",r.candidate_digest as "candidateDigest",
-      r.maker_principal_id::text as maker,r.approval_request_id::text as "approvalId",
-      r.approved_operation_id::text as "approvedOperationId",r.created_at as "createdAt"
-     from control.signing_key_rotation r join control.platform_recovery_case c
-      on c.participant_id=r.participant_id and c.privacy_domain_id=r.privacy_domain_id
-      and c.recovery_id=r.recovery_case_id
-     where r.participant_id=$1 and r.privacy_domain_id=$2 and r.rotation_id=$3
-      and c.recovery_id=$4 and c.signer_repair_enrollment_id=$5
-      and c.enrollment_digest=$6 and c.lease_bindings=$7::jsonb`,
-    [
-      enrollment.participantId,
-      enrollment.privacyDomainId,
-      lease.rotationId,
-      lease.recoveryId,
-      enrollment.enrollmentId,
-      canonicalAuthorizationDigestBytes(enrollment),
-      lease,
-    ],
-  );
-  const row = prior.rows[0];
-  const candidateDigest = canonicalAuthorizationDigest({ request: enrollment.request, lease });
-  if (
-    prior.rowCount !== 1 ||
-    !row ||
-    row.recoveryId !== lease.recoveryId ||
-    row.maker !== actor.principalId ||
-    row.approvalId !== null ||
-    row.approvedOperationId !== lease.activationOperationId ||
-    canonicalAuthorizationJson(row.request) !== canonicalAuthorizationJson(enrollment.request) ||
-    `sha256:${row.candidateDigest.toString('hex')}` !== candidateDigest
-  )
-    throw new PlatformRecoveryError();
-  const createdMs = new Date(row.createdAt).getTime();
-  if (
-    !Number.isFinite(createdMs) ||
-    createdMs < Date.parse(lease.validFrom) ||
-    createdMs >= Date.parse(lease.validUntil)
-  )
-    throw new PlatformRecoveryError();
-  const result = {
-    schema: 'pc.identity.identity-envelope-recovery-rotation-creation',
-    schemaVersion: 1,
-    operationId,
-    recoveryId: lease.recoveryId,
-    enrollmentId: enrollment.enrollmentId,
-    rotationId: lease.rotationId,
-    candidateDigest,
-    revision: '2',
-    state: 'APPROVED',
-    createdAt: new Date(createdMs).toISOString(),
-  } as const;
-  const payload = identityEnvelopeRecoveryEvidencePayload({
-    enrollment,
-    operationId,
-    actorPrincipalId: actor.principalId,
-    purpose: 'rotation-creation',
-    value: result,
-    authenticationDigest: lease.proofEvidenceDigest,
-    issuedAt: result.createdAt,
-    expiresAt: lease.validUntil,
-  });
-  const event = await client.query<{ cbor: Buffer; digest: Buffer; cose: Buffer }>(
-    `select payload_cbor as cbor,payload_digest as digest,cose_sign1 as cose from control.outbox_event
-     where participant_id=$1 and privacy_domain_id=$2 and aggregate_type='signing-key-rotation'
-      and aggregate_id=$3 and aggregate_sequence=1 and event_id=$4
-      and event_type='openpc.identity.envelope-rotation.created.v1'`,
-    [enrollment.participantId, enrollment.privacyDomainId, lease.rotationId, operationId],
-  );
-  const saved = event.rows[0];
-  if (
-    event.rowCount !== 1 ||
-    !saved ||
-    !saved.cbor.equals(payload) ||
-    !saved.digest.equals(createHash('sha256').update(payload).digest()) ||
-    !(await signer.verifyCanonicalAssertion(payload, saved.cose))
-  )
-    throw new PlatformRecoveryError();
-  return result;
 }
 
 /** Creation consumes no ordinary approval/grant and performs no provider I/O.

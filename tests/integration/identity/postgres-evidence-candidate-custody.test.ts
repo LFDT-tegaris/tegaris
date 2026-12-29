@@ -1,3 +1,4 @@
+import { migrationSourceUrl } from '../../fixtures/installation/migration-sources.js';
 import { cp, lstat, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -118,14 +119,7 @@ async function currentControlMigrationPaths() {
       .object({
         entries: z.array(z.object({ tag: z.string().regex(/^[0-9]{4}_[a-zA-Z0-9_-]+$/u) })).min(1),
       })
-      .parse(
-        JSON.parse(
-          await readFile(
-            new URL(`../../../migrations/postgres/${owner}/meta/_journal.json`, import.meta.url),
-            'utf8',
-          ),
-        ),
-      );
+      .parse(JSON.parse(await readFile(migrationSourceUrl(`${owner}/meta/_journal.json`), 'utf8')));
     for (const entry of journal.entries)
       paths.push(`/migrations/postgres/${owner}/${entry.tag}.sql`);
   }
@@ -135,7 +129,7 @@ it('validates candidate recovery migration journals before runtime allocation', 
   const paths = await currentControlMigrationPaths();
   expect(new Set(paths).size).toBe(paths.length);
   for (const path of paths) {
-    const file = new URL(`../../..${path}`, import.meta.url);
+    const file = migrationSourceUrl(path.slice('/migrations/postgres/'.length));
     expect((await lstat(file)).isFile(), path).toBe(true);
   }
 });

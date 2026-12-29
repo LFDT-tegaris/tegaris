@@ -1,8 +1,7 @@
+import { moduleSuccessorOperation } from '../../../../../packages/security-kernel/src/module-mutation-operations.js';
 import {
-  approvalHistoryOwnerLeafPolicy,
   platformRecoveryContinuationSourcePolicy,
   platformRecoveryPendingExpiryEffectPolicy,
-  platformRecoveryUneffectedEffectPolicy,
   platformRecoveryApprovalContinuationSourcePolicy,
   platformRecoveryApprovalResumeHistoryPolicy,
 } from './platform-recovery-source.js';
@@ -164,6 +163,7 @@ export const approvalRequests = control
       checkerPrincipalId: uuid('checker_principal_id'),
       requiredApprovals: smallint('required_approvals').notNull(),
       state: approvalState().notNull().default('OPEN'),
+      durationPolicyDigest: text('duration_policy_digest'),
       expiresAt: auditTimestamp('expires_at').notNull(),
       rowVersion: bigint('row_version', { mode: 'bigint' })
         .notNull()
@@ -216,45 +216,41 @@ export const approvalRequests = control
         sql`${table.approvalRequestId}::text=partial_effect#>>'{effect,createApprovalId}'
           or ${table.approvalRequestId}::text=partial_effect#>>'{effect,activationApprovalId}'`,
       ),
-      approvalHistoryOwnerLeafPolicy(
-        rootExpiryPendingEffectSourcePolicy(
-          table.participantId,
-          table.privacyDomainId,
-          sql`${table.subjectType}='CONFIGURATION_CANDIDATE'
-            and exists(select 1 from control.mutation_candidate partial_candidate
-              where partial_candidate.participant_id=pending.participant_id
-                and partial_candidate.privacy_domain_id=pending.privacy_domain_id
-                and partial_candidate.mutation_candidate_id=${table.subjectId}
-                and exists(select 1 from jsonb_array_elements(pending.candidate->'administrators') administrator
-                  where partial_candidate.resource_id::text=administrator->>'envelopeId'))`,
-        ),
+      rootExpiryPendingEffectSourcePolicy(
+        table.participantId,
+        table.privacyDomainId,
+        sql`${table.subjectType}='CONFIGURATION_CANDIDATE'
+          and exists(select 1 from control.mutation_candidate partial_candidate
+            where partial_candidate.participant_id=pending.participant_id
+              and partial_candidate.privacy_domain_id=pending.privacy_domain_id
+              and partial_candidate.mutation_candidate_id=${table.subjectId}
+              and exists(select 1 from jsonb_array_elements(pending.candidate->'administrators') administrator
+                where partial_candidate.resource_id::text=administrator->>'envelopeId'))`,
       ),
       platformRecoveryContinuationSourcePolicy(
         table.participantId,
         table.privacyDomainId,
-        sql`${table.approvalRequestId}::text=coalesce(source.document#>>'{source,continuation,preparationApprovalId}',source.document#>>'{source,pendingExpiry,preparation,preparationApprovalId}',source.document#>>'{uneffectedPredecessor,preparationApprovalId}')`,
+        sql`${table.approvalRequestId}::text=coalesce(source.document#>>'{source,continuation,preparationApprovalId}',source.document#>>'{source,pendingExpiry,preparation,preparationApprovalId}')`,
       ),
-      approvalHistoryOwnerLeafPolicy(
-        platformRecoveryApprovalContinuationSourcePolicy(
-          table.participantId,
-          table.privacyDomainId,
-          sql`${table.subjectType}='CONFIGURATION_CANDIDATE'
-            and ${table.actionIntentId}='ACT-PARTICIPANTS_UPDATE_RESOURCE-V1'
-            and ${table.makerPrincipalId}::text=historical.intent#>>'{preparation,administrators,0,principalId}'
-            and ${table.checkerPrincipalId}::text=historical.intent#>>'{preparation,administrators,1,principalId}'
-            and exists(select 1 from control.mutation_candidate original
-              where original.participant_id=historical.participant_id
-                and original.privacy_domain_id=historical.privacy_domain_id
-                and original.mutation_candidate_id=${table.subjectId}
-                and original.candidate_document=historical.intent->'preparation'
-                and original.candidate_digest=${table.subjectDigest}
-                and original.expected_revision=${table.subjectVersion}
-                and exists(select 1 from jsonb_array_elements(historical.lease_bindings) binding
-                  where binding->>'envelopeId'=original.maker_authority_envelope_id::text
-                    and binding->>'assignmentId'=original.maker_assignment_id::text
-                    and binding->>'principalId'=original.maker_principal_id::text
-                    and binding->>'principalEpoch'=original.maker_principal_epoch::text))`,
-        ),
+      platformRecoveryApprovalContinuationSourcePolicy(
+        table.participantId,
+        table.privacyDomainId,
+        sql`${table.subjectType}='CONFIGURATION_CANDIDATE'
+          and ${table.actionIntentId}='ACT-PARTICIPANTS_UPDATE_RESOURCE-V1'
+          and ${table.makerPrincipalId}::text=historical.intent#>>'{preparation,administrators,0,principalId}'
+          and ${table.checkerPrincipalId}::text=historical.intent#>>'{preparation,administrators,1,principalId}'
+          and exists(select 1 from control.mutation_candidate original
+            where original.participant_id=historical.participant_id
+              and original.privacy_domain_id=historical.privacy_domain_id
+              and original.mutation_candidate_id=${table.subjectId}
+              and original.candidate_document=historical.intent->'preparation'
+              and original.candidate_digest=${table.subjectDigest}
+              and original.expected_revision=${table.subjectVersion}
+              and exists(select 1 from jsonb_array_elements(historical.lease_bindings) binding
+                where binding->>'envelopeId'=original.maker_authority_envelope_id::text
+                  and binding->>'assignmentId'=original.maker_assignment_id::text
+                  and binding->>'principalId'=original.maker_principal_id::text
+                  and binding->>'principalEpoch'=original.maker_principal_epoch::text))`,
       ),
       participantIsolationPolicy(table.participantId),
       privacyDomainIsolationPolicy(table.participantId, table.privacyDomainId),
@@ -313,6 +309,7 @@ export const mutationCandidates = control
       makerAuthorityEpoch: bigint('maker_authority_epoch', { mode: 'bigint' }).notNull(),
       makerDelegationEpoch: bigint('maker_delegation_epoch', { mode: 'bigint' }).notNull(),
       state: mutationCandidateState().notNull().default('PROPOSED'),
+      durationPolicyDigest: text('duration_policy_digest'),
       consumedOperationId: uuid('consumed_operation_id'),
       expiresAt: auditTimestamp('expires_at').notNull(),
       createdAt: auditTimestamp('created_at')
@@ -386,21 +383,11 @@ export const mutationCandidates = control
         'mutation_candidate_consumption_ck',
         sql`(${table.state} = 'CONSUMED') = (${table.consumedOperationId} is not null)`,
       ),
-      platformRecoveryUneffectedEffectPolicy(
-        table.participantId,
-        table.privacyDomainId,
-        sql`${table.resourceId}::text in (uneffected_administrator->>'envelopeId',uneffected_administrator->>'assignmentId')`,
-        sql`openpc.matches_participant(${table.participantId}) and openpc.matches_privacy(${table.privacyDomainId})`,
-        'mutation_candidate',
-      ),
       platformRecoveryPendingExpiryEffectPolicy(
         table.participantId,
         table.privacyDomainId,
-        sql`(${table.resourceId}::text=partial_effect->>'envelopeId'
-          and ${table.catalogOperationId} in ('ID-OP-ENVELOPE-CREATE','ID-OP-ENVELOPE-ACTIVATE'))
-          or ((source.document#>>'{source,pendingExpiry,schemaVersion}'='2' or source.document#>>'{source,activatedHandoff,schemaVersion}'='1')
-            and (${table.resourceId}::text=partial_effect->>'envelopeId'
-              or ${table.makerAuthorityEnvelopeId}::text=partial_effect->>'envelopeId'))`,
+        sql`${table.resourceId}::text=partial_effect->>'envelopeId'
+          and ${table.catalogOperationId} in ('ID-OP-ENVELOPE-CREATE','ID-OP-ENVELOPE-ACTIVATE')`,
       ),
       rootExpiryPendingEffectSourcePolicy(
         table.participantId,
@@ -411,7 +398,7 @@ export const mutationCandidates = control
       platformRecoveryContinuationSourcePolicy(
         table.participantId,
         table.privacyDomainId,
-        sql`${table.mutationCandidateId}::text=coalesce(source.document#>>'{source,continuation,preparationCandidateId}',source.document#>>'{source,pendingExpiry,preparation,preparationCandidateId}',source.document#>>'{uneffectedPredecessor,preparationCandidateId}')`,
+        sql`${table.mutationCandidateId}::text=coalesce(source.document#>>'{source,continuation,preparationCandidateId}',source.document#>>'{source,pendingExpiry,preparation,preparationCandidateId}')`,
       ),
       platformRecoveryApprovalContinuationSourcePolicy(
         table.participantId,
@@ -431,7 +418,7 @@ export const mutationCandidates = control
                 and binding->>'principalEpoch'=${table.makerPrincipalEpoch}::text))
             or exists(select 1 from control.platform_recovery_case fresh
               where fresh.participant_id=historical.participant_id and fresh.privacy_domain_id=historical.privacy_domain_id
-                and fresh.enrollment_id=source.enrollment_id and fresh.state='ACTIVE'
+                and fresh.enrollment_id=historical.enrollment_id and fresh.state='ACTIVE'
                 and fresh.valid_from<=clock_timestamp() and fresh.valid_until>clock_timestamp()
                 and fresh.intent->'preparation'=historical.intent->'preparation'
                 and fresh.intent#>>'{approvalContinuation,recoveryId}'=historical.recovery_id::text
@@ -537,7 +524,7 @@ export const approvalDecisions = control
       platformRecoveryContinuationSourcePolicy(
         table.participantId,
         table.privacyDomainId,
-        sql`${table.approvalRequestId}::text=coalesce(source.document#>>'{source,continuation,preparationApprovalId}',source.document#>>'{source,pendingExpiry,preparation,preparationApprovalId}',source.document#>>'{uneffectedPredecessor,preparationApprovalId}')`,
+        sql`${table.approvalRequestId}::text=coalesce(source.document#>>'{source,continuation,preparationApprovalId}',source.document#>>'{source,pendingExpiry,preparation,preparationApprovalId}')`,
       ),
       participantIsolationPolicy(table.participantId),
       privacyDomainIsolationPolicy(table.participantId, table.privacyDomainId),
@@ -608,7 +595,7 @@ export const idempotencyRecords = control
       uniqueIndex('idempotency_operation_uq').on(table.participantId, table.operationId),
       check(
         'idempotency_catalog_operation_ck',
-        sql`${table.catalogOperationId} = 'LEGACY' or ${table.catalogOperationId} ~ '^(ID|CFG)-OP-[A-Z0-9-]+$' or ${table.catalogOperationId} in ('MOD-OP-REGISTER','MOD-OP-INSTALL','MOD-OP-ENABLE','MOD-OP-DISABLE') or ${table.catalogOperationId} = 'POL-OP-ACTIVATE' or ${table.catalogOperationId} in ('OPS-OP-ADVANCE-SIGNING-KEY-ROTATION','OPS-OP-RECOVER-SIGNING-KEY-ROTATION')`,
+        sql`${table.catalogOperationId} = 'LEGACY' or ${table.catalogOperationId} ~ '^(ID|CFG)-OP-[A-Z0-9-]+$' or ${table.catalogOperationId}=${sql.raw("'" + moduleSuccessorOperation.catalogOperationId + "'")} or ${table.catalogOperationId} in ('MOD-OP-REGISTER','MOD-OP-INSTALL','MOD-OP-ENABLE','MOD-OP-DISABLE') or ${table.catalogOperationId} = 'POL-OP-ACTIVATE' or ${table.catalogOperationId} in ('OPS-OP-ADVANCE-SIGNING-KEY-ROTATION','OPS-OP-RECOVER-SIGNING-KEY-ROTATION')`,
       ),
       check(
         'idempotency_aggregate_version_ck',
@@ -618,24 +605,14 @@ export const idempotencyRecords = control
         'idempotency_webauthn_binding_ck',
         sql`${table.webauthnAssertionBindingDigest} is null or octet_length(${table.webauthnAssertionBindingDigest}) = 32`,
       ),
-      platformRecoveryUneffectedEffectPolicy(
-        table.participantId,
-        table.privacyDomainId,
-        sql`exists(select 1 from control.mutation_candidate attempted
-          where attempted.participant_id=${table.participantId} and attempted.privacy_domain_id=${table.privacyDomainId}
-            and attempted.resource_id::text in (uneffected_administrator->>'envelopeId',uneffected_administrator->>'assignmentId')
-            and attempted.catalog_operation_id=${table.catalogOperationId} and attempted.idempotency_key=${table.idempotencyKey})`,
-        sql`openpc.matches_participant(${table.participantId}) and openpc.matches_privacy(${table.privacyDomainId})`,
-        'idempotency_record',
-      ),
       platformRecoveryPendingExpiryEffectPolicy(
         table.participantId,
         table.privacyDomainId,
         sql`${table.operationId}::text=partial_effect#>>'{effect,createOperationId}'
-          or (${table.catalogOperationId}='ID-OP-ENVELOPE-ACTIVATE' and case when ${table.catalogOperationId}='ID-OP-ENVELOPE-ACTIVATE'
-            then openpc.platform_recovery_pending_activation_receipt_current(
-              ${table.participantId},${table.privacyDomainId},${table.idempotencyKey},partial_effect->>'envelopeId')
-            else false end)`,
+          or (${table.catalogOperationId}='ID-OP-ENVELOPE-ACTIVATE' and exists(select 1 from control.mutation_candidate activation
+            where activation.participant_id=${table.participantId} and activation.privacy_domain_id=${table.privacyDomainId}
+              and activation.resource_id::text=partial_effect->>'envelopeId' and activation.catalog_operation_id='ID-OP-ENVELOPE-ACTIVATE'
+              and activation.idempotency_key=${table.idempotencyKey}))`,
       ),
       platformRecoveryApprovalResumeHistoryPolicy(
         table.participantId,
@@ -665,7 +642,7 @@ export const idempotencyRecords = control
       platformRecoveryContinuationSourcePolicy(
         table.participantId,
         table.privacyDomainId,
-        sql`${table.operationId}::text=coalesce(source.document#>>'{source,continuation,preparationOperationId}',source.document#>>'{source,pendingExpiry,preparation,preparationOperationId}',source.document#>>'{uneffectedPredecessor,preparationOperationId}')`,
+        sql`${table.operationId}::text=coalesce(source.document#>>'{source,continuation,preparationOperationId}',source.document#>>'{source,pendingExpiry,preparation,preparationOperationId}')`,
       ),
       participantIsolationPolicy(table.participantId),
       privacyDomainIsolationPolicy(table.participantId, table.privacyDomainId),
@@ -760,7 +737,7 @@ export const mutationEvidence = control
       ),
       check(
         'mutation_evidence_catalog_operation_ck',
-        sql`${table.catalogOperationId} = 'LEGACY' or ${table.catalogOperationId} ~ '^(ID|CFG)-OP-[A-Z0-9-]+$' or ${table.catalogOperationId} in ('MOD-OP-REGISTER','MOD-OP-INSTALL','MOD-OP-ENABLE','MOD-OP-DISABLE') or ${table.catalogOperationId} = 'POL-OP-ACTIVATE' or ${table.catalogOperationId} in ('OPS-OP-ADVANCE-SIGNING-KEY-ROTATION','OPS-OP-RECOVER-SIGNING-KEY-ROTATION')`,
+        sql`${table.catalogOperationId} = 'LEGACY' or ${table.catalogOperationId} ~ '^(ID|CFG)-OP-[A-Z0-9-]+$' or ${table.catalogOperationId}=${sql.raw("'" + moduleSuccessorOperation.catalogOperationId + "'")} or ${table.catalogOperationId} in ('MOD-OP-REGISTER','MOD-OP-INSTALL','MOD-OP-ENABLE','MOD-OP-DISABLE') or ${table.catalogOperationId} = 'POL-OP-ACTIVATE' or ${table.catalogOperationId} in ('OPS-OP-ADVANCE-SIGNING-KEY-ROTATION','OPS-OP-RECOVER-SIGNING-KEY-ROTATION')`,
       ),
       check(
         'mutation_evidence_aggregate_version_ck',
@@ -773,9 +750,7 @@ export const mutationEvidence = control
       platformRecoveryPendingExpiryEffectPolicy(
         table.participantId,
         table.privacyDomainId,
-        sql`${table.operationId}::text=partial_effect#>>'{effect,createOperationId}'
-          or ((source.document#>>'{source,pendingExpiry,schemaVersion}'='2' or source.document#>>'{source,activatedHandoff,schemaVersion}'='1')
-            and ${table.operationId}::text=partial_effect#>>'{effect,activationOperationId}')`,
+        sql`${table.operationId}::text=partial_effect#>>'{effect,createOperationId}'`,
       ),
       platformRecoveryApprovalResumeHistoryPolicy(
         table.participantId,
@@ -803,7 +778,7 @@ export const mutationEvidence = control
       platformRecoveryContinuationSourcePolicy(
         table.participantId,
         table.privacyDomainId,
-        sql`${table.operationId}::text=coalesce(source.document#>>'{source,continuation,preparationOperationId}',source.document#>>'{source,pendingExpiry,preparation,preparationOperationId}',source.document#>>'{uneffectedPredecessor,preparationOperationId}')`,
+        sql`${table.operationId}::text=coalesce(source.document#>>'{source,continuation,preparationOperationId}',source.document#>>'{source,pendingExpiry,preparation,preparationOperationId}')`,
       ),
       participantIsolationPolicy(table.participantId),
       privacyDomainIsolationPolicy(table.participantId, table.privacyDomainId),
@@ -968,22 +943,18 @@ export const outboxEvents = control
       platformRecoveryContinuationSourcePolicy(
         table.participantId,
         table.privacyDomainId,
-        sql`(${table.aggregateType}='platform-scope-replacement' and ${table.aggregateId}::text=coalesce(source.document#>>'{source,continuation,replacementId}',source.document#>>'{source,pendingExpiry,preparation,replacementId}',source.document#>>'{uneffectedPredecessor,replacementId}')) or (${table.aggregateType}='platform-recovery' and ${table.aggregateId}::text=coalesce(source.document#>>'{source,continuation,recoveryId}',source.document#>>'{source,pendingExpiry,preparation,recoveryId}',source.document#>>'{uneffectedPredecessor,recoveryId}') and ${table.eventType}='openpc.identity.platform-recovery.activated.v1' and 'sha256:'||encode(${table.payloadDigest},'hex')=coalesce(source.document#>>'{source,continuation,activationReceiptDigest}',source.document#>>'{source,pendingExpiry,preparation,activationReceiptDigest}',source.document#>>'{uneffectedPredecessor,activationReceiptDigest}'))`,
+        sql`(${table.aggregateType}='platform-scope-replacement' and ${table.aggregateId}::text=coalesce(source.document#>>'{source,continuation,replacementId}',source.document#>>'{source,pendingExpiry,preparation,replacementId}')) or (${table.aggregateType}='platform-recovery' and ${table.aggregateId}::text=coalesce(source.document#>>'{source,continuation,recoveryId}',source.document#>>'{source,pendingExpiry,preparation,recoveryId}') and ${table.eventType}='openpc.identity.platform-recovery.activated.v1' and 'sha256:'||encode(${table.payloadDigest},'hex')=coalesce(source.document#>>'{source,continuation,activationReceiptDigest}',source.document#>>'{source,pendingExpiry,preparation,activationReceiptDigest}'))`,
       ),
       platformRecoveryApprovalContinuationSourcePolicy(
         table.participantId,
         table.privacyDomainId,
         sql`${table.aggregateType}='platform-recovery' and ${table.aggregateId}=historical.recovery_id
-          and ((${table.aggregateSequence}=1 and ${table.eventType}='openpc.identity.platform-recovery.activated.v1'
+          and ${table.aggregateSequence}=1 and ${table.eventType}='openpc.identity.platform-recovery.activated.v1'
           and ${table.payloadCbor}=historical.activation_evidence_cbor
           and ${table.payloadDigest}=historical.activation_evidence_digest
-          and ${table.coseSign1}=historical.activation_cose)
-          or (${table.eventType}='openpc.identity.platform-recovery.closed.v1'
-            and ${table.eventId}::text=source.document#>>'{source,closedApproval,closure,eventId}'
-            and 'sha256:'||encode(${table.payloadDigest},'hex')=source.document#>>'{source,closedApproval,closure,evidenceDigest}'
-            and ${table.payloadDigest}=sha256(${table.payloadCbor}) and octet_length(${table.coseSign1})>0))`,
+          and ${table.coseSign1}=historical.activation_cose`,
         'platform_prepare_approval_continuation_history_read',
-        sql`${table.aggregateType}='platform-recovery' and ${table.eventType} in ('openpc.identity.platform-recovery.activated.v1','openpc.identity.platform-recovery.closed.v1')`,
+        sql`${table.aggregateType}='platform-recovery' and ${table.eventType}='openpc.identity.platform-recovery.activated.v1'`,
         'outbox_event',
       ),
       participantIsolationPolicy(table.participantId),

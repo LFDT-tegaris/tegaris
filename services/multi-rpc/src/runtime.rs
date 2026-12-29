@@ -760,7 +760,7 @@ fn retain_selected_responses(
     Ok(retained)
 }
 
-/// The sole externally constructible I06 route executor.
+/// Route executor for the deterministic local fixture.
 ///
 /// All semantic configuration is compiled into this constructor. Callers provide only the exact
 /// request bytes and loopback resources used by the deterministic local fixture; they cannot

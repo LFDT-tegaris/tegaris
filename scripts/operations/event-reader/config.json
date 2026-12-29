@@ -1,0 +1,32 @@
+{
+  "application": {
+    "baseUrl": "http://localhost:8080"
+  },
+  "chain": {
+    "chainId": "92870"
+  },
+  "wallets": {
+    "file": "Agents/envs/wallet.env",
+    "aliases": {
+      "A": "READER_A",
+      "B": "READER_B",
+      "C": "READER_C"
+    }
+  },
+  "runtime": {
+    "endpoint": "wss://localhost:18545/",
+    "caFile": "volumes/local/runtime/tls/ads-ca.pem"
+  },
+  "limits": {
+    "requestMs": 45000,
+    "eventWaitMs": 180000,
+    "maximumResponseBytes": 4194304,
+    "maximumQueuedRecords": 64
+  },
+  "paths": {
+    "temporary": "Agents/tmp/normal-events"
+  },
+  "tooling": {
+    "nativeCodec": "Agents/tmp/normal-events/cargo-check/debug/openpc-policy-evaluator"
+  }
+}

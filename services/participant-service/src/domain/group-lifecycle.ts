@@ -1,5 +1,5 @@
-import { createHash } from 'node:crypto';
 import type { PoolClient } from 'pg';
+import { onboardingErrors } from '../../../../packages/security-kernel/src/onboarding-identifiers.js';
 import {
   groupMutationCandidateSchema,
   groupOperationIds,
@@ -7,6 +7,7 @@ import {
 } from '../contracts/group-operations.js';
 import { ParticipantKernelError } from './participant-errors.js';
 import { z } from 'zod';
+import { canonicalAuthorizationDigest } from '../../../identity-service/src/contracts/authorization.js';
 import {
   directoryGroupCandidateSchema,
   directoryGroupOperationIds,
@@ -50,17 +51,27 @@ function record(row: GroupRow | undefined): GroupRecord {
     operationId: row.last_mutation_operation_id,
   };
 }
+export async function readGroupSummary(
+  client: PoolClient,
+  participantId: string,
+  groupId: string,
+): Promise<GroupRecord> {
+  const group = await client.query<GroupRow>(
+    `select authority_group_id,participant_id,group_name,state,row_version::text,
+       created_at,updated_at,last_mutation_operation_id
+     from control.authority_group where participant_id=$1 and authority_group_id=$2 for share`,
+    [participantId, groupId],
+  );
+  return record(group.rows[0]);
+}
+
 export async function readGroup(
   client: PoolClient,
   participantId: string,
   groupId: string,
   cursor?: string,
 ) {
-  const group = await client.query<GroupRow>(
-    'select * from control.authority_group where participant_id=$1 and authority_group_id=$2 for share',
-    [participantId, groupId],
-  );
-  const effect = record(group.rows[0]);
+  const effect = await readGroupSummary(client, participantId, groupId);
   const members = await client.query<{
     authority_group_member_id: string;
     principal_id: string;
@@ -196,19 +207,73 @@ export async function readGroupProposal(
   };
 }
 export type GroupProposal = Awaited<ReturnType<typeof readGroupProposal>>;
+
+/** Compact approval-list projection with the same candidate and approval binding checks. */
+export async function readGroupProposalSummary(
+  client: PoolClient,
+  participantId: string,
+  privacyDomainId: string,
+  resourceId: string,
+  candidateDigest: string,
+  approvalRequestId: string,
+) {
+  const result = await client.query<{
+    maker_principal_id: string;
+    expected_revision: string;
+    state: string;
+    candidate_document: unknown;
+    catalog_operation_id: string;
+  }>(
+    `select m.maker_principal_id,m.expected_revision::text,m.state,m.candidate_document,m.catalog_operation_id
+     from control.mutation_candidate m join control.approval_request a
+       on a.participant_id=m.participant_id and a.privacy_domain_id=m.privacy_domain_id and a.subject_id=m.mutation_candidate_id
+     where m.participant_id=$1 and m.privacy_domain_id=$2 and m.candidate_digest=$3
+       and a.approval_request_id=$4 and m.resource_id=$5 and m.catalog_operation_id=any($6::text[])
+     for share of m`,
+    [
+      participantId,
+      privacyDomainId,
+      Buffer.from(candidateDigest.slice(7), 'hex'),
+      approvalRequestId,
+      resourceId,
+      proposalOperations,
+    ],
+  );
+  const row = result.rows[0];
+  const candidate = proposalCandidate.safeParse(row?.candidate_document);
+  if (
+    result.rowCount !== 1 ||
+    !row ||
+    !candidate.success ||
+    canonicalAuthorizationDigest(candidate.data) !== candidateDigest ||
+    candidate.data.expectedRevision !== row.expected_revision ||
+    candidate.data.groupId !== resourceId ||
+    ('observation' in candidate.data
+      ? directoryGroupOperation(candidate.data)
+      : groupOperationIds[candidate.data.mutation]) !== row.catalog_operation_id
+  )
+    throw new ParticipantKernelError('PC-IDENTITY-1008');
+  return {
+    candidateDigest,
+    approvalRequestId,
+    makerPrincipalId: row.maker_principal_id,
+    catalogOperationId: row.catalog_operation_id,
+    state: row.state,
+  };
+}
 /** Caller holds the Participant write fence; group data never adds permissions. */
 export async function revokeLinkedAssignments(
   client: PoolClient,
   participantId: string,
   groupId: string,
-  makerId: string,
-  operationId: string,
+  _makerId: string,
+  _operationId: string,
   principalId?: string | readonly string[],
 ) {
-  const assignments = await client.query<{ assignment_id: string }>(
-    `update control.assignment set state='REVOKED',row_version=row_version+1,
-    updated_at=clock_timestamp(),last_mutation_operation_id=$4 where participant_id=$1 and authority_group_id=$2
-    and ($3::uuid[] is null or principal_id=any($3::uuid[])) and state in ('ACTIVE','SUSPENDED') returning assignment_id`,
+  const affected = await client.query(
+    `select 1 from control.assignment where participant_id=$1 and authority_group_id=$2
+       and ($3::uuid[] is null or principal_id=any($3::uuid[]))
+       and state in ('ACTIVE','SUSPENDED') limit 1`,
     [
       participantId,
       groupId,
@@ -217,40 +282,13 @@ export async function revokeLinkedAssignments(
         : typeof principalId === 'string'
           ? [principalId]
           : principalId,
-      operationId,
     ],
   );
-  if (!assignments.rows.length) return 0;
-  await client.query(
-    `with recursive descendants as (
-    select delegation_id from control.delegation where participant_id=$1 and parent_assignment_id=any($2::uuid[])
-    union select child.delegation_id from control.delegation child join descendants parent on child.parent_delegation_id=parent.delegation_id where child.participant_id=$1
-  ) update control.delegation set state='REVOKED',row_version=row_version+1,updated_at=clock_timestamp(),last_mutation_operation_id=$3
-    where participant_id=$1 and delegation_id in (select delegation_id from descendants) and state in ('ACTIVE','SUSPENDED')`,
-    [participantId, assignments.rows.map((row) => row.assignment_id), operationId],
-  );
-  const epoch = await client.query<{ authority_epoch: string }>(
-    `update control.participant set authority_epoch=authority_epoch+1,row_version=row_version+1,updated_at=clock_timestamp() where participant_id=$1 returning authority_epoch::text`,
-    [participantId],
-  );
-  for (const assignment of assignments.rows)
-    await client.query(
-      `insert into control.revocation
-    (participant_id,target_type,target_id,effective_at,reason_code,authority_epoch,receipt_digest,created_by_principal_id)
-    values ($1,'assignment',$2,clock_timestamp(),'GROUP_MEMBERSHIP_REMOVED',$3,$4,$5)`,
-      [
-        participantId,
-        assignment.assignment_id,
-        epoch.rows[0]!.authority_epoch,
-        createHash('sha256')
-          .update(
-            `group:${groupId}:assignment:${assignment.assignment_id}:operation:${operationId}`,
-          )
-          .digest(),
-        makerId,
-      ],
-    );
-  return assignments.rows.length;
+  // The existing group path advances the whole Participant epoch and can
+  // affect runtime workloads. Keep it unavailable until those effects have
+  // their own targeted freshness boundary.
+  if (affected.rowCount) throw new ParticipantKernelError(onboardingErrors.unavailableAuthority);
+  return 0;
 }
 export async function mutateGroup(
   client: PoolClient,

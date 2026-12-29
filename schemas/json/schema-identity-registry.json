@@ -309,6 +309,17 @@
       "projectionRefs": [
         "pkg://facts/fact-bridge.md"
       ],
+      "purpose": "openpc:provider-profile:v2",
+      "schemaId": 22001,
+      "schemaVersion": "2.0.0",
+      "signed": true,
+      "typeName": "ProviderProfileV2"
+    },
+    {
+      "ownerLane": "LANE-FACTS",
+      "projectionRefs": [
+        "pkg://facts/fact-bridge.md"
+      ],
       "purpose": "openpc:route-request:v1",
       "schemaId": 22002,
       "schemaVersion": "1.0.0",
@@ -480,6 +491,62 @@
       "signatureContextRule": "COSE_Sign1_ES256_OVER_EXACT_PC_CBOR_1_SEMANTIC_PREIMAGE; SCHEMA_ID_VERSION_DIGEST_PURPOSE_AND_KEY_CONTEXT_EXACT",
       "signed": true,
       "typeName": "IdentityCredentialV1"
+    },
+    {
+      "ownerLane": "LANE-IDENTITY",
+      "projectionRefs": [
+        "schemas/canonical/participant-role-assignment-authority-v1.json"
+      ],
+      "purpose": "openpc:participant-role-assignment-authority:v1",
+      "purposeCode": 1006,
+      "schemaDigest": "sha256:2baf73774744dc4936deda3228dcd65d86ffe01c06c528589472ef6f81032180",
+      "schemaId": 22504,
+      "schemaVersion": "1.0.0",
+      "signatureContextRule": "COSE_Sign1_ES256_OVER_EXACT_PC_CBOR_1_SEMANTIC_PREIMAGE; SCHEMA_ID_VERSION_DIGEST_PURPOSE_AND_KEY_CONTEXT_EXACT",
+      "signed": true,
+      "typeName": "ParticipantRoleAssignmentAuthorityV1"
+    },
+    {
+      "ownerLane": "LANE-IDENTITY",
+      "projectionRefs": [
+        "schemas/canonical/platform-super-admin-grant-v3.json"
+      ],
+      "purpose": "openpc:platform-super-admin-grant:v3",
+      "purposeCode": 1007,
+      "schemaDigest": "sha256:b6661cf98a05b3eb066f9851114e24acb958b179c113811e171e5d02970f2692",
+      "schemaId": 22505,
+      "schemaVersion": "3.0.0",
+      "signatureContextRule": "COSE_SIGN1_ES256_OVER_EXACT_PC_CBOR_1_SEMANTIC_PREIMAGE; SCHEMA_ID_VERSION_DIGEST_PURPOSE_AND_KEY_CONTEXT_EXACT",
+      "signed": true,
+      "typeName": "PlatformSuperAdminGrantV3"
+    },
+    {
+      "ownerLane": "LANE-IDENTITY",
+      "projectionRefs": [
+        "schemas/canonical/platform-initial-trust-v3.json"
+      ],
+      "purpose": "openpc:platform-initial-trust:v3",
+      "purposeCode": 1008,
+      "schemaDigest": "sha256:af2a80f871515c22fe01de417cffc3458ca3f24dcacff45ff2bc2cd28cbfe38f",
+      "schemaId": 22506,
+      "schemaVersion": "3.0.0",
+      "signatureContextRule": "COSE_SIGN1_ES256_OVER_EXACT_PC_CBOR_1_SEMANTIC_PREIMAGE; SCHEMA_ID_VERSION_DIGEST_PURPOSE_AND_KEY_CONTEXT_EXACT",
+      "signed": true,
+      "typeName": "PlatformInitialTrustV3"
+    },
+    {
+      "ownerLane": "LANE-IDENTITY",
+      "projectionRefs": [
+        "schemas/canonical/participant-provisioning-policy-v3.json"
+      ],
+      "purpose": "openpc:participant-provisioning-policy:v3",
+      "purposeCode": 1009,
+      "schemaDigest": "sha256:fd198100c6bdea731cbab708ff48f6c6e43cf024320ecfd92c103fd1a2f4b035",
+      "schemaId": 22507,
+      "schemaVersion": "3.0.0",
+      "signatureContextRule": "COSE_SIGN1_ES256_OVER_EXACT_PC_CBOR_1_SEMANTIC_PREIMAGE; SCHEMA_ID_VERSION_DIGEST_PURPOSE_AND_KEY_CONTEXT_EXACT",
+      "signed": true,
+      "typeName": "ParticipantProvisioningPolicyV3"
     },
     {
       "ownerLane": "LANE-UI",
@@ -1051,16 +1118,208 @@
     {
       "ownerLane": "LANE-IDENTITY",
       "projectionRefs": [
-        "schemas/canonical/workload-signing-handover-admission-authorization-v1.json"
+        "schemas/canonical/participant-administration-root-v2.json"
       ],
-      "purpose": "pc.cose.identity.workload-signing-handover-admission-authorization.v1",
-      "purposeCode": 379,
-      "schemaDigest": "sha256:1ef43404e0afa8ee6c9c688c7fac4a26411cfc139dd1b82bdb7061dc9fb5503a",
-      "schemaId": 24042,
-      "schemaVersion": "1.0.0",
-      "signatureContextRule": "PC_COSE_SIGN1_PROFILE_2_ED25519_EXACT_ADMISSION_AUTHORIZATION_AND_EXPLICIT_SCOPED_IDENTITY_TRUST",
+      "purpose": "pc.identity.participant-administration-root.v2",
+      "purposeCode": 1010,
+      "schemaDigest": "sha256:c5f23e9827ace3cda3151ef2d190e95f14e3d62923d9c7856024927847d298c3",
+      "schemaId": 22508,
+      "schemaVersion": "2.0.0",
+      "signatureContextRule": "COSE_SIGN1_ES256_OVER_EXACT_PC_CBOR_1_SEMANTIC_PREIMAGE; SCHEMA_ID_VERSION_DIGEST_PURPOSE_AND_KEY_CONTEXT_EXACT",
       "signed": true,
-      "typeName": "WorkloadSigningHandoverAdmissionAuthorizationV1"
+      "typeName": "ParticipantAdministrationRootV2"
+    },
+    {
+      "ownerLane": "LANE-IDENTITY",
+      "projectionRefs": [
+        "schemas/canonical/initial-participant-authority-v2.json"
+      ],
+      "purpose": "pc.local.initial-participant-authority.v2",
+      "purposeCode": 1011,
+      "schemaDigest": "sha256:75c2f9504e8268a17d403733b732e967b76d7d610d9de80968192244486ca07a",
+      "schemaId": 22509,
+      "schemaVersion": "2.0.0",
+      "signatureContextRule": "COSE_SIGN1_ES256_OVER_EXACT_PC_CBOR_1_SEMANTIC_PREIMAGE; SCHEMA_ID_VERSION_DIGEST_PURPOSE_AND_KEY_CONTEXT_EXACT",
+      "signed": true,
+      "typeName": "InitialParticipantAuthorityV2"
+    },
+    {
+      "ownerLane": "LANE-IDENTITY",
+      "projectionRefs": [
+        "schemas/canonical/foundation-control-policy-v3.json"
+      ],
+      "purpose": "pc.foundation.control-policy.v3",
+      "purposeCode": 1012,
+      "schemaDigest": "sha256:7472ccb4219f55ab6dad89139477448df13fffc4447adafd2d6e6f73904ca474",
+      "schemaId": 22510,
+      "schemaVersion": "3.0.0",
+      "signatureContextRule": "COSE_SIGN1_ES256_OVER_EXACT_PC_CBOR_1_SEMANTIC_PREIMAGE; SCHEMA_ID_VERSION_DIGEST_PURPOSE_AND_KEY_CONTEXT_EXACT",
+      "signed": true,
+      "typeName": "FoundationControlPolicyV3"
+    },
+    {
+      "ownerLane": "LANE-IDENTITY",
+      "projectionRefs": [
+        "schemas/canonical/foundation-policy-signing-authorization-v1.json"
+      ],
+      "purpose": "pc.foundation.policy-signing-authorization.v1",
+      "purposeCode": 1013,
+      "schemaDigest": "sha256:163f6e9df2a6206dac01f7ca138e17888e78927db87fb9467db6ca2b536bc1bf",
+      "schemaId": 22511,
+      "schemaVersion": "1.0.0",
+      "signatureContextRule": "COSE_SIGN1_ES256_OVER_EXACT_PC_CBOR_1_SEMANTIC_PREIMAGE; SCHEMA_ID_VERSION_DIGEST_PURPOSE_AND_KEY_CONTEXT_EXACT",
+      "signed": true,
+      "typeName": "FoundationPolicySigningAuthorizationV1"
+    },
+    {
+      "ownerLane": "LANE-IDENTITY",
+      "projectionRefs": [
+        "schemas/canonical/participant-role-assignment-authority-v2.json"
+      ],
+      "purpose": "openpc:participant-role-assignment-authority:v2",
+      "purposeCode": 1014,
+      "schemaDigest": "sha256:3c804bed448774734fe2e53234c2758b8e20748768fc795861914c869e4d9525",
+      "schemaId": 22512,
+      "schemaVersion": "2.0.0",
+      "signatureContextRule": "COSE_SIGN1_ES256_OVER_EXACT_PC_CBOR_1_SEMANTIC_PREIMAGE; SCHEMA_ID_VERSION_DIGEST_PURPOSE_AND_KEY_CONTEXT_EXACT",
+      "signed": true,
+      "typeName": "ParticipantRoleAssignmentAuthorityV2"
+    },
+    {
+      "ownerLane": "LANE-IDENTITY",
+      "projectionRefs": [
+        "schemas/canonical/participant-invitation-role-grant-v2.json"
+      ],
+      "purpose": "openpc:participant-invitation-role-grant:v2",
+      "purposeCode": 1015,
+      "schemaDigest": "sha256:887c8a1c9331fc4813f5f805bf4cbfbe7a05d73619e0572ffd952bbe785ca641",
+      "schemaId": 22513,
+      "schemaVersion": "2.0.0",
+      "signatureContextRule": "COSE_SIGN1_ES256_OVER_EXACT_PC_CBOR_1_SEMANTIC_PREIMAGE; SCHEMA_ID_VERSION_DIGEST_PURPOSE_AND_KEY_CONTEXT_EXACT",
+      "signed": true,
+      "typeName": "ParticipantInvitationRoleGrantV2"
+    },
+    {
+      "ownerLane": "LANE-FACTS",
+      "projectionRefs": [
+        "schemas/canonical/ptv-facts-v1.json"
+      ],
+      "purpose": "openpc:ptv-admission-candidate:v1",
+      "schemaDigest": "sha256:e161c1daddded265a1760c0d1cb53b0d02f54ba85e97da291d841ec824c744bb",
+      "schemaId": 21301,
+      "schemaVersion": "1.0.0",
+      "signed": true,
+      "typeName": "PtvAdmissionCandidateV1"
+    },
+    {
+      "ownerLane": "LANE-FACTS",
+      "projectionRefs": [
+        "schemas/canonical/ptv-facts-v1.json"
+      ],
+      "purpose": "openpc:ptv-fact:v1",
+      "schemaDigest": "sha256:e161c1daddded265a1760c0d1cb53b0d02f54ba85e97da291d841ec824c744bb",
+      "schemaId": 21302,
+      "schemaVersion": "1.0.0",
+      "signed": true,
+      "typeName": "PtvFactV1"
+    },
+    {
+      "ownerLane": "LANE-FACTS",
+      "projectionRefs": [
+        "schemas/canonical/ptv-facts-v1.json"
+      ],
+      "purpose": "openpc:ptv-shard:v1",
+      "schemaDigest": "sha256:e161c1daddded265a1760c0d1cb53b0d02f54ba85e97da291d841ec824c744bb",
+      "schemaId": 21303,
+      "schemaVersion": "1.0.0",
+      "signed": true,
+      "typeName": "PtvShardV1"
+    },
+    {
+      "ownerLane": "LANE-FACTS",
+      "projectionRefs": [
+        "schemas/canonical/ptv-facts-v1.json"
+      ],
+      "purpose": "openpc:ptv-transaction-index:v1",
+      "schemaDigest": "sha256:e161c1daddded265a1760c0d1cb53b0d02f54ba85e97da291d841ec824c744bb",
+      "schemaId": 21304,
+      "schemaVersion": "1.0.0",
+      "signed": true,
+      "typeName": "PtvTransactionIndexV1"
+    },
+    {
+      "ownerLane": "LANE-FACTS",
+      "projectionRefs": [
+        "schemas/canonical/ptv-journal-source-v1.json"
+      ],
+      "purpose": "openpc:ptv-journal-source:v1",
+      "schemaDigest": "sha256:70d57654f0a268a77405e43d61d38b043ab3bc38f86f6530cbd1d67772481479",
+      "schemaId": 21309,
+      "schemaVersion": "1.0.0",
+      "signed": true,
+      "typeName": "PtvJournalSourceV1"
+    },
+    {
+      "ownerLane": "LANE-FACTS",
+      "projectionRefs": [
+        "schemas/canonical/ptv-facts-v2.json"
+      ],
+      "purpose": "openpc:ptv-admission-candidate:v2",
+      "schemaDigest": "sha256:56489acf664c49cc19031b08e69566b785bfaaaa251fc5470e0a27144884fb00",
+      "schemaId": 21305,
+      "schemaVersion": "2.0.0",
+      "signed": true,
+      "typeName": "PtvAdmissionCandidateV2"
+    },
+    {
+      "ownerLane": "LANE-FACTS",
+      "projectionRefs": [
+        "schemas/canonical/ptv-facts-v2.json"
+      ],
+      "purpose": "openpc:ptv-fact:v2",
+      "schemaDigest": "sha256:56489acf664c49cc19031b08e69566b785bfaaaa251fc5470e0a27144884fb00",
+      "schemaId": 21306,
+      "schemaVersion": "2.0.0",
+      "signed": true,
+      "typeName": "PtvFactV2"
+    },
+    {
+      "ownerLane": "LANE-FACTS",
+      "projectionRefs": [
+        "schemas/canonical/ptv-facts-v2.json"
+      ],
+      "purpose": "openpc:ptv-shard:v2",
+      "schemaDigest": "sha256:56489acf664c49cc19031b08e69566b785bfaaaa251fc5470e0a27144884fb00",
+      "schemaId": 21307,
+      "schemaVersion": "2.0.0",
+      "signed": true,
+      "typeName": "PtvShardV2"
+    },
+    {
+      "ownerLane": "LANE-FACTS",
+      "projectionRefs": [
+        "schemas/canonical/ptv-facts-v2.json"
+      ],
+      "purpose": "openpc:ptv-transaction-index:v2",
+      "schemaDigest": "sha256:56489acf664c49cc19031b08e69566b785bfaaaa251fc5470e0a27144884fb00",
+      "schemaId": 21308,
+      "schemaVersion": "2.0.0",
+      "signed": true,
+      "typeName": "PtvTransactionIndexV2"
+    },
+    {
+      "ownerLane": "LANE-IDENTITY",
+      "projectionRefs": [
+        "schemas/canonical/participant-authority-envelope-v1.json"
+      ],
+      "purpose": "pc.cose.participant-authority-envelope.v1",
+      "purposeCode": 377,
+      "schemaDigest": "sha256:4e24f7b3a9df349a711dd0d95b253ff5e14eb9542a12ac6c0018b46430dd5bef",
+      "schemaId": 24040,
+      "schemaVersion": "1.0.0",
+      "signatureContextRule": "PC_COSE_SIGN1_PROFILE_2_ES256_EXACT_TYPED_ENVELOPE_DEFINITION_AAD_AND_ADMITTED_IDENTITY_KEY",
+      "signed": true,
+      "typeName": "ParticipantAuthorityEnvelopeV1"
     }
   ],
   "identityRule": "A signed type is identified only by the exact tuple (uint32 schemaId, semanticVersion, schemaDigest, purpose). URI/type, schema ID, purpose, signature-context, key-context, or projection substitution is terminal rejection.",

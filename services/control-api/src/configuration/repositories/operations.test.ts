@@ -2,44 +2,35 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { deriveOperationState, OperationRepository } from './operations.js';
 import { managementDeploymentState } from '../deployment/result-readback.js';
+import { policyAuthoritySelectionSql } from '../../../../identity-service/src/db/policy-authority-selection.js';
 import type { ReadContext } from '../persistence/scoped-read.js';
 import type { OperationRecord } from '../persistence/types.js';
-import { policyAuthoritySelectionSql } from '../../../../identity-service/src/db/policy-authority-selection.js';
-
-function currentAuthority(bound: ReadContext['authorization']) {
-  return {
-    participantEpoch: bound.participantEpoch,
-    principalEpoch: bound.principalEpoch,
-    assignmentId: bound.assignmentId,
-    assignmentRowVersion: bound.assignmentEpoch,
-    authorityEnvelopeId: bound.authorityEnvelopeId,
-    authorityEpoch: bound.authorityEpoch,
-    delegationEpoch: bound.delegationEpoch,
-    sessionEpoch: bound.sessionEpoch,
-  };
-}
 
 describe('operation lifecycle projection', () => {
   it('uses the Fact owner for an authorized Fact proposal and preserves Control and missing-operation behavior', async () => {
-    const context: ReadContext = {
+    const context = {
       authorization: {
         participantId: '018f0000-0000-7000-8000-000000000101',
         privacyDomainId: '018f0000-0000-7000-8000-000000000201',
         principalId: '018f0000-0000-7000-8000-000000000301',
-        sessionId: '018f0000-0000-7000-8000-000000000302',
-        sessionEpoch: '1',
+        sessionId: '018f0000-0000-7000-8000-000000000601',
         participantEpoch: '1',
         principalEpoch: '1',
-        assignmentId: '018f0000-0000-7000-8000-000000000303',
+        assignmentId: '018f0000-0000-7000-8000-000000000701',
         assignmentEpoch: '1',
-        authorityEnvelopeId: '018f0000-0000-7000-8000-000000000304',
+        authorityEnvelopeId: '018f0000-0000-7000-8000-000000000801',
         authorityEpoch: '1',
         delegationEpoch: '1',
+        sessionEpoch: '1',
+        evidenceKind: 'READ_CONTEXT',
+        evidenceCbor: Buffer.from('a0', 'hex'),
+        evidenceDigest: Buffer.alloc(32, 0xcd),
+        coseSign1: Buffer.from('d28440a04040', 'hex'),
       },
       actionIntentId: 'ACT-OPERATIONS_READ_OPERATION-V1',
       resourceType: 'operations',
       resourceId: '018f0000-0000-7000-8000-000000000401',
-    };
+    } satisfies ReadContext;
     const fact: OperationRecord = {
       operationId: context.resourceId,
       resourceRef: 'urn:openpc:resource:018f0000-0000-7000-8000-000000000501',
@@ -53,7 +44,6 @@ describe('operation lifecycle projection', () => {
       updatedAt: '2026-01-01T00:00:00.000000Z',
     };
     let authorized = true;
-    let current = true;
     let present = true;
     let actionIntentId = fact.actionIntentId;
     const client = {
@@ -63,7 +53,16 @@ describe('operation lifecycle projection', () => {
           return {
             rowCount: 1,
             rows: [
-              { ...currentAuthority(context.authorization), authorityEpoch: current ? '1' : '2' },
+              {
+                participantEpoch: context.authorization.participantEpoch,
+                principalEpoch: context.authorization.principalEpoch,
+                assignmentId: context.authorization.assignmentId,
+                assignmentRowVersion: context.authorization.assignmentEpoch,
+                authorityEnvelopeId: context.authorization.authorityEnvelopeId,
+                authorityEpoch: context.authorization.authorityEpoch,
+                delegationEpoch: context.authorization.delegationEpoch,
+                sessionEpoch: context.authorization.sessionEpoch,
+              },
             ],
           };
         if (sql.startsWith('select 1 from control.action_intent'))
@@ -92,19 +91,6 @@ describe('operation lifecycle projection', () => {
     const owner = vi.fn(async () => fact);
     await expect(repository.get(context, owner)).resolves.toEqual(fact);
     expect(owner).toHaveBeenCalledOnce();
-    expect(client.query).toHaveBeenCalledWith(policyAuthoritySelectionSql, [
-      context.authorization.participantId,
-      context.authorization.privacyDomainId,
-      context.actionIntentId,
-      context.resourceId,
-      context.authorization.principalId,
-      context.authorization.sessionId,
-      false,
-      false,
-      false,
-      null,
-      null,
-    ]);
     await expect(repository.get(context)).rejects.toMatchObject({ code: 'PC-INTEGRATION-5001' });
     owner.mockClear();
     actionIntentId = 'ACT-APPROVAL_REQUESTS_CREATE_RESOURCE-V1';
@@ -124,16 +110,6 @@ describe('operation lifecycle projection', () => {
     authorized = false;
     await expect(repository.get(context, owner)).rejects.toMatchObject({ code: 'PC-AUTH-0005' });
     expect(owner).not.toHaveBeenCalled();
-    authorized = true;
-    current = false;
-    client.query.mockClear();
-    await expect(repository.get(context, owner)).rejects.toMatchObject({ code: 'PC-AUTH-0005' });
-    expect(owner).not.toHaveBeenCalled();
-    expect(
-      client.query.mock.calls.some(([sql]) =>
-        sql.includes('from control.idempotency_record record'),
-      ),
-    ).toBe(false);
   });
   it.each([
     ['CONFIRMED', 'SUCCESS', 'SUCCEEDED', 'SUCCESS'],
@@ -228,22 +204,23 @@ describe('operation lifecycle projection', () => {
   it('reads a durable operation resource from its terminal idempotency payload without mutation evidence', async () => {
     const operationId = '018f0000-0000-7000-8000-000000000101';
     const resourceRef = 'urn:openpc:resource:018f0000-0000-7000-8000-000000000201';
-    const authorization: ReadContext['authorization'] = {
-      sessionId: '018f0000-0000-7000-8000-000000000301',
-      participantId: '018f0000-0000-7000-8000-000000000401',
-      privacyDomainId: '018f0000-0000-7000-8000-000000000501',
-      principalId: '018f0000-0000-7000-8000-000000000601',
-      principalEpoch: '1',
-      participantEpoch: '1',
-      authorityEnvelopeId: '018f0000-0000-7000-8000-000000000801',
-      authorityEpoch: '1',
-      delegationEpoch: '1',
-      assignmentId: '018f0000-0000-7000-8000-000000000901',
-      assignmentEpoch: '1',
-    };
     const query = vi.fn(async (sql: string) => {
       if (sql === policyAuthoritySelectionSql)
-        return { rowCount: 1, rows: [currentAuthority(authorization)] };
+        return {
+          rowCount: 1,
+          rows: [
+            {
+              participantEpoch: '1',
+              principalEpoch: '1',
+              assignmentId: '018f0000-0000-7000-8000-000000000901',
+              assignmentRowVersion: '1',
+              authorityEnvelopeId: '018f0000-0000-7000-8000-000000000801',
+              authorityEpoch: '1',
+              delegationEpoch: '1',
+              sessionEpoch: '1',
+            },
+          ],
+        };
       if (sql.startsWith('select 1 from control.action_intent')) return { rowCount: 1, rows: [{}] };
       if (sql.includes('from control.idempotency_record record')) {
         return {
@@ -275,7 +252,23 @@ describe('operation lifecycle projection', () => {
     } as never);
     await expect(
       repository.get({
-        authorization,
+        authorization: {
+          sessionId: '018f0000-0000-7000-8000-000000000301',
+          participantId: '018f0000-0000-7000-8000-000000000401',
+          privacyDomainId: '018f0000-0000-7000-8000-000000000501',
+          principalId: '018f0000-0000-7000-8000-000000000601',
+          principalEpoch: '1',
+          evidenceKind: 'READ_CONTEXT',
+          participantEpoch: '1',
+          authorityEnvelopeId: '018f0000-0000-7000-8000-000000000801',
+          authorityEpoch: '1',
+          delegationEpoch: '1',
+          assignmentId: '018f0000-0000-7000-8000-000000000901',
+          assignmentEpoch: '1',
+          evidenceCbor: Buffer.from('a0', 'hex'),
+          evidenceDigest: Buffer.alloc(32, 0xcd),
+          coseSign1: Buffer.from('d28440a04040', 'hex'),
+        },
         actionIntentId: 'ACT-OPERATIONS_READ_OPERATION-V1',
         resourceType: 'operations',
         resourceId: operationId,

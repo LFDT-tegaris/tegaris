@@ -18,11 +18,9 @@ COPY services/policy-compiler/ services/policy-compiler/
 COPY services/runtime-agent/ services/runtime-agent/
 COPY services/subquery-adapter/ services/subquery-adapter/
 COPY services/thegraph-adapter/ services/thegraph-adapter/
-ARG OPENPC_CARGO_BUILD_JOBS=1
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/workspace/target \
-    case "$OPENPC_CARGO_BUILD_JOBS" in [1-8]) ;; *) exit 64 ;; esac && \
-    cargo build --release --locked --jobs "$OPENPC_CARGO_BUILD_JOBS" -p openpc-policy-compiler --bin openpc-policy-evaluator -p openpc-fact-service --bin policy_fact_reader && \
+    --mount=type=cache,target=/workspace/target,sharing=locked \
+    cargo build --release --locked --jobs 1 -p openpc-policy-compiler --bin openpc-policy-evaluator -p openpc-fact-service --bin policy_fact_reader && \
     cp /workspace/target/release/openpc-policy-evaluator /openpc-policy-evaluator && \
     cp /workspace/target/release/policy_fact_reader /policy_fact_reader
 

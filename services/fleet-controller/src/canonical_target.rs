@@ -9,6 +9,10 @@ use crate::{
 use openpc_runtime_agent::{RuntimeAgent, RuntimeCapsule};
 use pc_runtime_types::{DesiredGeneration, Digest, RuntimeError, RuntimeResult, TargetState};
 use std::{collections::BTreeMap, sync::Arc};
+mod owner;
+mod transport;
+use owner::NativeTarget;
+pub use transport::retained_data_refresh_resources;
 
 /// Created only after actual target preparation and publication of the exact
 /// protected listener configuration. It cannot be supplied as request metadata.
@@ -20,6 +24,15 @@ pub struct PreparedCanonicalTarget {
     activation_token: std::sync::Mutex<Option<Vec<u8>>>,
 }
 impl PreparedCanonicalTarget {
+    /// Return the token actually issued by activation. This never issues a
+    /// replacement token when recording the observed native effect.
+    pub fn issued_activation_token(&self) -> RuntimeResult<Vec<u8>> {
+        self.activation_token
+            .lock()
+            .map_err(|_| RuntimeError::RuntimeUnavailable)?
+            .clone()
+            .ok_or(RuntimeError::InvalidAuthorization)
+    }
     pub fn capsule_digest(&self) -> RuntimeResult<Digest> {
         self.capsule.digest()
     }
@@ -27,9 +40,22 @@ impl PreparedCanonicalTarget {
         &self.version
     }
 }
+fn preparation_diagnostic(stage: &str, error: RuntimeError) -> RuntimeError {
+    eprintln!(
+        "{}",
+        serde_json::json!({
+            "event": "canonical_preparation_rejected",
+            "level": "warn",
+            "stage": stage,
+            "code": error.pc_code(),
+        })
+    );
+    error
+}
+
 pub struct CanonicalTargetCoordinator {
     fleet: Arc<FleetController>,
-    agent: Arc<RuntimeAgent>,
+    native: NativeTarget,
     ads: AdsService,
 }
 impl CanonicalTargetCoordinator {
@@ -37,7 +63,7 @@ impl CanonicalTargetCoordinator {
         Self {
             ads: AdsService::new(Arc::clone(&fleet)),
             fleet,
-            agent,
+            native: NativeTarget::Local(agent),
         }
     }
     pub fn with_ads(
@@ -48,10 +74,76 @@ impl CanonicalTargetCoordinator {
         if !ads.belongs_to(&fleet) {
             return Err(RuntimeError::InvalidAuthorization);
         }
-        Ok(Self { fleet, agent, ads })
+        Ok(Self {
+            fleet,
+            native: NativeTarget::Local(agent),
+            ads,
+        })
+    }
+    /// Called on a blocking worker while the source owner retains actual
+    /// scoped current-source custody. It cannot change policy through the
+    /// target's restricted data-refresh transport.
+    pub fn for_data_refresh(
+        fleet: Arc<FleetController>,
+        client: openpc_runtime_agent::data_refresh::DataRefreshClient,
+        ads: AdsService,
+        signed_freshness: Vec<u8>,
+        signed_bootstrap: Vec<u8>,
+        lineage: openpc_runtime_agent::data_refresh::DataRefreshLineage,
+    ) -> RuntimeResult<Self> {
+        if !ads.belongs_to(&fleet) || signed_freshness.is_empty() || signed_bootstrap.is_empty() {
+            return Err(RuntimeError::InvalidAuthorization);
+        }
+        Ok(Self {
+            fleet,
+            ads,
+            native: NativeTarget::DataRefresh {
+                client,
+                signed_freshness,
+                signed_bootstrap,
+                lineage,
+            },
+        })
     }
     pub fn ads(&self) -> AdsService {
         self.ads.clone()
+    }
+    /// Retire this controller's exact local preparation before releasing its
+    /// pre-effect readiness claim. Data refresh owns a separate transport.
+    pub fn fail_before_activation(&self, prepared: &PreparedCanonicalTarget) -> RuntimeResult<()> {
+        let digest = prepared.capsule.digest()?;
+        let mut targets = self
+            .fleet
+            .targets
+            .lock()
+            .map_err(|_| RuntimeError::RuntimeUnavailable)?;
+        // Same Fleet -> token lock order as activation.
+        let token = prepared
+            .activation_token
+            .lock()
+            .map_err(|_| RuntimeError::RuntimeUnavailable)?;
+        if token.is_some() {
+            return Err(RuntimeError::InvalidTransition);
+        }
+        let target = targets
+            .get_mut(&prepared.identity.target_id)
+            .ok_or(RuntimeError::TargetIdentity)?;
+        if target.identity != prepared.identity
+            || target
+                .desired
+                .as_ref()
+                .is_none_or(|d| d.capsule_digest != digest)
+            || !matches!(
+                target.state,
+                TargetState::Prepared | TargetState::XdsPending | TargetState::XdsAckedNotActive
+            )
+        {
+            return Err(RuntimeError::GenerationMismatch);
+        }
+        if let NativeTarget::Local(agent) = &self.native {
+            agent.cancel_unissued_preparation(&digest)?;
+        }
+        FleetController::transition(target, TargetState::Failed)
     }
     /// Caller is the release owner. Target custody independently verifies the
     /// capsule, installed trust and every artifact before ADS publication.
@@ -63,15 +155,45 @@ impl CanonicalTargetCoordinator {
         config: ProtectedListenerConfig<'_>,
         now_ns: u64,
     ) -> RuntimeResult<PreparedCanonicalTarget> {
+        self.prepare_replacing(
+            signed_capsule,
+            artifacts,
+            occurrence_id,
+            config,
+            now_ns,
+            None,
+        )
+    }
+
+    /// For an uncommitted data refresh, fence the original token in native
+    /// custody before replacing Fleet's matching desired generation.
+    pub fn prepare_replacing(
+        &self,
+        signed_capsule: Vec<u8>,
+        artifacts: BTreeMap<Digest, Vec<u8>>,
+        occurrence_id: &str,
+        config: ProtectedListenerConfig<'_>,
+        now_ns: u64,
+        replaced: Option<&PreparedCanonicalTarget>,
+    ) -> RuntimeResult<PreparedCanonicalTarget> {
         let resources = protected_resources(config)?;
-        let version = AdsService::resource_version(&resources)?;
-        self.prepare_versioned(
+        let capsule = self
+            .fleet
+            .canonical_fleet_verifier
+            .as_ref()
+            .ok_or(RuntimeError::InvalidAuthorization)?
+            .verify_capsule(&signed_capsule)?;
+        let version = self
+            .native
+            .xds_version(&capsule, AdsService::resource_version(&resources)?)?;
+        self.prepare_versioned_inner(
             signed_capsule,
             artifacts,
             occurrence_id,
             config,
             version,
             now_ns,
+            replaced,
         )
     }
 
@@ -88,23 +210,62 @@ impl CanonicalTargetCoordinator {
         version: Digest,
         now_ns: u64,
     ) -> RuntimeResult<PreparedCanonicalTarget> {
+        self.prepare_versioned_inner(
+            signed_capsule,
+            artifacts,
+            occurrence_id,
+            config,
+            version,
+            now_ns,
+            None,
+        )
+    }
+
+    fn prepare_versioned_inner(
+        &self,
+        signed_capsule: Vec<u8>,
+        artifacts: BTreeMap<Digest, Vec<u8>>,
+        occurrence_id: &str,
+        config: ProtectedListenerConfig<'_>,
+        version: Digest,
+        now_ns: u64,
+        replaced: Option<&PreparedCanonicalTarget>,
+    ) -> RuntimeResult<PreparedCanonicalTarget> {
         let capsule = self
             .fleet
             .canonical_fleet_verifier
             .as_ref()
             .ok_or(RuntimeError::InvalidAuthorization)?
             .verify_capsule(&signed_capsule)?;
+        let configured = self.native.configured_capsule(
+            self.fleet
+                .canonical_fleet_verifier
+                .as_ref()
+                .ok_or(RuntimeError::InvalidAuthorization)?,
+            &capsule,
+        )?;
         if capsule.target_runtime_id != config.target_id
-            || capsule.capsule_id != config.capsule_id
-            || capsule.generation != config.capsule_generation
+            || configured.capsule_id != config.capsule_id
+            || configured.generation != config.capsule_generation
             || occurrence_id.is_empty()
             || occurrence_id.len() > 160
             || now_ns < capsule.not_before_ns
             || now_ns >= capsule.hard_expiry_ns
         {
-            return Err(RuntimeError::GenerationMismatch);
+            return Err(preparation_diagnostic(
+                "capsule_binding_or_time",
+                RuntimeError::GenerationMismatch,
+            ));
         }
         let resources = protected_resources(config)?;
+        if matches!(&self.native, NativeTarget::DataRefresh { .. })
+            && self
+                .native
+                .xds_version(&capsule, AdsService::resource_version(&resources)?)?
+                != version
+        {
+            return Err(RuntimeError::GenerationMismatch);
+        }
         let digest = capsule.digest()?;
         let target_id = capsule.target_runtime_id.clone();
         let identity = self
@@ -116,38 +277,75 @@ impl CanonicalTargetCoordinator {
             .ok_or(RuntimeError::TargetIdentity)?
             .identity
             .clone();
-        self.fleet.command_generation(DesiredGeneration {
-            occurrence_id: occurrence_id.into(),
-            target_id: capsule.target_runtime_id.clone(),
-            capsule_digest: digest.clone(),
-            xds_snapshot_digest: version.clone(),
-            expected_previous_generation_digest: capsule.previous_capsule_digest.clone(),
-            expires_at_ms: capsule.hard_expiry_ns / 1_000_000,
-        })?;
+        let replaced_digest = replaced
+            .map(PreparedCanonicalTarget::capsule_digest)
+            .transpose()?;
+        if let Some(original) = replaced {
+            if !matches!(&self.native, NativeTarget::DataRefresh { .. })
+                || original.identity != identity
+                || original.capsule.previous_capsule_digest != capsule.previous_capsule_digest
+                || Some(&digest) == replaced_digest.as_ref()
+            {
+                return Err(RuntimeError::GenerationMismatch);
+            }
+            let prepared =
+                self.native
+                    .prepare(signed_capsule.clone(), artifacts.clone(), now_ns)?;
+            if prepared != digest {
+                return Err(RuntimeError::GenerationMismatch);
+            }
+        }
+        self.fleet
+            .command_generation_replacing(
+                DesiredGeneration {
+                    occurrence_id: occurrence_id.into(),
+                    target_id: capsule.target_runtime_id.clone(),
+                    capsule_digest: digest.clone(),
+                    xds_snapshot_digest: version.clone(),
+                    expected_previous_generation_digest: capsule.previous_capsule_digest.clone(),
+                    expires_at_ms: capsule.hard_expiry_ns / 1_000_000,
+                },
+                replaced
+                    .zip(replaced_digest.as_ref())
+                    .map(|(original, digest)| (&original.identity, digest, &original.version)),
+            )
+            .map_err(|error| preparation_diagnostic("fleet_command_generation", error))?;
         let result = (|| {
-            let prepared_digest =
+            let prepared_digest = if replaced.is_some() {
+                digest.clone()
+            } else {
                 match self
-                    .agent
-                    .prepare_capsule(signed_capsule.clone(), artifacts.clone(), now_ns)
+                    .native
+                    .prepare(signed_capsule.clone(), artifacts.clone(), now_ns)
                 {
                     Ok(prepared) => prepared,
                     // A restarted Fleet must republish and obtain a fresh ACK
                     // barrier. The target's verified active journal can recover
                     // custody, but a historical receipt for an older generation
                     // cannot prepare that generation again.
-                    Err(RuntimeError::Replay | RuntimeError::GenerationMismatch) => self
-                        .agent
-                        .recover_active_capsule(signed_capsule, artifacts, now_ns)?,
-                    Err(error) => return Err(error),
-                };
+                    Err(error @ (RuntimeError::Replay | RuntimeError::GenerationMismatch)) => {
+                        preparation_diagnostic("target_prepare_before_active_recovery", error);
+                        self.native
+                            .recover(signed_capsule, artifacts, now_ns)
+                            .map_err(|error| {
+                                preparation_diagnostic("target_recover_active", error)
+                            })?
+                    }
+                    Err(error) => return Err(preparation_diagnostic("target_prepare", error)),
+                }
+            };
             if prepared_digest != digest {
                 return Err(RuntimeError::GenerationMismatch);
             }
-            self.fleet.check_current_peer(&identity)?;
             self.fleet
-                .accept_prepared(&capsule.target_runtime_id, &digest)?;
+                .check_current_peer(&identity)
+                .map_err(|error| preparation_diagnostic("current_peer", error))?;
+            self.fleet
+                .accept_prepared(&capsule.target_runtime_id, &digest)
+                .map_err(|error| preparation_diagnostic("fleet_accept_prepared", error))?;
             self.ads
-                .publish_version(&capsule.target_runtime_id, resources, version.clone())?;
+                .publish_version(&capsule.target_runtime_id, resources, version.clone())
+                .map_err(|error| preparation_diagnostic("ads_publish_version", error))?;
             Ok(PreparedCanonicalTarget {
                 identity,
                 occurrence_id: occurrence_id.into(),
@@ -247,9 +445,7 @@ impl CanonicalTargetCoordinator {
                 signed
             }
         };
-        let signed = self
-            .agent
-            .activate_capsule_authorized(&signed_token, now_ns)?;
+        let signed = self.native.activate(&signed_token, now_ns)?;
         let receipt = self
             .fleet
             .canonical_receipt_verifier
@@ -263,7 +459,9 @@ impl CanonicalTargetCoordinator {
                 != prepared.capsule.complete_component_set_digest
             || receipt.status != 1
             || receipt.reason_code != "ACTIVE_LOCAL"
-            || receipt.observed_at_ns > now_ns
+            || receipt.observed_at_ns > self.native.receipt_observation_ceiling(now_ns)?
+            || receipt.observed_at_ns < prepared.capsule.not_before_ns
+            || receipt.observed_at_ns >= prepared.capsule.hard_expiry_ns
         {
             return Err(RuntimeError::GenerationMismatch);
         }

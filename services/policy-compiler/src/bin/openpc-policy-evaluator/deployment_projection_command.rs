@@ -66,9 +66,11 @@ pub fn execute(value: Value) -> Result<Value, ()> {
     } else {
         None
     };
-    Ok(
-        json!({"identity":"PC-DEPLOYMENT-JOURNAL-PROJECTION-1","authority":"OBSERVATION_ONLY",
+    let mut output = json!({"identity":result.claims().schema(),"authority":"OBSERVATION_ONLY",
         "resultDigest":result.digest(),"sequence":result.claims().sequence().map_err(|_|())?.to_string(),
-        "observedAt":result.claims().observed_at(),"status":result.claims().status(),"outcome":result.claims().outcome(),"association":association}),
-    )
+        "observedAt":result.claims().observed_at(),"status":result.claims().status(),"outcome":result.claims().outcome(),"association":association});
+    if let Some(constructor) = result.claims().constructor_cigl() {
+        output["constructorCigl"] = serde_json::to_value(constructor).map_err(|_| ())?;
+    }
+    Ok(output)
 }

@@ -1,3 +1,7 @@
+import {
+  fencePolicyActivationSources,
+  resolvePolicyActivationTargets,
+} from './policy-activation-sources.js';
 import { createHash } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import { AtomicConfigurationMutation } from '../../../control-api/src/configuration/persistence/atomic-mutation.js';
@@ -17,7 +21,8 @@ import {
   occurrenceRow,
   releaseCandidate,
   exactTargets,
-  cohortDigest,
+  resolveOccurrenceActivationTargets,
+  type TargetCandidate,
   stepUpProof,
   preparePolicyActivation,
   dispatchTarget,
@@ -26,10 +31,7 @@ import {
   type ReleaseCandidate,
 } from './public-activation-store.js';
 import { inScope, assertActionIntent, type PublicApprovalScope } from './public-approval-store.js';
-import {
-  assertPolicyRenewalSource,
-  policyRenewalTargetRevisionMatches,
-} from './policy-activation-renewal-source.js';
+import { assertPolicyRenewalSource } from './policy-activation-renewal-source.js';
 import { canonicalJson } from '../domain/digest.js';
 
 const digest = (value: unknown) => createHash('sha256').update(canonicalJson(value)).digest();
@@ -75,7 +77,9 @@ async function policyRenewalSource(
   source: PolicyActivationRenewalSource;
   occurrence: OccurrenceRow;
   release: ReleaseCandidate;
+  targets: readonly TargetCandidate[];
 }> {
+  await fencePolicyActivationSources(client, scope);
   const occurrence = await occurrenceRow(client, scope, id, true);
   if (occurrence.state !== 'REQUESTED') throw new ContractError('PC-POLICY-2003');
   const release = await releaseCandidate(
@@ -85,11 +89,7 @@ async function policyRenewalSource(
     occurrence.targetGenerationDigest,
   );
   const targets = await exactTargets(client, scope);
-  if (
-    targets.length !== Number(occurrence.totalTargetCount) ||
-    !cohortDigest(targets).equals(occurrence.exactCohortDigest)
-  )
-    throw new ContractError('PC-POLICY-2003');
+  await resolveOccurrenceActivationTargets(client, scope, occurrence, targets);
   const retained = await client.query<{ initialPrepared: boolean }>(
     `select generation.state='PREPARED' as "initialPrepared" from control.policy_generation generation
      where generation.participant_id=$1 and generation.privacy_domain_id=$2 and generation.policy_generation_id=$3
@@ -121,7 +121,7 @@ async function policyRenewalSource(
            and target.participant_id=cohort.participant_id and target.privacy_domain_id=cohort.privacy_domain_id
          where cohort.activation_occurrence_id=$9 and cohort.phase='FORWARD'
            and (cohort.configuration_work_id is not null or cohort.state not in ('REQUESTED','ACTIVE_MATCHED')
-             or cohort.expected_predecessor_digest is distinct from target.active_generation_digest))
+            ))
        and not exists (select 1 from control.runtime_activation_observation observation
          join control.runtime_configuration_generation runtime on runtime.runtime_configuration_generation_id=observation.runtime_configuration_generation_id
          join control.runtime_target target on target.runtime_target_id=observation.runtime_target_id
@@ -143,40 +143,6 @@ async function policyRenewalSource(
   );
   if (retained.rowCount !== 1 || typeof retained.rows[0]?.initialPrepared !== 'boolean')
     rejectRenewalSource('retained_generation_and_no_prior_effect', id, 'PC-POLICY-2003');
-  const originalRevisions = await client.query<{
-    targetId: string;
-    expectedRevision: string;
-    requiresAuthenticatedDiscovery: boolean;
-  }>(
-    `select cohort.runtime_target_id::text as "targetId",
-            cohort.expected_target_revision::text as "expectedRevision",
-            target.requires_authenticated_discovery as "requiresAuthenticatedDiscovery"
-       from control.policy_activation_occurrence_target cohort
-       join control.runtime_target target on target.runtime_target_id=cohort.runtime_target_id
-        and target.participant_id=cohort.participant_id and target.privacy_domain_id=cohort.privacy_domain_id
-      where cohort.participant_id=$1 and cohort.privacy_domain_id=$2 and cohort.activation_occurrence_id=$3
-        and cohort.phase='FORWARD' order by cohort.runtime_target_id for share of cohort`,
-    [scope.participantId, scope.privacyDomainId, id],
-  );
-  const originalByTarget = new Map(
-    originalRevisions.rows.map((target) => [target.targetId, target]),
-  );
-  if (
-    originalRevisions.rowCount !== targets.length ||
-    originalByTarget.size !== targets.length ||
-    targets.some((target) => {
-      const original = originalByTarget.get(target.targetId);
-      return (
-        original === undefined ||
-        !policyRenewalTargetRevisionMatches(
-          retained.rows[0]!.initialPrepared,
-          original.expectedRevision,
-          { ...target, requiresAuthenticatedDiscovery: original.requiresAuthenticatedDiscovery },
-        )
-      );
-    })
-  )
-    rejectRenewalSource('current_target_revisions', id, 'PC-POLICY-2003');
   const root = await client.query<{
     platformContextId: string;
     platformAuthorityEpoch: string;
@@ -284,7 +250,7 @@ async function policyRenewalSource(
       projectionPlanId: target.projectionPlanId,
     })),
   });
-  return { source, occurrence, release };
+  return { source, occurrence, release, targets };
 }
 
 export async function getPolicyActivationRenewalSource(
@@ -329,7 +295,26 @@ export async function renewPolicyActivationInTransaction(
     context.resourceId,
     context.authorization.authorityEnvelopeId,
   );
-  assertPolicyRenewalSource(input, current.source);
+  await resolvePolicyActivationTargets(
+    client,
+    scope,
+    input.targets.map((row) => ({
+      targetId: row.targetId,
+      revision: row.expectedRevision,
+      activeGenerationDigest: row.expectedPredecessorDigest,
+    })),
+    current.targets,
+  );
+  // Compare all signed business fields exactly after independently proving data continuity.
+  // Only this derived comparison view uses the original reviewed coordinates.
+  assertPolicyRenewalSource(input, {
+    ...current.source,
+    targets: current.source.targets.map((row, index) => ({
+      ...row,
+      expectedRevision: input.targets[index]!.expectedRevision,
+      expectedPredecessorDigest: input.targets[index]!.expectedPredecessorDigest,
+    })),
+  });
   if (current.occurrence.createdByPrincipalId !== scope.principalId)
     throw new ContractError('PC-POLICY-2004');
   const approved = await client.query<{

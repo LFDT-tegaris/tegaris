@@ -6,7 +6,7 @@ use super::*;
 #[ignore = "requires the disposable PostgreSQL/TLS decision-owner runner"]
 async fn postgres_tls_joined_capacity_owner() {
     let root = std::env::var("OPENPC_ASTRA05_DECISION_OWNER_ROOT")
-        .expect("use tests/integration/local-runtime/run-decision-owner.py");
+        .expect("use tests/integration/runtime-fixtures/run-decision-owner.py");
     let root = Path::new(&root);
     let f: Fixture = serde_json::from_slice(
         &fs::read(std::env::var("OPENPC_ASTRA05_PUBLICATION_FIXTURE").unwrap()).unwrap(),

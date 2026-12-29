@@ -72,13 +72,12 @@ cd "$repository"
 # Invalid explicit toolchains must never get as far as dependency dispatch.
 for entry in \
   tests/integration/identity/run-participant-readback.sh \
-  tests/integration/local-runtime/run-compose-e2e.sh \
-  tests/integration/local-runtime/run-control-migration-upgrade.sh \
-  tests/integration/local-runtime/run-image-ownership-regression.sh \
+  tests/integration/runtime-fixtures/run-control-migration-upgrade.sh \
   tests/integration/policy/run-postgres18-trace-owner-proof.sh \
   tests/integration/policy/run-postgres18-nonsuperuser-migration-proof.sh \
   tests/integration/facts/run-postgres18-gate3-proof.sh \
-  tests/integration/indexers/run-candidate-store.sh; do
+  tests/integration/indexers/run-candidate-store.sh \
+  tests/integration/indexers/run-postgres18-gate3-proof.sh; do
   expect_status 69 env OPENPC_NODE_BIN="$fixture/wrong/node" bash "$entry"
 done
 printf 'PASS: exact Node/pnpm selection, inherited child toolchain, invalid overrides fail before workload, profile minima\n'

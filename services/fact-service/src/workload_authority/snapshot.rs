@@ -1,3 +1,4 @@
+use super::snapshot_queries;
 use super::*;
 use ciborium::value::Value as Cbor;
 use openpc_pds::{IdentityAssertionBindings, IdentitySnapshotTrust};
@@ -7,7 +8,7 @@ use pc_policy_core::{
     identity_source::{self as source, Principal},
 };
 use serde_json::Value;
-use sqlx::{Postgres, Row, Transaction};
+use sqlx::{Postgres, Transaction};
 use std::collections::BTreeMap;
 
 pub(crate) struct VerifiedWorkloadSource {
@@ -31,67 +32,66 @@ impl AuthenticatedFactWorkload {
             .map_err(|_| WorkloadAuthorityError::Authority)?;
         let privacy = Uuid::parse_str(&self.context.privacy_domain_id)
             .map_err(|_| WorkloadAuthorityError::Authority)?;
-        let row = sqlx::query(
-            "select manifest_digest,manifest_payload,manifest_cose,profile_payload,profile_cose,profile_digest,
-              expires_at_ns::text from control.identity_runtime_snapshot
-             where participant_id=$1 and privacy_domain_id=$2 and target_runtime_id=$3 and snapshot_id=$4
-              and octet_length(manifest_payload)+octet_length(manifest_cose)<=262144
-              and octet_length(profile_payload)+octet_length(profile_cose)<=65536",
-        ).bind(self.reply.participant_id).bind(privacy).bind(target).bind(publication.snapshot_id)
-            .fetch_optional(&mut **transaction).await?.ok_or(WorkloadAuthorityError::Authority)?;
+        let row = snapshot_queries::read_publication(
+            transaction,
+            self.reply.participant_id,
+            privacy,
+            target,
+            publication.snapshot_id,
+        )
+        .await?;
         let manifest_digest = prefixed_digest(&publication.manifest_digest)?;
         let expires_at_ns: u64 = row
-            .try_get::<String, _>("expires_at_ns")?
+            .expires_at_ns
             .parse()
             .map_err(|_| WorkloadAuthorityError::Authority)?;
-        if row.try_get::<Vec<u8>, _>("manifest_digest")? != manifest_digest
-            || row.try_get::<Vec<u8>, _>("profile_digest")? != trust.profile_digest
-            || publication.expires_at_ns.parse::<u64>().ok() != Some(expires_at_ns)
+        if row.manifest_digest != manifest_digest
+            || row.profile_digest != trust.profile_digest
             || now_ns >= expires_at_ns
         {
             return Err(WorkloadAuthorityError::Expired);
         }
-        let profile = trust
-            .verifier
-            .verify_runtime_authority_profile(
-                &IdentityAssertionEvidence {
-                    payload_cbor: row.try_get("profile_payload")?,
-                    cose_sign1: row.try_get("profile_cose")?,
-                },
-                &trust.profile_digest,
-                &trust.signer_id,
+        let profile_evidence = if row.profile_registry_digest.is_some() {
+            snapshot_queries::read_profiles(
+                transaction,
+                self.reply.participant_id,
+                privacy,
+                publication.snapshot_id,
             )
+            .await?
+        } else {
+            vec![IdentityAssertionEvidence {
+                payload_cbor: row.profile_payload,
+                cose_sign1: row.profile_cose,
+            }]
+        };
+        let (profiles, registry_digest) = trust
+            .verifier
+            .verify_r1_runtime_profiles(&profile_evidence, &trust.profile_digest, &trust.signer_id)
             .map_err(|_| WorkloadAuthorityError::Authority)?;
-        if profile.profile_id() != "pc.identity.r1.workload-mtls" || profile.profile_version() != 1
+        if row
+            .profile_registry_digest
+            .as_ref()
+            .is_some_and(|stored| stored.as_slice() != registry_digest)
         {
             return Err(WorkloadAuthorityError::Authority);
         }
-        let (count, total): (i64, i64) = sqlx::query_as(
-            "select count(*),coalesce(sum(octet_length(payload)),0)::bigint
-             from control.identity_runtime_snapshot_content
-             where participant_id=$1 and privacy_domain_id=$2 and snapshot_id=$3",
+        let rows = snapshot_queries::read_content(
+            transaction,
+            self.reply.participant_id,
+            privacy,
+            publication.snapshot_id,
         )
-        .bind(self.reply.participant_id)
-        .bind(privacy)
-        .bind(publication.snapshot_id)
-        .fetch_one(&mut **transaction)
         .await?;
-        if !(1..=8192).contains(&count) || !(1..=4_194_304).contains(&total) {
-            return Err(WorkloadAuthorityError::Authority);
-        }
-        let rows = sqlx::query("select content_digest,content_kind,payload from control.identity_runtime_snapshot_content
-            where participant_id=$1 and privacy_domain_id=$2 and snapshot_id=$3 order by content_kind,ordinal")
-            .bind(self.reply.participant_id).bind(privacy).bind(publication.snapshot_id)
-            .fetch_all(&mut **transaction).await?;
         let mut shards = Vec::new();
         let mut content = BTreeMap::new();
         for row in rows {
-            let payload: Vec<u8> = row.try_get("payload")?;
-            let digest: Vec<u8> = row.try_get("content_digest")?;
+            let payload = row.payload;
+            let digest = row.digest;
             if digest != pc_facts_core::sha256(&payload) {
                 return Err(WorkloadAuthorityError::Authority);
             }
-            match row.try_get::<String, _>("content_kind")?.as_str() {
+            match row.kind.as_str() {
                 "SHARD" => shards.push(payload),
                 "ROLE_ASSIGNMENTS" | "PARTICIPANT_ENVELOPES" => {
                     if content.insert(digest, payload).is_some() {
@@ -105,16 +105,16 @@ impl AuthenticatedFactWorkload {
             .verifier
             .verify_snapshot(
                 &IdentityAssertionEvidence {
-                    payload_cbor: row.try_get("manifest_payload")?,
-                    cose_sign1: row.try_get("manifest_cose")?,
+                    payload_cbor: row.manifest_payload,
+                    cose_sign1: row.manifest_cose,
                 },
                 &shards,
                 &IdentitySnapshotTrust {
                     manifest_digest,
                     target_scope_digest: self.context.target_scope_digest(),
-                    release_profile_registry_digest: trust.profile_digest,
+                    release_profile_registry_digest: registry_digest,
                     signer_id: trust.signer_id.clone(),
-                    profiles: vec![profile],
+                    profiles,
                     maximum_total_bytes: 4_456_448,
                 },
                 now_ns,
@@ -161,6 +161,10 @@ impl AuthenticatedFactWorkload {
                 now_ns / 1_000_000,
             )
             .map_err(|_| WorkloadAuthorityError::Authority)?;
+        if publication.expires_at_ns.parse::<u64>().ok() != Some(assertion.expires_at_ns())
+            || assertion.expires_at_ns() > expires_at_ns {
+            return Err(WorkloadAuthorityError::Authority);
+        }
         let roles = read_content(&content, actor.role_assignment_set_digest())?;
         let envelopes = read_content(&content, actor.participant_envelope_digest())?;
         let parsed = parse_permissions(&roles, &envelopes, self, resource, now_ns)?;
@@ -169,7 +173,7 @@ impl AuthenticatedFactWorkload {
             permissions: parsed.1,
             roles,
             envelopes,
-            expires_at_ns: expires_at_ns.min(assertion.expires_at_ms().saturating_mul(1_000_000)),
+            expires_at_ns: expires_at_ns.min(assertion.expires_at_ns()),
         })
     }
 }
@@ -237,7 +241,7 @@ fn parse_permissions(
             &principal,
             &workload.context.participant_id,
         )?;
-        let selected = permissions.select(&principal, |p| {
+        let selected = permissions.select_workload_action(&principal, |p| {
             p.permits(
                 &workload.context.privacy_domain_id,
                 ACTION,

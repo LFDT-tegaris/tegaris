@@ -1,7 +1,11 @@
+import { fencePolicyActivationSources } from '../../../../module-registry/src/db/policy-activation-sources.js';
 import type { PoolClient } from 'pg';
+import { fenceCiglConfigurationTransition } from './configuration-transition.js';
+import { ciglPublicationTargetPredicate } from './publication-target-predicate.js';
 import { ConfigurationRepositoryError, type MutationContext } from '../persistence/types.js';
 import type { ActivateCiglProfiles } from './activation-contract.js';
 import { readCiglProfile } from './profile-readback.js';
+import { preflightCiglPolicyRenewal } from './policy-renewal-preflight.js';
 
 /** Freeze exact reviewed selections inside the ordinary authenticated mutation.
  * This queues activation; only Fleet and the target can produce its effect. */
@@ -16,6 +20,13 @@ export async function fenceCiglActivationSources(
   )
     throw new ConfigurationRepositoryError('PC-AUTH-0005');
   // AtomicConfigurationMutation already holds Participant and authority roots.
+  await fencePolicyActivationSources(client, {
+    ...context.authorization,
+    operationId: context.authorization.sessionId,
+    actionIntentId: context.actionIntentId,
+    actionIntentDigest: context.actionIntentDigest,
+    idempotencyKey: context.idempotencyKey,
+  });
   await client.query('select openpc.lock_cigl_grant_sources()');
   const roots = new Set<string>();
   for (const selection of input.profiles) {
@@ -58,18 +69,34 @@ export async function fenceCiglActivationSources(
       profile.result?.profileDigest !== selection.profileDigest ||
       profile.result.artifactDigest !== selection.compilationArtifactDigest ||
       profile.currentSources?.targetRuntimeId !== input.targetRef ||
-      profile.currentSources.targetRevision !== input.expectedRevision ||
-      profile.currentSources.installedCapsuleDigest !== input.expectedGenerationDigest ||
       profile.currentSources.participantEpoch !== input.participantEpoch ||
       profile.currentSources.grantSourcesDigest !== selection.grantSourcesDigest
     )
       throw new ConfigurationRepositoryError('PC-DATA-6007');
   }
-  const target = await client.query(
-    `select runtime_target_id from control.runtime_target where runtime_target_id=$1
-      and revision=$2 and active_generation_digest=$3 and desired_generation_digest=$3
-      and state='ACTIVE_MATCHED' for update`,
+  const target = await client.query<{ revision: string; capsule: string }>(
+    `select target.revision::text revision,target.active_generation_digest capsule
+      from control.runtime_target target where target.runtime_target_id=$1
+      and openpc.cigl_activation_revision_matches(
+        target.runtime_target_id,$3,$2::bigint,target.active_generation_digest,target.revision)
+      and ${ciglPublicationTargetPredicate('target')} for update of target`,
     [context.resourceId, input.expectedRevision, input.expectedGenerationDigest],
   );
   if (target.rowCount !== 1) throw new ConfigurationRepositoryError('PC-DATA-6007');
+  if (input.configurationTransition !== undefined)
+    await fenceCiglConfigurationTransition(client, context, input);
+  if (input.policyRenewal !== undefined)
+    await preflightCiglPolicyRenewal(
+      client,
+      {
+        ...context.authorization,
+        operationId: context.authorization.sessionId,
+        actionIntentId: context.actionIntentId,
+        actionIntentDigest: context.actionIntentDigest,
+        idempotencyKey: context.idempotencyKey,
+        targetId: context.resourceId,
+      },
+      input,
+    );
+  return target.rows[0]!;
 }

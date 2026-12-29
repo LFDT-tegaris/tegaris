@@ -1,4 +1,4 @@
-//! DeploymentIntentV1 for direct creation and the closed factory extension.
+//! C17 DeploymentIntentV1 for direct creation and the closed factory extension.
 //! Direct artifacts retain their frozen schema and canonical bytes. The record binds intent, not
 //! authority: preflight, approval, reservation and the final fence remain owners
 //! of their own transitions. The contract-only pc_prepareTransaction is unchanged.
@@ -15,6 +15,32 @@ use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 pub const MAX_PREPARATION_LIFETIME_MS: u64 = 300_000;
+pub const MAX_QA_PREPARATION_LIFETIME_MS: u64 = 3_000_000;
+
+pub(super) fn preparation_lifetime_from_flags(
+    local: Option<&str>,
+    fixture: Option<&str>,
+    profile: Option<&str>,
+) -> RuntimeResult<u64> {
+    match profile {
+        None => Ok(MAX_PREPARATION_LIFETIME_MS),
+        Some("LOCAL_QA_10X") if local == Some("1") && fixture == Some("1") => {
+            Ok(MAX_QA_PREPARATION_LIFETIME_MS)
+        }
+        _ => Err(RuntimeError::InvalidAuthorization),
+    }
+}
+fn execution_preparation_lifetime_ms() -> RuntimeResult<u64> {
+    preparation_lifetime_from_flags(
+        std::env::var("OPENPC_LOCAL_RUNTIME").ok().as_deref(),
+        std::env::var("OPENPC_LOCAL_RUNTIME_QA_FIXTURE")
+            .ok()
+            .as_deref(),
+        std::env::var("OPENPC_LOCAL_QA_DURATION_PROFILE")
+            .ok()
+            .as_deref(),
+    )
+}
 
 /// Resolved inside the owning authenticated transaction, never accepted as
 /// client readiness/authority fields. Retention permits exact later rebinding;
@@ -126,6 +152,22 @@ impl PreparedDeploymentIntent {
         context: PreparationContext,
         now_ms: u64,
     ) -> RuntimeResult<Self> {
+        Self::prepare_with_lifetime_limit(
+            publication,
+            unsigned,
+            context,
+            now_ms,
+            execution_preparation_lifetime_ms()?,
+        )
+    }
+
+    pub(super) fn prepare_with_lifetime_limit(
+        publication: &AdmittedDeploymentPolicy,
+        unsigned: UnsignedTransaction,
+        context: PreparationContext,
+        now_ms: u64,
+        maximum_lifetime_ms: u64,
+    ) -> RuntimeResult<Self> {
         publication
             .validate()
             .map_err(|_| RuntimeError::InvalidInput)?;
@@ -141,7 +183,7 @@ impl PreparedDeploymentIntent {
         {
             return Err(RuntimeError::Denied);
         }
-        context.validate(now_ms)?;
+        context.validate(now_ms, maximum_lifetime_ms)?;
         let native_value = context.native_value_authorization()?;
         let native_value = intersect_creation_endowment(
             native_value.as_ref(),
@@ -250,11 +292,14 @@ impl PreparedDeploymentIntent {
         let payload = decode(&stored.signing_payload)?;
         let unsigned =
             UnsignedTransaction::decode(&payload).map_err(|_| RuntimeError::InvalidInput)?;
-        let rebuilt = Self::prepare(
+        // Historical parsing grants no serving authority. Rebind independently
+        // requires the current explicit QA profile for a longer preparation.
+        let rebuilt = Self::prepare_with_lifetime_limit(
             publication,
             unsigned,
             stored.context.clone(),
             stored.context.issued_at_ms,
+            MAX_QA_PREPARATION_LIFETIME_MS,
         )?;
         if rebuilt.stored != stored
             || serde_json::to_value(&rebuilt.stored).map_err(|_| RuntimeError::InvalidInput)?
@@ -328,6 +373,39 @@ impl PreparedDeploymentIntent {
         attempt_id: &str,
         now_ms: u64,
     ) -> RuntimeResult<serde_json::Value> {
+        let bound = self.rebind_signed(publication, self.context(), signed, now_ms)?;
+        self.reservation_binding_document(publication, signed, command_id, attempt_id, bound)
+    }
+
+    /// Reconstruct immutable historical custody, never live submission authority.
+    /// The retained preparation is independently rebuilt at its recorded issuance;
+    /// current send validation and all send deadlines remain unchanged.
+    pub(crate) fn historical_reservation_binding(
+        &self,
+        publication: &AdmittedDeploymentPolicy,
+        signed: &SignedTransaction,
+        command_id: &str,
+        attempt_id: &str,
+    ) -> RuntimeResult<serde_json::Value> {
+        let historical = Self::restore(&self.record_bytes()?, publication)?;
+        if !historical
+            .unsigned()
+            .matches_signed(&historical.context().sender, signed)
+        {
+            return Err(RuntimeError::InvalidAuthorization);
+        }
+        let (_, bound) = bind_publication(publication, signed, historical.context().issued_at_ms)?;
+        historical.reservation_binding_document(publication, signed, command_id, attempt_id, bound)
+    }
+
+    fn reservation_binding_document(
+        &self,
+        publication: &AdmittedDeploymentPolicy,
+        signed: &SignedTransaction,
+        command_id: &str,
+        attempt_id: &str,
+        bound: BoundDeployment,
+    ) -> RuntimeResult<serde_json::Value> {
         let context = self.context();
         for id in [command_id, attempt_id, &context.target_runtime_id] {
             if !uuid::Uuid::try_parse(id)
@@ -336,7 +414,6 @@ impl PreparedDeploymentIntent {
                 return Err(RuntimeError::InvalidInput);
             }
         }
-        let bound = self.rebind_signed(publication, context, signed, now_ms)?;
         let mechanism = match bound.mechanism {
             super::CreationMechanism::TransactionCreate => "TRANSACTION_CREATE",
             super::CreationMechanism::Create => "CREATE",
@@ -424,7 +501,7 @@ impl PreparedDeploymentIntent {
         signed: &SignedTransaction,
         now_ms: u64,
     ) -> RuntimeResult<BoundDeployment> {
-        current_context.validate(now_ms)?;
+        current_context.validate(now_ms, execution_preparation_lifetime_ms()?)?;
         if &self.stored.context != current_context
             || !self
                 .unsigned
@@ -497,7 +574,7 @@ impl PreparationContext {
             .transpose()
     }
 
-    fn validate(&self, now_ms: u64) -> RuntimeResult<()> {
+    fn validate(&self, now_ms: u64, maximum_lifetime_ms: u64) -> RuntimeResult<()> {
         let identifiers = [
             &self.intent_id,
             &self.participant_id,
@@ -519,7 +596,7 @@ impl PreparationContext {
             || self
                 .expires_at_ms
                 .checked_sub(self.issued_at_ms)
-                .is_none_or(|v| v == 0 || v > MAX_PREPARATION_LIFETIME_MS)
+                .is_none_or(|v| v == 0 || v > maximum_lifetime_ms)
         {
             return Err(RuntimeError::InvalidAuthorization);
         }
@@ -582,7 +659,7 @@ fn decode(value: &str) -> RuntimeResult<Vec<u8>> {
 }
 
 // Context crosses a JavaScript owner; uint64 epochs use lossless decimal text.
-// The canonical intent document retains its specified integer field.
+// The canonical C17 intent document retains its specified integer field.
 mod decimal_u64 {
     use serde::{Deserialize, Deserializer, Serializer, de::Error};
     pub fn serialize<S: Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {

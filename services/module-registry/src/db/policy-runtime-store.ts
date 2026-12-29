@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
-import { setTimeout as delay } from 'node:timers/promises';
 
 import type { Pool, PoolClient } from 'pg';
+import { policyLifecycleOperationForAction } from '@openpc/security-kernel';
+import { fencePolicyLifecycleMutation } from '../domain/policy-lifecycle-authority.js';
 import { lockAuthorityFence } from '../../../identity-service/src/db/authority-fence.js';
 import { fenceWorkloadPredictionAuthor } from '../../../identity-service/src/domain/workload-policy-prediction.js';
 
@@ -59,45 +60,26 @@ async function scoped<T>(
   scope: PolicyRuntimeScope,
   callback: (client: PoolClient) => Promise<T>,
   isolation = 'read committed',
-  retrySerialization = false,
 ): Promise<T> {
-  for (let attempt = 0; ; attempt += 1) {
-    const client = await pool.connect();
-    try {
-      await client.query(`begin isolation level ${isolation}`);
-      await client.query('set local row_security=on');
-      await client.query('select openpc.set_request_context($1,$2,$3,$4,$5,true)', [
-        'PARTICIPANT',
-        scope.participantId,
-        scope.privacyDomainId,
-        scope.operationId,
-        scope.actionIntentId,
-      ]);
-      const result = await callback(client);
-      await client.query('commit');
-      return result;
-    } catch (error) {
-      const rolledBack = await client.query('rollback').then(
-        () => true,
-        () => false,
-      );
-      if (
-        !retrySerialization ||
-        isolation !== 'serializable' ||
-        !rolledBack ||
-        attempt >= 2 ||
-        typeof error !== 'object' ||
-        error === null ||
-        !('code' in error) ||
-        error.code !== '40001'
-      )
-        throw error;
-    } finally {
-      client.release();
-    }
-    // Retry only a confirmed aborted transaction, after releasing its locks.
-    // The callback reloads facts and repeats every authority fence on each attempt.
-    await delay(10 * 3 ** attempt);
+  const client = await pool.connect();
+  try {
+    await client.query(`begin isolation level ${isolation}`);
+    await client.query('set local row_security=on');
+    await client.query('select openpc.set_request_context($1,$2,$3,$4,$5,true)', [
+      'PARTICIPANT',
+      scope.participantId,
+      scope.privacyDomainId,
+      scope.operationId,
+      scope.actionIntentId,
+    ]);
+    const result = await callback(client);
+    await client.query('commit');
+    return result;
+  } catch (error) {
+    await client.query('rollback').catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
   }
 }
 
@@ -111,27 +93,25 @@ export async function simulatePolicyVersion(
   facts = new PolicyFactReader(),
 ): Promise<PolicySimulationResult> {
   if (actor.participantId !== scope.participantId) throw new ContractError('PC-POLICY-2004');
-  return scoped(
-    pool,
-    scope,
-    async (client) => {
-      const workloadBound =
-        'indexerProfileId' in request ||
-        'visibilityPolicyId' in request ||
-        ('contractMethodPolicyId' in request &&
-          request.workloadId !== undefined &&
-          request.assignmentId !== undefined);
-      if (workloadBound)
-        await lockAuthorityFence(client, scope.participantId, {
-          participant: [{ id: scope.participantId, write: true }],
-        });
-      const version = await client.query<{
-        dependency_closure_digest: Buffer;
-        policy_version_id: string;
-        semantic_digest: Buffer;
-        semantic_cbor: Buffer;
-      }>(
-        `select version.policy_version_id,version.semantic_digest,artifact.dependency_closure_digest,artifact.semantic_cbor
+  return scoped(pool, scope, async (client) => {
+    const runtimeBound =
+      'indexerProfileId' in request ||
+      'visibilityPolicyId' in request ||
+      'deploymentPolicyId' in request ||
+      ('contractMethodPolicyId' in request &&
+        (request.workloadId !== undefined || request.humanIdentitySubjectId !== undefined) &&
+        request.assignmentId !== undefined);
+    if (runtimeBound)
+      await lockAuthorityFence(client, scope.participantId, {
+        participant: [{ id: scope.participantId, write: true }],
+      });
+    const version = await client.query<{
+      dependency_closure_digest: Buffer;
+      policy_version_id: string;
+      semantic_digest: Buffer;
+      semantic_cbor: Buffer;
+    }>(
+      `select version.policy_version_id,version.semantic_digest,artifact.dependency_closure_digest,artifact.semantic_cbor
          from control.policy_version version
          join control.policy_artifact artifact
            on (artifact.participant_id,artifact.privacy_domain_id,artifact.policy_id,
@@ -140,31 +120,35 @@ export async function simulatePolicyVersion(
                version.version,version.semantic_digest)
         where version.participant_id=$1 and version.privacy_domain_id=$2
           and version.policy_version_id=$3`,
-        [scope.participantId, scope.privacyDomainId, policyVersionId],
-      );
-      const row = version.rows[0];
-      if (version.rowCount !== 1 || row === undefined) throw new ContractError('PC-POLICY-2001');
-      const { evaluation, factDigest } = await materializePolicySimulation(
-        client,
-        row,
-        actor,
-        scope.privacyDomainId,
-        request,
-        facts,
-      );
-      if (workloadBound) {
-        await fenceWorkloadPredictionAuthor(client, scope.participantId, {
-          ...actor,
-          privacyDomainId: scope.privacyDomainId,
-          actionIntentId: scope.actionIntentId,
-          resourceId: policyVersionId,
-        });
-      } else if (canonicalJson(await revalidateActor()) !== canonicalJson(actor))
-        throw new ContractError('PC-POLICY-2004', 'simulation authority changed');
-      const inputDigest = bytes(evaluation.inputDigest);
-      const resultDigest = bytes(evaluation.resultDigest);
-      const inserted = await client.query<{ completed_at: Date; simulation_id: string }>(
-        `insert into control.policy_simulation
+      [scope.participantId, scope.privacyDomainId, policyVersionId],
+    );
+    const row = version.rows[0];
+    if (version.rowCount !== 1 || row === undefined) throw new ContractError('PC-POLICY-2001');
+    const { evaluation, factDigest } = await materializePolicySimulation(
+      client,
+      row,
+      actor,
+      scope.privacyDomainId,
+      request,
+      facts,
+    );
+    const lifecycle = policyLifecycleOperationForAction(scope.actionIntentId);
+    const author = {
+      ...actor,
+      privacyDomainId: scope.privacyDomainId,
+      actionIntentId: scope.actionIntentId,
+      resourceId: policyVersionId,
+      ...(lifecycle ? { catalogOperationId: lifecycle.catalogOperationId } : {}),
+    };
+    if (runtimeBound) {
+      await fenceWorkloadPredictionAuthor(client, scope.participantId, author);
+    } else if (canonicalJson(await revalidateActor()) !== canonicalJson(actor))
+      throw new ContractError('PC-POLICY-2004', 'simulation authority changed');
+    await fencePolicyLifecycleMutation(client, scope.participantId, author);
+    const inputDigest = bytes(evaluation.inputDigest);
+    const resultDigest = bytes(evaluation.resultDigest);
+    const inserted = await client.query<{ completed_at: Date; simulation_id: string }>(
+      `insert into control.policy_simulation
          (participant_id,privacy_domain_id,policy_version_id,input_digest,result_digest,
           fact_generation_digest,dependency_closure_digest,truth_state,authority_label,
           result_document,completed_at)
@@ -172,60 +156,57 @@ export async function simulatePolicyVersion(
        on conflict (participant_id,policy_version_id,input_digest,fact_generation_digest)
        do nothing
        returning simulation_id,completed_at`,
-        [
-          scope.participantId,
-          scope.privacyDomainId,
-          policyVersionId,
-          inputDigest,
-          resultDigest,
-          factDigest,
-          row.dependency_closure_digest,
-          evaluation.truthState,
-          evaluation,
-        ],
-      );
-      let stored = inserted.rows[0];
-      if (inserted.rowCount !== 1) {
-        const replay = await client.query<{
-          authority_label: string;
-          completed_at: Date;
-          dependency_closure_digest: Buffer;
-          result_digest: Buffer;
-          simulation_id: string;
-          truth_state: string;
-        }>(
-          `select simulation_id,result_digest,dependency_closure_digest,truth_state,
+      [
+        scope.participantId,
+        scope.privacyDomainId,
+        policyVersionId,
+        inputDigest,
+        resultDigest,
+        factDigest,
+        row.dependency_closure_digest,
+        evaluation.truthState,
+        evaluation,
+      ],
+    );
+    let stored = inserted.rows[0];
+    if (inserted.rowCount !== 1) {
+      const replay = await client.query<{
+        authority_label: string;
+        completed_at: Date;
+        dependency_closure_digest: Buffer;
+        result_digest: Buffer;
+        simulation_id: string;
+        truth_state: string;
+      }>(
+        `select simulation_id,result_digest,dependency_closure_digest,truth_state,
                 authority_label,completed_at
            from control.policy_simulation
           where participant_id=$1 and policy_version_id=$2 and input_digest=$3
             and fact_generation_digest=$4`,
-          [scope.participantId, policyVersionId, inputDigest, factDigest],
-        );
-        const prior = replay.rows[0];
-        if (
-          replay.rowCount !== 1 ||
-          prior === undefined ||
-          !prior.result_digest.equals(resultDigest) ||
-          !prior.dependency_closure_digest.equals(row.dependency_closure_digest) ||
-          prior.truth_state !== evaluation.truthState ||
-          prior.authority_label !== 'SIMULATION_ONLY'
-        ) {
-          throw new ContractError('PC-POLICY-2002');
-        }
-        stored = prior;
+        [scope.participantId, policyVersionId, inputDigest, factDigest],
+      );
+      const prior = replay.rows[0];
+      if (
+        replay.rowCount !== 1 ||
+        prior === undefined ||
+        !prior.result_digest.equals(resultDigest) ||
+        !prior.dependency_closure_digest.equals(row.dependency_closure_digest) ||
+        prior.truth_state !== evaluation.truthState ||
+        prior.authority_label !== 'SIMULATION_ONLY'
+      ) {
+        throw new ContractError('PC-POLICY-2002');
       }
-      if (stored === undefined) throw new ContractError('PC-POLICY-2005');
-      return {
-        simulationId: stored.simulation_id,
-        policyVersionId,
-        authorityLabel: 'SIMULATION_ONLY',
-        evaluation,
-        completedAt: stored.completed_at,
-      };
-    },
-    'serializable',
-    true,
-  );
+      stored = prior;
+    }
+    if (stored === undefined) throw new ContractError('PC-POLICY-2005');
+    return {
+      simulationId: stored.simulation_id,
+      policyVersionId,
+      authorityLabel: 'SIMULATION_ONLY',
+      evaluation,
+      completedAt: stored.completed_at,
+    };
+  });
 }
 
 export async function evaluateActivePolicy(
@@ -254,7 +235,13 @@ export async function evaluateActivePolicyView(
   if (scopeDigest.length !== 32 || actor.participantId !== scope.participantId)
     throw new ContractError('PC-POLICY-2004');
   return scoped(pool, scope, async (client) => {
-    if ('indexerProfileId' in request || 'visibilityPolicyId' in request)
+    const runtimeBound =
+      'indexerProfileId' in request ||
+      'visibilityPolicyId' in request ||
+      ('contractMethodPolicyId' in request &&
+        request.assignmentId !== undefined &&
+        (request.workloadId !== undefined || request.humanIdentitySubjectId !== undefined));
+    if (runtimeBound)
       await lockAuthorityFence(client, scope.participantId, {
         participant: [{ id: scope.participantId, write: true }],
       });
@@ -300,7 +287,7 @@ export async function evaluateActivePolicyView(
       facts,
       true,
     );
-    if ('indexerProfileId' in request || 'visibilityPolicyId' in request) {
+    if (runtimeBound) {
       await fenceWorkloadPredictionAuthor(client, scope.participantId, {
         ...actor,
         privacyDomainId: scope.privacyDomainId,

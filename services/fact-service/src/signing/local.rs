@@ -206,6 +206,9 @@ impl FactSignatureVerifier {
 }
 
 impl VerifiedLocalFacts {
+    pub(super) fn records(&self) -> &[FactRecord] {
+        &self.records
+    }
     pub(crate) fn empty_checkpoint_scope(&self) -> Option<(uuid::Uuid, u64)> {
         let record = self.records.first()?;
         if !matches!(

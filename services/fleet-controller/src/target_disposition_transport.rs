@@ -16,6 +16,44 @@ use tonic::{
     server::NamedService,
 };
 
+use openpc_runtime_agent::target_disposition::DISPOSITION_READ_MAX_BYTES;
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct HistoricalDataPredecessor {
+    #[prost(bytes = "vec", tag = "1")]
+    pub signed_capsule: Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub activation_token: Vec<u8>,
+    #[prost(bytes = "vec", tag = "3")]
+    pub activation_receipt: Vec<u8>,
+    #[prost(bytes = "vec", tag = "4")]
+    pub lineage_cbor: Vec<u8>,
+}
+impl From<openpc_runtime_agent::target_disposition::HistoricalDataPredecessor>
+    for HistoricalDataPredecessor
+{
+    fn from(p: openpc_runtime_agent::target_disposition::HistoricalDataPredecessor) -> Self {
+        Self {
+            signed_capsule: p.signed_capsule,
+            activation_token: p.activation_token,
+            activation_receipt: p.activation_receipt,
+            lineage_cbor: p.lineage_cbor,
+        }
+    }
+}
+impl From<HistoricalDataPredecessor>
+    for openpc_runtime_agent::target_disposition::HistoricalDataPredecessor
+{
+    fn from(p: HistoricalDataPredecessor) -> Self {
+        Self {
+            signed_capsule: p.signed_capsule,
+            activation_token: p.activation_token,
+            activation_receipt: p.activation_receipt,
+            lineage_cbor: p.lineage_cbor,
+        }
+    }
+}
+
 // Exact projection of proto/openpc/internal/runtime/v1/disposition.proto.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct ReadDispositionRequest {
@@ -36,6 +74,8 @@ pub struct ReadDispositionResponse {
     pub signed_delivery: Vec<u8>,
     #[prost(bytes = "vec", tag = "6")]
     pub signed_acknowledgement: Vec<u8>,
+    #[prost(message, optional, tag = "7")]
+    pub historical_predecessor: Option<HistoricalDataPredecessor>,
 }
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct ReadOriginalConfirmationResponse {
@@ -49,6 +89,8 @@ pub struct ReadOriginalConfirmationResponse {
     pub signed_delivery: Vec<u8>,
     #[prost(bytes = "vec", tag = "5")]
     pub signed_acknowledgement: Vec<u8>,
+    #[prost(message, optional, tag = "6")]
+    pub historical_predecessor: Option<HistoricalDataPredecessor>,
 }
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct AcknowledgeDispositionRequest {
@@ -63,21 +105,6 @@ pub struct AcknowledgeDispositionResponse {
     pub inserted: bool,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
-pub struct DenyExpiredActivationRequest {
-    #[prost(bytes = "vec", tag = "1")]
-    pub bundle: Vec<u8>,
-    #[prost(bytes = "vec", tag = "2")]
-    pub nonce: Vec<u8>,
-    #[prost(bytes = "vec", tag = "3")]
-    pub operator_mac: Vec<u8>,
-}
-#[derive(Clone, PartialEq, prost::Message)]
-pub struct DenyExpiredActivationResponse {
-    #[prost(string, tag = "1")]
-    pub delivery_digest: String,
-}
-
 #[derive(Clone)]
 pub struct TargetDispositionService {
     fleet: Arc<FleetController>,
@@ -87,102 +114,6 @@ impl TargetDispositionService {
     pub(crate) fn new(fleet: Arc<FleetController>, store: Arc<TargetDispositionStore>) -> Self {
         Self { fleet, store }
     }
-    async fn deny_expired(
-        &self,
-        request: Request<DenyExpiredActivationRequest>,
-    ) -> Result<Response<DenyExpiredActivationResponse>, Status> {
-        let timeout = deadline(&request)?;
-        let body = request.get_ref();
-        if body.bundle.is_empty()
-            || body.bundle.len() > 120 * 1024
-            || body.nonce.len() != 32
-            || body.operator_mac.len() != 32
-        {
-            return Err(Status::invalid_argument("invalid operator denial request"));
-        }
-        let digest = tokio::time::timeout(
-            timeout,
-            self.store.deny_expired_operator(
-                request.extensions(),
-                &self.fleet,
-                &body.bundle,
-                &body.nonce,
-                &body.operator_mac,
-            ),
-        )
-        .await
-        .map_err(|_| Status::deadline_exceeded("denial outcome unconfirmed; read original record"))?
-        .map_err(|_| {
-            Status::failed_precondition("denial unavailable; read original record before retry")
-        })?;
-        Ok(Response::new(DenyExpiredActivationResponse {
-            delivery_digest: digest.as_str().into(),
-        }))
-    }
-    async fn handover_unsigned_expired(
-        &self,
-        request: Request<DenyExpiredActivationRequest>,
-    ) -> Result<Response<DenyExpiredActivationResponse>, Status> {
-        let timeout = deadline(&request)?;
-        let body = request.get_ref();
-        if body.bundle.is_empty()
-            || body.bundle.len() > 120 * 1024
-            || body.nonce.len() != 32
-            || body.operator_mac.len() != 32
-        {
-            return Err(Status::invalid_argument("invalid operator denial request"));
-        }
-        let digest = tokio::time::timeout(
-            timeout,
-            self.store.handover_unsigned_expired_operator(
-                request.extensions(),
-                &self.fleet,
-                &body.bundle,
-                &body.nonce,
-                &body.operator_mac,
-            ),
-        )
-        .await
-        .map_err(|_| Status::deadline_exceeded("denial outcome unconfirmed; read original record"))?
-        .map_err(|_| {
-            Status::failed_precondition("denial unavailable; read original record before retry")
-        })?;
-        Ok(Response::new(DenyExpiredActivationResponse {
-            delivery_digest: digest.as_str().into(),
-        }))
-    }
-    async fn handover_credential_expired(
-        &self,
-        request: Request<DenyExpiredActivationRequest>,
-    ) -> Result<Response<DenyExpiredActivationResponse>, Status> {
-        let timeout = deadline(&request)?;
-        let body = request.get_ref();
-        if body.bundle.is_empty()
-            || body.bundle.len() > 120 * 1024
-            || body.nonce.len() != 32
-            || body.operator_mac.len() != 32
-        {
-            return Err(Status::invalid_argument("invalid operator denial request"));
-        }
-        let digest = tokio::time::timeout(
-            timeout,
-            self.store.handover_expired_credential_operator(
-                request.extensions(),
-                &self.fleet,
-                &body.bundle,
-                &body.nonce,
-                &body.operator_mac,
-            ),
-        )
-        .await
-        .map_err(|_| Status::deadline_exceeded("denial outcome unconfirmed; read original record"))?
-        .map_err(|_| {
-            Status::failed_precondition("denial unavailable; read original record before retry")
-        })?;
-        Ok(Response::new(DenyExpiredActivationResponse {
-            delivery_digest: digest.as_str().into(),
-        }))
-    }
     async fn current(
         &self,
         request: Request<ReadDispositionRequest>,
@@ -191,18 +122,29 @@ impl TargetDispositionService {
         if request.get_ref().challenge.len() != 32 {
             return Err(Status::invalid_argument("32-byte challenge required"));
         }
+        crate::runtime_tls::authenticated_target_observation(request.extensions(), &self.fleet)?;
         let current = tokio::time::timeout(
             timeout,
             self.store.current(request.extensions(), &self.fleet),
         )
         .await
         .map_err(|_| Status::deadline_exceeded("disposition read timed out"))?
-        .map_err(|_| Status::failed_precondition("current target disposition unavailable"))?;
+        .map_err(|error| {
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "event":"target_disposition_current_read_unavailable",
+                    "reason":error.chars().take(256).collect::<String>()
+                })
+            );
+            observation_error(&error)
+        })?;
         let challenge = request.into_inner().challenge;
         Ok(Response::new(match current {
             None => ReadDispositionResponse {
                 challenge,
                 established: false,
+                historical_predecessor: None,
                 revision: 0,
                 admission_digest: String::new(),
                 signed_delivery: vec![],
@@ -211,6 +153,7 @@ impl TargetDispositionService {
             Some(current) => ReadDispositionResponse {
                 challenge,
                 established: true,
+                historical_predecessor: current.historical_predecessor.map(Into::into),
                 revision: current.revision,
                 admission_digest: current.admission_digest.as_str().into(),
                 signed_delivery: current.signed_delivery.unwrap_or_default(),
@@ -233,8 +176,16 @@ impl TargetDispositionService {
         )
         .await
         .map_err(|_| Status::deadline_exceeded("original confirmation read timed out"))?
-        .map_err(|_| Status::failed_precondition("original confirmation unavailable"))?;
+        .map_err(|error| {
+            eprintln!(
+                "{}",
+                serde_json::json!({"event":"target_disposition_original_read_unavailable",
+                "reason":error.chars().take(256).collect::<String>()})
+            );
+            observation_error(&error)
+        })?;
         Ok(Response::new(ReadOriginalConfirmationResponse {
+            historical_predecessor: original.historical_predecessor.map(Into::into),
             challenge: request.into_inner().challenge,
             revision: original.revision,
             admission_digest: original.admission_digest.as_str().into(),
@@ -247,6 +198,7 @@ impl TargetDispositionService {
         request: Request<AcknowledgeDispositionRequest>,
     ) -> Result<Response<AcknowledgeDispositionResponse>, Status> {
         let timeout = deadline(&request)?;
+        crate::runtime_tls::authenticated_target_observation(request.extensions(), &self.fleet)?;
         let message = request.get_ref();
         let digest = Digest::parse(&message.delivery_digest)
             .map_err(|_| Status::invalid_argument("invalid delivery digest"))?;
@@ -270,7 +222,7 @@ impl TargetDispositionService {
         )
         .await
         .map_err(|_| Status::deadline_exceeded("disposition acknowledgement timed out"))?
-        .map_err(|_| Status::failed_precondition("disposition acknowledgement unavailable"))?;
+        .map_err(|error| observation_error(&error))?;
         Ok(Response::new(AcknowledgeDispositionResponse { inserted }))
     }
 }
@@ -317,33 +269,6 @@ impl tonic::server::UnaryService<ReadDispositionRequest> for ReadCurrent {
     }
 }
 struct Acknowledge(TargetDispositionService);
-struct DenyExpired(TargetDispositionService);
-impl tonic::server::UnaryService<DenyExpiredActivationRequest> for DenyExpired {
-    type Response = DenyExpiredActivationResponse;
-    type Future = ResponseFuture<Self::Response>;
-    fn call(&mut self, request: Request<DenyExpiredActivationRequest>) -> Self::Future {
-        let service = self.0.clone();
-        Box::pin(async move { service.deny_expired(request).await })
-    }
-}
-struct HandoverExpired(TargetDispositionService);
-impl tonic::server::UnaryService<DenyExpiredActivationRequest> for HandoverExpired {
-    type Response = DenyExpiredActivationResponse;
-    type Future = ResponseFuture<Self::Response>;
-    fn call(&mut self, request: Request<DenyExpiredActivationRequest>) -> Self::Future {
-        let service = self.0.clone();
-        Box::pin(async move { service.handover_unsigned_expired(request).await })
-    }
-}
-struct HandoverCredentialExpired(TargetDispositionService);
-impl tonic::server::UnaryService<DenyExpiredActivationRequest> for HandoverCredentialExpired {
-    type Response = DenyExpiredActivationResponse;
-    type Future = ResponseFuture<Self::Response>;
-    fn call(&mut self, request: Request<DenyExpiredActivationRequest>) -> Self::Future {
-        let service = self.0.clone();
-        Box::pin(async move { service.handover_credential_expired(request).await })
-    }
-}
 struct ReadOriginalConfirmation(TargetDispositionService);
 impl tonic::server::UnaryService<ReadDispositionRequest> for ReadOriginalConfirmation {
     type Response = ReadOriginalConfirmationResponse;
@@ -379,41 +304,6 @@ where
         let service = self.clone();
         Box::pin(async move {
             match request.uri().path() {
-                "/openpc.internal.runtime.v1.TargetDispositionService/DenyExpiredActivation" => {
-                    let codec = tonic_prost::ProstCodec::<
-                        DenyExpiredActivationResponse,
-                        DenyExpiredActivationRequest,
-                    >::default();
-                    Ok(tonic::server::Grpc::new(codec)
-                        .max_decoding_message_size(128 * 1024)
-                        .max_encoding_message_size(1024)
-                        .unary(DenyExpired(service), request)
-                        .await)
-                }
-                "/openpc.internal.runtime.v1.TargetDispositionService/HandoverUnsignedExpiredDenial" =>
-                {
-                    let codec = tonic_prost::ProstCodec::<
-                        DenyExpiredActivationResponse,
-                        DenyExpiredActivationRequest,
-                    >::default();
-                    Ok(tonic::server::Grpc::new(codec)
-                        .max_decoding_message_size(128 * 1024)
-                        .max_encoding_message_size(1024)
-                        .unary(HandoverExpired(service), request)
-                        .await)
-                }
-                "/openpc.internal.runtime.v1.TargetDispositionService/HandoverExpiredCredentialDenial" =>
-                {
-                    let codec = tonic_prost::ProstCodec::<
-                        DenyExpiredActivationResponse,
-                        DenyExpiredActivationRequest,
-                    >::default();
-                    Ok(tonic::server::Grpc::new(codec)
-                        .max_decoding_message_size(128 * 1024)
-                        .max_encoding_message_size(1024)
-                        .unary(HandoverCredentialExpired(service), request)
-                        .await)
-                }
                 "/openpc.internal.runtime.v1.TargetDispositionService/ReadCurrent" => {
                     let codec = tonic_prost::ProstCodec::<
                         ReadDispositionResponse,
@@ -421,7 +311,7 @@ where
                     >::default();
                     Ok(tonic::server::Grpc::new(codec)
                         .max_decoding_message_size(128)
-                        .max_encoding_message_size(40 * 1024)
+                        .max_encoding_message_size(DISPOSITION_READ_MAX_BYTES)
                         .unary(ReadCurrent(service), request)
                         .await)
                 }
@@ -443,7 +333,7 @@ where
                     >::default();
                     Ok(tonic::server::Grpc::new(codec)
                         .max_decoding_message_size(128)
-                        .max_encoding_message_size(40 * 1024)
+                        .max_encoding_message_size(DISPOSITION_READ_MAX_BYTES)
                         .unary(ReadOriginalConfirmation(service), request)
                         .await)
                 }
@@ -496,5 +386,13 @@ mod tests {
                 .insert("grpc-timeout", text.parse().unwrap());
             assert_eq!(deadline(&request).unwrap(), wanted);
         }
+    }
+}
+
+fn observation_error(error: &str) -> Status {
+    if error == crate::target_disposition::TARGET_DISPOSITION_REJECTED {
+        Status::failed_precondition("target disposition rejected")
+    } else {
+        Status::unavailable("target disposition observation unavailable")
     }
 }

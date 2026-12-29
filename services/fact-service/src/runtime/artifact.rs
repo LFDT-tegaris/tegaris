@@ -297,6 +297,8 @@ pub(super) async fn update(
             crate::admission::StateAdmissionError::Source(error) => error.to_string(),
             crate::admission::StateAdmissionError::Candidate(error) => error.to_string(),
             crate::admission::StateAdmissionError::Store(error) => match error {
+                crate::FactStoreError::PtvSource(_)
+                | crate::FactStoreError::PtvPredecessorChanged => error.to_string(),
                 crate::FactStoreError::Database(error) => format!(
                     "FACT-STORE-DATABASE-{}",
                     error
@@ -309,7 +311,7 @@ pub(super) async fn update(
                 crate::FactStoreError::Signing(_) => "FACT-STORE-SIGNING".into(),
                 crate::FactStoreError::ReplayDigestMismatch => "FACT-STORE-REPLAY".into(),
                 crate::FactStoreError::SequenceRace => "FACT-STORE-SEQUENCE".into(),
-                crate::FactStoreError::Lifecycle => "FACT-STORE-LIFECYCLE".into(),
+                crate::FactStoreError::Lifecycle | crate::FactStoreError::PtvPublicationExpired => "FACT-STORE-LIFECYCLE".into(),
                 crate::FactStoreError::Feed => "FACT-STORE-FEED".into(),
                 crate::FactStoreError::Replacement => "FACT-STORE-REPLACEMENT".into(),
                 crate::FactStoreError::Publication(_) => "FACT-STORE-PUBLICATION".into(),

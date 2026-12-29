@@ -1,4 +1,4 @@
-//! Checkpoint-only batches use the existing feed and never invent a candidate.
+//! A batch can advance the checkpoint without adding a candidate.
 use super::*;
 use crate::{FactFeedBatch, FactFeedEvent};
 use pc_facts_core::{sha256, validate_pc_cbor};

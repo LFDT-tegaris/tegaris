@@ -136,6 +136,11 @@ export async function platformScopeForEnvelopeProposal(
     proposal.issuer.platformAuthorityDigest === current.platformAuthorityDigest
   )
     return current;
+  if (
+    proposal.issuer.platformAuthorityEpoch === current.platformAuthorityEpoch &&
+    proposal.participantId !== scope.participantId
+  )
+    return runtimeCeilingRootForProposal(client, current, proposal);
   const pending = await pendingPlatformAdministrator(client, scope, current, proposal.envelopeId);
   if (
     proposal.participantId !== scope.participantId ||
@@ -148,3 +153,4 @@ export async function platformScopeForEnvelopeProposal(
     throw new AuthorityFenceError();
   return pending.root;
 }
+import { runtimeCeilingRootForProposal } from './runtime-ceiling-source.js';

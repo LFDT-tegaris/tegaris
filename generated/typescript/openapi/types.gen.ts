@@ -2006,6 +2006,61 @@ export type EvidenceHoldProposal = {
     runtimePermission: 'NONE';
 };
 
+export type AbiArtifactCataloguePage = {
+    items: Array<{
+        abiArtifactId: string;
+        abiDigest: string;
+        provenance: {
+            source: string;
+            locator: string;
+            retrievedAt: string;
+            sourceDigest: string;
+        };
+        canonicalAbi: Array<{
+            type: 'function';
+            name: string;
+            inputs: Array<Schema0>;
+            outputs: Array<Schema0>;
+            stateMutability: 'pure' | 'view' | 'nonpayable' | 'payable';
+        } | {
+            type: 'event';
+            name: string;
+            inputs: Array<Schema0>;
+            anonymous: boolean;
+        } | {
+            type: 'error';
+            name: string;
+            inputs: Array<Schema0>;
+        } | {
+            type: 'constructor';
+            inputs: Array<Schema0>;
+            stateMutability: 'nonpayable' | 'payable';
+        } | {
+            type: 'receive';
+            stateMutability: 'payable';
+        } | {
+            type: 'fallback';
+            stateMutability: 'nonpayable' | 'payable';
+        }>;
+        policyGenerationDigest: string | null;
+        revision: string;
+        createdAt: string;
+    }>;
+    nextCursor: string | null;
+    total: string | null;
+    completeness: 'COMPLETE' | 'UNKNOWN';
+    authorizedEmpty: boolean;
+    snapshotRevision: string;
+};
+
+export type Schema0 = {
+    name?: string;
+    type: string;
+    internalType?: string;
+    components?: Array<Schema0>;
+    indexed?: boolean;
+};
+
 /**
  * ActivationOccurrenceV1
  */
@@ -2061,6 +2116,27 @@ export type ApprovalRequestPage = {
     total: UInt64String | null;
 };
 
+export type BindingEventCatalogue = {
+    runtimeBindingId: string;
+    bindingRevision: string;
+    abiDigest: string;
+    events: Array<{
+        signature: string;
+        anonymous: boolean;
+        unsupportedReason: 'ANONYMOUS_EVENT_UNSUPPORTED' | 'EVENT_INPUT_COUNT_EXCEEDED' | 'EVENT_SIGNATURE_LENGTH_EXCEEDED' | null;
+        topic0: string | null;
+        inputs: Array<{
+            name: string;
+            type: string;
+            inputIndex: number;
+            indexed: boolean;
+            topicIndex: number | null;
+            hashed: boolean;
+            encodings: Array<'SCALAR' | 'WORD' | 'PREHASHED'>;
+        }>;
+    }>;
+};
+
 /**
  * CommandRequestV1
  */
@@ -2071,6 +2147,72 @@ export type CommandRequest = {
     inputDigest: Sha256Digest;
     reason: string;
     targetRef: OpenPcUrn;
+};
+
+export type ContractMethodCataloguePage = {
+    items: Array<{
+        contractMethodPolicyId: string;
+        runtimeBindingId: string;
+        abiArtifactId: string;
+        canonicalSignature: string;
+        selector: string;
+        effect: 'READ' | 'WRITE';
+        requiredRoles: Array<string>;
+        approvalRequirement: 'NONE' | 'SINGLE' | 'MAKER_CHECKER';
+        mfaRequirement: 'NONE' | 'WEBAUTHN';
+        environments: Array<'LOCAL' | 'DEVELOPMENT' | 'TEST' | 'PRODUCTION'>;
+        argumentRuleVersionId: string | null;
+        rpcMethodPolicyDigest: string;
+        nestedCallSetDigest: string;
+        ptvRecipientPolicy: {
+            version: 1 | 2;
+            requiredRoles: Array<string>;
+            blockedSubjects: Array<{
+                kind: 'HUMAN';
+                identitySubjectId: string;
+            } | {
+                kind: 'WORKLOAD';
+                workloadId: string;
+            }>;
+            maximumAdditionalRecipients: number;
+            namedSet: {
+                ownerParticipantId: string;
+                setId: string;
+                version: string;
+                digest: string;
+            } | null;
+        } | null;
+        ptvFactAdmissionProfile: {
+            version: 1;
+            profileId: string;
+            participantId: string;
+            privacyDomainId: string;
+            runtimeTargetId: string;
+            factProducerWorkloadId: string;
+            chainId: string;
+            networkId: string;
+            genesisDigest: string;
+            providers: Array<{
+                providerProfileId: string;
+                providerProfileDigest: string;
+            }>;
+            finality: {
+                ruleId: string;
+                confirmations: number;
+                requiredObservations: number;
+            };
+            maximumStalenessMs: number;
+        } | null;
+        state: 'PREPARED' | 'ACTIVE' | 'RETIRED' | 'QUARANTINED';
+        policyGenerationDigest: string | null;
+        revision: string;
+        createdAt: string;
+    }>;
+    nextCursor: string | null;
+    total: string | null;
+    completeness: 'COMPLETE' | 'UNKNOWN';
+    authorizedEmpty: boolean;
+    snapshotRevision: string;
 };
 
 /**
@@ -2248,7 +2390,21 @@ export type CreatePolicyVersionRequest = {
     policySetId: OpenPcUrn;
     reason: string;
     semanticVersion: SemanticVersion;
-    semanticDocument: PolicySemanticDocument;
+    semanticDocument: PolicySemanticDocumentV1;
+} | {
+    actionIntentDigest: Sha256Digest;
+    actionIntentId: string;
+    policySetId: OpenPcUrn;
+    reason: string;
+    semanticVersion: SemanticVersion;
+    eventAuthoring: EventPolicyAuthoring;
+} | {
+    actionIntentDigest: Sha256Digest;
+    actionIntentId: string;
+    policySetId: OpenPcUrn;
+    reason: string;
+    semanticVersion: SemanticVersion;
+    eventWithdrawal: EventPolicyWithdrawal;
 };
 
 /**
@@ -2339,6 +2495,174 @@ export type EffectiveAccess = {
     resourceRef: OpenPcUrn;
     subjectRef: OpenPcUrn;
     truthState: 'SUCCESS' | 'AUTHORIZED_EMPTY' | 'DENIED' | 'UNKNOWN' | 'UNAVAILABLE' | 'STALE' | 'CONFLICTING';
+};
+
+export type EventAuthoringBasePage = {
+    items: Array<{
+        generationId: string;
+        generationDigest: string;
+        policyVersionId: string;
+        policySetId: string;
+        name: string;
+        semanticVersion: string;
+    }>;
+    nextCursor: string | null;
+    total: string | null;
+    completeness: 'COMPLETE' | 'UNKNOWN';
+    authorizedEmpty: boolean;
+    snapshotRevision: string;
+};
+
+export type EventPolicyAuthoring = {
+    runtimeBindingId: string;
+    bindingRevision: string;
+    abiDigest: string;
+    roleId: string;
+    predecessor: {
+        generationId: string;
+        generationDigest: string;
+        policyVersionId: string;
+    } | null;
+    events: Array<{
+        signature: string;
+        predicates: Array<{
+            inputIndex: number;
+            values: Array<{
+                encoding: 'SCALAR' | 'WORD' | 'PREHASHED';
+                value: string;
+            }>;
+        }>;
+        fromBlock?: string;
+        toBlock?: string;
+    }>;
+};
+
+export type EventPolicyAuthoringRead = {
+    policyVersionId: string;
+    policySetId: string;
+    semanticVersion: string;
+    roleId: string;
+    roleName: string | null;
+    runtimeBindingId: string;
+    bindingRevision: string;
+    abiDigest: string;
+    contractName: string;
+    contractAddress: string;
+    chainId: string;
+    events: Array<{
+        policyId: string;
+        descriptor: {
+            signature: string;
+            anonymous: boolean;
+            unsupportedReason: 'ANONYMOUS_EVENT_UNSUPPORTED' | 'EVENT_INPUT_COUNT_EXCEEDED' | 'EVENT_SIGNATURE_LENGTH_EXCEEDED' | null;
+            topic0: string | null;
+            inputs: Array<{
+                name: string;
+                type: string;
+                inputIndex: number;
+                indexed: boolean;
+                topicIndex: number | null;
+                hashed: boolean;
+                encodings: Array<'SCALAR' | 'WORD' | 'PREHASHED'>;
+            }>;
+        };
+        filter: {
+            indexedTopics: {
+                [key: string]: Array<string>;
+            };
+            fromBlock?: string;
+            toBlock?: string;
+        };
+    }>;
+};
+
+export type EventPolicyLifecycleRead = {
+    representation: 'EVENT_LIFECYCLE_V1';
+    policyVersionId: string;
+    policySetId: string;
+    semanticVersion: string;
+    kind: 'UPSERT' | 'WITHDRAW';
+    sourcePolicyVersionId: string | null;
+    roleId: string;
+    roleName: string | null;
+    runtimeBindingId: string;
+    bindingRevision: string;
+    abiDigest: string;
+    metadata: {
+        bindingStatus: 'CURRENT' | 'UNAVAILABLE';
+        abiStatus: 'AVAILABLE' | 'UNAVAILABLE';
+        currentBindingRevision: string | null;
+        currentBindingState: string | null;
+        contractName: string | null;
+        contractAddress: string | null;
+        chainId: string | null;
+    };
+    events: Array<{
+        policyId: string;
+        signature: string;
+        descriptor: {
+            signature: string;
+            anonymous: boolean;
+            unsupportedReason: 'ANONYMOUS_EVENT_UNSUPPORTED' | 'EVENT_INPUT_COUNT_EXCEEDED' | 'EVENT_SIGNATURE_LENGTH_EXCEEDED' | null;
+            topic0: string | null;
+            inputs: Array<{
+                name: string;
+                type: string;
+                inputIndex: number;
+                indexed: boolean;
+                topicIndex: number | null;
+                hashed: boolean;
+                encodings: Array<'SCALAR' | 'WORD' | 'PREHASHED'>;
+            }>;
+        } | null;
+        filter: {
+            indexedTopics: {
+                [key: string]: Array<string>;
+            };
+            fromBlock?: string;
+            toBlock?: string;
+        };
+    }>;
+    historicalEvents: {
+        status: 'AVAILABLE' | 'UNAVAILABLE' | 'NOT_APPLICABLE';
+        events: Array<{
+            policyId: string;
+            signature: string;
+            descriptor: {
+                signature: string;
+                anonymous: boolean;
+                unsupportedReason: 'ANONYMOUS_EVENT_UNSUPPORTED' | 'EVENT_INPUT_COUNT_EXCEEDED' | 'EVENT_SIGNATURE_LENGTH_EXCEEDED' | null;
+                topic0: string | null;
+                inputs: Array<{
+                    name: string;
+                    type: string;
+                    inputIndex: number;
+                    indexed: boolean;
+                    topicIndex: number | null;
+                    hashed: boolean;
+                    encodings: Array<'SCALAR' | 'WORD' | 'PREHASHED'>;
+                }>;
+            } | null;
+            filter: {
+                indexedTopics: {
+                    [key: string]: Array<string>;
+                };
+                fromBlock?: string;
+                toBlock?: string;
+            };
+        }>;
+    };
+};
+
+export type EventPolicyReadResponse = EventPolicyAuthoringRead | EventPolicyLifecycleRead;
+
+export type EventPolicyWithdrawal = {
+    sourcePolicyVersionId: string;
+    predecessor: {
+        generationId: string;
+        generationDigest: string;
+        policyVersionId: string;
+    };
 };
 
 /**
@@ -2492,6 +2816,22 @@ export type FactArtifactPage = {
     total: UInt64String | null;
 };
 
+export type HumanSimulationPage = {
+    items: Array<{
+        identitySubjectId: string;
+        principalId: string;
+        displayLabel: string;
+        assignmentId: string;
+        roleId: string;
+        roleName: string;
+        walletBindingId: string | null;
+        chainId: string | null;
+        walletAddress: string | null;
+    }>;
+    nextCursor: string | null;
+    authorizedEmpty: boolean;
+};
+
 /**
  * IndexerProfileV1
  */
@@ -2518,6 +2858,22 @@ export type IndexerProfilePage = {
     nextCursor: OpaqueCursor | null;
     snapshotRevision: UInt64String;
     total: UInt64String | null;
+};
+
+export type LogicalContractCataloguePage = {
+    items: Array<{
+        logicalContractId: string;
+        logicalName: string;
+        displayName: string;
+        policyGenerationDigest: string | null;
+        revision: string;
+        createdAt: string;
+    }>;
+    nextCursor: string | null;
+    total: string | null;
+    completeness: 'COMPLETE' | 'UNKNOWN';
+    authorizedEmpty: boolean;
+    snapshotRevision: string;
 };
 
 /**
@@ -2697,7 +3053,7 @@ export type PolicyFactReference = {
     factDigest: string;
 };
 
-export type PolicySemanticDocument = {
+export type PolicySemanticDocumentV1 = {
     schemaVersion: '1.0.0';
     participantId: string;
     privacyDomainId: string;
@@ -2905,6 +3261,79 @@ export type RevokeExplorerProfileRequest = {
     reason: string;
     actionIntentId: 'ACT-PRIVACY_EXPLORER_PROFILES_REVOKE_RESOURCE-V1';
     expectedRevision: string;
+};
+
+export type RuntimeBindingCataloguePage = {
+    items: Array<{
+        runtimeBindingId: string;
+        logicalContractId: string;
+        abiArtifactId: string;
+        chainId: string;
+        networkId: string;
+        genesisDigest: string;
+        contractAddress: string;
+        codeDigest: string;
+        proxyAddress: string | null;
+        implementationAddress: string | null;
+        implementationCodeDigest: string | null;
+        abiDigest: string;
+        abiVersion: string;
+        transactionPolicy: {
+            version: 1;
+            allowedTransactionTypes: Array<0 | 1 | 2>;
+            maximumValue: string;
+            maximumGasLimit: string;
+            maximumFeePerGas: string;
+            maximumPriorityFeePerGas: string;
+            maximumRawTransactionBytes: number;
+            maximumCalldataBytes: number;
+            maximumAccessListAddresses: number;
+            maximumAccessListStorageKeys: number;
+        } | null;
+        state: 'BOUND' | 'QUARANTINED' | 'RETIRED';
+        policyGenerationDigest: string | null;
+        revision: string;
+        createdAt: string;
+        logicalName: string;
+        displayName: string;
+    }>;
+    nextCursor: string | null;
+    total: string | null;
+    completeness: 'COMPLETE' | 'UNKNOWN';
+    authorizedEmpty: boolean;
+    snapshotRevision: string;
+};
+
+export type RuntimeBindingRead = {
+    runtimeBindingId: string;
+    logicalContractId: string;
+    abiArtifactId: string;
+    chainId: string;
+    networkId: string;
+    genesisDigest: string;
+    contractAddress: string;
+    codeDigest: string;
+    proxyAddress: string | null;
+    implementationAddress: string | null;
+    implementationCodeDigest: string | null;
+    abiDigest: string;
+    abiVersion: string;
+    transactionPolicy: {
+        version: 1;
+        allowedTransactionTypes: Array<0 | 1 | 2>;
+        maximumValue: string;
+        maximumGasLimit: string;
+        maximumFeePerGas: string;
+        maximumPriorityFeePerGas: string;
+        maximumRawTransactionBytes: number;
+        maximumCalldataBytes: number;
+        maximumAccessListAddresses: number;
+        maximumAccessListStorageKeys: number;
+    } | null;
+    state: 'BOUND' | 'QUARANTINED' | 'RETIRED';
+    policyGenerationDigest: string | null;
+    revision: string;
+    createdAt: string;
 };
 
 /**
@@ -14016,6 +14445,60 @@ export type CreateReleaseBundleResponses = {
 };
 
 export type CreateReleaseBundleResponse = CreateReleaseBundleResponses[keyof CreateReleaseBundleResponses];
+
+export type GetReleaseLifecycleReferencesData = {
+    body?: never;
+    headers: {
+        'X-Request-ID': UuidV7;
+        'X-Correlation-ID': UuidV7;
+        'OpenPC-API-Version': '1';
+        'OpenPC-Participant-ID': OpenPcUrn;
+    };
+    path: {
+        releaseBundleId: OpenPcUrn;
+    };
+    query?: never;
+    url: '/api/v1/release-bundles/{releaseBundleId}/lifecycle';
+};
+
+export type GetReleaseLifecycleReferencesErrors = {
+    /**
+     * Malformed or invalid request.
+     */
+    400: ProblemSchema;
+    /**
+     * Authentication is absent, invalid, or expired.
+     */
+    401: ProblemSchema;
+    /**
+     * Function-level denial without object-existence disclosure.
+     */
+    403: ProblemSchema;
+    /**
+     * Hidden and nonexistent resources are intentionally indistinguishable.
+     */
+    404: ProblemSchema;
+    500: unknown;
+    /**
+     * Required dependency or admitted local state is unavailable.
+     */
+    503: ProblemSchema;
+};
+
+export type GetReleaseLifecycleReferencesError = GetReleaseLifecycleReferencesErrors[keyof GetReleaseLifecycleReferencesErrors];
+
+export type GetReleaseLifecycleReferencesResponses = {
+    /**
+     * Exact authorized references; response is not cacheable.
+     */
+    200: {
+        releaseBundleId: OpenPcUrn;
+        approvalRequestId: OpenPcUrn | null;
+        latestActivationOccurrenceId: OpenPcUrn | null;
+    };
+};
+
+export type GetReleaseLifecycleReferencesResponse = GetReleaseLifecycleReferencesResponses[keyof GetReleaseLifecycleReferencesResponses];
 
 export type GetReleaseBundleData = {
     body?: never;
@@ -42016,3 +42499,544 @@ export type CommandUiGovernanceConformanceClaimsDecommissionResponses = {
 };
 
 export type CommandUiGovernanceConformanceClaimsDecommissionResponse = CommandUiGovernanceConformanceClaimsDecommissionResponses[keyof CommandUiGovernanceConformanceClaimsDecommissionResponses];
+
+export type ListContractRuntimeBindingsData = {
+    body?: never;
+    headers: {
+        'X-Request-ID': UuidV7;
+        'X-Correlation-ID': UuidV7;
+        'OpenPC-API-Version': '1';
+        'OpenPC-Participant-ID': OpenPcUrn;
+        'OpenPC-Privacy-Domain-ID': OpenPcUrn;
+    };
+    path?: never;
+    query?: {
+        limit?: number;
+        cursor?: string;
+        filter?: string;
+        sort?: string;
+        chainId?: string;
+    };
+    url: '/api/v1/contract-runtime-bindings';
+};
+
+export type ListContractRuntimeBindingsErrors = {
+    /**
+     * Malformed or invalid request.
+     */
+    400: ProblemSchema;
+    /**
+     * Authentication is absent, invalid, or expired.
+     */
+    401: ProblemSchema;
+    /**
+     * Function-level denial without object-existence disclosure.
+     */
+    403: ProblemSchema;
+    /**
+     * Hidden and nonexistent resources are intentionally indistinguishable.
+     */
+    404: ProblemSchema;
+    /**
+     * Conflict, incomplete dependency closure, or write ambiguity.
+     */
+    409: ProblemSchema;
+    /**
+     * Unexpected owner failure.
+     */
+    500: ProblemSchema;
+    /**
+     * Required dependency or admitted local state is unavailable.
+     */
+    503: ProblemSchema;
+};
+
+export type ListContractRuntimeBindingsError = ListContractRuntimeBindingsErrors[keyof ListContractRuntimeBindingsErrors];
+
+export type ListContractRuntimeBindingsResponses = {
+    /**
+     * Authorized owner result. Cache-Control: no-store.
+     */
+    200: RuntimeBindingCataloguePage;
+};
+
+export type ListContractRuntimeBindingsResponse = ListContractRuntimeBindingsResponses[keyof ListContractRuntimeBindingsResponses];
+
+export type GetContractRuntimeBindingData = {
+    body?: never;
+    headers: {
+        'X-Request-ID': UuidV7;
+        'X-Correlation-ID': UuidV7;
+        'OpenPC-API-Version': '1';
+        'OpenPC-Participant-ID': OpenPcUrn;
+        'OpenPC-Privacy-Domain-ID': OpenPcUrn;
+    };
+    path: {
+        runtimeBindingId: string;
+    };
+    query?: never;
+    url: '/api/v1/contract-runtime-bindings/{runtimeBindingId}';
+};
+
+export type GetContractRuntimeBindingErrors = {
+    /**
+     * Malformed or invalid request.
+     */
+    400: ProblemSchema;
+    /**
+     * Authentication is absent, invalid, or expired.
+     */
+    401: ProblemSchema;
+    /**
+     * Function-level denial without object-existence disclosure.
+     */
+    403: ProblemSchema;
+    /**
+     * Hidden and nonexistent resources are intentionally indistinguishable.
+     */
+    404: ProblemSchema;
+    /**
+     * Conflict, incomplete dependency closure, or write ambiguity.
+     */
+    409: ProblemSchema;
+    /**
+     * Unexpected owner failure.
+     */
+    500: ProblemSchema;
+    /**
+     * Required dependency or admitted local state is unavailable.
+     */
+    503: ProblemSchema;
+};
+
+export type GetContractRuntimeBindingError = GetContractRuntimeBindingErrors[keyof GetContractRuntimeBindingErrors];
+
+export type GetContractRuntimeBindingResponses = {
+    /**
+     * Authorized owner result. Cache-Control: no-store.
+     */
+    200: RuntimeBindingRead;
+};
+
+export type GetContractRuntimeBindingResponse = GetContractRuntimeBindingResponses[keyof GetContractRuntimeBindingResponses];
+
+export type GetContractBindingEventsData = {
+    body?: never;
+    headers: {
+        'X-Request-ID': UuidV7;
+        'X-Correlation-ID': UuidV7;
+        'OpenPC-API-Version': '1';
+        'OpenPC-Participant-ID': OpenPcUrn;
+        'OpenPC-Privacy-Domain-ID': OpenPcUrn;
+    };
+    path: {
+        runtimeBindingId: string;
+    };
+    query?: never;
+    url: '/api/v1/contract-runtime-bindings/{runtimeBindingId}/events';
+};
+
+export type GetContractBindingEventsErrors = {
+    /**
+     * Malformed or invalid request.
+     */
+    400: ProblemSchema;
+    /**
+     * Authentication is absent, invalid, or expired.
+     */
+    401: ProblemSchema;
+    /**
+     * Function-level denial without object-existence disclosure.
+     */
+    403: ProblemSchema;
+    /**
+     * Hidden and nonexistent resources are intentionally indistinguishable.
+     */
+    404: ProblemSchema;
+    /**
+     * Conflict, incomplete dependency closure, or write ambiguity.
+     */
+    409: ProblemSchema;
+    /**
+     * Unexpected owner failure.
+     */
+    500: ProblemSchema;
+    /**
+     * Required dependency or admitted local state is unavailable.
+     */
+    503: ProblemSchema;
+};
+
+export type GetContractBindingEventsError = GetContractBindingEventsErrors[keyof GetContractBindingEventsErrors];
+
+export type GetContractBindingEventsResponses = {
+    /**
+     * Authorized owner result. Cache-Control: no-store.
+     */
+    200: BindingEventCatalogue;
+};
+
+export type GetContractBindingEventsResponse = GetContractBindingEventsResponses[keyof GetContractBindingEventsResponses];
+
+export type ListEventAuthoringBasesData = {
+    body?: never;
+    headers: {
+        'X-Request-ID': UuidV7;
+        'X-Correlation-ID': UuidV7;
+        'OpenPC-API-Version': '1';
+        'OpenPC-Participant-ID': OpenPcUrn;
+        'OpenPC-Privacy-Domain-ID': OpenPcUrn;
+    };
+    path?: never;
+    query?: {
+        limit?: number;
+        cursor?: string;
+    };
+    url: '/api/v1/policy-versions/event-authoring-bases';
+};
+
+export type ListEventAuthoringBasesErrors = {
+    /**
+     * Malformed or invalid request.
+     */
+    400: ProblemSchema;
+    /**
+     * Authentication is absent, invalid, or expired.
+     */
+    401: ProblemSchema;
+    /**
+     * Function-level denial without object-existence disclosure.
+     */
+    403: ProblemSchema;
+    /**
+     * Hidden and nonexistent resources are intentionally indistinguishable.
+     */
+    404: ProblemSchema;
+    /**
+     * Conflict, incomplete dependency closure, or write ambiguity.
+     */
+    409: ProblemSchema;
+    /**
+     * Unexpected owner failure.
+     */
+    500: ProblemSchema;
+    /**
+     * Required dependency or admitted local state is unavailable.
+     */
+    503: ProblemSchema;
+};
+
+export type ListEventAuthoringBasesError = ListEventAuthoringBasesErrors[keyof ListEventAuthoringBasesErrors];
+
+export type ListEventAuthoringBasesResponses = {
+    /**
+     * Authorized owner result. Cache-Control: no-store.
+     */
+    200: EventAuthoringBasePage;
+};
+
+export type ListEventAuthoringBasesResponse = ListEventAuthoringBasesResponses[keyof ListEventAuthoringBasesResponses];
+
+export type GetEventPolicyAuthoringData = {
+    body?: never;
+    headers: {
+        'X-Request-ID': UuidV7;
+        'X-Correlation-ID': UuidV7;
+        'OpenPC-API-Version': '1';
+        'OpenPC-Participant-ID': OpenPcUrn;
+        'OpenPC-Privacy-Domain-ID': OpenPcUrn;
+    };
+    path: {
+        policyVersionId: string;
+    };
+    query?: {
+        representation?: 'EVENT_LIFECYCLE_V1';
+    };
+    url: '/api/v1/policy-versions/{policyVersionId}/event-authoring';
+};
+
+export type GetEventPolicyAuthoringErrors = {
+    /**
+     * Malformed or invalid request.
+     */
+    400: ProblemSchema;
+    /**
+     * Authentication is absent, invalid, or expired.
+     */
+    401: ProblemSchema;
+    /**
+     * Function-level denial without object-existence disclosure.
+     */
+    403: ProblemSchema;
+    /**
+     * Hidden and nonexistent resources are intentionally indistinguishable.
+     */
+    404: ProblemSchema;
+    /**
+     * Conflict, incomplete dependency closure, or write ambiguity.
+     */
+    409: ProblemSchema;
+    /**
+     * Unexpected owner failure.
+     */
+    500: ProblemSchema;
+    /**
+     * Required dependency or admitted local state is unavailable.
+     */
+    503: ProblemSchema;
+};
+
+export type GetEventPolicyAuthoringError = GetEventPolicyAuthoringErrors[keyof GetEventPolicyAuthoringErrors];
+
+export type GetEventPolicyAuthoringResponses = {
+    /**
+     * Authorized owner result. Cache-Control: no-store.
+     */
+    200: EventPolicyReadResponse;
+};
+
+export type GetEventPolicyAuthoringResponse = GetEventPolicyAuthoringResponses[keyof GetEventPolicyAuthoringResponses];
+
+export type ListHumanSimulationAuthoritiesData = {
+    body?: never;
+    headers: {
+        'X-Request-ID': UuidV7;
+        'X-Correlation-ID': UuidV7;
+        'OpenPC-API-Version': '1';
+        'OpenPC-Participant-ID': OpenPcUrn;
+        'OpenPC-Privacy-Domain-ID': OpenPcUrn;
+    };
+    path?: never;
+    query: {
+        method: 'eth_call' | 'eth_sendRawTransaction' | 'eth_getLogs';
+        search?: string;
+        cursor?: string;
+        limit?: number;
+    };
+    url: '/api/v1/policy-human-simulation-authorities';
+};
+
+export type ListHumanSimulationAuthoritiesErrors = {
+    /**
+     * Malformed or invalid request.
+     */
+    400: ProblemSchema;
+    /**
+     * Authentication is absent, invalid, or expired.
+     */
+    401: ProblemSchema;
+    /**
+     * Function-level denial without object-existence disclosure.
+     */
+    403: ProblemSchema;
+    /**
+     * Hidden and nonexistent resources are intentionally indistinguishable.
+     */
+    404: ProblemSchema;
+    /**
+     * Conflict, incomplete dependency closure, or write ambiguity.
+     */
+    409: ProblemSchema;
+    /**
+     * Unexpected owner failure.
+     */
+    500: ProblemSchema;
+    /**
+     * Required dependency or admitted local state is unavailable.
+     */
+    503: ProblemSchema;
+};
+
+export type ListHumanSimulationAuthoritiesError = ListHumanSimulationAuthoritiesErrors[keyof ListHumanSimulationAuthoritiesErrors];
+
+export type ListHumanSimulationAuthoritiesResponses = {
+    /**
+     * Authorized owner result. Cache-Control: no-store.
+     */
+    200: HumanSimulationPage;
+};
+
+export type ListHumanSimulationAuthoritiesResponse = ListHumanSimulationAuthoritiesResponses[keyof ListHumanSimulationAuthoritiesResponses];
+
+export type FindReusableAbiArtifactData = {
+    body?: never;
+    headers: {
+        'X-Request-ID': UuidV7;
+        'X-Correlation-ID': UuidV7;
+        'OpenPC-API-Version': '1';
+        'OpenPC-Participant-ID': OpenPcUrn;
+        'OpenPC-Privacy-Domain-ID': OpenPcUrn;
+    };
+    path?: never;
+    query?: {
+        limit?: number;
+        cursor?: string;
+        filter?: string;
+        sort?: string;
+    };
+    url: '/api/v1/abi-artifacts';
+};
+
+export type FindReusableAbiArtifactErrors = {
+    /**
+     * Malformed or invalid request.
+     */
+    400: ProblemSchema;
+    /**
+     * Authentication is absent, invalid, or expired.
+     */
+    401: ProblemSchema;
+    /**
+     * Function-level denial without object-existence disclosure.
+     */
+    403: ProblemSchema;
+    /**
+     * Hidden and nonexistent resources are intentionally indistinguishable.
+     */
+    404: ProblemSchema;
+    /**
+     * Conflict, incomplete dependency closure, or write ambiguity.
+     */
+    409: ProblemSchema;
+    /**
+     * Unexpected owner failure.
+     */
+    500: ProblemSchema;
+    /**
+     * Required dependency or admitted local state is unavailable.
+     */
+    503: ProblemSchema;
+};
+
+export type FindReusableAbiArtifactError = FindReusableAbiArtifactErrors[keyof FindReusableAbiArtifactErrors];
+
+export type FindReusableAbiArtifactResponses = {
+    /**
+     * Authorized owner result. Cache-Control: no-store.
+     */
+    200: AbiArtifactCataloguePage;
+};
+
+export type FindReusableAbiArtifactResponse = FindReusableAbiArtifactResponses[keyof FindReusableAbiArtifactResponses];
+
+export type ListLogicalContractAssetsData = {
+    body?: never;
+    headers: {
+        'X-Request-ID': UuidV7;
+        'X-Correlation-ID': UuidV7;
+        'OpenPC-API-Version': '1';
+        'OpenPC-Participant-ID': OpenPcUrn;
+        'OpenPC-Privacy-Domain-ID': OpenPcUrn;
+    };
+    path?: never;
+    query?: {
+        limit?: number;
+        cursor?: string;
+        filter?: string;
+        sort?: string;
+    };
+    url: '/api/v1/logical-contract-assets';
+};
+
+export type ListLogicalContractAssetsErrors = {
+    /**
+     * Malformed or invalid request.
+     */
+    400: ProblemSchema;
+    /**
+     * Authentication is absent, invalid, or expired.
+     */
+    401: ProblemSchema;
+    /**
+     * Function-level denial without object-existence disclosure.
+     */
+    403: ProblemSchema;
+    /**
+     * Hidden and nonexistent resources are intentionally indistinguishable.
+     */
+    404: ProblemSchema;
+    /**
+     * Conflict, incomplete dependency closure, or write ambiguity.
+     */
+    409: ProblemSchema;
+    /**
+     * Unexpected owner failure.
+     */
+    500: ProblemSchema;
+    /**
+     * Required dependency or admitted local state is unavailable.
+     */
+    503: ProblemSchema;
+};
+
+export type ListLogicalContractAssetsError = ListLogicalContractAssetsErrors[keyof ListLogicalContractAssetsErrors];
+
+export type ListLogicalContractAssetsResponses = {
+    /**
+     * Authorized owner result. Cache-Control: no-store.
+     */
+    200: LogicalContractCataloguePage;
+};
+
+export type ListLogicalContractAssetsResponse = ListLogicalContractAssetsResponses[keyof ListLogicalContractAssetsResponses];
+
+export type ListContractMethodPoliciesData = {
+    body?: never;
+    headers: {
+        'X-Request-ID': UuidV7;
+        'X-Correlation-ID': UuidV7;
+        'OpenPC-API-Version': '1';
+        'OpenPC-Participant-ID': OpenPcUrn;
+        'OpenPC-Privacy-Domain-ID': OpenPcUrn;
+    };
+    path?: never;
+    query?: {
+        limit?: number;
+        cursor?: string;
+        filter?: string;
+        sort?: string;
+    };
+    url: '/api/v1/contract-method-policies';
+};
+
+export type ListContractMethodPoliciesErrors = {
+    /**
+     * Malformed or invalid request.
+     */
+    400: ProblemSchema;
+    /**
+     * Authentication is absent, invalid, or expired.
+     */
+    401: ProblemSchema;
+    /**
+     * Function-level denial without object-existence disclosure.
+     */
+    403: ProblemSchema;
+    /**
+     * Hidden and nonexistent resources are intentionally indistinguishable.
+     */
+    404: ProblemSchema;
+    /**
+     * Conflict, incomplete dependency closure, or write ambiguity.
+     */
+    409: ProblemSchema;
+    /**
+     * Unexpected owner failure.
+     */
+    500: ProblemSchema;
+    /**
+     * Required dependency or admitted local state is unavailable.
+     */
+    503: ProblemSchema;
+};
+
+export type ListContractMethodPoliciesError = ListContractMethodPoliciesErrors[keyof ListContractMethodPoliciesErrors];
+
+export type ListContractMethodPoliciesResponses = {
+    /**
+     * Authorized owner result. Cache-Control: no-store.
+     */
+    200: ContractMethodCataloguePage;
+};
+
+export type ListContractMethodPoliciesResponse = ListContractMethodPoliciesResponses[keyof ListContractMethodPoliciesResponses];

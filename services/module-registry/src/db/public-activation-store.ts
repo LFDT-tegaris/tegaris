@@ -1,9 +1,17 @@
 import {
+  fencePolicyActivationSources,
+  resolvePolicyActivationTargets,
+} from './policy-activation-sources.js';
+import { historicalUnconfirmedWorkSql } from './policy-activation-historical-work.js';
+import { assertEventCompositionActivation } from './event-composition-activation.js';
+import { runtimeActivationInputJoins } from '../../../control-api/src/configuration/runtime-activation/input-queries.js';
+import { ciglPublicationTargetPredicate } from '../../../control-api/src/configuration/cigl/publication-target-predicate.js';
+import {
   isReleaseSimulation,
   releaseSimulationSql,
 } from '../domain/policy-simulation-eligibility.js';
 import { createHash } from 'node:crypto';
-import { activationPreview } from '../policy-activation-preview.js';
+import { activationPreview, targetMatches } from '../policy-activation-preview.js';
 
 import type { Pool, PoolClient } from 'pg';
 import { consumeAdministrationReservation } from './administration-resource-reservation.js';
@@ -13,7 +21,7 @@ import { approvalAuthorityDependencies } from '../../../identity-service/src/db/
 import { fenceBoundAuthorities } from '../../../identity-service/src/db/authority-fence.js';
 
 import { canonicalJson } from '../domain/digest.js';
-import { ContractError } from '../domain/errors.js';
+import { ContractError, policyErrors } from '../domain/errors.js';
 import {
   assertActionIntent,
   completeOperation,
@@ -112,6 +120,7 @@ export interface ReleaseCandidate {
 }
 
 export interface TargetCandidate {
+  readonly historicalOnly?: boolean;
   readonly state: string;
   readonly desiredGenerationDigest: string | null;
   readonly targetId: string;
@@ -120,16 +129,7 @@ export interface TargetCandidate {
   readonly revision: string;
   readonly configurationDigest: Buffer;
   readonly providerProfileId: string;
-  readonly projectionPlanId: string;
-}
-
-function targetMatches(target: TargetCandidate, policyDigest: string): boolean {
-  return (
-    target.state === 'ACTIVE_MATCHED' &&
-    target.activeGenerationDigest !== null &&
-    target.activeGenerationDigest === target.desiredGenerationDigest &&
-    target.policyGenerationDigest === policyDigest
-  );
+  readonly projectionPlanId: string | null;
 }
 
 const digest = (value: unknown) => createHash('sha256').update(canonicalJson(value)).digest();
@@ -205,7 +205,9 @@ export async function readPublicActivationPreview(
     );
     if (admitted.rows[0]?.allowed !== true) throw new ContractError('PC-POLICY-2001');
     const release = await releaseCandidate(client, scope, releaseBundleId);
-    return activationPreview(release, await exactTargets(client, scope));
+    const targets = await exactTargets(client, scope);
+    await assertEventCompositionActivation(client, scope, release, targets);
+    return activationPreview(release, targets);
   });
 }
 
@@ -295,10 +297,7 @@ export async function exactTargets(
   client: PoolClient,
   scope: ActivationScope,
 ): Promise<readonly TargetCandidate[]> {
-  await client.query(
-    "select pg_advisory_xact_lock(hashtextextended('openpc-policy-generations:'||$1::text||':'||$2::text,0))",
-    [scope.participantId, scope.privacyDomainId],
-  );
+  await fencePolicyActivationSources(client, scope);
   const unavailable = await client.query(
     `select 1 from control.runtime_target where participant_id=$1 and privacy_domain_id=$2
       and state not in ('OFFLINE','QUARANTINED','INCOMPATIBLE')
@@ -308,6 +307,19 @@ export async function exactTargets(
   if (unavailable.rowCount !== 0) throw new ContractError('PC-POLICY-2003');
   const targets = await client.query<TargetCandidate>(
     `select target.runtime_target_id::text as "targetId",target.state,
+            exists(select 1 from control.policy_activation_occurrence_target cohort
+              join control.policy_activation_occurrence occurrence
+                using(participant_id,privacy_domain_id,activation_occurrence_id)
+              join control.policy_activation activation on activation.participant_id=occurrence.participant_id
+                and activation.privacy_domain_id=occurrence.privacy_domain_id
+                and activation.policy_activation_id=occurrence.activation_occurrence_id
+              where cohort.participant_id=target.participant_id and cohort.privacy_domain_id=target.privacy_domain_id
+                and cohort.runtime_target_id=target.runtime_target_id and cohort.phase='FORWARD'
+                and cohort.state='FAILED' and cohort.activation_receipt_digest is not null
+                and cohort.observed_generation_digest=target.active_generation_digest
+                and occurrence.state='FAILED' and occurrence.total_target_count=1
+                and activation.state='FAILED_FENCED'
+                and target.policy_generation_digest='sha256:'||encode(occurrence.target_generation_digest,'hex')) as "historicalOnly",
             target.desired_generation_digest as "desiredGenerationDigest",
             target.active_generation_digest as "activeGenerationDigest",
             target.policy_generation_digest as "policyGenerationDigest",target.revision::text as revision,
@@ -315,41 +327,7 @@ export async function exactTargets(
             provider.provider_profile_id::text as "providerProfileId",
             projection.projection_plan_id::text as "projectionPlanId"
        from control.runtime_target target
-       join lateral (
-         select decode(min(encode(configuration.configuration_digest,'hex')),'hex')
-                as configuration_digest
-           from control.module_installation installation
-           join control.module_version version on version.module_version_id=installation.module_version_id
-           join control.module_registration module on module.module_id=version.module_id
-           join control.runtime_configuration_input_current_metadata configuration
-             on configuration.module_installation_id=installation.module_installation_id
-            and configuration.active=true
-          where installation.participant_id=target.participant_id
-            and installation.privacy_domain_id=target.privacy_domain_id
-            and installation.state='ENABLED' and module.module_id='pc.config.assets'
-         having count(*)=1
-       ) configuration on true
-       join lateral (
-         select min(provider_profile_id::text)::uuid as provider_profile_id
-           from control.provider_profile
-          where participant_id=target.participant_id
-            and privacy_domain_id=target.privacy_domain_id
-            and state in ('QUALIFIED','ACTIVE')
-         having count(*)=1
-       ) provider on true
-       join lateral (
-         select min(projection.projection_plan_id::text)::uuid as projection_plan_id
-           from control.projection_plan projection
-           join control.indexer_profile indexer
-             on indexer.indexer_profile_id=projection.indexer_profile_id
-            and indexer.participant_id=projection.participant_id
-            and indexer.privacy_domain_id=projection.privacy_domain_id
-            and indexer.state in ('QUALIFIED','ACTIVE')
-          where projection.participant_id=target.participant_id
-            and projection.privacy_domain_id=target.privacy_domain_id
-            and projection.state in ('VALIDATED','RUNNING') and projection.readiness='READY'
-         having count(*)=1
-       ) projection on true
+       ${runtimeActivationInputJoins}
       where target.participant_id=$1 and target.privacy_domain_id=$2
         and target.state not in ('OFFLINE','QUARANTINED','INCOMPATIBLE')
         and openpc.runtime_target_discovery_current(target.participant_id,target.privacy_domain_id,target.runtime_target_id)
@@ -360,7 +338,9 @@ export async function exactTargets(
   return targets.rows;
 }
 
-export function cohortDigest(targets: readonly TargetCandidate[]): Buffer {
+export function cohortDigest(
+  targets: readonly Pick<TargetCandidate, 'targetId' | 'activeGenerationDigest'>[],
+): Buffer {
   return digest(
     targets.map((target) => ({
       runtimeTargetId: urn(target.targetId),
@@ -378,7 +358,7 @@ function fleetReadinessReceipt(targets: readonly TargetCandidate[]): Buffer {
       policyGenerationDigest: target.policyGenerationDigest,
       configurationDigest: digestString(target.configurationDigest),
       providerProfileId: urn(target.providerProfileId),
-      projectionPlanId: urn(target.projectionPlanId),
+      projectionPlanId: target.projectionPlanId === null ? null : urn(target.projectionPlanId),
     })),
   );
 }
@@ -396,27 +376,43 @@ async function insertGeneration(
   scope: PublicApprovalScope,
   release: ReleaseCandidate,
   targets: readonly TargetCandidate[],
+  refreshingOccurrenceId: string | null = null,
 ): Promise<string> {
   const policyScopeDigest = releaseScopeDigest(scope, release);
   const settled =
     targets.length > 0 &&
-    targets.every(
-      (target) =>
-        target.state === 'ACTIVE_MATCHED' &&
-        target.activeGenerationDigest !== null &&
-        target.activeGenerationDigest === target.desiredGenerationDigest &&
-        target.policyGenerationDigest === digestString(release.manifestDigest),
-    );
+    targets.every((target) => targetMatches(target, digestString(release.manifestDigest)));
   const existing = await client.query<{ readonly id: string; readonly reusable: boolean }>(
     `select generation.policy_generation_id::text as id,
        (
          (generation.state='PREPARED' and not generation.active
+           and generation.policy_version_id=$4 and generation.approval_request_id=$6
+           and generation.scope_digest=$7 and generation.fact_generation_digest=$8
+           and generation.artifact_digest=$9 and generation.compiler_manifest_digest=$10
+           and generation.dependency_closure_digest=$11
            and not exists (select 1 from control.policy_activation_occurrence occurrence
                             where occurrence.policy_generation_id=generation.policy_generation_id
-                              and occurrence.state<>'FAILED')
+                              and not (occurrence.state='FAILED' or (
+                                occurrence.state='ACTIVE_MATCHED' and occurrence.release_bundle_id=$14
+                                and exists (select 1 from control.policy_activation completed
+                                  where completed.policy_activation_id=occurrence.activation_occurrence_id
+                                    and completed.participant_id=occurrence.participant_id
+                                    and completed.privacy_domain_id=occurrence.privacy_domain_id
+                                    and completed.policy_generation_id=generation.policy_generation_id
+                                    and completed.state='ACTIVE' and completed.activated_at is not null
+                                    and completed.receipt_digest is not null)))
+                              and occurrence.activation_occurrence_id is distinct from $15::uuid)
            and not exists (
              select 1 from control.policy_activation activation
               where activation.policy_generation_id=generation.policy_generation_id
+                and not (activation.state='ACTIVE' and activation.activated_at is not null
+                  and activation.receipt_digest is not null
+                  and exists (select 1 from control.policy_activation_occurrence completed
+                    where completed.activation_occurrence_id=activation.policy_activation_id
+                      and completed.participant_id=activation.participant_id
+                      and completed.privacy_domain_id=activation.privacy_domain_id
+                      and completed.policy_generation_id=generation.policy_generation_id
+                      and completed.release_bundle_id=$14 and completed.state='ACTIVE_MATCHED'))
                 and not (
                   activation.state in ('PREPARED','FAILED_FENCED')
                   and activation.activated_at is null
@@ -437,10 +433,32 @@ async function insertGeneration(
                        on work.configuration_work_id=target.configuration_work_id
                     where target.activation_occurrence_id=activation.policy_activation_id
                       and target.phase='FORWARD'
-                      and (target.state<>'FAILED' or work.state<>'FAILED')
+                      and (target.state<>'FAILED' or (work.state<>'FAILED' and not ${historicalUnconfirmedWorkSql}))
                   )
                 )
            ))
+         or (generation.state='RETIRED' and not generation.active
+           and generation.policy_version_id=$4 and generation.approval_request_id=$6
+           and generation.scope_digest=$7 and generation.fact_generation_digest=$8
+           and generation.artifact_digest=$9 and generation.compiler_manifest_digest=$10
+           and generation.dependency_closure_digest=$11
+           and not exists (select 1 from control.policy_activation_occurrence pending
+             where pending.policy_generation_id=generation.policy_generation_id
+               and pending.state in ('REQUESTED','STAGING','PARTIAL','ROLLING_BACK')
+               and pending.activation_occurrence_id is distinct from $15::uuid)
+           and not exists (select 1 from control.policy_activation pending
+             where pending.policy_generation_id=generation.policy_generation_id and pending.state='PREPARED')
+           and exists (select 1 from control.policy_activation_occurrence prior
+             join control.policy_activation completed
+               on completed.policy_activation_id=prior.activation_occurrence_id
+                and completed.participant_id=prior.participant_id
+                and completed.privacy_domain_id=prior.privacy_domain_id
+                and completed.policy_generation_id=prior.policy_generation_id
+             where prior.participant_id=$1 and prior.privacy_domain_id=$2
+               and prior.policy_generation_id=generation.policy_generation_id
+               and prior.release_bundle_id=$14 and prior.state='ACTIVE_MATCHED'
+               and completed.state='ACTIVE' and completed.activated_at is not null
+               and completed.receipt_digest is not null))
          or (generation.state='ACTIVE' and generation.active and $12::boolean
            and generation.policy_version_id=$4
            and exists (select 1 from control.policy_simulation simulation
@@ -492,6 +510,7 @@ async function insertGeneration(
       settled,
       targets.map((target) => target.targetId),
       release.releaseBundleId,
+      refreshingOccurrenceId,
     ],
   );
   const previous = existing.rows[0];
@@ -538,9 +557,11 @@ export async function createPublicActivationOccurrence(
     readonly request: unknown;
     readonly resourceReservationId?: string;
     readonly activationPreviewDigest?: string;
+    readonly reviewedPreview?: ReturnType<typeof activationPreview>;
   },
 ): Promise<PublicOperation> {
   return inScope(pool, scope, async (client) => {
+    await fencePolicyActivationSources(client, scope);
     const intent = await assertActionIntent(client, scope, 'CREATE', ['activation-occurrences']);
     const replay = await reserveOperation(client, scope, digest(input.request), '0');
     if (replay !== undefined) return replay;
@@ -550,7 +571,40 @@ export async function createPublicActivationOccurrence(
       input.releaseBundleId,
       bytes(input.targetGenerationDigest),
     );
-    const targets = await exactTargets(client, scope);
+    const currentTargets = await exactTargets(client, scope);
+    let targets = currentTargets;
+    if (input.reviewedPreview !== undefined) {
+      const preview = input.reviewedPreview;
+      if (
+        preview.targets.length !== currentTargets.length ||
+        preview.activationPreviewDigest !== input.activationPreviewDigest
+      )
+        throw new ContractError('PC-POLICY-2003');
+      targets = currentTargets.map((current, index) => {
+        const reviewed = preview.targets[index];
+        if (
+          !reviewed ||
+          reviewed.targetId !== current.targetId ||
+          reviewed.configurationDigest !== digestString(current.configurationDigest) ||
+          reviewed.providerProfileId !== current.providerProfileId ||
+          reviewed.projectionPlanId !== current.projectionPlanId
+        )
+          throw new ContractError('PC-POLICY-2003');
+        return {
+          ...current,
+          revision: reviewed.expectedRevision,
+          activeGenerationDigest: reviewed.expectedPredecessorDigest,
+          desiredGenerationDigest:
+            current.activeGenerationDigest === current.desiredGenerationDigest
+              ? reviewed.expectedPredecessorDigest
+              : current.desiredGenerationDigest,
+        };
+      });
+      if (canonicalJson(activationPreview(release, targets)) !== canonicalJson(preview))
+        throw new ContractError('PC-POLICY-2003');
+      await resolvePolicyActivationTargets(client, scope, targets, currentTargets);
+    }
+    await assertEventCompositionActivation(client, scope, release, currentTargets);
     if (
       input.activationPreviewDigest !== undefined &&
       input.activationPreviewDigest !== activationPreview(release, targets).activationPreviewDigest
@@ -717,6 +771,7 @@ export async function updatePublicActivationOccurrence(
   request: unknown,
 ): Promise<PublicOperation> {
   return inScope(pool, scope, async (client) => {
+    await fencePolicyActivationSources(client, scope);
     const intent = await assertActionIntent(client, scope, 'UPDATE', ['activation-occurrences']);
     const replay = await reserveOperation(client, scope, digest(request), expectedRevision);
     if (replay !== undefined) return replay;
@@ -724,16 +779,21 @@ export async function updatePublicActivationOccurrence(
     if (
       current.state !== 'REQUESTED' ||
       current.revision !== expectedRevision ||
-      current.createdByPrincipalId !== scope.principalId ||
-      digestString(current.targetGenerationDigest) === replacementDigest
+      current.createdByPrincipalId !== scope.principalId
     ) {
       throw new ContractError('PC-POLICY-2003');
     }
     const replacementRelease = await client.query<{ readonly id: string }>(
       `select release_bundle_id::text as id from control.policy_release_bundle
-        where participant_id=$1 and privacy_domain_id=$2 and state='PUBLISHED'
+        where participant_id=$1 and privacy_domain_id=$2
+          and (state='PUBLISHED' or (state='ACTIVE' and release_bundle_id=$4))
           and manifest_digest=$3 order by published_at desc limit 2`,
-      [scope.participantId, scope.privacyDomainId, bytes(replacementDigest)],
+      [
+        scope.participantId,
+        scope.privacyDomainId,
+        bytes(replacementDigest),
+        current.releaseBundleId,
+      ],
     );
     const replacement = replacementRelease.rows[0];
     if (replacementRelease.rowCount !== 1 || replacement === undefined)
@@ -741,13 +801,120 @@ export async function updatePublicActivationOccurrence(
     const release = await releaseCandidate(client, scope, replacement.id, bytes(replacementDigest));
     const targets = await exactTargets(client, scope);
     const exactCohort = cohortDigest(targets);
-    const generationId = await insertGeneration(client, scope, release, targets);
-    await client.query(
-      `delete from control.policy_activation_occurrence_target
-        where participant_id=$1 and privacy_domain_id=$2 and activation_occurrence_id=$3`,
-      [scope.participantId, scope.privacyDomainId, id],
+    const refreshing = digestString(current.targetGenerationDigest) === replacementDigest;
+    if (refreshing) {
+      // Refresh only an unstarted, same-policy, same-target staging intent.
+      // A changed predecessor still needs a fresh activation approval bound to
+      // the incremented occurrence revision. Existing signatures stay historical.
+      const previous = await client.query<{
+        targetId: string;
+        phase: string;
+        state: string;
+        configurationWorkId: string | null;
+        runtimeGenerationId: string | null;
+        commandOperationId: string | null;
+        observedGenerationDigest: Buffer | null;
+        activationReceiptDigest: Buffer | null;
+      }>(
+        `select runtime_target_id::text as "targetId",phase,state,
+                configuration_work_id::text as "configurationWorkId",
+                runtime_configuration_generation_id::text as "runtimeGenerationId",
+                command_operation_id::text as "commandOperationId",
+                observed_generation_digest as "observedGenerationDigest",
+                activation_receipt_digest as "activationReceiptDigest"
+           from control.policy_activation_occurrence_target
+          where participant_id=$1 and privacy_domain_id=$2 and activation_occurrence_id=$3
+          order by runtime_target_id for update`,
+        [scope.participantId, scope.privacyDomainId, id],
+      );
+      const activation = await client.query(
+        `select policy_activation_id from control.policy_activation
+          where participant_id=$1 and privacy_domain_id=$2 and policy_activation_id=$3
+          for share`,
+        [scope.participantId, scope.privacyDomainId, id],
+      );
+      if (
+        current.releaseBundleId !== release.releaseBundleId ||
+        exactCohort.equals(current.exactCohortDigest) ||
+        activation.rowCount !== 0 ||
+        previous.rowCount !== targets.length ||
+        String(previous.rowCount) !== current.totalTargetCount ||
+        previous.rows.some(
+          (row, index) =>
+            row.targetId !== targets[index]?.targetId ||
+            row.phase !== 'FORWARD' ||
+            !['REQUESTED', 'ACTIVE_MATCHED'].includes(row.state) ||
+            row.configurationWorkId !== null ||
+            row.runtimeGenerationId !== null ||
+            row.commandOperationId !== null ||
+            row.observedGenerationDigest !== null ||
+            row.activationReceiptDigest !== null,
+        )
+      ) {
+        process.stderr.write(
+          JSON.stringify({
+            event: 'policy_occurrence_cohort_refresh_rejected',
+            occurrenceId: id,
+            releaseMatches: current.releaseBundleId === release.releaseBundleId,
+            cohortChanged: !exactCohort.equals(current.exactCohortDigest),
+            activationExists: activation.rowCount !== 0,
+            previousTargets: previous.rowCount,
+            currentTargets: targets.length,
+            unstartedTargets: previous.rows.filter(
+              (row) =>
+                row.phase === 'FORWARD' &&
+                ['REQUESTED', 'ACTIVE_MATCHED'].includes(row.state) &&
+                row.configurationWorkId === null &&
+                row.runtimeGenerationId === null &&
+                row.commandOperationId === null &&
+                row.observedGenerationDigest === null &&
+                row.activationReceiptDigest === null,
+            ).length,
+            disposition: 'NO_EFFECT',
+          }) + '\n',
+        );
+        throw new ContractError('PC-POLICY-2003');
+      }
+    }
+    const generationId = await insertGeneration(
+      client,
+      scope,
+      release,
+      targets,
+      refreshing ? id : null,
     );
+    if (refreshing && generationId !== current.policyGenerationId)
+      throw new ContractError('PC-POLICY-2003');
+    if (!refreshing)
+      await client.query(
+        `delete from control.policy_activation_occurrence_target
+        where participant_id=$1 and privacy_domain_id=$2 and activation_occurrence_id=$3`,
+        [scope.participantId, scope.privacyDomainId, id],
+      );
     for (const target of targets) {
+      if (refreshing) {
+        const refreshed = await client.query(
+          `update control.policy_activation_occurrence_target
+              set expected_target_revision=$5,expected_predecessor_digest=$6,
+                  state=$7,updated_at=clock_timestamp()
+            where participant_id=$1 and privacy_domain_id=$2 and activation_occurrence_id=$3
+              and runtime_target_id=$4 and phase='FORWARD' and state in ('REQUESTED','ACTIVE_MATCHED')
+              and configuration_work_id is null and runtime_configuration_generation_id is null
+              and command_operation_id is null and observed_generation_digest is null
+              and activation_receipt_digest is null`,
+          [
+            scope.participantId,
+            scope.privacyDomainId,
+            id,
+            target.targetId,
+            target.revision,
+            target.activeGenerationDigest,
+            targetMatches(target, replacementDigest) ? 'ACTIVE_MATCHED' : 'REQUESTED',
+          ],
+        );
+        if (refreshed.rowCount !== 1) throw new ContractError('PC-POLICY-2002');
+        continue;
+      }
       await client.query(
         `insert into control.policy_activation_occurrence_target
            (activation_occurrence_id,participant_id,privacy_domain_id,runtime_target_id,
@@ -852,12 +1019,12 @@ export async function stepUpProof(
       where challenge.participant_id=$1 and challenge.session_id=$3
         and challenge.principal_id=$4 and challenge.action_intent_id=$5
         and challenge.resource_digest=$6 and challenge.consumed_at is not null
-        and challenge.consumed_at>=clock_timestamp()-interval '5 minutes'
+        and challenge.consumed_at+challenge.verified_proof_max_age_ms*interval '1 millisecond'>clock_timestamp()
         and challenge.expires_at>clock_timestamp()
         and (challenge.used_at is null or challenge.used_operation_id=$7)
         and evidence.bound_participant_epoch=$8 and evidence.bound_principal_epoch=$9
         and evidence.occurred_at>=challenge.consumed_at
-        and evidence.occurred_at>=clock_timestamp()-interval '5 minutes'
+        and evidence.occurred_at>=clock_timestamp()-challenge.verified_proof_max_age_ms*interval '1 millisecond'
       order by challenge.consumed_at desc,challenge.mfa_challenge_id desc limit 1
       for update of challenge`,
     [
@@ -935,7 +1102,7 @@ async function recordControlEvent(
 interface DispatchCandidate {
   readonly configurationDigest: string;
   readonly providerProfileId: string;
-  readonly projectionPlanId: string;
+  readonly projectionPlanId: string | null;
   readonly targetRevision: string;
   readonly activeGenerationDigest: string | null;
 }
@@ -957,26 +1124,7 @@ export async function dispatchTarget(
             target.revision::text as "targetRevision",
             target.active_generation_digest as "activeGenerationDigest"
        from control.runtime_target target
-       join control.module_installation installation
-         on installation.participant_id=target.participant_id
-        and installation.privacy_domain_id=target.privacy_domain_id
-        and installation.state='ENABLED'
-       join control.module_version version on version.module_version_id=installation.module_version_id
-       join control.module_registration module on module.module_id=version.module_id
-        and module.module_id='pc.config.assets'
-       join control.runtime_configuration_input_current_metadata configuration
-         on configuration.module_installation_id=installation.module_installation_id
-        and configuration.active=true
-       join control.provider_profile provider on provider.participant_id=target.participant_id
-        and provider.privacy_domain_id=target.privacy_domain_id
-        and provider.state in ('QUALIFIED','ACTIVE')
-       join control.projection_plan projection on projection.participant_id=target.participant_id
-        and projection.privacy_domain_id=target.privacy_domain_id
-        and projection.state in ('VALIDATED','RUNNING') and projection.readiness='READY'
-       join control.indexer_profile indexer on indexer.indexer_profile_id=projection.indexer_profile_id
-        and indexer.participant_id=projection.participant_id
-        and indexer.privacy_domain_id=projection.privacy_domain_id
-        and indexer.state in ('QUALIFIED','ACTIVE')
+       ${runtimeActivationInputJoins}
       where target.participant_id=$1 and target.privacy_domain_id=$2
         and target.runtime_target_id=$3 and target.revision=$4
         and target.state not in ('OFFLINE','QUARANTINED','INCOMPATIBLE')
@@ -1118,13 +1266,51 @@ export async function dispatchTarget(
   if (linked.rowCount !== 1) throw new ContractError('PC-POLICY-2003');
 }
 
+export async function resolveOccurrenceActivationTargets(
+  client: PoolClient,
+  scope: ActivationScope,
+  occurrence: OccurrenceRow,
+  readyTargets: readonly TargetCandidate[],
+  installedConfigurationDigest?: string,
+): Promise<readonly TargetCandidate[]> {
+  const reviewed = await client.query<{
+    targetId: string;
+    revision: string;
+    activeGenerationDigest: string | null;
+  }>(
+    `select runtime_target_id::text as "targetId",expected_target_revision::text as revision,
+       expected_predecessor_digest as "activeGenerationDigest"
+     from control.policy_activation_occurrence_target
+     where participant_id=$1 and privacy_domain_id=$2 and activation_occurrence_id=$3
+       and phase='FORWARD' and state in ('REQUESTED','ACTIVE_MATCHED')
+       and configuration_work_id is null and runtime_configuration_generation_id is null
+       and command_operation_id is null and observed_generation_digest is null and activation_receipt_digest is null
+       order by runtime_target_id for update`,
+    [scope.participantId, scope.privacyDomainId, occurrence.activationOccurrenceId],
+  );
+  if (
+    reviewed.rows.length !== Number(occurrence.totalTargetCount) ||
+    !cohortDigest(reviewed.rows).equals(occurrence.exactCohortDigest)
+  )
+    throw new ContractError('PC-POLICY-2003');
+  await resolvePolicyActivationTargets(
+    client,
+    scope,
+    reviewed.rows,
+    readyTargets,
+    installedConfigurationDigest,
+  );
+  return readyTargets;
+}
+
 export async function preparePolicyActivation(
   client: PoolClient,
   scope: ActivationScope,
   occurrence: OccurrenceRow,
   release: ReleaseCandidate,
   proof: StepUpProof,
-): Promise<void> {
+  installedConfigurationDigest?: string,
+): Promise<readonly TargetCandidate[]> {
   const conflict = await client.query<{ readonly prior: Buffer | null }>(
     `select generation_digest as prior from control.policy_generation
         where participant_id=$1 and privacy_domain_id=$2 and scope_digest=$3
@@ -1145,6 +1331,7 @@ export async function preparePolicyActivation(
   );
   if ((conflict.rowCount ?? 0) > 1) throw new ContractError('PC-POLICY-2003');
   const readyTargets = await exactTargets(client, scope);
+  await assertEventCompositionActivation(client, scope, release, readyTargets);
   process.stderr.write(
     JSON.stringify({
       boundary: 'policy_activation_preparation',
@@ -1153,12 +1340,45 @@ export async function preparePolicyActivation(
       count: readyTargets.length,
     }) + '\n',
   );
+  await resolveOccurrenceActivationTargets(
+    client,
+    scope,
+    occurrence,
+    readyTargets,
+    installedConfigurationDigest,
+  );
+  const lifecycle = await client.query<{ state: string; active: boolean }>(
+    `select generation.state,generation.active from control.policy_generation generation
+      where generation.participant_id=$1 and generation.privacy_domain_id=$2
+        and generation.policy_generation_id=$3 and generation.policy_version_id=$4
+        and generation.generation_digest=$5 and generation.approval_request_id=$6
+        and generation.scope_digest=$7 and generation.fact_generation_digest=$8
+        and generation.artifact_digest=$9 and generation.compiler_manifest_digest=$10
+        and generation.dependency_closure_digest=$11 for update`,
+    [
+      scope.participantId,
+      scope.privacyDomainId,
+      occurrence.policyGenerationId,
+      release.policyVersionId,
+      release.manifestDigest,
+      release.approvalRequestId,
+      releaseScopeDigest(scope, release),
+      release.factGenerationDigest,
+      release.artifactPayloadDigest,
+      release.schemaDigest,
+      release.dependencyClosureDigest,
+    ],
+  );
+  const generationState = lifecycle.rows[0];
   if (
-    readyTargets.length !== Number(occurrence.totalTargetCount) ||
-    !cohortDigest(readyTargets).equals(occurrence.exactCohortDigest)
-  ) {
+    lifecycle.rowCount !== 1 ||
+    generationState === undefined ||
+    !(
+      (['PREPARED', 'RETIRED'].includes(generationState.state) && !generationState.active) ||
+      (generationState.state === 'ACTIVE' && generationState.active)
+    )
+  )
     throw new ContractError('PC-POLICY-2003');
-  }
   // A fully failed prior occurrence has no live effect. Fence its prepared
   // activation before taking the generation's unique pending slot again.
   await client.query(
@@ -1183,7 +1403,7 @@ export async function preparePolicyActivation(
              on work.configuration_work_id=target.configuration_work_id
            where target.activation_occurrence_id=activation.policy_activation_id
              and target.phase='FORWARD'
-             and (target.state<>'FAILED' or work.state<>'FAILED')
+             and (target.state<>'FAILED' or (work.state<>'FAILED' and not ${historicalUnconfirmedWorkSql}))
         )`,
     [scope.participantId, scope.privacyDomainId, occurrence.policyGenerationId],
   );
@@ -1221,6 +1441,53 @@ export async function preparePolicyActivation(
     }) + '\n',
   );
   if (activation.rowCount !== 1) throw new ContractError('PC-POLICY-2005');
+  // Staging a previously used artifact grants nothing. Only this fresh,
+  // independently approved preparation can return its inactive generation to
+  // PREPARED. Original activation IDs, proofs, receipts and timestamps remain.
+  if (generationState.state === 'RETIRED') {
+    const reactivated = await client.query(
+      `update control.policy_generation generation set state='PREPARED'
+      where generation.participant_id=$1 and generation.privacy_domain_id=$2
+        and generation.policy_generation_id=$3 and generation.state='RETIRED' and not generation.active
+        and generation.policy_version_id=$4 and generation.generation_digest=$5
+        and generation.approval_request_id=$6 and generation.scope_digest=$7
+        and generation.fact_generation_digest=$8 and generation.artifact_digest=$9
+        and generation.compiler_manifest_digest=$10 and generation.dependency_closure_digest=$11
+        and exists(select 1 from control.policy_activation current_activation
+          where current_activation.policy_activation_id=$12
+            and current_activation.participant_id=generation.participant_id
+            and current_activation.privacy_domain_id=generation.privacy_domain_id
+            and current_activation.policy_generation_id=generation.policy_generation_id
+            and current_activation.state='PREPARED' and current_activation.mfa_challenge_id=$13
+            and current_activation.webauthn_assertion_binding_digest=$14)
+      returning generation.policy_generation_id`,
+      [
+        scope.participantId,
+        scope.privacyDomainId,
+        occurrence.policyGenerationId,
+        release.policyVersionId,
+        release.manifestDigest,
+        release.approvalRequestId,
+        releaseScopeDigest(scope, release),
+        release.factGenerationDigest,
+        release.artifactPayloadDigest,
+        release.schemaDigest,
+        release.dependencyClosureDigest,
+        occurrence.activationOccurrenceId,
+        proof.mfaChallengeId,
+        proof.assertionBindingDigest,
+      ],
+    );
+    if (reactivated.rowCount !== 1) throw new ContractError('PC-POLICY-2003');
+    if (reactivated.rowCount === 1)
+      process.stderr.write(
+        JSON.stringify({
+          event: 'retired_policy_generation_prepared',
+          occurrenceId: occurrence.activationOccurrenceId,
+          servingAuthority: false,
+        }) + '\n',
+      );
+  }
   const factReadinessReceipt = digest({
     authority: 'policy-simulation',
     simulationId: urn(release.simulationId),
@@ -1265,6 +1532,7 @@ export async function preparePolicyActivation(
       ],
     );
   }
+  return readyTargets;
 }
 
 /** Called only inside the ordinary CIGL candidate/approval/step-up transaction.
@@ -1279,6 +1547,7 @@ export async function prepareProfiledPolicyRenewal(
     expectedRevision: string;
     policyGenerationDigest: string;
   },
+  installedConfigurationDigest?: string,
 ): Promise<void> {
   const scope: ActivationScope = {
     ...context.authorization,
@@ -1290,6 +1559,7 @@ export async function prepareProfiledPolicyRenewal(
   if (scope.actionIntentId !== 'ACT-CIGL_PROFILES_ACTIVATE_RESOURCE-V1')
     throw new ContractError('PC-POLICY-2004');
   const id = renewal.activationOccurrenceRef.slice('urn:openpc:resource:'.length);
+  await fencePolicyActivationSources(client, scope);
   const occurrence = await occurrenceRow(client, scope, id, true);
   if (
     occurrence.state !== 'REQUESTED' ||
@@ -1318,14 +1588,20 @@ export async function prepareProfiledPolicyRenewal(
       and target.participant_id=cohort.participant_id and target.privacy_domain_id=cohort.privacy_domain_id
     where cohort.activation_occurrence_id=$1 and cohort.participant_id=$2 and cohort.privacy_domain_id=$3
       and cohort.runtime_target_id=$4 and cohort.phase='FORWARD' and cohort.state='REQUESTED'
-      and cohort.configuration_work_id is null and cohort.expected_target_revision=target.revision
-      and cohort.expected_predecessor_digest=target.active_generation_digest
-      and target.state='ACTIVE_MATCHED' and target.active_generation_digest=target.desired_generation_digest`,
+      and cohort.configuration_work_id is null
+      and ${ciglPublicationTargetPredicate('target')}`,
     [id, scope.participantId, scope.privacyDomainId, context.resourceId],
   );
   if (target.rowCount !== 1) throw new ContractError('PC-POLICY-2003');
   const proof = await stepUpProof(client, scope, context.authorization, digest(context.candidate));
-  await preparePolicyActivation(client, scope, occurrence, release, proof);
+  await preparePolicyActivation(
+    client,
+    scope,
+    occurrence,
+    release,
+    proof,
+    installedConfigurationDigest,
+  );
   await recordControlEvent(
     client,
     scope,
@@ -1390,9 +1666,11 @@ export async function activatePublicOccurrence(
   expectedRevision: string,
   inputDigestText: string,
 ): Promise<PublicOperation> {
+  const started = Date.now();
   let stage = 'scope';
   return inScope(pool, scope, async (client) => {
     stage = 'intent';
+    await fencePolicyActivationSources(client, scope);
     const intent = await assertActionIntent(client, scope, 'ACTIVATE', [
       'release',
       'activation-occurrence',
@@ -1438,31 +1716,22 @@ export async function activatePublicOccurrence(
     stage = 'step_up_proof';
     const proof = await stepUpProof(client, scope, authority, inputDigest);
     stage = 'activation_preparation';
-    await preparePolicyActivation(client, scope, occurrence, release, proof);
-    stage = 'target_dispatch';
-    const targets = await client.query<{
-      readonly targetId: string;
-      readonly expectedTargetRevision: string;
-      readonly expectedPredecessorDigest: string | null;
-    }>(
-      `select runtime_target_id::text as "targetId",
-              expected_target_revision::text as "expectedTargetRevision",
-              expected_predecessor_digest as "expectedPredecessorDigest"
-         from control.policy_activation_occurrence_target
-        where participant_id=$1 and privacy_domain_id=$2 and activation_occurrence_id=$3
-          and phase='FORWARD' order by runtime_target_id for update`,
-      [scope.participantId, scope.privacyDomainId, id],
+    const dispatchTargets = await preparePolicyActivation(
+      client,
+      scope,
+      occurrence,
+      release,
+      proof,
     );
-    if (targets.rowCount !== Number(occurrence.totalTargetCount))
-      throw new ContractError('PC-POLICY-2003');
-    for (const target of targets.rows) {
+    stage = 'target_dispatch';
+    for (const target of dispatchTargets) {
       await dispatchTarget(
         client,
         scope,
         occurrence,
         target.targetId,
-        target.expectedTargetRevision,
-        target.expectedPredecessorDigest,
+        target.revision,
+        target.activeGenerationDigest,
         'FORWARD',
         digestString(occurrence.targetGenerationDigest),
       );
@@ -1494,159 +1763,53 @@ export async function activatePublicOccurrence(
     );
     stage = 'operation_completion';
     return completeOperation(client, scope, intent, id, row.revision);
-  }).catch((error: unknown) => {
-    const value = error as { readonly code?: unknown };
-    process.stderr.write(
-      JSON.stringify({
-        boundary: 'policy_activation',
-        stage,
-        occurrenceId: id,
-        errorCode:
-          typeof value.code === 'string' && /^(?:[0-9A-Z]{5}|PC-POLICY-[0-9]{4})$/u.test(value.code)
-            ? value.code
-            : 'unknown',
-        disposition: 'READBACK_OR_DIAGNOSE_BEFORE_RETRY',
-      }) + '\n',
-    );
-    throw error;
-  });
+  })
+    .then((operation) => {
+      process.stderr.write(
+        JSON.stringify({
+          boundary: 'policy_activation',
+          stage: 'queue_commit',
+          occurrenceId: id,
+          operationId: operation.operationId,
+          elapsedMs: Date.now() - started,
+          status: 'COMMITTED',
+          nativeEffect: 'AWAIT_ORIGINAL_WORK_READBACK',
+        }) + '\n',
+      );
+      return operation;
+    })
+    .catch((error: unknown) => {
+      const value = error as { readonly code?: unknown };
+      process.stderr.write(
+        JSON.stringify({
+          boundary: 'policy_activation',
+          operationId: scope.operationId,
+          elapsedMs: Date.now() - started,
+          stage,
+          occurrenceId: id,
+          errorCode:
+            typeof value.code === 'string' &&
+            /^(?:[0-9A-Z]{5}|PC-POLICY-[0-9]{4})$/u.test(value.code)
+              ? value.code
+              : 'unknown',
+          disposition: 'READBACK_OR_DIAGNOSE_BEFORE_RETRY',
+        }) + '\n',
+      );
+      throw error;
+    });
 }
 
+/** Recovery must enter the fresh reviewed-mutation owner. This historical bare
+ * command cannot reset failed or uncertain work using step-up alone. */
 export async function recoverPublicOccurrence(
-  pool: Pool,
-  scope: PublicApprovalScope,
-  authority: CommandAuthority,
-  id: string,
-  expectedRevision: string,
-  inputDigestText: string,
+  _pool: Pool,
+  _scope: PublicApprovalScope,
+  _authority: CommandAuthority,
+  _id: string,
+  _expectedRevision: string,
+  _inputDigestText: string,
 ): Promise<PublicOperation> {
-  return inScope(pool, scope, async (client) => {
-    const intent = await assertActionIntent(client, scope, 'RECOVER', ['activation-occurrence']);
-    const inputDigest = bytes(inputDigestText);
-    const replay = await reserveOperation(client, scope, inputDigest, expectedRevision);
-    if (replay !== undefined) return replay;
-    const occurrence = await occurrenceRow(client, scope, id, true);
-    // Older failure aggregation could retain STAGING after its entire durable
-    // cohort had stopped. Recover only the proven failed cohort, never live work.
-    const retainedFailure =
-      occurrence.state === 'STAGING'
-        ? await client.query<{ readonly recoverable: boolean }>(
-            `select count(*)>0
-              and bool_and(target.state in ('FAILED','WRITE_AMBIGUITY','ACTIVE_MATCHED'))
-              and bool_or(target.state in ('FAILED','WRITE_AMBIGUITY')) as recoverable
-             from control.policy_activation_occurrence_target target
-            where target.participant_id=$1 and target.privacy_domain_id=$2
-              and target.activation_occurrence_id=$3 and target.phase='FORWARD'`,
-            [scope.participantId, scope.privacyDomainId, id],
-          )
-        : undefined;
-    if (
-      (!['PARTIAL', 'FAILED'].includes(occurrence.state) &&
-        retainedFailure?.rows[0]?.recoverable !== true) ||
-      occurrence.revision !== expectedRevision ||
-      !expectedCommandDigest(scope.actionIntentId, id, occurrence, expectedRevision).equals(
-        inputDigest,
-      )
-    ) {
-      throw new ContractError('PC-POLICY-2003');
-    }
-    const proof = await stepUpProof(client, scope, authority, inputDigest);
-    const failed = await client.query<{
-      readonly workId: string;
-      readonly targetId: string;
-      readonly phase: 'FORWARD' | 'ROLLBACK';
-    }>(
-      `select target.configuration_work_id::text as "workId",
-              target.runtime_target_id::text as "targetId",target.phase
-         from control.policy_activation_occurrence_target target
-        where target.participant_id=$1 and target.privacy_domain_id=$2
-          and target.activation_occurrence_id=$3
-          and target.phase=case when exists (
-            select 1 from control.policy_activation_occurrence_target rollback
-             where rollback.participant_id=$1 and rollback.privacy_domain_id=$2
-               and rollback.activation_occurrence_id=$3 and rollback.phase='ROLLBACK'
-          ) then 'ROLLBACK' else 'FORWARD' end
-          and target.state in ('FAILED','WRITE_AMBIGUITY') for update`,
-      [scope.participantId, scope.privacyDomainId, id],
-    );
-    if (failed.rowCount === 0) throw new ContractError('PC-POLICY-2003');
-    for (const target of failed.rows) {
-      const work = await client.query<{ readonly state: string }>(
-        `select state from control.configuration_work
-          where participant_id=$1 and privacy_domain_id=$2 and configuration_work_id=$3 for update`,
-        [scope.participantId, scope.privacyDomainId, target.workId],
-      );
-      const state = work.rows[0]?.state;
-      if (state === 'FAILED') {
-        await client.query(
-          `update control.configuration_work
-              set state='PENDING',attempt_count=0,lease_owner=null,lease_until=null,
-                  execution_attempt_id=null,execution_started_at=null,reconcile_after=null,
-                  result_receipt=null,result_receipt_digest=null,result_event_id=null,
-                  last_error_code=null,completed_at=null,updated_at=clock_timestamp()
-            where participant_id=$1 and privacy_domain_id=$2 and configuration_work_id=$3
-              and state='FAILED'`,
-          [scope.participantId, scope.privacyDomainId, target.workId],
-        );
-        await client.query(
-          `update control.runtime_configuration_generation set state='ACTIVATING',revision=revision+1
-            where participant_id=$1 and privacy_domain_id=$2
-              and runtime_configuration_generation_id=(select runtime_configuration_generation_id
-                from control.configuration_work where configuration_work_id=$3) and state='FAILED'`,
-          [scope.participantId, scope.privacyDomainId, target.workId],
-        );
-        await client.query(
-          `update control.runtime_target set state='STAGING',revision=revision+1,
-                  updated_at=clock_timestamp()
-            where participant_id=$1 and privacy_domain_id=$2 and runtime_target_id=$3
-              and state='FAILED'`,
-          [scope.participantId, scope.privacyDomainId, target.targetId],
-        );
-      } else if (state === 'RECONCILING') {
-        await client.query(
-          `update control.configuration_work set reconcile_after=clock_timestamp(),
-                  updated_at=clock_timestamp()
-            where participant_id=$1 and privacy_domain_id=$2 and configuration_work_id=$3
-              and state='RECONCILING'`,
-          [scope.participantId, scope.privacyDomainId, target.workId],
-        );
-      } else {
-        throw new ContractError('PC-POLICY-2003');
-      }
-      await client.query(
-        `update control.policy_activation_occurrence_target
-            set state='STAGING',command_operation_id=$4,updated_at=clock_timestamp()
-          where participant_id=$1 and privacy_domain_id=$2 and configuration_work_id=$3
-            and state in ('FAILED','WRITE_AMBIGUITY')`,
-        [scope.participantId, scope.privacyDomainId, target.workId, scope.operationId],
-      );
-    }
-    const changed = await client.query<{ readonly revision: string }>(
-      `update control.policy_activation_occurrence
-          set state=case when $5='ROLLBACK' then 'ROLLING_BACK'
-                         when matched_target_count>0 then 'PARTIAL' else 'STAGING' end,
-              revision=revision+1,updated_at=clock_timestamp()
-        where participant_id=$1 and privacy_domain_id=$2 and activation_occurrence_id=$3
-          and revision=$4 returning revision::text as revision`,
-      [scope.participantId, scope.privacyDomainId, id, expectedRevision, failed.rows[0]!.phase],
-    );
-    const row = changed.rows[0];
-    if (row === undefined) throw new ContractError('PC-POLICY-2002');
-    const used = await client.query(
-      `update control.mfa_challenge set used_at=clock_timestamp(),used_operation_id=$2,
-              row_version=row_version+1 where mfa_challenge_id=$1 and used_at is null`,
-      [proof.mfaChallengeId, scope.operationId],
-    );
-    if (used.rowCount !== 1) throw new ContractError('PC-POLICY-2004');
-    await recordControlEvent(
-      client,
-      scope,
-      id,
-      'openpc.policy.activation-occurrence.recovery-requested.v1',
-      proof,
-    );
-    return completeOperation(client, scope, intent, id, row.revision);
-  });
+  throw new ContractError(policyErrors.unavailableAuthority);
 }
 
 export async function rollbackPublicOccurrence(
@@ -1658,6 +1821,7 @@ export async function rollbackPublicOccurrence(
   inputDigestText: string,
 ): Promise<PublicOperation> {
   return inScope(pool, scope, async (client) => {
+    await fencePolicyActivationSources(client, scope);
     const intent = await assertActionIntent(client, scope, 'ROLLBACK', [
       'release',
       'activation-occurrence',

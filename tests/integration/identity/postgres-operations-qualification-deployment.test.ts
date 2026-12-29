@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import { z } from 'zod';
 // @ts-expect-error The existing native runtime fixture family executes JS directly.
-import * as nativeFixture from '../local-runtime/qualification-deployment-cases.mjs';
+import * as nativeFixture from '../runtime-fixtures/qualification-deployment-cases.mjs';
 const {
   qualificationDeploymentCaseNames,
   qualificationDeploymentClientArguments,

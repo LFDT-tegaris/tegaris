@@ -1,9 +1,3 @@
-import {
-  assertHistoricalRecoveryRotationStep,
-  recoveryRotationSubject,
-  requireCurrentRecoveryRotationActor,
-  type RecoveryRotationContext,
-} from './identity-envelope-recovery-rotation-context.js';
 import { createHash } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { identityEnvelopeSigningTrustDigest } from '@openpc/security-kernel';
@@ -41,15 +35,15 @@ import {
   type IdentityEnvelopeRotationDescriptor,
 } from '../domain/identity-envelope-rotation-provider.js';
 import { buildIdentityEnvelopeRotationTrust } from '../domain/identity-envelope-rotation-trust.js';
-import { captureIdentityEnvelopeRotationSource } from './identity-envelope-rotation-candidate.js';
-import { authenticateIdentityEnvelopeRecoveryRotationCreation } from './identity-envelope-recovery-rotation.js';
+import { captureIdentityEnvelopeRecoveryIssuerSource } from './identity-envelope-recovery-issuer-source.js';
+import { createIdentityEnvelopeRecoveryRotation } from './identity-envelope-recovery-rotation.js';
 import {
-  resolveIdentityEnvelopeRecoveryRetirement,
+  publishIdentityEnvelopeRecoveryRetirement,
   type IdentityEnvelopeRecoveryRotationTerminalResult,
 } from './identity-envelope-recovery-rotation-retirement.js';
-import { resolveIdentityEnvelopeRecoveryObservation } from './identity-envelope-recovery-rotation-observation.js';
-import { resolveIdentityEnvelopeRecoveryCutover } from './identity-envelope-recovery-rotation-cutover.js';
-import { resolveIdentityEnvelopeRecoveryVerification } from './identity-envelope-recovery-rotation-verification.js';
+import { publishIdentityEnvelopeRecoveryObservation } from './identity-envelope-recovery-rotation-observation.js';
+import { publishIdentityEnvelopeRecoveryCutover } from './identity-envelope-recovery-rotation-cutover.js';
+import { publishIdentityEnvelopeRecoveryVerification } from './identity-envelope-recovery-rotation-verification.js';
 
 /** Dispatch only to the authenticated original phase owner. Raw provider
  * observations never establish completion or ordinary permission effects. */
@@ -70,35 +64,6 @@ export async function publishIdentityEnvelopeRecoveryRotationPhase(
   | IdentityEnvelopeRecoveryRotationTerminalResult
   | undefined
 > {
-  return resolveIdentityEnvelopeRecoveryRotationPhase(
-    client,
-    { kind: 'CURRENT', actor },
-    enrollment,
-    lease,
-    operationId,
-    localQaEnabled,
-    signer,
-  );
-}
-
-export async function resolveIdentityEnvelopeRecoveryRotationPhase(
-  client: PoolClient,
-  context: RecoveryRotationContext,
-  enrollment: IdentityEnvelopeRecoveryEnrollment,
-  lease: IdentityEnvelopeRecoveryLease,
-  operationId: string,
-  localQaEnabled: boolean,
-  signer: IdentityRuntimeEvidenceSigner,
-): Promise<
-  | IdentityEnvelopeRecoveryRotationPrepareResult
-  | IdentityEnvelopeRecoveryRotationDistributionResult
-  | IdentityEnvelopeRecoveryRotationVerificationResult
-  | IdentityEnvelopeRecoveryRotationCutoverResult
-  | IdentityEnvelopeRecoveryRotationObservationResult
-  | IdentityEnvelopeRecoveryRotationTerminalResult
-  | undefined
-> {
-  const actor = recoveryRotationSubject(context, enrollment, lease);
   const selected = await client.query<{
     state: string;
     fromRevision: string;
@@ -112,7 +77,7 @@ export async function resolveIdentityEnvelopeRecoveryRotationPhase(
     cose: Buffer | null;
   }>(
     `select s.state,s.from_revision::text as "fromRevision",s.from_state as "fromState",s.to_state as "toState",
-      case when s.state='COMMITTED' then false else openpc.identity_envelope_rotation_step_current(s) end as current,openpc.identity_envelope_rotation_step_bound(s) as bound,
+      openpc.identity_envelope_rotation_step_current(s) as current,openpc.identity_envelope_rotation_step_bound(s) as bound,
       s.result,s.evidence_cbor as cbor,s.evidence_digest as digest,s.cose_sign1 as cose
       from control.identity_envelope_rotation_step s where s.operation_id=$1 and s.participant_id=$2 and s.privacy_domain_id=$3
       and s.rotation_id=$4 and s.recovery_id=$5 and s.principal_id=$6 for update of s`,
@@ -126,7 +91,6 @@ export async function resolveIdentityEnvelopeRecoveryRotationPhase(
     ],
   );
   const step = selected.rows[0];
-  assertHistoricalRecoveryRotationStep(context, step);
   if (
     selected.rowCount === 1 &&
     step?.bound &&
@@ -135,9 +99,9 @@ export async function resolveIdentityEnvelopeRecoveryRotationPhase(
     step.toState === 'VERIFIED' &&
     actor.principalId === lease.executorPrincipalId
   )
-    return resolveIdentityEnvelopeRecoveryVerification(
+    return publishIdentityEnvelopeRecoveryVerification(
       client,
-      context,
+      actor,
       enrollment,
       lease,
       operationId,
@@ -152,9 +116,9 @@ export async function resolveIdentityEnvelopeRecoveryRotationPhase(
     step.toState === 'CUTOVER_FENCED' &&
     actor.principalId === lease.executorPrincipalId
   )
-    return resolveIdentityEnvelopeRecoveryCutover(
+    return publishIdentityEnvelopeRecoveryCutover(
       client,
-      context,
+      actor,
       enrollment,
       lease,
       operationId,
@@ -169,9 +133,9 @@ export async function resolveIdentityEnvelopeRecoveryRotationPhase(
     step.toState === 'OBSERVING' &&
     actor.principalId === lease.executorPrincipalId
   )
-    return resolveIdentityEnvelopeRecoveryObservation(
+    return publishIdentityEnvelopeRecoveryObservation(
       client,
-      context,
+      actor,
       enrollment,
       lease,
       operationId,
@@ -184,9 +148,9 @@ export async function resolveIdentityEnvelopeRecoveryRotationPhase(
     ['7', '8', '9'].includes(step.fromRevision) &&
     actor.principalId === lease.executorPrincipalId
   )
-    return resolveIdentityEnvelopeRecoveryRetirement(
+    return publishIdentityEnvelopeRecoveryRetirement(
       client,
-      context,
+      actor,
       enrollment,
       lease,
       operationId,
@@ -227,9 +191,9 @@ export async function resolveIdentityEnvelopeRecoveryRotationPhase(
   if (attempt.state !== 'OBSERVED') return undefined;
   const request = identityEnvelopeRotationRequestSchema.parse(attempt.request);
   const prepared = distribute
-    ? await resolveIdentityEnvelopeRecoveryPreparedDescriptor(
+    ? await readIdentityEnvelopeRecoveryPreparedDescriptor(
         client,
-        context,
+        actor,
         enrollment,
         lease,
         localQaEnabled,
@@ -335,21 +299,16 @@ export async function resolveIdentityEnvelopeRecoveryRotationPhase(
     return result;
   }
   if (step.state !== 'STARTED' || step.current !== true) return undefined;
-  requireCurrentRecoveryRotationActor(context);
-  await authenticateIdentityEnvelopeRecoveryRotationCreation(
+  await createIdentityEnvelopeRecoveryRotation(
     client,
-    context,
-    enrollment,
-    lease,
+    actor,
+    enrollment.enrollmentId,
+    lease.recoveryId,
     lease.creationOperationId,
+    localQaEnabled,
     signer,
   );
-  const source = await captureIdentityEnvelopeRotationSource(
-    client,
-    enrollment,
-    enrollment.request,
-    signer,
-  );
+  const source = await captureIdentityEnvelopeRecoveryIssuerSource(client, enrollment, signer);
   if (BigInt(observation.recordedAtNs) > source.recordedAtNs) throw new PlatformRecoveryError();
   const trust = buildIdentityEnvelopeRotationTrust({
     oldTrust: source.trust,
@@ -380,7 +339,6 @@ export async function resolveIdentityEnvelopeRecoveryRotationPhase(
     observationsDigest,
     completedAt: new Date(Number(source.recordedAtNs / 1000000n)).toISOString(),
   });
-  requireCurrentRecoveryRotationActor(context);
   const signed = await signIdentityEnvelopeRecoveryEvidence(
     identityEnvelopeRecoveryEvidencePayload({
       enrollment,
@@ -395,7 +353,7 @@ export async function resolveIdentityEnvelopeRecoveryRotationPhase(
     signer,
   );
   await commitIdentityEnvelopeRecoveryRotationPhase(client, {
-    actor: requireCurrentRecoveryRotationActor(context),
+    actor,
     enrollment,
     lease,
     result,
@@ -418,28 +376,6 @@ export async function readIdentityEnvelopeRecoveryPreparedDescriptor(
   result: IdentityEnvelopeRecoveryRotationPrepareResult;
   descriptor: IdentityEnvelopeRotationDescriptor;
 }> {
-  return resolveIdentityEnvelopeRecoveryPreparedDescriptor(
-    client,
-    { kind: 'CURRENT', actor },
-    enrollment,
-    lease,
-    localQaEnabled,
-    signer,
-  );
-}
-
-export async function resolveIdentityEnvelopeRecoveryPreparedDescriptor(
-  client: PoolClient,
-  context: RecoveryRotationContext,
-  enrollment: IdentityEnvelopeRecoveryEnrollment,
-  lease: IdentityEnvelopeRecoveryLease,
-  localQaEnabled: boolean,
-  signer: IdentityRuntimeEvidenceSigner,
-): Promise<{
-  result: IdentityEnvelopeRecoveryRotationPrepareResult;
-  descriptor: IdentityEnvelopeRotationDescriptor;
-}> {
-  const actor = recoveryRotationSubject(context, enrollment, lease);
   const rows = await client.query<{ operationId: string; request: unknown; observation: unknown }>(
     `select s.operation_id::text as "operationId",a.request,a.observation
     from control.identity_envelope_rotation_step s join control.identity_envelope_rotation_attempt a
@@ -457,9 +393,9 @@ export async function resolveIdentityEnvelopeRecoveryPreparedDescriptor(
   );
   const row = rows.rows[0];
   if (rows.rowCount !== 1 || !row) throw new PlatformRecoveryError();
-  const result = await resolveIdentityEnvelopeRecoveryRotationPhase(
+  const result = await publishIdentityEnvelopeRecoveryRotationPhase(
     client,
-    context,
+    actor,
     enrollment,
     lease,
     row.operationId,
@@ -492,28 +428,6 @@ export async function readIdentityEnvelopeRecoveryDistributedDescriptor(
   result: IdentityEnvelopeRecoveryRotationDistributionResult;
   descriptor: IdentityEnvelopeRotationDescriptor;
 }> {
-  return resolveIdentityEnvelopeRecoveryDistributedDescriptor(
-    client,
-    { kind: 'CURRENT', actor },
-    enrollment,
-    lease,
-    localQaEnabled,
-    signer,
-  );
-}
-
-export async function resolveIdentityEnvelopeRecoveryDistributedDescriptor(
-  client: PoolClient,
-  context: RecoveryRotationContext,
-  enrollment: IdentityEnvelopeRecoveryEnrollment,
-  lease: IdentityEnvelopeRecoveryLease,
-  localQaEnabled: boolean,
-  signer: IdentityRuntimeEvidenceSigner,
-): Promise<{
-  result: IdentityEnvelopeRecoveryRotationDistributionResult;
-  descriptor: IdentityEnvelopeRotationDescriptor;
-}> {
-  const actor = recoveryRotationSubject(context, enrollment, lease);
   const rows = await client.query<{ operationId: string; request: unknown; observation: unknown }>(
     `select s.operation_id::text as "operationId",a.request,a.observation
     from control.identity_envelope_rotation_step s join control.identity_envelope_rotation_attempt a
@@ -531,9 +445,9 @@ export async function resolveIdentityEnvelopeRecoveryDistributedDescriptor(
   );
   const row = rows.rows[0];
   if (rows.rowCount !== 1 || !row) throw new PlatformRecoveryError();
-  const result = await resolveIdentityEnvelopeRecoveryRotationPhase(
+  const result = await publishIdentityEnvelopeRecoveryRotationPhase(
     client,
-    context,
+    actor,
     enrollment,
     lease,
     row.operationId,

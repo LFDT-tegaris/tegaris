@@ -6,7 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { encodeBffSession, type IdentitySession } from './local-runtime';
 import { digest, participantAction, approvalCreateAction } from './local-governance-api';
 import { mutateRecoveryWorkbench, readRecoveryWorkbench } from './local-recovery-workbench';
-import type { RecoveryReview } from '../../../../lib/recovery-workflow';
+import type { RecoveryReview } from '../../../../lib/workbench-shared/lib/recovery-workflow';
 
 const id = (suffix: string) => `018f0000-0000-7000-8000-${suffix.padStart(12, '0')}`;
 const actor: IdentitySession = {

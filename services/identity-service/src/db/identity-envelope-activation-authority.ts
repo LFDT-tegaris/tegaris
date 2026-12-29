@@ -1,3 +1,8 @@
+import {
+  assertParticipantEnvelopeAdministrator,
+  assertParticipantEnvelopeLimit,
+  participantEnvelopeBusinessActor,
+} from './identity-envelope-participant-authority.js';
 import { hasPlatformRecoveryProposalHistory } from './platform-recovery-continuation.js';
 import { platformScopeForEnvelopeProposal } from './pending-platform-administrator.js';
 import { isDeepStrictEqual } from 'node:util';
@@ -12,6 +17,7 @@ import {
   type BoundAuthority,
 } from './authority-fence.js';
 import { captureFencedEnvelopeAuthority } from './identity-envelope-authority.js';
+import { fenceParticipantEnvelopeActivation } from './identity-envelope-participant-continuation.js';
 import {
   fenceEnvelopeProposalParticipants,
   type EnvelopeGovernanceScope,
@@ -20,7 +26,12 @@ import {
 import { fenceEnvelopePlatformScope } from './platform-envelope-scope.js';
 import { decodeIdentityAuthorityEnvelope } from '@openpc/security-kernel';
 import { readEnvelopeCreation } from './identity-envelope-readback.js';
-import { fenceIdentityEnvelopeSigningTrust } from './identity-envelope-signing-store.js';
+import {
+  envelopeSigningScope,
+  inEnvelopeSigningScope,
+  readEnvelopeSigningWorkloads,
+  fenceTargetEnvelopeSigning,
+} from './identity-envelope-target-signing.js';
 import type { StoredEnvelopeActivation } from './identity-envelope-activation-store.js';
 import { fenceMutationIntent } from './mutation-candidate-fence.js';
 
@@ -38,6 +49,8 @@ export async function fenceInitialEnvelopeActivation(
   dependencies: { authorities: readonly BoundAuthority[]; rows: AuthorityFence },
 ) {
   const proposal = decodeEnvelopeProposal(stored.bytes);
+  if (proposal.issuance === 'PARTICIPANT_ROOT')
+    return fenceParticipantEnvelopeActivation(client, scope, stored, maker, checker, dependencies);
   if (
     scope.actionIntentId !== 'ACT-PARTICIPANT_ACTIVATE_CONTEXT-V1' ||
     stored.state !== 'APPROVED' ||
@@ -46,9 +59,8 @@ export async function fenceInitialEnvelopeActivation(
     stored.submissionChecker === null ||
     stored.submissionCheckerAuthority === null ||
     proposal.issuance !== 'PLATFORM_ROOT' ||
-    proposal.participantId !== scope.participantId ||
+    proposal.participantId !== stored.targetParticipantId ||
     proposal.issuer.authority.participantId !== scope.participantId ||
-    stored.targetParticipantId !== scope.participantId ||
     maker.principalId === checker.principalId ||
     [maker, checker].some(
       (actor) =>
@@ -62,6 +74,13 @@ export async function fenceInitialEnvelopeActivation(
       stored.submissionCheckerAuthority.binding,
     )
   )
+    throw new AuthorityFenceError();
+  const targetEpoch = await fenceEnvelopeProposalParticipants(
+    client,
+    scope,
+    stored.targetParticipantId,
+  );
+  if (targetEpoch !== proposal.participantEpoch || targetEpoch !== proposal.authorityEpoch)
     throw new AuthorityFenceError();
   // Historical grants and current actors share one complete, sorted lock set.
   // In particular, never add historical principals after locking live sessions.
@@ -99,13 +118,6 @@ export async function fenceInitialEnvelopeActivation(
       dependencies.rows,
       [...dependencies.authorities, maker, checker],
     );
-  const targetEpoch = await fenceEnvelopeProposalParticipants(
-    client,
-    scope,
-    stored.targetParticipantId,
-  );
-  if (targetEpoch !== proposal.participantEpoch || targetEpoch !== proposal.authorityEpoch)
-    throw new AuthorityFenceError();
   for (const actor of [maker, checker]) {
     await assertPlatformBootstrapActor(
       client,
@@ -194,6 +206,9 @@ export async function fenceInitialEnvelopeActivationDispatch(
   const creation = await readEnvelopeCreation(client, scope, original.envelopeId);
   const source = creation.stored;
   const artifact = decodeIdentityAuthorityEnvelope(original.payload);
+  const participantRoot = decodeEnvelopeProposal(source.bytes).issuance === 'PARTICIPANT_ROOT';
+  if (participantRoot)
+    current = participantEnvelopeBusinessActor(current, 'ID-OP-ENVELOPE-ACTIVATE');
   const captured = await client.query<{
     maker: typeof source.issuerAuthority;
     checker: typeof source.issuerAuthority;
@@ -214,21 +229,18 @@ export async function fenceInitialEnvelopeActivationDispatch(
     !isDeepStrictEqual(row.checker.binding, artifact.activation.checker.authority)
   )
     throw new AuthorityFenceError();
-  const workloads = await client.query<{ id: string; principalId: string }>(
-    `select credential_id::text id,principal_id::text as "principalId" from control.credential
-      where participant_id=$1 and credential_id=any($2::uuid[]) and state='ACTIVE' and kind='WORKLOAD_MTLS'
-        and valid_from<=clock_timestamp() and valid_until>clock_timestamp()`,
-    [
-      scope.participantId,
-      [original.request.workloadCredentialId, original.request.callerWorkloadCredentialId],
-    ],
+  await fenceEnvelopeProposalParticipants(client, scope, source.targetParticipantId);
+  const signingScope = envelopeSigningScope(scope, source);
+  const targetWorkloads = await inEnvelopeSigningScope(client, scope, signingScope, () =>
+    readEnvelopeSigningWorkloads(
+      client,
+      { ...signingScope, environmentId: original.request.environmentId },
+      original.request.callerWorkloadCredentialId,
+    ),
   );
-  if (
-    workloads.rowCount !==
-    new Set([original.request.workloadCredentialId, original.request.callerWorkloadCredentialId])
-      .size
-  )
+  if (!targetWorkloads.some((row) => row.credentialId === original.request.workloadCredentialId))
     throw new AuthorityFenceError();
+  const workloads = signingScope.participantId === scope.participantId ? targetWorkloads : [];
   const continuation =
     (await hasPlatformRecoveryProposalHistory(
       client,
@@ -260,17 +272,19 @@ export async function fenceInitialEnvelopeActivationDispatch(
       row.checker.durable,
     ],
     {
-      credential: workloads.rows.map((value) => ({ id: value.id })),
-      principal: workloads.rows.map((value) => ({ id: value.principalId })),
+      credential: workloads.map((value) => ({ id: value.credentialId })),
+      principal: workloads.map((value) => ({ id: value.principalId })),
     },
     [current],
   );
-  await assertPlatformBootstrapActor(
-    client,
-    scope.participantId,
-    current.principalId,
-    current.sessionId,
-  );
+  if (participantRoot) await assertParticipantEnvelopeAdministrator(client, scope, current);
+  else
+    await assertPlatformBootstrapActor(
+      client,
+      scope.participantId,
+      current.principalId,
+      current.sessionId,
+    );
   const proposal = decodeEnvelopeProposal(source.bytes);
   for (const envelopeId of [
     ...new Set([
@@ -285,6 +299,16 @@ export async function fenceInitialEnvelopeActivationDispatch(
       current.authorityEnvelopeId,
     ]),
   ].sort()) {
+    if (participantRoot) {
+      await assertParticipantEnvelopeLimit(
+        client,
+        scope,
+        { authorityEnvelopeId: envelopeId },
+        proposal,
+        proposal.issuer,
+      );
+      continue;
+    }
     const current = await fenceEnvelopePlatformScope(client, scope.participantId, envelopeId);
     const root = await platformScopeForEnvelopeProposal(client, scope, current, proposal);
     if (
@@ -294,10 +318,13 @@ export async function fenceInitialEnvelopeActivationDispatch(
     )
       throw new AuthorityFenceError();
   }
-  const trust = await fenceIdentityEnvelopeSigningTrust(client, {
-    ...scope,
-    environmentId: original.request.environmentId,
-  });
+  const trust = await fenceTargetEnvelopeSigning(
+    client,
+    scope,
+    source,
+    original.request.environmentId,
+    original.request.callerWorkloadCredentialId,
+  );
   if (trust.trust.signerId !== original.request.expectedFingerprint)
     throw new AuthorityFenceError();
   await fenceInitialEnvelopeActivationIntent(client, scope, original);

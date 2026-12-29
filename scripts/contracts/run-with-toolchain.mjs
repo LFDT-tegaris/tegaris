@@ -1,12 +1,12 @@
 import { constants, accessSync, mkdirSync, statSync } from 'node:fs';
-import { isAbsolute, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 
 const action = process.argv[2];
 const command = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm';
 
-function requiredDirectory(variableName, environment = process.env) {
-  const value = environment[variableName];
+function requiredDirectory(variableName) {
+  const value = process.env[variableName];
   if (!value) {
     throw new Error(`${variableName} is required.`);
   }
@@ -63,28 +63,9 @@ function run(program, args, environment) {
   }
 }
 
-const toolchainBin = process.env.OPENPC_CONTRACT_TOOLCHAIN_BIN;
-const previousToolchainBin = process.env.OPENPC_C17_TOOLCHAIN_BIN;
-if (toolchainBin !== undefined && (!toolchainBin || !isAbsolute(toolchainBin))) {
-  throw new Error('OPENPC_CONTRACT_TOOLCHAIN_BIN must be an absolute directory.');
-}
-if (
-  toolchainBin &&
-  previousToolchainBin &&
-  resolve(toolchainBin) !== resolve(previousToolchainBin)
-) {
-  throw new Error('Contract toolchain directory settings conflict.');
-}
-const selectedToolchainBin = toolchainBin ?? previousToolchainBin;
 const temporaryRoot = requiredTemporaryDirectory();
 const temporaryEnvironment = {
   ...process.env,
-  ...(selectedToolchainBin === undefined
-    ? {}
-    : {
-        OPENPC_CONTRACT_TOOLCHAIN_BIN: selectedToolchainBin,
-        OPENPC_C17_TOOLCHAIN_BIN: selectedToolchainBin,
-      }),
   ASYNCAPI_METRICS_CONFIG_PATH: resolve(temporaryRoot, 'asyncapi-analytics.json'),
   CI: 'true',
   TMPDIR: temporaryRoot,
@@ -99,11 +80,11 @@ if (action === 'run-pnpm') {
 } else if (action === 'run-tsx') {
   run(process.execPath, ['--import', 'tsx', ...process.argv.slice(3)], temporaryEnvironment);
 } else {
-  const directory = requiredDirectory('OPENPC_CONTRACT_TOOLCHAIN_BIN', temporaryEnvironment);
-  const protoc = requiredExecutable(directory, 'protoc');
+  const toolchainBin = requiredDirectory('OPENPC_C17_TOOLCHAIN_BIN');
+  const protoc = requiredExecutable(toolchainBin, 'protoc');
   const environment = {
     ...temporaryEnvironment,
-    PATH: `${directory}:${process.env.PATH ?? ''}`,
+    PATH: `${toolchainBin}:${process.env.PATH ?? ''}`,
     PROTOC: protoc,
   };
 
@@ -114,10 +95,10 @@ if (action === 'run-pnpm') {
       environment,
     );
   } else if (action === 'validate-proto') {
-    requiredExecutable(directory, 'buf');
+    requiredExecutable(toolchainBin, 'buf');
     run(
       process.execPath,
-      ['--import', 'tsx', 'tests/conformance/bootstrap/scripts/validate-proto.ts'],
+      ['--import', 'tsx', 'scripts/contracts/validate-proto.ts'],
       environment,
     );
   } else {

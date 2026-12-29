@@ -369,7 +369,7 @@ export async function createNotificationDeliveryExternalFixture(
     }
     const material = decodeNotificationCredentialMaterial(materialBytes);
     const module: Record<string, unknown> = await import(
-      new URL('../local-runtime/notification-gateway-fixture.mjs', import.meta.url).href
+      new URL('../runtime-fixtures/notification-gateway-fixture.mjs', import.meta.url).href
     );
     if (typeof module.createNotificationGatewayFixture !== 'function')
       throw new Error('Missing existing gateway fixture');

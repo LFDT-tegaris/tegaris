@@ -251,6 +251,6 @@ macro_rules! number_enum {
     };
 }
 number_enum!(IssuerKind, Platform=>("PLATFORM",1),Participant=>("PARTICIPANT",2));
-number_enum!(Issuance, PlatformRoot=>("PLATFORM_ROOT",1),Child=>("CHILD",2),Rotation=>("ROTATION",3));
+number_enum!(Issuance, PlatformRoot=>("PLATFORM_ROOT",1),Child=>("CHILD",2),Rotation=>("ROTATION",3),ParticipantRoot=>("PARTICIPANT_ROOT",4));
 number_enum!(ActivateAction, Activate=>("ACT-PARTICIPANT_ACTIVATE_CONTEXT-V1",1));
 number_enum!(ActivateOperation, Activate=>("ID-OP-ENVELOPE-ACTIVATE",1));

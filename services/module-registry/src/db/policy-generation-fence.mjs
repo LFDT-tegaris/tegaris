@@ -47,7 +47,10 @@ BEGIN
  IF TG_OP='INSERT' AND to_regclass('control.configuration_work') IS NOT NULL THEN
   IF EXISTS(SELECT 1 FROM control.configuration_work WHERE participant_id=NEW.participant_id
     AND privacy_domain_id=NEW.privacy_domain_id AND policy_generation_digest IS NULL
-    AND state IN ('PENDING','LEASED','RECONCILING'))
+    AND state IN ('PENDING','LEASED','RECONCILING')
+    AND (work_kind<>'PROVIDER_QUALIFICATION' OR NOT EXISTS(
+      SELECT 1 FROM control.policy_generation history
+      WHERE history.participant_id=NEW.participant_id AND history.privacy_domain_id=NEW.privacy_domain_id)))
   THEN RAISE EXCEPTION 'DATA-6007-INITIAL-PREPARATION-INCOMPLETE'; END IF;
  END IF;
  RETURN NEW;

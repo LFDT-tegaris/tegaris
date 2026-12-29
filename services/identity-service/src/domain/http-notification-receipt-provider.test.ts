@@ -781,7 +781,7 @@ it('completion disposition rejects TLS/scope/purpose/key substitutions, bounded 
     transportWorker: s.trust.worker,
     ...tls.worker,
     trustCa: tls.ca,
-    timeoutMs: 1000,
+    timeoutMs: 100,
   };
   const client = createHttpNotificationCompletionDispositionProvider(config);
   try {

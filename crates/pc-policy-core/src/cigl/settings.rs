@@ -215,7 +215,8 @@ impl CiglSettingsDefinition {
                 || chain.to_string() != *chain_id
                 || network_id.is_empty()
                 || network_id.len() > 192
-                || !network_id.as_bytes()[0].is_ascii_alphabetic()
+                || !(network_id.as_bytes()[0].is_ascii_alphabetic()
+                    || network_id.bytes().all(|byte| byte.is_ascii_digit()))
                 || !network_id
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"_.:@/-".contains(&b))
@@ -301,7 +302,7 @@ mod tests {
         let mut chain = valid.clone();
         chain.scope = SettingsScope::Chain {
             chain_id: "18446744073709551615".into(),
-            network_id: "devnet".into(),
+            network_id: "watr-testnet".into(),
             genesis_digest: format!("sha256:{}", Digest::of("chain").as_str()),
         };
         assert!(chain.validate().is_ok());

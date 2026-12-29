@@ -10,7 +10,6 @@ import { canonicalAuthorizationDigest } from '../contracts/authorization.js';
 import type { IdentityRuntimeAssertionVerifier } from '../domain/identity-kernel.js';
 import { PlatformRecoveryError } from '../domain/platform-recovery-policy.js';
 import { readStoredPlatformRecoveryReceipt } from './platform-recovery-readback.js';
-import { readClosedPlatformApprovalSource } from './platform-recovery-closed-approval.js';
 
 /** An expired grant supplies historical intent only. The new case still needs
  * independent fresh custody, native no-effect checks and current source fences. */
@@ -19,8 +18,6 @@ export async function readPlatformRecoveryApprovalContinuation(
   enrollment: PendingExpiryPlatformRecoveryEnrollment,
   verifier: IdentityRuntimeAssertionVerifier | undefined,
 ) {
-  if (enrollment.source.closedApproval)
-    return readClosedPlatformApprovalSource(client, enrollment, verifier);
   const selected = await client.query<{
     witness: unknown;
     preparation: unknown;

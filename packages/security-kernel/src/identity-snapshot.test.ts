@@ -43,7 +43,7 @@ function fixture(): IdentitySnapshotInput {
   };
 }
 describe('primary identity snapshot producer', () => {
-  it('matches the independent CBOR vector also consumed by Rust', () => {
+  it('matches the independent C17 CBOR vector also consumed by Rust', () => {
     const input = fixture();
     const output = encodeIdentityRuntimeSnapshot(input);
     expect(input.actors[0]!.projection.authorityVectorDigest.toString('hex')).toBe(

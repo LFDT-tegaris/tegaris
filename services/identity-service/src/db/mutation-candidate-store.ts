@@ -1,8 +1,15 @@
+import { localQaDurationMultiplier } from '../../../../packages/security-kernel/src/local-qa-duration-profile.js';
+import {
+  resolveTestTtlPolicy,
+  runtimeTestTtlPolicy,
+} from '../../../../packages/security-kernel/src/test-ttl-policy.js';
 import {
   readDiscoveryReceivingProof,
   type DiscoveryReceivingAuthenticator,
 } from './discovery-preapproval-proof.js';
 import { currentPlatformEnvelopeSql } from './current-platform-envelope.js';
+import { readPlatformCataloguePermission } from './platform-catalogue-scope.js';
+import { platformContractCatalogueOperation } from '../../../../packages/security-kernel/src/platform-contract-catalogue-operations.js';
 import { discoveryCertificateRecoveryIntent } from '../contracts/discovery-certificate-recovery.js';
 import { assertDiscoveryCertificateRecoveryOperation } from '../domain/discovery-certificate-recovery.js';
 import {
@@ -13,12 +20,12 @@ import { platformRecoveryIntent } from '../contracts/platform-recovery.js';
 import { assertPlatformRecoveryOperation } from '../domain/platform-recovery-operation.js';
 import { currentMutationCandidateSql, fenceMutationIntent } from './mutation-candidate-fence.js';
 import { signingCandidateStagingSql } from './signing-candidate-catalog.js';
-import { workloadSigningHandoverAdmissionOperation } from '../../../../packages/security-kernel/src/workload-signing-handover-operations.js';
-import { handoverAdmissionCandidateSchema } from '../domain/workload-signing-handover-admission-candidate.js';
 import type { PoolClient } from 'pg';
 import { initialEnvelopeActivationEligible } from '../domain/platform-envelope-activation-policy.js';
 import { typedEnvelopeCreateCandidate } from '../../../participant-service/src/contracts/envelope.js';
 import { platformScopeReplacementContextEligible } from './platform-scope-replacement-eligibility.js';
+import { participantSuperAdminFenceEligible } from './participant-super-admin-fence.js';
+import { platformSuperAdminFenceEligible } from './platform-super-admin-fence.js';
 import {
   canonicalAuthorizationDigest,
   canonicalAuthorizationJson,
@@ -35,11 +42,23 @@ import {
 export type MutationCandidateAuthority = Omit<BoundAuthority, 'actionIntentId' | 'resourceId'> & {
   readonly participantId: string;
 };
+export function initialMutationCandidateLifetimeMs(
+  environment: Readonly<Record<string, string | undefined>> = process.env,
+): number {
+  const policy =
+    environment === process.env ? runtimeTestTtlPolicy() : resolveTestTtlPolicy(environment);
+  return policy?.durations.candidateMs ?? 1_800_000 * localQaDurationMultiplier(environment);
+}
+
 export class MutationCandidateError extends Error {
   constructor(readonly code: 'PC-AUTH-0005' | 'PC-DATA-6004' | 'PC-DATA-6007') {
     super(code);
   }
 }
+
+/** The recovery owner must restart its database-only preparation with the
+ * isolation required by its immutable predecessor/no-effect guards. */
+export class MutationCandidateRecoveryIsolationRequired extends Error {}
 
 export interface MutationCandidateContext {
   readonly authorization: MutationCandidateAuthority;
@@ -56,6 +75,7 @@ export interface MutationCandidateContext {
   readonly idempotencyKey: string;
   readonly candidateDigest: string;
   readonly candidate: unknown;
+  readonly participantCreationReview?: string;
 }
 
 interface CandidateRow {
@@ -125,19 +145,33 @@ export async function assertMutationCandidateAuthority(
   ) {
     throw new MutationCandidateError('PC-AUTH-0005');
   }
-  await fenceBoundAuthorities(
-    client,
-    context.participantId,
-    [
-      {
-        ...authorization,
-        catalogOperationId: context.catalogOperationId,
-        actionIntentId: context.actionIntentId,
-        resourceId: context.resourceId,
-      },
-    ],
-    additional,
-  );
+  const catalogueOperation = platformContractCatalogueOperation(context.catalogOperationId);
+  const proposedMutation = {
+    candidate: context.candidate,
+    expectedRevision: context.expectedRevision,
+  };
+  const catalogueScope = catalogueOperation
+    ? await readPlatformCataloguePermission(client, {
+        ...context,
+        principalId: authorization.principalId,
+        authorityEnvelopeId: authorization.authorityEnvelopeId,
+        contextAssignmentId: authorization.assignmentId,
+        proposedMutation,
+      })
+    : undefined;
+  if (catalogueOperation && !catalogueScope?.valid)
+    throw new MutationCandidateError('PC-AUTH-0005');
+  const bound = {
+    ...authorization,
+    ...(catalogueScope ? { proposedMutation } : {}),
+    catalogOperationId: context.catalogOperationId,
+    actionIntentId: context.actionIntentId,
+    resourceId: context.resourceId,
+  };
+  await fenceBoundAuthorities(client, context.participantId, [bound], additional);
+  const classAuthority =
+    (await participantSuperAdminFenceEligible(client, context.participantId, bound)) ||
+    (await platformSuperAdminFenceEligible(client, context.participantId, bound));
   const live = await client.query<{ representation: string; recoveryIntent: unknown }>(
     `select envelope.representation,(select recovery.intent from control.platform_recovery_case recovery
       where recovery.recovery_id=envelope.recovery_case_id and recovery.participant_id=envelope.participant_id) as "recoveryIntent"
@@ -153,6 +187,7 @@ export async function assertMutationCandidateAuthority(
     and session.session_id=$4 and session.principal_id=$3 and session.state='ACTIVE'
     and session.session_epoch=$11 and session.participant_epoch=$9
     and session.authority_epoch=$10 and session.delegation_epoch=$12
+    ${catalogueScope ? "and session.context_mode='PLATFORM' and session.privacy_domain_id is null" : ''}
     and ((session.context_mode='PARTICIPANT' and session.privacy_domain_id=$2::uuid)
       or ($19 and session.context_mode='PLATFORM' and session.privacy_domain_id is null
         and participant.root_privacy_domain_id=$2::uuid and principal.kind='PLATFORM_OPERATOR'))
@@ -163,9 +198,9 @@ export async function assertMutationCandidateAuthority(
     and assignment.principal_id=$3
     and assignment.row_version=$13 and assignment.valid_during @> clock_timestamp()
     and assignment.delegation_epoch=$12 and assignment.maker_checker_required=true
-    and $6=any(assignment.action_intent_ids)
+    and ($6=any(assignment.action_intent_ids) or ${classAuthority})
     and $2::text=any(assignment.privacy_domain_ids)
-    and ($7::text=any(assignment.resource_ids) or '*'=any(assignment.resource_ids))
+    and (openpc.administration_resource_permits(assignment.resource_ids,${catalogueScope ? '$20::text' : '$7'},$6,$1,$3,$4,assignment.authority_envelope_id) or ${classAuthority})
    join control.authority_envelope envelope on envelope.participant_id=$1
     and envelope.authority_envelope_id=$8
     and envelope.authority_envelope_id=assignment.authority_envelope_id
@@ -175,9 +210,9 @@ export async function assertMutationCandidateAuthority(
     and envelope.maker_checker_required=true
     and envelope.valid_from<=clock_timestamp()
     and (envelope.valid_until is null or envelope.valid_until>clock_timestamp())
-    and $6=any(envelope.action_intent_ids)
+    and ($6=any(envelope.action_intent_ids) or ${classAuthority})
     and $2::text=any(envelope.privacy_domain_ids)
-    and ($7::text=any(envelope.resource_ids) or '*'=any(envelope.resource_ids))
+    and (openpc.administration_resource_permits(envelope.resource_ids,${catalogueScope ? '$20::text' : '$7'},$6,$1,$3,$4,envelope.authority_envelope_id) or ${classAuthority})
   where intent.action_intent_id=$6 and intent.resource_type=$15
     and intent.operation_class=$16 and (intent.maker_checker_required=true
       or openpc.signing_governance_required($1,$2::uuid,$7::uuid,$6))
@@ -202,7 +237,9 @@ export async function assertMutationCandidateAuthority(
       context.operationClass,
       digestBytes(context.actionIntentDigest),
       context.catalogOperationId,
-      typedPlatformEnvelope ||
+      classAuthority ||
+        catalogueScope?.valid === true ||
+        typedPlatformEnvelope ||
         typedPlatformActivation ||
         (await discoveryCertificateRecoveryContextEligible(client, {
           ...context,
@@ -233,6 +270,7 @@ export async function assertMutationCandidateAuthority(
                 'ID-OP-PARTICIPANT-ARCHIVE',
                 'ID-OP-PARTICIPANT-RESTORE',
               ].includes(context.catalogOperationId)))),
+      ...(catalogueScope ? [catalogueScope.resourceId] : []),
     ],
   );
   if (live.rowCount !== 1) throw new MutationCandidateError('PC-AUTH-0005');
@@ -307,25 +345,15 @@ export async function stageMutationCandidateInTransaction(
   additional: AuthorityFence = {},
   receiving?: DiscoveryReceivingAuthenticator,
 ): Promise<string> {
-  const handover =
-    context.catalogOperationId === workloadSigningHandoverAdmissionOperation.catalogOperationId
-      ? handoverAdmissionCandidateSchema.parse(context.candidate)
-      : undefined;
   if (
-    handover &&
-    (context.actionIntentId !== handover.request.actionIntentId ||
-      context.actionIntentDigest !== handover.request.actionIntentDigest ||
-      context.resourceType !== workloadSigningHandoverAdmissionOperation.resourceType ||
-      context.operationClass !== workloadSigningHandoverAdmissionOperation.operationClass ||
-      context.participantId !== handover.participantId ||
-      context.privacyDomainId !== handover.privacyDomainId ||
-      context.authorization.principalId !== handover.makerPrincipalId ||
-      context.resourceId !== handover.handoverId ||
-      context.serverGeneratedResourceId ||
-      context.expectedRevision !== handover.expectedRevision ||
-      context.candidateDigest !== canonicalAuthorizationDigest(handover))
+    [
+      'CFG-OP-CREATE-ABI-ARTIFACT',
+      'CFG-OP-CREATE-LOGICAL-CONTRACT',
+      'CFG-OP-CREATE-RUNTIME-BINDING',
+      'ID-OP-PARTICIPANT-TRANSFER',
+    ].includes(context.catalogOperationId)
   )
-    throw new MutationCandidateError('PC-DATA-6004');
+    throw new MutationCandidateError('PC-AUTH-0005');
   const owningFence =
     context.catalogOperationId === 'ID-OP-WORKLOAD-ROTATE'
       ? await workloadRotationAuthorityDependencies(client, context, context, additional)
@@ -413,6 +441,11 @@ export async function stageMutationCandidateInTransaction(
       }))
     ) {
       if (!receiving) throw new MutationCandidateError('PC-AUTH-0005');
+      const isolation = await client.query<{ transaction_isolation: string }>(
+        'show transaction_isolation',
+      );
+      if (isolation.rows[0]?.transaction_isolation !== 'serializable')
+        throw new MutationCandidateRecoveryIsolationRequired();
       const proof = await readDiscoveryReceivingProof(client, context, receiving);
       if (!proof) throw new MutationCandidateError('PC-AUTH-0005');
       // The trigger closes provenance, fresh receiving custody and ALL no-effect
@@ -487,11 +520,9 @@ export async function stageMutationCandidateInTransaction(
    expected_revision,idempotency_key,maker_principal_id,maker_session_id,
    maker_session_epoch,maker_participant_epoch,maker_principal_epoch,
    maker_assignment_id,maker_assignment_row_version,maker_authority_envelope_id,
-   maker_authority_epoch,maker_delegation_epoch,state,expires_at)
+   maker_authority_epoch,maker_delegation_epoch,state,expires_at,duration_policy_digest)
  values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,
-        'PROPOSED',least(clock_timestamp()+interval '30 minutes',
-          to_timestamp(floor($22::numeric/1000000000)::double precision)
-            +(mod($22::numeric,1000000000)/1000)::integer*interval '1 microsecond'))
+        'PROPOSED',clock_timestamp()+($22::bigint*interval '1 millisecond'),$23)
  on conflict do nothing
  returning resource_id::text as "resourceId"`,
     [
@@ -516,7 +547,8 @@ export async function stageMutationCandidateInTransaction(
       authorization.authorityEnvelopeId,
       authorization.authorityEpoch,
       authorization.delegationEpoch,
-      handover?.expiresAtNs ?? null,
+      initialMutationCandidateLifetimeMs(),
+      runtimeTestTtlPolicy()?.digest ?? null,
     ],
   );
   // The digest uniqueness constraint may reject a different business key.

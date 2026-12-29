@@ -7,6 +7,23 @@ use pc_policy_core::{
 };
 use pc_runtime_types::{Digest, RuntimeError, RuntimeResult};
 
+pub const EVENT_HTTP_RUNTIME_PROFILE_ID: &str = "openpc-r1-single-exact-event-http";
+pub const EVENT_HTTP_COHERENCE_DEFINITION: &[u8] = b"openpc.mrpc.coherence.exact-event-http.v1";
+/// Combined support selected only from authenticated event and write bindings.
+/// The historical event-only profile remains read-only.
+pub const EVENT_HTTP_SUBMISSION_RUNTIME_PROFILE_ID: &str =
+    "openpc-r1-single-exact-event-http-and-submission";
+pub const EVENT_HTTP_SUBMISSION_COHERENCE_DEFINITION: &[u8] =
+    b"openpc.mrpc.coherence.exact-event-http-and-submission.v1";
+pub const PTV_RUNTIME_PROFILE_ID: &str = "openpc-r1-single-exact-ptv-read-and-submission";
+pub const MIXED_RUNTIME_PROFILE_ID: &str = "openpc-r1-single-exact-call-and-submission";
+
+pub fn supports_contract_read_and_submission(profile_id: &str) -> bool {
+    matches!(profile_id, PTV_RUNTIME_PROFILE_ID | MIXED_RUNTIME_PROFILE_ID
+        | EVENT_HTTP_SUBMISSION_RUNTIME_PROFILE_ID)
+}
+
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MrpcRuntimeProfile {
     pub profile_id: String,

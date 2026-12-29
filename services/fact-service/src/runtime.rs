@@ -29,9 +29,8 @@ pub const PRIVACY_DOMAIN_ID: &str = "018f0000-0000-7000-8000-000000000201";
 const UI_ACTION_INTENT: &str = "ACT-UI_FACT_SOURCE_PROJECTION_BRIDGE_QUALIFY_ADMIT-V1";
 const UI_ACTION_DIGEST: &str =
     "sha256:2da81e172788f4fc9d713b9579c40d5fc1f0a8ea29dc79a4b6d2f386913afc3b";
-const DOWNSTREAM_ACTION_INTENT: &str = "ACT-FACT_ARTIFACTS_UPDATE_RESOURCE-V1";
-const DOWNSTREAM_ACTION_DIGEST: &str =
-    "sha256:1e0f1ff216ab9a4d35b7467f767710e05e827dc8e40943aa35d6719298c5ac2a";
+const DOWNSTREAM_ACTION_INTENT: &str = crate::ptv::ADMISSION_ACTION_INTENT;
+const DOWNSTREAM_ACTION_DIGEST: &str = crate::ptv::ADMISSION_ACTION_DIGEST;
 const DOWNSTREAM_READ_DIGEST: &str =
     "sha256:a671fa20f95424230312b71c2c6e9198f9add32f0c7f874d216f2ad1b7c7c452";
 const TARGET_REF: &str = "urn:openpc:ui-process:6ac3e161-8930-7329-b132-946785fe269b";
@@ -52,6 +51,8 @@ pub struct RuntimeConfig {
 
 impl RuntimeConfig {
     pub fn from_env() -> Result<Self, String> {
+        openpc_multi_rpc::provider_probe_source::initialize_test_validity()?;
+        pc_runtime_types::workload_assertion_lifetime::milliseconds()?;
         let allowed = BTreeSet::from([
             "OPENPC_FACT_DATABASE_HOST",
             "OPENPC_FACT_DATABASE_PORT",
@@ -221,10 +222,12 @@ impl SelectionRequest {
 }
 
 mod artifact;
+mod ptv;
 
 pub fn router(state: RuntimeState) -> Router {
     Router::new()
         .route("/healthz", get(health))
+        .route("/internal/v1/ptv/admissions", post(ptv::admit))
         .route("/api/v1/fact-artifacts", get(artifact::list))
         .route(
             "/api/v1/fact-artifacts/{id}",
@@ -535,7 +538,8 @@ async fn admit(
 
 fn candidate_problem(error: crate::candidate_feed::CandidateFeedError) -> Response {
     match error {
-        crate::candidate_feed::CandidateFeedError::Database(_) => unavailable(),
+        crate::candidate_feed::CandidateFeedError::Database(_)
+        | crate::candidate_feed::CandidateFeedError::AuthenticationUnavailable => unavailable(),
         _ => problem(ProblemKind::Hidden),
     }
 }
@@ -863,13 +867,46 @@ pub async fn serve(config: RuntimeConfig) -> Result<(), String> {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         }
     };
+    let ptv_publication = async {
+        let mut failed = None;
+        loop {
+            if let Some(bridge) = &state.bridge {
+                match bridge.maintain_ptv(&state.store, &state.signer).await {
+                    Ok(()) => {
+                        if failed.take().is_some() {
+                            eprintln!(r#"{{"event":"ptv_publication_maintenance_resumed"}}"#);
+                        }
+                    }
+                    Err(error) => {
+                        let classification = error.classification();
+                        let failure = (
+                            classification,
+                            error.sql_state(),
+                            error.guard_code().map(str::to_owned),
+                        );
+                        if failed.as_ref() != Some(&failure) {
+                            eprintln!(
+                                "{}",
+                                serde_json::json!({"event":"ptv_publication_pending",
+                                "classification":classification,"sqlState":error.sql_state(),"guard":error.guard_code()})
+                            );
+                        }
+                        failed = Some(failure);
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+    };
     let secret_recipient = async {
         loop {
             if let Some(bridge) = &state.bridge {
-                bridge
-                    .check_candidate_secret_recipient()
-                    .await
-                    .map_err(|_| "fact secret recipient revoked".to_string())?;
+                match bridge.check_candidate_secret_recipient().await {
+                    Ok(())
+                    | Err(crate::candidate_feed::CandidateFeedError::AuthenticationUnavailable) => {
+                    }
+                    Err(_) => return Err("fact candidate authority closed".to_string()),
+                }
             }
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
@@ -878,6 +915,7 @@ pub async fn serve(config: RuntimeConfig) -> Result<(), String> {
         result=async { axum::serve(listener,router(state.clone())).await } => result.map_err(|_|"fact server failed".to_string()),
         ()=maintenance => Err("fact maintenance stopped".into()),
         ()=delivery => Err("fact delivery reconciliation stopped".into()),
+        ()=ptv_publication => Err("PTV publication maintenance stopped".into()),
         result=secret_recipient => result,
     }
 }

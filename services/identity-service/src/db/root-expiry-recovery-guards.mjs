@@ -199,14 +199,6 @@ RETURNS boolean LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_ca
 BEGIN
  PERFORM openpc.assert_request_context(true);
  IF current_user<>'openpc_control_owner' THEN RETURN FALSE; END IF;
- -- A failed prerequisite denies before planning the full witness. The complete
- -- original check below remains authoritative whenever this precheck passes.
- IF NOT EXISTS(SELECT 1 FROM control.root_expiry_recovery_enrollment e
-  WHERE e.enrollment_id=p_enrollment AND openpc.matches_participant(e.participant_id) AND openpc.matches_privacy(e.privacy_domain_id)
-   AND e.state='ACTIVE' AND e.row_version=1 AND e.valid_from<=clock_timestamp() AND e.valid_until>clock_timestamp()
-   AND EXISTS(SELECT 1 FROM control.platform_context p
-    WHERE p.platform_context_id=e.platform_context_id AND p.owner_participant_id=e.participant_id
-     AND p.state='ACTIVE' AND p.authority_epoch::text=e.document->>'rootEpoch' AND p.row_version::text=e.document->>'rootRevision')) THEN RETURN FALSE; END IF;
  RETURN current_setting('openpc.local_qa_runtime',true) IS NOT DISTINCT FROM '1'
  AND openpc.current_action_intent_id()='ACT-PARTICIPANTS_UPDATE_RESOURCE-V1'
  AND EXISTS(SELECT 1 FROM control.root_expiry_recovery_enrollment e
@@ -346,7 +338,7 @@ RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,
  SELECT EXISTS(SELECT 1 FROM control.root_expiry_recovery_enrollment e JOIN control.assignment a
   ON a.participant_id=e.participant_id AND a.principal_id::text=e.document#>>'{recoveryPrincipal,principalId}'
   WHERE e.enrollment_id=p_enrollment AND openpc.matches_participant(e.participant_id) AND openpc.matches_privacy(e.privacy_domain_id)
-   AND a.state='ACTIVE' AND (upper_inf(a.valid_during) OR upper(a.valid_during)>clock_timestamp()))
+   AND a.state='ACTIVE' AND upper(a.valid_during)>clock_timestamp())
 $$;
 REVOKE ALL ON FUNCTION openpc.root_expiry_recovery_executor_has_grants(uuid) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION openpc.root_expiry_recovery_executor_has_grants(uuid) TO openpc_control_owner,openpc_control_runtime,openpc_control_platform_runtime;
@@ -430,9 +422,8 @@ DROP TRIGGER IF EXISTS root_expiry_recovery_enrollment_guard ON control.root_exp
 CREATE TRIGGER root_expiry_recovery_enrollment_guard BEFORE INSERT OR UPDATE OR DELETE ON control.root_expiry_recovery_enrollment
  FOR EACH ROW EXECUTE FUNCTION openpc.guard_root_expiry_recovery_installation();
 
--- Avoid compiling the RLS-expanded plan for this bounded proof check.
 CREATE OR REPLACE FUNCTION openpc.root_expiry_recovery_proofs_current(p_case control.root_expiry_recovery_case,p_activation uuid)
-RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,control SET row_security=on SET jit=off AS $$
+RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,control SET row_security=on AS $$
  SELECT p_case.enrollment_id IS NOT NULL
  AND openpc.matches_participant(p_case.participant_id) AND openpc.matches_privacy(p_case.privacy_domain_id)
  AND EXISTS(SELECT 1 FROM control.root_expiry_recovery_enrollment e
@@ -922,6 +913,80 @@ REVOKE ALL ON FUNCTION openpc.root_expiry_pending_ancestry(uuid,jsonb) FROM PUBL
 GRANT EXECUTE ON FUNCTION openpc.root_expiry_pending_ancestry(uuid,jsonb) TO openpc_control_owner,openpc_control_runtime,openpc_control_platform_runtime;
 `;
 
+// Core consumes historical Root ancestry after its own PREPARE as well as before it.
+// Derive the receipt algorithm from the unchanged Root owner; this reader never
+// substitutes for the expired-Root witness or grants a fresh administration lease.
+export const platformScopePendingRootAncestryPreambleSql = rootExpiryAncestryPreambleSql.replaceAll(
+  'openpc.root_expiry_pending_ancestry',
+  'openpc.platform_scope_pending_root_ancestry',
+);
+export const platformScopePendingRootAncestrySql = (() => {
+  let sql = rootExpiryAncestryHeaderSql.replaceAll(
+    'openpc.root_expiry_pending_ancestry',
+    'openpc.platform_scope_pending_root_ancestry',
+  );
+  sql = replacePendingWitnessBoundary(
+    sql,
+    "OR pending.state<>'WITHDRAWING' OR pending.row_version<>1 OR pending.superseded_by IS NOT NULL",
+    "OR NOT ((pending.state='WITHDRAWING' AND pending.row_version=1 AND pending.superseded_by IS NULL)\n" +
+      "    OR (pending.state='SUPERSEDED' AND pending.row_version=2 AND pending.superseded_by IS NOT NULL))",
+  );
+  sql = replacePendingWitnessBoundary(
+    sql,
+    "custody.document#>>'{pending,replacementRevision}' IS DISTINCT FROM pending.row_version::text",
+    "custody.document#>>'{pending,replacementRevision}' IS DISTINCT FROM '1'",
+  );
+  sql = replacePendingWitnessBoundary(
+    sql,
+    ' SELECT i.installation_digest,i.environment_id INTO STRICT installation',
+    ` IF pending.state='SUPERSEDED' AND NOT EXISTS(
+   SELECT 1 FROM control.platform_scope_replacement successor
+   JOIN control.platform_recovery_case recovery ON recovery.participant_id=successor.participant_id
+    AND recovery.privacy_domain_id=successor.privacy_domain_id
+    AND recovery.intent->'preparation'=successor.candidate
+   WHERE successor.replacement_id=pending.superseded_by AND successor.participant_id=pending.participant_id
+    AND successor.privacy_domain_id=pending.privacy_domain_id AND successor.platform_context_id=context_id
+    AND successor.state='WITHDRAWING' AND successor.row_version=1 AND successor.superseded_by IS NULL
+    AND successor.predecessor_epoch=root.authority_epoch AND successor.expected_root_revision=root.row_version
+    AND successor.candidate_digest=sha256(convert_to(openpc.signing_canonical_json(successor.candidate),'UTF8'))
+    AND successor.candidate->'supersedes'=jsonb_build_object('replacementId',pending.replacement_id::text,
+      'expectedRevision','1','successorDigest','sha256:'||encode(pending.successor_digest,'hex'))
+    AND recovery.state='ACTIVE' AND recovery.activation_operation_id IS NOT NULL
+    AND recovery.intent_digest=sha256(convert_to(openpc.signing_canonical_json(recovery.intent),'UTF8'))
+    AND recovery.intent#>>'{pendingExpiry,preparation,replacementId}'=pending.replacement_id::text
+    AND recovery.intent#>>'{pendingExpiry,preparation,preparationDigest}'='sha256:'||encode(pending.candidate_digest,'hex')
+    AND recovery.intent#>>'{pendingExpiry,preparation,successorDigest}'='sha256:'||encode(pending.successor_digest,'hex')
+    AND recovery.intent->>'recoveryId'=recovery.recovery_id::text
+    AND recovery.planned_record_ids=jsonb_build_array(successor.replacement_id::text,
+      successor.candidate#>>'{administrators,0,envelopeId}',successor.candidate#>>'{administrators,0,assignmentId}',
+      successor.candidate#>>'{administrators,1,envelopeId}',successor.candidate#>>'{administrators,1,assignmentId}')
+    AND num_nonnulls(successor.commit_operation_id,successor.commit_candidate_id,successor.commit_approval_id,
+      successor.readiness_digest,successor.committed_at)=0
+  ) THEN RETURN NULL; END IF;
+ IF (SELECT count(*) FROM control.platform_scope_target_withdrawal target WHERE target.replacement_id=pending.replacement_id
+    AND target.participant_id=pending.participant_id AND target.privacy_domain_id=pending.privacy_domain_id)
+    <>jsonb_array_length(pending.candidate->'affectedTargets')
+   OR EXISTS(SELECT 1 FROM control.platform_scope_target_withdrawal target WHERE target.replacement_id=pending.replacement_id
+    AND NOT (pending.candidate->'affectedTargets' @> jsonb_build_array(target.source))) THEN RETURN NULL; END IF;
+ SELECT i.installation_digest,i.environment_id INTO STRICT installation`,
+  );
+  sql = replacePendingWitnessBoundary(
+    sql,
+    '  IF cursor_epoch=pending.predecessor_epoch+1 THEN',
+    `  IF (SELECT count(*) FROM control.root_expiry_recovery_proof proof WHERE proof.recovery_id=completed.recovery_id
+    AND proof.participant_id=completed.participant_id AND proof.privacy_domain_id=completed.privacy_domain_id
+    AND proof.intent_digest=completed.intent_digest)<>4
+   OR NOT EXISTS(SELECT 1 FROM control.outbox_event event WHERE event.participant_id=completed.participant_id
+    AND event.privacy_domain_id=completed.privacy_domain_id AND event.aggregate_type='local-root-expiry-recovery'
+    AND event.aggregate_id=completed.recovery_id AND event.aggregate_sequence=1 AND event.event_id=completed.operation_id
+    AND event.event_type='openpc.identity.local-root-expiry-recovery.completed.v1'
+    AND event.payload_cbor=completed.evidence_cbor AND event.payload_digest=completed.evidence_digest
+    AND event.cose_sign1=completed.evidence_cose) THEN RETURN NULL; END IF;
+  IF cursor_epoch=pending.predecessor_epoch+1 THEN`,
+  );
+  return sql;
+})();
+
 function replacePendingWitnessBoundary(source, before, after) {
   if (source.split(before).length !== 2) throw new Error('Changed owning pending witness boundary');
   return source.replace(before, after);
@@ -1031,6 +1096,7 @@ GRANT EXECUTE ON FUNCTION openpc.read_root_expiry_pending_ancestry_witness(uuid)
 })();
 export const rootExpiryRecoveryGuardsSql =
   rootExpiryAncestryHeaderSql +
+  platformScopePendingRootAncestrySql +
   rootExpiryRecoveryBaseSql +
   rootExpiryAncestryReadinessSql +
   rootExpiryAncestryWitnessSql;

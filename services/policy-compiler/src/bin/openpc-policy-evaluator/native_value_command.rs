@@ -89,7 +89,7 @@ mod tests {
         json!({"document":{
             "authorizationId":"native:test-1", "participantId":"participant:1",
             "participantEpoch":u64::MAX.to_string(), "actorSubjectId":"actor:1",
-            "chainEnvironmentId":"chain:devnet", "chainId":"92870",
+            "chainEnvironmentId":"chain:watr-testnet", "chainId":"92870",
             "genesisHash":"11".repeat(32), "purpose":"CONTRACT_CREATION_ENDOWMENT",
             "amountMode":"MAXIMUM", "maxAmountWei":"10", "oneUse":true, "used":false,
             "policyDecisionDigest":"22".repeat(32), "validUntil":"2030-01-01T00:00:00Z"
@@ -103,7 +103,7 @@ mod tests {
         assert_eq!(original["participantEpoch"], u64::MAX.to_string());
         assert_eq!(
             original["semanticDigest"],
-            "1f698cd70b8d061aa746d4aa4a570594fdeb858c3bd218c15397fedf561f85bc"
+            "dc876e22757ac8b41a0db750062beda10cecd02714655e0ab13dac9f56032b11"
         );
         let read = |document: &Value, consumed| {
             execute(

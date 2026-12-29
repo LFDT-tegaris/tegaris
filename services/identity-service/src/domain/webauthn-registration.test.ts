@@ -24,7 +24,7 @@ afterEach(async () => {
 it('verifies a real Chromium virtual-authenticator registration response', async () => {
   const server = createServer((_request, response) => {
     response.writeHead(200, { 'content-type': 'text/html' });
-    response.end('<!doctype html><title>OpenPC WebAuthn verifier</title>');
+    response.end('<!doctype html><title>Tegaris WebAuthn verifier</title>');
   });
   servers.push(server);
   await new Promise<void>((resolve, reject) => {

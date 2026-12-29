@@ -2,7 +2,7 @@
 //! volume. The write journal remains the source; these bounded signed snapshots
 //! are replayable delivery material for the real Control consumer.
 use openpc_broker::write_dispatch::SubmissionBroker;
-use openpc_multi_rpc::deployment::projection::{MAX_BYTES, PURPOSE};
+use openpc_multi_rpc::deployment::projection::{MAX_BYTES, PURPOSE, PURPOSE_V2};
 use pc_runtime_types::{PurposeSigner, RuntimeError, RuntimeResult};
 use std::{
     fs::{self, File, OpenOptions},
@@ -15,6 +15,7 @@ pub struct DeploymentProjectionPublisher {
     directory: PathBuf,
     target: String,
     signer: PurposeSigner,
+    constructor_signer: PurposeSigner,
     cursor: u64,
 }
 fn valid_id(id: &str) -> bool {
@@ -48,6 +49,7 @@ impl DeploymentProjectionPublisher {
             directory,
             target: target.into(),
             signer: PurposeSigner::from_secret_bytes(PURPOSE, key)?,
+            constructor_signer: PurposeSigner::from_secret_bytes(PURPOSE_V2, key)?,
             cursor: 0,
         })
     }
@@ -57,6 +59,20 @@ impl DeploymentProjectionPublisher {
         let mut changed = false;
         for _ in 0..RESULT_BATCH {
             let (through, projection) = broker.next_deployment_projection(self.cursor)?;
+            // A closure occupies the same physical journal sequence as normal
+            // results. Publish its exact durable signature before advancing
+            // past it; restart never re-signs or skips a no-start barrier.
+            if let Some((sequence, command, bytes)) = broker.next_no_start_closure(self.cursor)?
+                && sequence <= through
+            {
+                if !valid_id(&command) {
+                    return Err(RuntimeError::InvalidAuthorization);
+                }
+                publish_result(&self.directory, sequence, &command, &bytes)?;
+                self.cursor = sequence;
+                changed = true;
+                continue;
+            }
             if let Some(projection) = projection {
                 let operation = projection.operation_id();
                 if projection.target_id() != self.target
@@ -69,7 +85,11 @@ impl DeploymentProjectionPublisher {
                     &self.directory,
                     through,
                     operation,
-                    &projection.sign(&self.signer)?,
+                    &projection.sign(if projection.signing_purpose()? == PURPOSE_V2 {
+                        &self.constructor_signer
+                    } else {
+                        &self.signer
+                    })?,
                 )?;
                 changed = true;
             }

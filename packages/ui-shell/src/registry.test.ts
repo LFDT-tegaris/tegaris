@@ -2,7 +2,7 @@ import { expect, it } from 'vitest';
 
 import { actionIntents, findRoute, routes, truthStates } from './registry';
 
-it('registers every process route, truth state and action intent', () => {
+it('keeps the full C17 process, truth, and action denominator registered', () => {
   expect(routes).toHaveLength(24);
   expect(new Set(routes.map((route) => route.path)).size).toBe(24);
   expect(truthStates).toHaveLength(20);

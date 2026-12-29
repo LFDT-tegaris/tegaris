@@ -1,4 +1,9 @@
+import {
+  runtimeActivationInputJoins,
+  runtimeProjectionDigestSql,
+} from '../runtime-activation/input-queries.js';
 import { ContractError } from '../../../../module-registry/src/domain/errors.js';
+import { readDeploymentContext } from '../deployment/context-read.js';
 import {
   prepareProfiledPolicyRenewal,
   linkProfiledPolicyRenewal,
@@ -10,6 +15,10 @@ import { type ListRequest, type PageResult, selectPage } from '../pagination.js'
 import { sha256 } from '../digest.js';
 import type { ActivateCiglProfiles } from '../cigl/activation-contract.js';
 import { fenceCiglActivationSources } from '../cigl/activation-sources.js';
+import {
+  ciglPublicationTargetPredicate,
+  ciglPublicationInstalledPolicyDigest,
+} from '../cigl/publication-target-predicate.js';
 import { AtomicConfigurationMutation } from '../persistence/atomic-mutation.js';
 import { ScopedConfigurationRead, type ReadContext } from '../persistence/scoped-read.js';
 import {
@@ -60,48 +69,29 @@ const runtimeActivationCandidateSql = (
 ) => `select 'sha256:'||encode(sha256(
              configuration.configuration_digest||policy.generation_digest||
              convert_to(provider.behavior_fingerprint,'UTF8')||
-             convert_to(projection.plan_digest,'UTF8')||
+             convert_to(${runtimeProjectionDigestSql},'UTF8')||
              convert_to(target.runtime_target_id::text,'UTF8')),'hex') generation_digest,
              'sha256:'||encode(policy.generation_digest,'hex') policy_generation_digest,
              'sha256:'||encode(configuration.configuration_digest,'hex') configuration_digest,
              provider.provider_profile_id,projection.projection_plan_id,
-             openpc.runtime_installed_predecessor(target.runtime_target_id) predecessor_digest,
-             (select configuration_work_id from openpc.runtime_denied_predecessor(target.runtime_target_id)) denied_predecessor_work_id,
+             target.active_generation_digest predecessor_digest,
              target.participant_id,target.privacy_domain_id,target.runtime_target_id
              from control.runtime_target target
-             join control.module_installation installation
-               on installation.participant_id=target.participant_id
-              and installation.privacy_domain_id=target.privacy_domain_id
-              and installation.state='ENABLED'
-             join control.module_version version on version.module_version_id=installation.module_version_id
-             join control.module_registration module on module.module_id=version.module_id
-              and module.module_id='pc.config.assets'
-             join control.runtime_configuration_input_current_metadata configuration
-               on configuration.module_installation_id=installation.module_installation_id
-              and configuration.active=true
+             ${runtimeActivationInputJoins}
              join control.policy_generation policy on policy.participant_id=target.participant_id
               and policy.privacy_domain_id=target.privacy_domain_id
               and policy.state='ACTIVE' and policy.active=true
-             join control.provider_profile provider on provider.participant_id=target.participant_id
-              and provider.privacy_domain_id=target.privacy_domain_id
-              and provider.state in ('QUALIFIED','ACTIVE')
-             join control.projection_plan projection on projection.participant_id=target.participant_id
-              and projection.privacy_domain_id=target.privacy_domain_id
-              and projection.state in ('VALIDATED','RUNNING') and projection.readiness='READY'
-             join control.indexer_profile indexer on indexer.indexer_profile_id=projection.indexer_profile_id
-              and indexer.participant_id=projection.participant_id
-              and indexer.privacy_domain_id=projection.privacy_domain_id
-              and indexer.state in ('QUALIFIED','ACTIVE')
+              and (('sha256:'||encode(policy.generation_digest,'hex'))=target.policy_generation_digest
+                or (target.policy_generation_digest is null and target.active_generation_digest is null))
             where target.runtime_target_id=${targetParameter}
              and target.state not in ('QUARANTINED','INCOMPATIBLE')
-             and not exists(select 1 from control.configuration_work pending where pending.participant_id=target.participant_id and pending.privacy_domain_id=target.privacy_domain_id and pending.runtime_target_id=target.runtime_target_id and pending.work_kind='RUNTIME_ACTIVATION' and pending.state in ('PENDING','LEASED','RECONCILING'))
              and openpc.runtime_target_discovery_current(target.participant_id,target.privacy_domain_id,target.runtime_target_id)
              and not exists (
                select 1 from control.runtime_activation_observation observed
                join control.runtime_configuration_generation prior
                  on prior.runtime_configuration_generation_id=observed.runtime_configuration_generation_id
                where observed.runtime_target_id=target.runtime_target_id
-                 and observed.capsule_digest=target.active_generation_digest
+                 and observed.capsule_digest=(select base_capsule_digest from openpc.runtime_capsule_activation_source(target.runtime_target_id,target.active_generation_digest))
                  and prior.cigl_profile_selection is not null)`;
 
 export class RuntimeTargetRepository {
@@ -157,21 +147,26 @@ export class RuntimeTargetRepository {
     cigl?: ActivateCiglProfiles,
   ): Promise<OperationRecord> {
     return this.mutations.execute(context, async (client, _resourceId, operationId) => {
+      let targetRevision = context.expectedRevision;
+      let currentPredecessor = replacementDigest;
       if (cigl !== undefined) {
-        await fenceCiglActivationSources(client, context, cigl);
+        const current = await fenceCiglActivationSources(client, context, cigl);
+        targetRevision = current.revision;
+        currentPredecessor = current.capsule;
         if (cigl.policyRenewal !== undefined)
           await prepareProfiledPolicyRenewal(
             client,
             context,
             operationId,
             cigl.policyRenewal,
+            cigl.configurationTransition?.expectedConfigurationDigest,
           ).catch(policyRenewalError);
       } else {
         // A generic resource change cannot silently remove installed profiles.
         // Their exact next selection requires the governed profile command.
         const profiled = await client.query(
           `select 1 from control.runtime_target target join control.runtime_activation_observation observation
-           on observation.runtime_target_id=target.runtime_target_id and observation.capsule_digest=target.active_generation_digest
+           on observation.runtime_target_id=target.runtime_target_id and observation.capsule_digest=(select base_capsule_digest from openpc.runtime_capsule_activation_source(target.runtime_target_id,target.active_generation_digest))
            join control.runtime_configuration_generation generation on generation.runtime_configuration_generation_id=observation.runtime_configuration_generation_id
            where target.runtime_target_id=$1 and generation.cigl_profile_selection is not null`,
           [context.resourceId],
@@ -185,6 +180,9 @@ export class RuntimeTargetRepository {
               participantEpoch: cigl.participantEpoch,
               profiles: cigl.profiles,
               ...(cigl.policyRenewal === undefined ? {} : { policyRenewal: cigl.policyRenewal }),
+              ...(cigl.configurationTransition === undefined
+                ? {}
+                : { configurationTransition: cigl.configurationTransition }),
             };
       const xdsVersionDigest = sha256({
         // Renewing unchanged configuration still publishes fresh capsule
@@ -198,13 +196,23 @@ export class RuntimeTargetRepository {
            ${runtimeActivationCandidateSql('$2')} and $6::jsonb is null
            union all
            select target.active_generation_digest,coalesce($6::jsonb->'policyRenewal'->>'policyGenerationDigest',previous.policy_generation_digest),
-             previous_work.configuration_digest,previous.provider_profile_id,previous.projection_plan_id,
-             target.active_generation_digest,null::uuid,target.participant_id,target.privacy_domain_id,target.runtime_target_id
+             case when $6::jsonb ? 'configurationTransition'
+               then 'sha256:'||encode(successor.configuration_digest,'hex')
+               else previous_work.configuration_digest end,
+             case when $6::jsonb->'configurationTransition' ? 'writeBudgetProviderId'
+               then ($6::jsonb->'configurationTransition'->>'writeBudgetProviderId')::uuid
+             when $6::jsonb ?& array['policyRenewal','configurationTransition'] then (
+                select (binding->>'id')::uuid
+                from jsonb_array_elements(successor.resource_bindings) binding
+                where binding->>'kind'='ProviderProfile'
+                  and coalesce(binding->>'idempotencyClass','GovernedWrite')='GovernedWrite'
+             ) else previous.provider_profile_id end,previous.projection_plan_id,
+             target.active_generation_digest,target.participant_id,target.privacy_domain_id,target.runtime_target_id
            from control.runtime_target target
            join control.runtime_activation_observation observation
              on observation.runtime_target_id=target.runtime_target_id
             and observation.participant_id=target.participant_id and observation.privacy_domain_id=target.privacy_domain_id
-            and observation.capsule_digest=target.active_generation_digest
+            and observation.capsule_digest=(select base_capsule_digest from openpc.runtime_capsule_activation_source(target.runtime_target_id,target.active_generation_digest))
            join control.runtime_configuration_generation previous
              on previous.runtime_configuration_generation_id=observation.runtime_configuration_generation_id
             and previous.participant_id=target.participant_id and previous.privacy_domain_id=target.privacy_domain_id
@@ -214,10 +222,17 @@ export class RuntimeTargetRepository {
             and previous_work.runtime_configuration_generation_id=previous.runtime_configuration_generation_id
             and previous_work.participant_id=target.participant_id and previous_work.privacy_domain_id=target.privacy_domain_id
             and previous_work.generation_digest=previous.generation_digest and previous_work.state='COMPLETED'
+           left join control.runtime_configuration_input_current_metadata successor
+             on successor.participant_id=target.participant_id and successor.privacy_domain_id=target.privacy_domain_id
+            and successor.runtime_configuration_input_id::text=$6::jsonb->'configurationTransition'->>'configurationInputId'
+            and 'sha256:'||encode(successor.configuration_digest,'hex')=$6::jsonb->'configurationTransition'->>'configurationDigest'
            where target.runtime_target_id=$2 and $6::jsonb is not null
+             and (not ($6::jsonb ? 'configurationTransition') or
+               (successor.runtime_configuration_input_id is not null
+                and previous_work.configuration_digest=$6::jsonb->'configurationTransition'->>'expectedConfigurationDigest'))
              and openpc.runtime_target_discovery_current(target.participant_id,target.privacy_domain_id,target.runtime_target_id)
-             and target.state='ACTIVE_MATCHED' and target.active_generation_digest=target.desired_generation_digest
-             and target.policy_generation_digest=previous.policy_generation_digest
+             and ${ciglPublicationTargetPredicate('target')}
+             and ${ciglPublicationInstalledPolicyDigest('target')}=previous.policy_generation_digest
          ), exact_candidate as (
            select min(generation_digest) generation_digest,
                   min(policy_generation_digest) policy_generation_digest,
@@ -225,11 +240,10 @@ export class RuntimeTargetRepository {
                   min(provider_profile_id::text)::uuid provider_profile_id,
                   min(projection_plan_id::text)::uuid projection_plan_id,
                   min(predecessor_digest) predecessor_digest,
-                  min(denied_predecessor_work_id::text)::uuid denied_predecessor_work_id,
                   min(participant_id::text)::uuid participant_id,
                   min(privacy_domain_id::text)::uuid privacy_domain_id,
                   min(runtime_target_id::text)::uuid runtime_target_id
-             from candidate having count(*)=1 and min(generation_digest)=$1
+             from candidate having count(*)=1 and min(generation_digest)=$8 and count(provider_profile_id)=1
          ), generation as (
            insert into control.runtime_configuration_generation
              (participant_id,privacy_domain_id,runtime_target_id,provider_profile_id,
@@ -238,7 +252,7 @@ export class RuntimeTargetRepository {
              projection_plan_id,predecessor_digest,
              case when $6::jsonb is null then generation_digest else 'sha256:'||encode(sha256(convert_to(
                openpc.signing_canonical_json(jsonb_build_object('purpose','openpc.runtime.cigl-profile-selection.v1',
-                'baseCapsuleDigest',generation_digest,'selection',$6::jsonb)),'UTF8')),'hex') end,
+                'baseCapsuleDigest',$1::text,'selection',$6::jsonb)),'UTF8')),'hex') end,
              policy_generation_digest,'ACTIVATING',$6::jsonb
              from exact_candidate returning *
          ), target_update as (
@@ -253,22 +267,23 @@ export class RuntimeTargetRepository {
              (participant_id,privacy_domain_id,operation_id,work_kind,resource_id,input_digest,
               configuration_digest,
               runtime_configuration_generation_id,runtime_target_id,generation_digest,
-              predecessor_digest,policy_generation_digest,xds_version_digest,denied_predecessor_work_id)
+              predecessor_digest,policy_generation_digest,xds_version_digest)
            select generation.participant_id,generation.privacy_domain_id,$4,'RUNTIME_ACTIVATION',
              generation.runtime_target_id,case when $6::jsonb is null then $1 else $7 end,exact_candidate.configuration_digest,
              generation.runtime_configuration_generation_id,
              generation.runtime_target_id,generation.generation_digest,generation.predecessor_digest,
-             generation.policy_generation_digest,$5,exact_candidate.denied_predecessor_work_id from generation,target_update,exact_candidate
+             generation.policy_generation_digest,$5 from generation,target_update,exact_candidate
          )
          select ${targetProjection} from target_update`,
         [
           replacementDigest,
           context.resourceId,
-          context.expectedRevision,
+          targetRevision,
           operationId,
           xdsVersionDigest,
           selection === null ? null : JSON.stringify(selection),
           sha256(context.candidate),
+          currentPredecessor,
         ],
       );
       if (changed.rowCount !== 1) throw new ConfigurationRepositoryError('PC-DATA-6007');
@@ -298,6 +313,10 @@ export class RuntimeTargetRepository {
       if (selected.rowCount !== 1) throw new ConfigurationRepositoryError('PC-FACT-4001');
       return targetRecord(selected.rows[0]!);
     });
+  }
+
+  async deploymentContext(context: ReadContext) {
+    return this.reads.executeCurrent(context, (client) => readDeploymentContext(client, context));
   }
 
   async activationCandidate(context: ReadContext) {

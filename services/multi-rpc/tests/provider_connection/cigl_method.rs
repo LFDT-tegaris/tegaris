@@ -153,6 +153,7 @@ async fn cigl_composition_enforces_installed_root_nested_constraints_shared_gran
         "value",
     ] {
         let rpc = RpcSurfacePolicy {
+            event_scope: None,
             schema_version: "1.0.0".into(),
             participant_id: TENANT.into(),
             privacy_domain_id: PRIVACY.into(),
@@ -391,6 +392,7 @@ async fn cigl_composition_enforces_installed_root_nested_constraints_shared_gran
         };
         let changed = Digest::of("stale");
         let context = SignedMethodContext {
+            grant_restrictions: None,
             connection: &record,
             request: &request,
             transaction: &transaction,

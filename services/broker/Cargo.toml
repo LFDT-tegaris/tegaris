@@ -14,6 +14,7 @@ tokio = { workspace = true, features = ["time"] }
 pc-runtime-types = { path = "../../crates/pc-runtime-types" }
 pc-policy-core = { path = "../../crates/pc-policy-core" }
 serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
 
 [dev-dependencies]
 k256 = { workspace = true, features = ["ecdsa"] }

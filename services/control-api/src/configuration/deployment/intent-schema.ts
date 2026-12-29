@@ -75,7 +75,7 @@ export const deploymentIntents = control.table(
     ),
     check(
       'deployment_intent_expiry_ck',
-      sql`isfinite(${t.expiresAt}) and ${t.expiresAt}>${t.createdAt} and ${t.expiresAt}<=${t.createdAt}+interval '5 minutes'`,
+      sql`isfinite(${t.expiresAt}) and ${t.expiresAt}>${t.createdAt} and ${t.expiresAt}<=${t.createdAt}+interval '50 minutes'`,
     ),
   ],
 );

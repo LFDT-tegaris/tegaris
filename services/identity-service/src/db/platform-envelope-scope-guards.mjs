@@ -1,5 +1,12 @@
 import { identityEnvelopeContext } from '../../../../packages/security-kernel/src/identity-envelope/generated.ts';
 
+/** Pure canonical-byte validation used by runtime ceiling receipt consumers. */
+export const platformEnvelopeScopeValidationGrantsSql = `
+REVOKE ALL ON FUNCTION openpc.identity_envelope_scope_valid(bytea) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION openpc.identity_envelope_scope_valid(bytea)
+ TO openpc_control_runtime,openpc_control_platform_runtime,openpc_control_reader,openpc_control_worker;
+`;
+
 /** Independent SQL validation of the frozen24034 Scope subset. The existing
  * canonical CBOR owner enforces minimal integers, map order, UTF8/NFC and bounds. */
 export const platformEnvelopeScopeGuardsSql = `
@@ -45,14 +52,33 @@ BEGIN
  RETURN true;
 END $$;
 
+${platformEnvelopeScopeValidationGrantsSql}
+
 CREATE OR REPLACE FUNCTION openpc.guard_platform_envelope_scope()
 RETURNS trigger LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $$
-DECLARE expected jsonb;
+DECLARE expected jsonb; initial_local boolean;
 BEGIN
  IF TG_OP<>'INSERT' THEN RAISE EXCEPTION 'PC-AUTH-0005-IMMUTABLE-PLATFORM-SCOPE'; END IF;
- IF current_user<>'openpc_control_owner' OR NOT pg_has_role(session_user,'openpc_control_owner','MEMBER')
+ -- The explicitly invoked local installer has a separately signed initial
+ -- installation and two confirmed authenticators. It grants no ordinary
+ -- configuration-installation rights and remains confined to that root.
+ initial_local:=false;
+ IF current_user=session_user AND EXISTS(SELECT 1 FROM pg_roles WHERE rolname=session_user AND rolsuper)
+  AND NEW.environment_id='local' THEN
+ SELECT EXISTS(
+   SELECT 1 FROM control.platform_initial_installation i
+    WHERE i.platform_context_id=NEW.platform_context_id AND i.participant_id=NEW.owner_participant_id
+     AND i.privacy_domain_id=NEW.installation_privacy_domain_id AND i.state='PREPARING'
+     AND i.expires_at>clock_timestamp() AND NEW.installation_digest='sha256:'||encode(i.semantic_digest,'hex')
+     AND (SELECT count(DISTINCT c.principal_id) FROM control.platform_initial_confirmation c
+       JOIN control.platform_initial_operator o ON o.installation_id=c.installation_id AND o.principal_id=c.principal_id
+        AND o.participant_id=c.participant_id AND o.state='ENROLLED' AND o.credential_id=c.credential_id
+       WHERE c.installation_id=i.installation_id AND c.intent_digest=decode(current_setting('openpc.initial_confirmation_digest',true),'hex'))=2
+  ) INTO initial_local;
+ END IF;
+ IF NOT initial_local AND (current_user<>'openpc_control_owner' OR NOT pg_has_role(session_user,'openpc_control_owner','MEMBER')
    OR NOT EXISTS(SELECT 1 FROM pg_roles WHERE rolname=session_user AND rolcanlogin AND NOT rolsuper AND NOT rolbypassrls)
-   OR NEW.installed_by<>session_user THEN RAISE EXCEPTION 'PC-AUTH-0005-PLATFORM-INSTALLATION-AUTHORITY'; END IF;
+   OR NEW.installed_by<>session_user) THEN RAISE EXCEPTION 'PC-AUTH-0005-PLATFORM-INSTALLATION-AUTHORITY'; END IF;
  PERFORM openpc.assert_request_context(true);
  IF NOT openpc.matches_participant(NEW.owner_participant_id) OR NOT openpc.matches_privacy(NEW.installation_privacy_domain_id)
    OR NEW.platform_authority_epoch<>1 OR NEW.admission_version<>1 OR NOT openpc.identity_envelope_scope_valid(NEW.scope_cbor)
@@ -66,6 +92,7 @@ BEGIN
  IF NOT FOUND THEN RAISE EXCEPTION 'PC-AUTH-0005-PLATFORM-INSTALLATION-PRIVACY'; END IF;
  IF NOT pg_try_advisory_xact_lock(hashtextextended('operations-generation:'||NEW.environment_id,0))
   THEN RAISE EXCEPTION 'PC-AUTH-0005-PLATFORM-INSTALLATION-BUSY'; END IF;
+ IF NOT initial_local THEN
  PERFORM 1 FROM control.operations_installation i
   WHERE i.participant_id=NEW.owner_participant_id AND i.privacy_domain_id=NEW.installation_privacy_domain_id
     AND i.environment_id=NEW.environment_id AND i.state='ACTIVE' AND i.installation_digest=NEW.installation_digest
@@ -73,6 +100,7 @@ BEGIN
     AND NOT EXISTS(SELECT 1 FROM control.operations_generation_commit c WHERE c.environment_id=i.environment_id)
   FOR SHARE OF i;
  IF NOT FOUND THEN RAISE EXCEPTION 'PC-AUTH-0005-PLATFORM-INSTALLATION-PROVENANCE'; END IF;
+ END IF;
  PERFORM 1 FROM control.platform_context p WHERE p.platform_context_id=NEW.platform_context_id
    AND p.owner_participant_id=NEW.owner_participant_id AND p.authority_epoch=NEW.platform_authority_epoch AND p.state='ACTIVE'
    AND p.row_version=1 AND p.xmin=(mod(pg_current_xact_id()::text::numeric,4294967296))::text::xid FOR SHARE;

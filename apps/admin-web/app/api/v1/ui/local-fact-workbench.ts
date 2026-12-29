@@ -87,6 +87,7 @@ export async function readFactWorkbench(request: NextRequest) {
     .strictObject({
       resourceRef: resource.optional(),
       operationId: z.uuidv7().optional(),
+      view: z.enum(['detail', 'operation', 'artifacts', 'sources', 'projections']).optional(),
       cursor: z.string().min(1).max(8192).optional(),
       sourceCursor: z.string().min(1).max(8192).optional(),
       projectionCursor: z.string().min(1).max(8192).optional(),
@@ -94,9 +95,103 @@ export async function readFactWorkbench(request: NextRequest) {
     .safeParse(Object.fromEntries(request.nextUrl.searchParams));
   if (
     !query.success ||
-    [...request.nextUrl.searchParams.keys()].length !== Object.keys(query.data).length
+    [...request.nextUrl.searchParams.keys()].length !== Object.keys(query.data).length ||
+    (query.data.view === 'detail' &&
+      (!query.data.resourceRef ||
+        query.data.cursor ||
+        query.data.sourceCursor ||
+        query.data.projectionCursor)) ||
+    (query.data.view === 'operation' &&
+      (!query.data.operationId ||
+        query.data.resourceRef ||
+        query.data.cursor ||
+        query.data.sourceCursor ||
+        query.data.projectionCursor)) ||
+    (query.data.view === 'artifacts' &&
+      (query.data.resourceRef ||
+        query.data.operationId ||
+        query.data.sourceCursor ||
+        query.data.projectionCursor)) ||
+    (query.data.view === 'sources' &&
+      (query.data.resourceRef ||
+        query.data.operationId ||
+        query.data.cursor ||
+        query.data.projectionCursor)) ||
+    (query.data.view === 'projections' &&
+      (query.data.resourceRef ||
+        query.data.operationId ||
+        query.data.cursor ||
+        query.data.sourceCursor))
   )
     return safeProblem('PC-DATA-6004', request);
+  if (
+    query.data.view === 'artifacts' ||
+    query.data.view === 'sources' ||
+    query.data.view === 'projections'
+  ) {
+    const view = query.data.view;
+    const cursor =
+      view === 'artifacts'
+        ? query.data.cursor
+        : view === 'sources'
+          ? query.data.sourceCursor
+          : query.data.projectionCursor;
+    const path =
+      view === 'artifacts'
+        ? 'fact-artifacts'
+        : view === 'sources'
+          ? 'indexer-profiles'
+          : 'projection-plans';
+    const ownerPath = `${path}?limit=50${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
+    const result =
+      view === 'artifacts'
+        ? await read(request, runtime, session, ownerPath, page)
+        : view === 'sources'
+          ? await read(
+              request,
+              runtime,
+              session,
+              ownerPath,
+              collectionResponseSchema(indexerProfileResponseSchema),
+            )
+          : await read(
+              request,
+              runtime,
+              session,
+              ownerPath,
+              collectionResponseSchema(projectionPlanResponseSchema),
+            );
+    if (isResponse(result)) return result;
+    if (
+      view === 'artifacts' &&
+      result.value.items.some(
+        (item) =>
+          !('participantId' in item) ||
+          item.participantId !== `urn:openpc:participant:${session.participantId}` ||
+          !('privacyDomainId' in item) ||
+          item.privacyDomainId !== `urn:openpc:privacy-domain:${session.privacyDomainId}`,
+      )
+    )
+      return safeProblem('PC-INTEGRATION-5001', request);
+    if (
+      view === 'sources' &&
+      result.value.items.some(
+        (item) =>
+          !('participantId' in item) ||
+          item.participantId !== `urn:openpc:participant:${session.participantId}`,
+      )
+    )
+      return safeProblem('PC-INTEGRATION-5001', request);
+    const current = await authenticated(request, runtime);
+    if (
+      !current ||
+      current.contextMode !== 'PARTICIPANT' ||
+      !current.privacyDomainId ||
+      JSON.stringify(actor(current)) !== JSON.stringify(actor(session))
+    )
+      return safeProblem('PC-AUTH-0005', request);
+    return NextResponse.json({ actor: actor(session), [view]: result.value }, { headers: noStore });
+  }
   const selected = query.data.resourceRef
     ? await read(
         request,
@@ -129,6 +224,30 @@ export async function readFactWorkbench(request: NextRequest) {
       operation.value.actionIntentId !== 'ACT-FACT_ARTIFACTS_UPDATE_RESOURCE-V1')
   )
     return safeProblem('PC-INTEGRATION-5001', request);
+  if (query.data.view) {
+    if (
+      selected &&
+      (selected.value.participantId !== `urn:openpc:participant:${session.participantId}` ||
+        selected.value.privacyDomainId !== `urn:openpc:privacy-domain:${session.privacyDomainId}`)
+    )
+      return safeProblem('PC-INTEGRATION-5001', request);
+    const current = await authenticated(request, runtime);
+    if (
+      !current ||
+      current.contextMode !== 'PARTICIPANT' ||
+      !current.privacyDomainId ||
+      JSON.stringify(actor(current)) !== JSON.stringify(actor(session))
+    )
+      return safeProblem('PC-AUTH-0005', request);
+    return NextResponse.json(
+      {
+        actor: actor(session),
+        selected: selected ? { artifact: selected.value, etag: selected.etag } : null,
+        operation: operation?.value ?? null,
+      },
+      { headers: noStore },
+    );
+  }
   const artifacts = await read(
     request,
     runtime,

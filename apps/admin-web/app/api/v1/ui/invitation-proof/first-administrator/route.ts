@@ -3,7 +3,7 @@ import { z } from 'zod';
 import {
   firstAdministratorState,
   firstAdministratorAssertionOptions,
-} from '../../../../../../lib/first-administrator-contract';
+} from '../../../../../../lib/workbench-shared/lib/first-administrator-contract';
 import { registrationOptionsSchema } from '../../local-bootstrap-runtime';
 import { invitationBootstrapCustody } from '../../local-invitation-proof';
 import {

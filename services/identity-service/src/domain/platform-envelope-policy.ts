@@ -140,33 +140,8 @@ export async function platformEnvelopePolicyScope(
       and maker_principal_id=$4 and catalog_operation_id='ID-OP-ENVELOPE-CREATE' and ${currentMutationCandidateSql('c')}`,
       [participantId, input.privacyDomainId, input.resourceId, principalId],
     );
-    if (selected.rowCount === 0) {
-      if (/^sha256:[0-9a-f]{64}$/u.test(input.stepUpCandidateDigest)) {
-        const custodyChange = await client.query(
-          `select 1 from control.mutation_candidate c
-           where participant_id=$1 and privacy_domain_id=$2 and resource_id=$3
-             and maker_principal_id=$4 and candidate_digest=$5
-             and action_intent_id='ACT-PARTICIPANTS_UPDATE_RESOURCE-V1'
-             and operation_class='UPDATE' and resource_type='participant'
-             and catalog_operation_id in ('ID-OP-PARTICIPANT-FIRST-ADMIN-ROTATE','ID-OP-PARTICIPANT-FIRST-ADMIN-REVOKE')
-             and candidate_document ? 'mandateId' and expected_revision>0
-             and state in ('PROPOSED','APPROVAL_REQUESTED','APPROVED')
-             and consumed_operation_id is null and expires_at>clock_timestamp()
-             and ${currentMutationCandidateSql('c')}`,
-          [
-            participantId,
-            input.privacyDomainId,
-            input.resourceId,
-            principalId,
-            Buffer.from(input.stepUpCandidateDigest.slice(7), 'hex'),
-          ],
-        );
-        // This is a different stored subject. Its bootstrap owner decides
-        // context eligibility; this handler grants no permission for it.
-        if (custodyChange.rowCount !== 0) return custodyChange.rowCount === 1 ? undefined : false;
-      }
+    if (selected.rowCount === 0)
       return initialPlatformEnvelopeStepUpEligible(client, participantId, principalId, input);
-    }
     const row = selected.rows[0];
     const parsed = typedEnvelopeCreateCandidate.safeParse(row?.document);
     return (

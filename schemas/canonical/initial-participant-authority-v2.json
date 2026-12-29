@@ -1,0 +1,33 @@
+{
+  "name": "pc.local.initial-participant-authority",
+  "typeName": "InitialParticipantAuthorityV2",
+  "ownerLane": "LANE-IDENTITY",
+  "version": 2,
+  "schemaVersion": "2.0.0",
+  "schemaId": 22509,
+  "purpose": "pc.local.initial-participant-authority.v2",
+  "purposeCode": 1011,
+  "fields": [
+    "participantId",
+    "privacyDomainId",
+    "principalId",
+    "mandateId",
+    "candidateDigest",
+    "provisioningPolicyDigest",
+    "envelopeId",
+    "assignmentId",
+    "roleId",
+    "actionIntentIds",
+    "resourceScope",
+    "confirmationDigests",
+    "validFromMs",
+    "validUntilMs",
+    "scopeCbor",
+    "platformContextId",
+    "platformAuthorityEpoch",
+    "participantEpoch",
+    "principalEpoch",
+    "administratorClass",
+    "administrationModel"
+  ]
+}

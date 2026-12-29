@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { identityEnvelopeRecoveryReceivingTrust } from './identity-envelope-recovery.js';
+import { legacyIdentityEnvelopeRecoveryReceivingTrust as identityEnvelopeRecoveryReceivingTrust } from './identity-envelope-recovery.js';
 import {
   platformRecoverySigner,
   independentRecoveryEnrollmentCustody,

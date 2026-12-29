@@ -1,6 +1,15 @@
+import { platformCataloguePolicyScope } from '../db/platform-catalogue-scope.js';
 import type { PoolClient } from 'pg';
+import {
+  foundationConfirmationAction,
+  foundationPolicyAdministration,
+} from '../../../../packages/security-kernel/src/foundation-policy-contract.js';
+import { onboardingOperations } from '../../../../packages/security-kernel/src/onboarding-identifiers.js';
+import { platformAdministrativeOperationTarget } from './platform-administrative-operation.js';
 import type { PolicyAuthorizationRequest } from './policy-authorization.js';
 import { platformEnvelopePolicyScope } from './platform-envelope-policy.js';
+import { isFoundationPolicyApprovalScope } from './platform-foundation-policy-approval.js';
+import { isFoundationPolicyUpdateStepUp } from './foundation-policy-step-up.js';
 
 /** A closed Platform governance gate; the policy owner still requires an unambiguous direct grant. */
 export async function platformBootstrapPolicyScope(
@@ -10,21 +19,52 @@ export async function platformBootstrapPolicyScope(
   sessionId: string,
   input: PolicyAuthorizationRequest,
 ): Promise<boolean> {
+  if (await platformCataloguePolicyScope(client, { ...input, participantId, principalId }))
+    return true;
   const envelope = await platformEnvelopePolicyScope(client, participantId, principalId, input);
   if (envelope !== undefined) return envelope;
+  const registered = await platformAdministrativeOperationTarget(client, {
+    participantId,
+    privacyDomainId: input.privacyDomainId,
+    catalogOperationId: input.catalogOperationId,
+    actionIntentId: input.actionIntentId,
+    resourceId: input.resourceId,
+  });
+  if (registered !== undefined) return registered;
+  if (await isFoundationPolicyApprovalScope(client, participantId, principalId, input)) return true;
+  if (await isFoundationPolicyUpdateStepUp(client, participantId, principalId, input)) return true;
+  const policyRead =
+    input.catalogOperationId === undefined &&
+    input.actionIntentId === foundationPolicyAdministration.readAction;
+  if (policyRead) {
+    const policy = await client.query(
+      `select 1 from control.foundation_policy policy
+       join control.participant participant on participant.participant_id=policy.participant_id
+       where policy.participant_id=$1 and policy.policy_id::text=$2 and policy.state='ACTIVE'
+         and participant.root_privacy_domain_id=$3::uuid`,
+      [participantId, input.resourceId, input.privacyDomainId],
+    );
+    return policy.rowCount === 1;
+  }
   // Explicit Platform grants still bound the target resource in the live policy query.
   // Lifecycle administration survives target suspension; source authority must remain live.
   if (
+    input.catalogOperationId === undefined &&
     input.actionIntentId === 'ACT-PARTICIPANTS_READ_COLLECTION-V1' &&
     input.resourceId === participantId
   )
     return true;
   if (
+    input.catalogOperationId === undefined &&
     input.actionIntentId === 'ACT-APPROVAL_REQUESTS_READ_COLLECTION-V1' &&
     input.resourceId === participantId
   )
     return true;
-  if (input.actionIntentId === 'ACT-PARTICIPANTS_READ_RESOURCE-V1') return true;
+  if (
+    input.catalogOperationId === undefined &&
+    input.actionIntentId === 'ACT-PARTICIPANTS_READ_RESOURCE-V1'
+  )
+    return true;
   if (
     input.resourceId !== participantId &&
     input.actionIntentId === 'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1' &&
@@ -45,11 +85,17 @@ export async function platformBootstrapPolicyScope(
   )
     return true;
   if (
+    input.catalogOperationId === undefined &&
     input.actionIntentId === 'ACT-POLICY_READ_EFFECTIVE_ACCESS-V1' &&
     input.resourceId === principalId
   )
     return true;
-  if (input.actionIntentId === 'ACT-IDENTITY_UPDATE_STEP_UP-V1' && input.resourceId === sessionId)
+  if (
+    (input.catalogOperationId === undefined ||
+      input.catalogOperationId === onboardingOperations.verifyWebAuthn) &&
+    input.actionIntentId === foundationConfirmationAction &&
+    input.resourceId === sessionId
+  )
     return true;
   if (
     ![
@@ -83,7 +129,7 @@ export async function platformBootstrapPolicyScope(
     left join control.approval_request approval on approval.participant_id=candidate.participant_id and approval.privacy_domain_id=candidate.privacy_domain_id
       and approval.subject_id=candidate.mutation_candidate_id and approval.subject_digest=candidate.candidate_digest
     where candidate.participant_id=$1 and candidate.privacy_domain_id=$2 and candidate.catalog_operation_id in ('ID-OP-PARTICIPANT-CREATE','ID-OP-PARTICIPANT-FIRST-ADMIN-ROTATE','ID-OP-PARTICIPANT-FIRST-ADMIN-REVOKE','ID-OP-PARTICIPANT-TRANSFER', 'ID-OP-PARTICIPANT-SHRINK', 'ID-OP-PARTICIPANT-ARCHIVE','ID-OP-PARTICIPANT-RESTORE','ID-OP-PLATFORM-SCOPE-PREPARE','ID-OP-PLATFORM-SCOPE-COMMIT')
-      and (candidate.catalog_operation_id in ('ID-OP-PLATFORM-SCOPE-PREPARE','ID-OP-PLATFORM-SCOPE-COMMIT') or candidate.candidate_document ? 'firstAdministrator' or candidate.candidate_document ? 'mandateId' or (candidate.catalog_operation_id in ('ID-OP-PARTICIPANT-TRANSFER', 'ID-OP-PARTICIPANT-SHRINK', 'ID-OP-PARTICIPANT-ARCHIVE','ID-OP-PARTICIPANT-RESTORE') and candidate.candidate_document ? 'mutation')) and (candidate.expires_at>clock_timestamp() or (candidate.state='CONSUMED' and $5 in ('ACT-PARTICIPANTS_READ_RESOURCE-V1','ACT-PARTICIPANTS_UPDATE_RESOURCE-V1'))
+      and (candidate.catalog_operation_id in ('ID-OP-PLATFORM-SCOPE-PREPARE','ID-OP-PLATFORM-SCOPE-COMMIT') or candidate.candidate_document ? 'firstAdministrator' or candidate.candidate_document ? 'mandateId' or (candidate.catalog_operation_id in ('ID-OP-PARTICIPANT-TRANSFER', 'ID-OP-PARTICIPANT-SHRINK', 'ID-OP-PARTICIPANT-ARCHIVE','ID-OP-PARTICIPANT-RESTORE') and candidate.candidate_document ? 'mutation')) and ( (candidate.catalog_operation_id='ID-OP-PARTICIPANT-CREATE' and $5 in ('ACT-PARTICIPANTS_READ_RESOURCE-V1','ACT-APPROVAL_REQUESTS_READ_RESOURCE-V1') and ($4=candidate.maker_principal_id::text or $4=approval.checker_principal_id::text)) or candidate.expires_at>clock_timestamp() or (candidate.state='CONSUMED' and $5 in ('ACT-PARTICIPANTS_READ_RESOURCE-V1','ACT-PARTICIPANTS_UPDATE_RESOURCE-V1'))
         or (candidate.catalog_operation_id in ('ID-OP-PLATFORM-SCOPE-PREPARE','ID-OP-PLATFORM-SCOPE-COMMIT')
           and approval.approval_request_id::text=$3
           and (($5='ACT-APPROVAL_REQUESTS_READ_RESOURCE-V1'

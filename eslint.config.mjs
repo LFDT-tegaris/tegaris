@@ -13,14 +13,7 @@ export default tseslint.config(
       '**/node_modules/**',
       '**/target/**',
       '**/test-results/**',
-      'deploy/compose/local/volumes/**',
-      ...(process.env.OPENPC_R11_CLI === '1'
-        ? []
-        : [
-            'apps/admin-cli/**',
-            'tests/integration/local-runtime/transaction-cli.mjs',
-            'tests/integration/local-runtime/administration-cli-readback.mjs',
-          ]),
+      ...(process.env.OPENPC_R11_CLI === '1' ? [] : ['apps/admin-cli/**']),
     ],
   },
   eslint.configs.recommended,

@@ -1,3 +1,4 @@
+import { readBlockAuthoritySchema } from './cigl/read-block-authority.js';
 import { z } from 'zod';
 
 export const digestSchema = z.string().regex(/^sha256:[0-9a-f]{64}$/u);
@@ -55,6 +56,7 @@ export const createProjectionPlanSchema = action
 
 export const createRuntimeTargetSchema = action
   .extend({
+    resourceId: uuidSchema.optional(),
     participantId: participantUrnSchema,
     desiredGenerationDigest: z.null(),
     activeGenerationDigest: z.null(),
@@ -70,7 +72,17 @@ const replacement = action
   })
   .strict();
 
-export const updateProviderProfileSchema = replacement;
+export const providerRenewalAuthorizationSchema = z
+  .object({
+    qualificationObservationDigest: digestSchema,
+    configurationDigest: digestSchema,
+    validUntil: timestampSchema,
+  })
+  .strict();
+
+export const updateProviderProfileSchema = replacement
+  .extend({ renewalAuthorization: providerRenewalAuthorizationSchema.optional() })
+  .strict();
 export const updateIndexerProfileSchema = replacement;
 export const updateProjectionPlanSchema = replacement;
 export const updateRuntimeTargetSchema = replacement;
@@ -108,6 +120,10 @@ export const createWorkItemSchema = action
 
 export const scopedReadSchema = z
   .object({
+    chainId: z
+      .string()
+      .regex(/^[1-9][0-9]{0,19}$/u)
+      .optional(),
     cursor: z
       .string()
       .max(2048)
@@ -116,7 +132,7 @@ export const scopedReadSchema = z
     limit: z.coerce.number().int().min(1).max(200).default(50),
     filter: z
       .string()
-      .regex(/^[A-Za-z][A-Za-z0-9_.-]{0,63}:(?:eq|ne|prefix):[^\r\n]{1,256}$/u)
+      .regex(/^[A-Za-z][A-Za-z0-9_.-]{0,63}:(?:eq|ne|prefix|contains):[^\r\n]{1,256}$/u)
       .optional(),
     sort: z
       .string()
@@ -230,6 +246,11 @@ export const providerProfileResponseSchema = z
     authority: z.literal('NEVER_GRANTS'),
     admissionScope: z.enum(['FULL_CORPUS', 'BOUNDED_QA']).nullable().optional(),
     historicalReorgConformance: z.enum(['OBSERVED', 'NOT_TESTED']).nullable().optional(),
+    readBlockAuthority: readBlockAuthoritySchema.nullable().optional(),
+    renewalAnchor: providerRenewalAuthorizationSchema
+      .omit({ validUntil: true })
+      .nullable()
+      .optional(),
     revision: uint64Schema,
     createdAt: timestampSchema,
     updatedAt: timestampSchema,

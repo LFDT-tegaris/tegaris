@@ -198,6 +198,7 @@ export async function readRecoveryWorkbench(request: NextRequest) {
       recoveryId: uuidSchema.optional(),
       principalId: uuidSchema.optional(),
       approvalRequestId: uuidSchema.optional(),
+      read: z.literal('resource').optional(),
     })
     .safeParse(Object.fromEntries(request.nextUrl.searchParams));
   if (
@@ -206,6 +207,26 @@ export async function readRecoveryWorkbench(request: NextRequest) {
       new Set(request.nextUrl.searchParams.keys()).size
   )
     return safeProblem('PC-DATA-6004', request);
+  if (query.data.read === 'resource') {
+    if (
+      Boolean(query.data.recoveryId) === Boolean(query.data.principalId) ||
+      query.data.cursor ||
+      query.data.approvalRequestId
+    )
+      return safeProblem('PC-DATA-6004', request);
+    const recovery = query.data.recoveryId
+      ? await caseReadback(runtime, session, query.data.recoveryId, request)
+      : undefined;
+    if (isResponse(recovery)) return recovery;
+    const qualification = query.data.principalId
+      ? await qualificationReadback(runtime, session, query.data.principalId, request)
+      : undefined;
+    if (isResponse(qualification)) return qualification;
+    const current = await authenticated(request, runtime);
+    if (!current || digest(actorBinding(current)) !== digest(actor))
+      return safeProblem('PC-AUTH-0005', request);
+    return NextResponse.json({ actor, recovery, qualification }, { headers: noStore });
+  }
   const filter = `${query.data.lane === 'maker' ? 'makerSubjectRef' : 'checkerSubjectRef'}:eq:urn:openpc:resource:${session.principalId}`;
   const params = new URLSearchParams({
     limit: '50',

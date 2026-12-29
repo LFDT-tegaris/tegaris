@@ -31,6 +31,7 @@ pub struct ProfilePublicationRequest<'a> {
 /// Only the scoped database owner can construct this value. Its artifact is a
 /// publication candidate with the original reviewed definition, never an edit
 /// to historical compilation or to the global shared grant owner.
+#[derive(Clone)]
 pub struct VerifiedProfilePublication {
     configured: ConfiguredMethodProfile,
     compilation_receipt_digest: Digest,
@@ -218,7 +219,7 @@ async fn prepare(
             tenant_id: participant,
             privacy_domain_id: privacy,
             policy_generation_digest: &installed.capsule.policy_bundle_digest,
-            workload_id: &pc_policy_core::invocation::active_invocation_workload(
+            workload_id: &pc_policy_core::invocation::active_invocation_scope_workload(
                 configuration,
                 &Digest::of(configuration),
                 participant,

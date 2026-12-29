@@ -1,12 +1,14 @@
+import { workbenchRead } from './workbench-read';
+import { newReviewLifetime, reviewIsCurrent, reviewLifetimeFields } from './review-lifetime';
 import { NextResponse, type NextRequest } from 'next/server';
 import { z } from 'zod';
+import { participantRoleActionIntents } from '../../../../../../packages/security-kernel/src/participant-administration-permissions';
+import { readApprovalSummaries } from './local-approval-summaries';
 import {
   approval,
   approvalCreateAction,
   approvalDecisionAction,
-  approvalPageSchema,
   approveGovernanceRequest,
-  checkerPrincipalId,
   contextAdmitted,
   csrf,
   digest,
@@ -15,17 +17,17 @@ import {
   ownerFailure,
   ownerJson,
   participantAction,
-  participantId,
-  privacyDomainId,
   publicHeaders,
   publicOperationSchema,
   timestampSchema,
   uuidSchema,
+  participantReadVerification,
 } from './local-governance-api';
 import {
   authenticated,
   hasJsonContentType,
   localRuntimeConfig,
+  localRuntimeStatus,
   openBffPayload,
   readPublicCommand,
   responseIds,
@@ -36,31 +38,62 @@ import {
   type LocalConfig,
 } from './local-runtime';
 
+import {
+  runtimeRoleProjectionFields,
+  runtimeRoleMetadata,
+  sameRuntimeRoleMetadata,
+} from '../../../../lib/workbench-shared/lib/runtime-role';
+import { runtimeInvocationCapabilities } from '../../../../../../packages/security-kernel/src/runtime-invocation-capabilities';
+import { authorityRoleClasses } from '../../../../../../packages/security-kernel/src/authority-role-classes';
+
 const noStore = { 'Cache-Control': 'no-store' };
 const revision = z.string().regex(/^(?:0|[1-9][0-9]*)$/u);
 const actions = z
   .array(z.string().regex(/^ACT-[A-Z0-9_]+-V[1-9][0-9]*$/u))
   .max(256)
   .refine((values) => new Set(values).size === values.length);
+const permissions = z
+  .array(z.string().min(1).max(256))
+  .max(256)
+  .refine((values) => new Set(values).size === values.length);
 const role = z
   .object({
     id: uuidSchema,
-    participantId: z.literal(participantId),
+    participantId: uuidSchema,
     roleId: z.string().regex(/^urn:openpc:role:[0-9a-f-]{36}$/u),
     displayName: z.string().min(1).max(160),
     actionIntentIds: actions,
+    permissionOperationIds: permissions.optional(),
+    ...runtimeRoleProjectionFields,
     state: z.enum(['ACTIVE', 'ARCHIVED']),
   })
   .strict();
 const record = role
-  .extend({ revision, origin: z.enum(['GOVERNED', 'MIGRATED_ASSIGNMENT', 'BOOTSTRAP']) })
+  .extend({
+    revision,
+    origin: z.enum(['GOVERNED', 'MIGRATED_ASSIGNMENT', 'BOOTSTRAP']),
+  })
   .strict();
 const readback = z.object({ effect: record, operationId: uuidSchema.nullable() }).strict();
+const summaryReadback = z
+  .object({
+    effect: z
+      .object({
+        id: uuidSchema,
+        participantId: uuidSchema,
+        roleId: z.string().regex(/^urn:openpc:role:[0-9a-f-]{36}$/u),
+        displayName: z.string().min(1).max(160),
+        state: z.enum(['ACTIVE', 'ARCHIVED']),
+        roleClass: z.literal(authorityRoleClasses.runtime).optional(),
+      })
+      .strict(),
+  })
+  .strict();
 const cataloguePage = z
   .object({
     items: z.array(readback).max(50),
-    nextCursor: uuidSchema.nullable(),
-    completeness: z.literal('COMPLETE'),
+    nextCursor: z.string().min(1).max(2048).nullable(),
+    completeness: z.enum(['COMPLETE', 'UNKNOWN']),
     authorizedEmpty: z.boolean(),
     observedAt: timestampSchema,
   })
@@ -96,6 +129,9 @@ const proposal = z
           consumed.effect.displayName !== value.proposedRole.displayName ||
           JSON.stringify(consumed.effect.actionIntentIds) !==
             JSON.stringify(value.proposedRole.actionIntentIds) ||
+          JSON.stringify(consumed.effect.permissionOperationIds) !==
+            JSON.stringify(value.proposedRole.permissionOperationIds) ||
+          !sameRuntimeRoleMetadata(consumed.effect, value.proposedRole) ||
           consumed.effect.state !== (value.mutation === 'CREATE' ? 'ACTIVE' : 'ARCHIVED') ||
           BigInt(consumed.effect.revision) !== BigInt(value.expectedRevision) + 1n ||
           (value.mutation === 'CREATE' &&
@@ -110,6 +146,7 @@ const reviewSchema = z
   .object({
     version: z.literal(1),
     issuedAt: z.number().int().nonnegative(),
+    ...reviewLifetimeFields,
     sessionId: uuidSchema,
     principalId: uuidSchema,
     contextEpoch: revision,
@@ -122,11 +159,21 @@ const reviewSchema = z
   })
   .strict();
 const preview = z.discriminatedUnion('command', [
+  z.strictObject({
+    command: z.literal('PREVIEW_CREATE_RUNTIME'),
+    displayName: z.string().trim().min(1).max(160),
+    runtimeCapabilityIds: z
+      .array(z.enum(runtimeInvocationCapabilities))
+      .max(7)
+      .refine((values) => new Set(values).size === values.length),
+    reason: z.string().trim().min(10).max(1024),
+  }),
   z
     .object({
       command: z.literal('PREVIEW_CREATE'),
       displayName: z.string().trim().min(1).max(160),
       actionIntentIds: actions,
+      permissionOperationIds: permissions.min(1),
       reason: z.string().trim().min(10).max(1024),
     })
     .strict(),
@@ -139,7 +186,12 @@ const preview = z.discriminatedUnion('command', [
     .strict(),
 ]);
 const tokenInput = z.discriminatedUnion('command', [
-  z.object({ command: z.literal('SUBMIT'), reviewToken: z.string().min(80).max(65536) }).strict(),
+  z
+    .object({
+      command: z.literal('SUBMIT'),
+      reviewToken: z.string().min(80).max(65536),
+    })
+    .strict(),
   z
     .object({
       command: z.literal('COMMIT'),
@@ -164,20 +216,30 @@ async function ownerRead<T>(
   path: string,
   schema: z.ZodType<T>,
   request: NextRequest,
+  verificationTarget?: string,
 ) {
-  const response = await fetch(`${runtime.publicApiUrl}/v1/participants/${participantId}/${path}`, {
-    cache: 'no-store',
-    headers: {
-      'Authorization': `Bearer ${session.sessionToken}`,
-      'OpenPC-Privacy-Domain-ID': `urn:openpc:privacy-domain:${privacyDomainId}`,
+  const response = await fetch(
+    `${runtime.publicApiUrl}/v1/participants/${session.participantId}/${path}`,
+    {
+      cache: 'no-store',
+      headers: {
+        ...(verificationTarget ? { 'OpenPC-Read-Verification': '1' } : {}),
+        'Authorization': `Bearer ${session.sessionToken}`,
+        'OpenPC-Privacy-Domain-ID': `urn:openpc:privacy-domain:${session.privacyDomainId}`,
+      },
     },
-  }).catch(() => undefined);
+  ).catch(() => undefined);
+  if (verificationTarget) {
+    const verification = await participantReadVerification(response, session, verificationTarget);
+    if (verification) return verification;
+  }
   return ownerJson(response, schema, request);
 }
 function responseReview(value: Review, runtime: LocalConfig) {
   return {
     reviewToken: sealBffPayload(value, runtime.cookieKey, 'role-review'),
     review: {
+      reviewExpiresAt: value.expiresAt ?? value.issuedAt + 1_800_000,
       mutation: value.mutation,
       proposedRole: value.proposedRole,
       reason: value.reason,
@@ -196,11 +258,11 @@ function openReview(token: string, runtime: LocalConfig, session: IdentitySessio
   const value = reviewSchema.safeParse(openBffPayload(token, runtime.cookieKey, 'role-review'));
   if (
     !value.success ||
-    value.data.issuedAt > Date.now() ||
-    Date.now() - value.data.issuedAt >= 1800000 ||
+    !reviewIsCurrent(value.data) ||
     value.data.sessionId !== session.sessionId ||
     value.data.principalId !== session.principalId ||
-    value.data.contextEpoch !== session.contextEpoch
+    value.data.contextEpoch !== session.contextEpoch ||
+    value.data.proposedRole.participantId !== session.participantId
   )
     return undefined;
   return value.data;
@@ -220,9 +282,11 @@ async function writeRole(
           roleId: value.proposedRole.id,
           displayName: value.proposedRole.displayName,
           actionIntentIds: value.proposedRole.actionIntentIds,
+          permissionOperationIds: value.proposedRole.permissionOperationIds,
+          ...runtimeRoleMetadata(value.proposedRole),
         }
       : {};
-  return fetch(`${runtime.publicApiUrl}/v1/participants/${participantId}/${target}`, {
+  return fetch(`${runtime.publicApiUrl}/v1/participants/${session.participantId}/${target}`, {
     method: 'POST',
     cache: 'no-store',
     headers: {
@@ -244,23 +308,29 @@ export async function readRoleWorkbench(request: NextRequest) {
   if (!runtime) return undefined;
   const session = await authenticated(request, runtime);
   if (!session || !contextAdmitted(session)) return safeProblem('PC-AUTH-0005', request);
+  const requestedRead = request.nextUrl.searchParams.get('read');
+  const projection = requestedRead === null ? undefined : workbenchRead.safeParse(requestedRead);
+  if (projection && !projection.success) return safeProblem('PC-DATA-6004', request);
+  const read = projection?.success ? projection.data : undefined;
+  const view = request.nextUrl.searchParams.get('view');
+  if (read === 'resource' && view !== null && !['full', 'summary'].includes(view))
+    return safeProblem('PC-DATA-6004', request);
   const cursor = request.nextUrl.searchParams.get('cursor');
   if (cursor && !z.string().min(1).max(8192).safeParse(cursor).success)
     return safeProblem('PC-DATA-6004', request);
   const roleId = request.nextUrl.searchParams.get('roleId');
   if (roleId && !uuidSchema.safeParse(roleId).success) return safeProblem('PC-DATA-6004', request);
-  const filter = `${session.role === 'viewer' ? 'checkerSubjectRef' : 'makerSubjectRef'}:eq:urn:openpc:resource:${session.principalId}`;
-  const response = await fetch(
-    `${runtime.publicApiUrl}/api/v1/approval-requests?limit=50&sort=-updatedAt&filter=${encodeURIComponent(filter)}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`,
-    {
-      cache: 'no-store',
-      headers: publicHeaders(runtime, session),
-    },
-  ).catch(() => undefined);
-  const page = await ownerJson(response, approvalPageSchema, request);
-  if (isResponse(page)) return page;
-  const approvals = [];
-  for (const item of page.items) {
+  if (
+    (read === 'resource' && !roleId) ||
+    (read && read !== 'resource' && roleId) ||
+    (read && cursor && read !== 'approvals')
+  )
+    return safeProblem('PC-DATA-6004', request);
+  const detailId = request.nextUrl.searchParams.get('detailApprovalId');
+  if (detailId) {
+    if (!uuidSchema.safeParse(detailId).success) return safeProblem('PC-DATA-6004', request);
+    const item = await approval(runtime, session, detailId, request);
+    if (isResponse(item)) return item;
     const detail = await ownerRead(
       runtime,
       session,
@@ -268,14 +338,12 @@ export async function readRoleWorkbench(request: NextRequest) {
       proposal,
       request,
     );
-    if (isResponse(detail)) {
-      // Other approval families and invisible candidates are omitted, never approved without a proposal.
-      if (detail.status === 404 || detail.status === 403) continue;
-      return detail;
-    }
+    if (isResponse(detail)) return detail;
     if (detail.candidateDigest !== item.candidateDigest)
       return safeProblem('PC-INTEGRATION-5001', request);
-    approvals.push({
+    if (detail.proposedRole.participantId !== session.participantId)
+      return safeProblem('PC-INTEGRATION-5001', request);
+    const fullApproval = {
       ...item,
       proposal: detail,
       stepUp: {
@@ -290,20 +358,52 @@ export async function readRoleWorkbench(request: NextRequest) {
           decision: 'APPROVE',
         }),
       },
-    });
+    };
+
+    return NextResponse.json(
+      {
+        actor: {
+          role: session.role,
+          sessionId: session.sessionId,
+          principalId: session.principalId,
+          participantId: session.participantId,
+          privacyDomainId: session.privacyDomainId,
+          contextEpoch: session.contextEpoch,
+        },
+        approval: fullApproval,
+      },
+      { headers: noStore },
+    );
   }
+  const page =
+    read === 'context' || read === 'resource'
+      ? { approvals: [], nextCursor: null, completeness: 'UNKNOWN' as const }
+      : await readApprovalSummaries(runtime, session, request, 'role', cursor);
+  if (isResponse(page)) return page;
+  const approvals = page.approvals;
   const effect = roleId
-    ? await ownerRead(runtime, session, `roles/${roleId}`, readback, request)
+    ? view === 'summary'
+      ? await ownerRead(runtime, session, `roles/${roleId}?view=summary`, summaryReadback, request)
+      : await ownerRead(
+          runtime,
+          session,
+          `roles/${roleId}`,
+          readback,
+          request,
+          read === 'resource' ? roleId : undefined,
+        )
     : undefined;
   if (isResponse(effect)) return effect;
+  if (effect && effect.effect.participantId !== session.participantId)
+    return safeProblem('PC-INTEGRATION-5001', request);
   return NextResponse.json(
     {
       actor: {
         role: session.role,
         sessionId: session.sessionId,
         principalId: session.principalId,
-        participantId,
-        privacyDomainId,
+        participantId: session.participantId,
+        privacyDomainId: session.privacyDomainId,
         contextEpoch: session.contextEpoch,
       },
       approvals,
@@ -329,7 +429,9 @@ export async function readRoleCatalogue(request: NextRequest) {
     .strictObject({
       search: z.string().trim().max(160).default(''),
       state: z.enum(['ALL', 'ACTIVE', 'ARCHIVED']).default('ALL'),
-      after: uuidSchema.optional(),
+      roleClass: z.enum(authorityRoleClasses).optional(),
+      view: z.enum(['full', 'summary']).default('full'),
+      cursor: z.string().min(1).max(2048).optional(),
       limit: z.coerce.number().int().min(1).max(50).default(25),
     })
     .safeParse(Object.fromEntries(request.nextUrl.searchParams));
@@ -337,12 +439,14 @@ export async function readRoleCatalogue(request: NextRequest) {
   const parameters = new URLSearchParams({
     search: query.data.search,
     state: query.data.state,
+    ...(query.data.roleClass ? { roleClass: query.data.roleClass } : {}),
+    view: query.data.view,
     limit: String(query.data.limit),
-    ...(query.data.after ? { after: query.data.after } : {}),
+    ...(query.data.cursor ? { cursor: query.data.cursor } : {}),
   });
   const schema = cataloguePage.extend({
     items: z
-      .array(readback.extend({ effect: record.extend({ participantId: uuidSchema }) }))
+      .array(query.data.view === 'summary' ? summaryReadback : readback)
       .max(query.data.limit),
   });
   const page = await ownerJson(
@@ -361,16 +465,16 @@ export async function readRoleCatalogue(request: NextRequest) {
   );
   if (isResponse(page)) return page;
   if (
-    page.authorizedEmpty !== (page.items.length === 0) ||
-    (page.nextCursor !== null &&
-      (page.items.length !== query.data.limit ||
-        page.nextCursor !== page.items.at(-1)?.effect.id)) ||
+    page.authorizedEmpty !== (page.items.length === 0 && page.nextCursor === null) ||
     page.items.some(
       ({ effect }, index) =>
         effect.participantId !== session.participantId ||
         (query.data.state !== 'ALL' && effect.state !== query.data.state) ||
-        !effect.displayName.toLowerCase().includes(query.data.search.toLowerCase()) ||
-        effect.id <= (page.items[index - 1]?.effect.id ?? query.data.after ?? ''),
+        (query.data.roleClass !== undefined && effect.roleClass !== query.data.roleClass) ||
+        ![effect.displayName, effect.id, effect.roleId].some((value) =>
+          value.toLowerCase().includes(query.data.search.toLowerCase()),
+        ) ||
+        (index > 0 && effect.id <= page.items[index - 1]!.effect.id),
     )
   )
     return safeProblem('PC-INTEGRATION-5001', request);
@@ -408,38 +512,55 @@ export async function mutateRoleWorkbench(request: NextRequest) {
   const raw = await readPublicCommand(request, 73_728);
   const previewInput = preview.safeParse(raw);
   if (previewInput.success) {
-    if (session.role !== 'operator') return safeProblem('PC-AUTH-0005', request);
     const input = previewInput.data;
     const old =
       input.command === 'PREVIEW_ARCHIVE'
         ? await ownerRead(runtime, session, `roles/${input.roleId}`, readback, request)
         : undefined;
     if (isResponse(old)) return old;
+    if (old && old.effect.participantId !== session.participantId)
+      return safeProblem('PC-INTEGRATION-5001', request);
     if (old && old.effect.state !== 'ACTIVE') return safeProblem('PC-DATA-6007', request);
+    if (
+      input.command === 'PREVIEW_CREATE' &&
+      JSON.stringify(participantRoleActionIntents(input.permissionOperationIds)) !==
+        JSON.stringify([...input.actionIntentIds].sort())
+    )
+      return safeProblem('PC-AUTH-0002', request);
     const id = old?.effect.id ?? responseIds().requestId;
     const proposedRole = role.parse(
       old
         ? {
             id,
-            participantId,
+            participantId: session.participantId,
             roleId: old.effect.roleId,
             displayName: old.effect.displayName,
             actionIntentIds: old.effect.actionIntentIds,
+            permissionOperationIds: old.effect.permissionOperationIds,
+            ...runtimeRoleMetadata(old.effect),
             state: 'ARCHIVED',
           }
         : {
             id,
-            participantId,
+            participantId: session.participantId,
             roleId: `urn:openpc:role:${id}`,
-            displayName: input.command === 'PREVIEW_CREATE' ? input.displayName : '',
+            displayName: input.command !== 'PREVIEW_ARCHIVE' ? input.displayName : '',
             actionIntentIds:
               input.command === 'PREVIEW_CREATE' ? [...input.actionIntentIds].sort() : [],
+            permissionOperationIds:
+              input.command === 'PREVIEW_CREATE' ? [...input.permissionOperationIds].sort() : [],
+            ...(input.command === 'PREVIEW_CREATE_RUNTIME'
+              ? {
+                  roleClass: authorityRoleClasses.runtime,
+                  runtimeCapabilityIds: [...input.runtimeCapabilityIds].sort(),
+                }
+              : {}),
             state: 'ACTIVE',
           },
     );
     const value = reviewSchema.parse({
       version: 1,
-      issuedAt: Date.now(),
+      ...newReviewLifetime(),
       sessionId: session.sessionId,
       principalId: session.principalId,
       contextEpoch: session.contextEpoch,
@@ -450,14 +571,21 @@ export async function mutateRoleWorkbench(request: NextRequest) {
       candidateDigest: digest(old ? { roleId: id, state: 'ARCHIVED' } : proposedRole),
       idempotencyKey: `role-workbench-${responseIds().requestId}`,
     });
-    return NextResponse.json(responseReview(value, runtime), { status: 201, headers: noStore });
+    return NextResponse.json(responseReview(value, runtime), {
+      status: 201,
+      headers: noStore,
+    });
   }
   const approved = approveInput.safeParse(raw);
   if (approved.success) {
-    if (session.role !== 'viewer') return safeProblem('PC-AUTH-0005', request);
     const current = await approval(runtime, session, approved.data.approvalRequestId, request);
     if (isResponse(current)) return current;
-    if (current.candidateDigest !== approved.data.candidateDigest)
+    if (
+      current.candidateDigest !== approved.data.candidateDigest ||
+      current.makerSubjectRef === `urn:openpc:resource:${session.principalId}` ||
+      (current.checkerSubjectRef !== null &&
+        current.checkerSubjectRef !== `urn:openpc:resource:${session.principalId}`)
+    )
       return safeProblem('PC-DATA-6007', request);
     const detail = await ownerRead(
       runtime,
@@ -467,12 +595,15 @@ export async function mutateRoleWorkbench(request: NextRequest) {
       request,
     );
     if (isResponse(detail)) return detail;
+    if (detail.proposedRole.participantId !== session.participantId)
+      return safeProblem('PC-INTEGRATION-5001', request);
     if (Date.parse(detail.expiresAt) <= Date.now()) return safeProblem('PC-DATA-6007', request);
-    return approveGovernanceRequest(runtime, session, approved.data.approvalRequestId, request);
+    return approveGovernanceRequest(runtime, session, approved.data.approvalRequestId, request, {
+      allowUnassignedChecker: true,
+    });
   }
   const token = tokenInput.safeParse(raw);
   if (!token.success) return safeProblem('PC-DATA-6004', request);
-  if (session.role !== 'operator') return safeProblem('PC-AUTH-0005', request);
   const value = openReview(token.data.reviewToken, runtime, session);
   if (!value) return safeProblem('PC-DATA-6007', request);
   if (token.data.command === 'SUBMIT') {
@@ -510,7 +641,7 @@ export async function mutateRoleWorkbench(request: NextRequest) {
         actionIntentDigest: approvalCreateAction.digest,
         candidateDigest: value.candidateDigest,
         makerSubjectRef: `urn:openpc:resource:${session.principalId}`,
-        checkerSubjectRef: `urn:openpc:resource:${checkerPrincipalId}`,
+        checkerSubjectRef: null,
         reason: value.reason,
       }),
     }).catch(() => undefined);
@@ -558,12 +689,37 @@ export async function mutateRoleWorkbench(request: NextRequest) {
       request,
     );
     if (isResponse(result)) return result;
+    // Archival only revokes sessions belonging to affected role members. Check
+    // the maker's actual session instead of forcing an unrelated administrator out.
+    const sessionStatus = await localRuntimeStatus(request);
+    if (!sessionStatus.ok) return safeProblem('PC-INTEGRATION-5001', request);
+    const observed = z
+      .object({
+        enabled: z.literal(true),
+        authenticated: z.boolean(),
+        sessionId: z.string().optional(),
+        principalId: z.string().optional(),
+        participantId: z.string().optional(),
+        privacyDomainId: z.string().optional(),
+        contextEpoch: z.string().optional(),
+        contextMode: z.string().optional(),
+      })
+      .safeParse(await sessionStatus.json().catch(() => undefined));
+    if (!observed.success) return safeProblem('PC-INTEGRATION-5001', request);
+    const sameSession =
+      observed.data.authenticated &&
+      observed.data.sessionId === session.sessionId &&
+      observed.data.principalId === session.principalId &&
+      observed.data.participantId === session.participantId &&
+      observed.data.privacyDomainId === session.privacyDomainId &&
+      observed.data.contextEpoch === session.contextEpoch &&
+      observed.data.contextMode === session.contextMode;
     return NextResponse.json(
       {
         ...result,
-        reauthenticationRequired: true,
+        reauthenticationRequired: !sameSession,
         truthState: 'SUCCESS',
-        reconciliation: 'READ_AFTER_REAUTHENTICATION',
+        reconciliation: sameSession ? 'READ_AUTHORITATIVE_EFFECT' : 'READ_AFTER_REAUTHENTICATION',
       },
       { status: 202, headers: noStore },
     );

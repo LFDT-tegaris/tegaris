@@ -46,12 +46,12 @@ export function platformRecoveryLeasePermissions(
   if (!administrator) throw new PlatformRecoveryError();
   const allowed = intent.preparation.successorScope.administration.actionIntentIds;
   const actions =
-    (enrollment.schemaVersion === 3 && !enrollment.source.activatedHandoff) ||
+    enrollment.schemaVersion === 3 ||
     (enrollment.schemaVersion === 4 && intent.approvalContinuation)
       ? platformRecoveryContinuationLeaseActions
       : platformRecoveryLeaseActions;
   const declaration =
-    (enrollment.schemaVersion === 3 && !enrollment.source.activatedHandoff) ||
+    enrollment.schemaVersion === 3 ||
     (enrollment.schemaVersion === 4 && intent.approvalContinuation)
       ? enrollment.source.originalAdministrators.find((a) => a.principalId === principalId)
       : undefined;
@@ -64,7 +64,7 @@ export function platformRecoveryLeasePermissions(
         declaration.grantable.administration.actionIntentIds.includes(action)),
   );
   if (
-    ((enrollment.schemaVersion === 3 && !enrollment.source.activatedHandoff) ||
+    (enrollment.schemaVersion === 3 ||
       (enrollment.schemaVersion === 4 && intent.approvalContinuation)) &&
     !actionIntentIds.includes('ACT-APPROVAL_REQUESTS_UPDATE_RESOURCE-V1')
   )

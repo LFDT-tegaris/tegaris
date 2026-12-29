@@ -44,6 +44,7 @@ CREATE OR REPLACE FUNCTION openpc.runtime_configuration_bindings_current(
          SELECT 1 FROM control.projection_plan p WHERE p.participant_id=p_participant
            AND p.privacy_domain_id=p_privacy AND p.projection_plan_id::text=binding->>'id'
            AND p.plan_digest=binding->>'digest' AND p.state<>'RETIRED')
+       WHEN 'PtvFactAdmissionProfile' THEN openpc.ptv_profile_binding_current(p_participant,p_privacy,binding) IS DISTINCT FROM true
        WHEN 'CiglSettings' THEN NOT EXISTS (
          SELECT 1 FROM control.cigl_settings p WHERE p.participant_id=p_participant
            AND p.privacy_domain_id=p_privacy AND p.cigl_settings_id::text=binding->>'id')

@@ -8,7 +8,7 @@ import {
 import { sha256 } from '../configuration/digest.js';
 import { digest, sequence } from './segment.js';
 
-// Each retention data class has its own policy; classes do not inherit policies.
+// C17 DATA/0001_initial.sql: these classes never inherit one another's policy.
 export const retentionDataClass = z.enum([
   'RAW_SOURCE_BODY',
   'NORMALIZED_JSON_PROJECTION',

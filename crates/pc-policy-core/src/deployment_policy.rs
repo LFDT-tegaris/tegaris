@@ -10,6 +10,8 @@ use crate::{semantics::uuid_v7, transaction_policy::TransactionPolicyV1};
 
 mod runtime;
 pub use runtime::ValidatedDeploymentPolicy;
+mod eligibility;
+pub use eligibility::{DeploymentEligibility, deployment_eligibility};
 pub(crate) use runtime::{validate_configuration, validate_selection};
 
 #[cfg(test)]

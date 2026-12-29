@@ -1,3 +1,4 @@
+import { migrationSourceUrl } from '../../fixtures/installation/migration-sources.js';
 import { execFile } from 'node:child_process';
 import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -9,8 +10,8 @@ import { Pool, type PoolClient } from 'pg';
 import { expect, it } from 'vitest';
 import type { InstalledFactConsumerProfile } from '../../../packages/security-kernel/src/index.js';
 import { requireFactConsumerProfile } from '../../../services/control-api/src/fact-consumers/profile-store.js';
-import { installInitialFleetConsumerProfile } from '../local-runtime/fact-consumer-bootstrap.js';
-import { installInitialFleetFailureSigner } from '../local-runtime/fact-failure-bootstrap.js';
+import { installInitialFleetConsumerProfile } from '../runtime-fixtures/fact-consumer-bootstrap.js';
+import { installInitialFleetFailureSigner } from '../runtime-fixtures/fact-failure-bootstrap.js';
 import { EvidenceCustody } from '../../../services/control-api/src/evidence/custody.js';
 import { ProtectedRemoteArchiveCustody } from '../../../services/control-api/src/evidence/protected-remote-custody.js';
 import { PostgresRemoteArchiveAttemptOwner } from '../../../services/control-api/src/evidence/remote-archive-owner.js';
@@ -98,7 +99,10 @@ const failureGuardUrl = new URL(
 const { factConsumerFailureGuardsSql } = (await import(failureGuardUrl.href)) as {
   factConsumerFailureGuardsSql: string;
 };
-const fixtureUrl = new URL('../local-runtime/evidence-remote-archive-fixture.mjs', import.meta.url);
+const fixtureUrl = new URL(
+  '../runtime-fixtures/evidence-remote-archive-fixture.mjs',
+  import.meta.url,
+);
 const { startRemoteArchiveFixture } = (await import(fixtureUrl.href)) as {
   startRemoteArchiveFixture(options: {
     root: string;
@@ -413,10 +417,7 @@ type FleetSchemaExpectations = {
 // temporary LIKE tables; never seed delivery, quarantine or work-item effects.
 async function fleetSchemaExpectations(admin: Pool): Promise<FleetSchemaExpectations> {
   const source = JSON.parse(
-    await readFile(
-      new URL('../../../migrations/postgres/control-api/meta/0098_snapshot.json', import.meta.url),
-      'utf8',
-    ),
+    await readFile(migrationSourceUrl('control-api/meta/0098_snapshot.json'), 'utf8'),
   ) as { tables: Record<string, FleetSchemaTable> };
   const relations: FleetSchemaExpectations['relations'] = {};
   let signerIndex: FleetIndex | undefined;

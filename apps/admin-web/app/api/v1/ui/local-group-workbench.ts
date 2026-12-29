@@ -8,8 +8,8 @@ import {
   groupReview,
   groupOperationIds,
   groupCataloguePage,
-} from '../../../../lib/group-workflow';
-import { recoveryActor } from '../../../../lib/recovery-workflow';
+} from '../../../../lib/workbench-shared/lib/group-workflow';
+import { recoveryActor } from '../../../../lib/workbench-shared/lib/recovery-workflow';
 import { actorBinding } from './local-recovery-model';
 import {
   approval,
@@ -388,6 +388,9 @@ export async function readGroupWorkbench(request: NextRequest) {
   const query = z
     .strictObject({
       lane: z.enum(['maker', 'checker']).default('checker'),
+      limit: z.coerce.number().int().min(1).max(50).default(50),
+      read: z.enum(['context', 'summary']).optional(),
+      detailApprovalId: uuid.optional(),
       cursor: z.string().max(8192).optional(),
       groupId: uuid.optional(),
       memberCursor: uuid.optional(),
@@ -400,6 +403,22 @@ export async function readGroupWorkbench(request: NextRequest) {
     [...request.nextUrl.searchParams.keys()].length !==
       new Set(request.nextUrl.searchParams.keys()).size ||
     !!query.data.resumeApprovalRequestId !== !!query.data.candidateDigest ||
+    (query.data.detailApprovalId !== undefined &&
+      (query.data.read !== undefined ||
+        query.data.groupId !== undefined ||
+        query.data.memberCursor !== undefined ||
+        query.data.resumeApprovalRequestId !== undefined ||
+        query.data.cursor !== undefined)) ||
+    (query.data.read === 'context' &&
+      (query.data.groupId !== undefined ||
+        query.data.memberCursor !== undefined ||
+        query.data.resumeApprovalRequestId !== undefined ||
+        query.data.cursor !== undefined)) ||
+    (query.data.read === 'summary' &&
+      (query.data.groupId !== undefined ||
+        query.data.memberCursor !== undefined ||
+        query.data.resumeApprovalRequestId !== undefined ||
+        query.data.detailApprovalId !== undefined)) ||
     (query.data.resumeApprovalRequestId !== undefined &&
       (query.data.groupId !== undefined ||
         query.data.memberCursor !== undefined ||
@@ -448,26 +467,106 @@ export async function readGroupWorkbench(request: NextRequest) {
     );
     return isResponse(result) ? result : NextResponse.json(result, { headers: noStore });
   }
+  if (query.data.read === 'context' && !query.data.detailApprovalId)
+    return NextResponse.json({ actor, approvals: [], nextCursor: null }, { headers: noStore });
+  const selected = query.data.detailApprovalId
+    ? await approval(runtime, session, query.data.detailApprovalId, request)
+    : undefined;
+  if (isResponse(selected)) return selected;
   const params = new URLSearchParams({
-    limit: '50',
+    limit: String(query.data.limit),
     sort: '-updatedAt',
     filter: `${query.data.lane === 'maker' ? 'makerSubjectRef' : 'checkerSubjectRef'}:eq:urn:openpc:resource:${actor.principalId}`,
     ...(query.data.cursor ? { cursor: query.data.cursor } : {}),
   });
-  const page = await ownerJson(
-    await fetch(`${runtime.publicApiUrl}/api/v1/approval-requests?${params}`, {
-      cache: 'no-store',
-      headers: publicHeaders(runtime, session),
-    }).catch(() => undefined),
-    approvalPageSchema,
-    request,
-  );
+  const page = selected
+    ? { items: [selected], nextCursor: null }
+    : await ownerJson(
+        await fetch(`${runtime.publicApiUrl}/api/v1/approval-requests?${params}`, {
+          cache: 'no-store',
+          headers: publicHeaders(runtime, session),
+        }).catch(() => undefined),
+        approvalPageSchema,
+        request,
+      );
   if (isResponse(page)) return page;
+  if (query.data.read === 'summary') {
+    if (
+      page.items.some(
+        (item) =>
+          (query.data.lane === 'maker' ? item.makerSubjectRef : item.checkerSubjectRef) !==
+          `urn:openpc:resource:${actor.principalId}`,
+      )
+    )
+      return safeProblem('PC-INTEGRATION-5001', request);
+    const params = new URLSearchParams({
+      digests: page.items.map((item) => item.candidateDigest).join(','),
+      approvalRequestIds: page.items.map((item) => item.approvalRequestId.slice(-36)).join(','),
+    });
+    const schema = z.strictObject({
+      items: z
+        .array(
+          z.strictObject({
+            candidateDigest: groupReview.shape.candidateDigest,
+            approvalRequestId: uuid,
+            makerPrincipalId: uuid,
+            catalogOperationId: z.enum(Object.values(groupOperationIds)),
+            state: z.string(),
+          }),
+        )
+        .max(50),
+    });
+    const result = page.items.length
+      ? await readOwner(runtime, session, `group-proposal-summaries?${params}`, schema, request)
+      : { items: [] };
+    if (isResponse(result)) return result;
+    const summaries = new Map(result.items.map((item) => [item.approvalRequestId, item]));
+    if (
+      summaries.size !== result.items.length ||
+      result.items.some(
+        (summary) =>
+          !page.items.some(
+            (item) =>
+              item.approvalRequestId.slice(-36) === summary.approvalRequestId &&
+              item.candidateDigest === summary.candidateDigest &&
+              item.makerSubjectRef === `urn:openpc:resource:${summary.makerPrincipalId}`,
+          ),
+      )
+    )
+      return safeProblem('PC-INTEGRATION-5001', request);
+    const current = await authenticated(request, runtime);
+    if (!current || digest(actorBinding(current)) !== digest(actor))
+      return safeProblem('PC-AUTH-0005', request);
+    return NextResponse.json(
+      {
+        actor,
+        approvals: page.items.flatMap((item) => {
+          const summary = summaries.get(item.approvalRequestId.slice(-36));
+          return summary
+            ? [
+                {
+                  approvalRequestId: item.approvalRequestId,
+                  candidateDigest: item.candidateDigest,
+                  state: item.state,
+                  summary: {
+                    candidateDigest: summary.candidateDigest,
+                    catalogOperationId: summary.catalogOperationId,
+                  },
+                },
+              ]
+            : [];
+        }),
+        nextCursor: page.nextCursor,
+      },
+      { headers: noStore },
+    );
+  }
   const approvals = [];
   for (const item of page.items) {
     if (
+      !query.data.detailApprovalId &&
       (query.data.lane === 'maker' ? item.makerSubjectRef : item.checkerSubjectRef) !==
-      `urn:openpc:resource:${actor.principalId}`
+        `urn:openpc:resource:${actor.principalId}`
     )
       return safeProblem('PC-INTEGRATION-5001', request);
     const detail = await proposal(
@@ -478,6 +577,7 @@ export async function readGroupWorkbench(request: NextRequest) {
       request,
     );
     if (isResponse(detail)) {
+      if (query.data.detailApprovalId) return detail;
       if ([403, 404].includes(detail.status)) continue;
       return detail;
     }
@@ -500,6 +600,8 @@ export async function readGroupWorkbench(request: NextRequest) {
       },
     });
   }
+  if (query.data.detailApprovalId)
+    return NextResponse.json({ actor, approval: approvals[0] }, { headers: noStore });
   return NextResponse.json({ actor, approvals, nextCursor: page.nextCursor }, { headers: noStore });
 }
 

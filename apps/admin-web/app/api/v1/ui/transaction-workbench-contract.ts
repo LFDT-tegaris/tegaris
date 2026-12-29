@@ -1,6 +1,19 @@
+import { recoverPolicyActivationSchema } from '../../../../../../services/module-registry/src/policy-activation-recovery-contract';
+import { policyActivationRecoveryOperation } from '../../../../../../packages/security-kernel/src/policy-activation-recovery-operation';
 import { walletBindingCreation } from '../../../../../../services/identity-service/src/domain/wallet-binding';
-import { walletBindingView } from '../../../../../../services/identity-service/src/contracts/wallet-binding-view';
-export { walletBindingView };
+import {
+  abiProvenanceSources,
+  MAX_ABI_SOURCE_BYTES,
+} from '../../../../../../services/control-api/src/configuration/contract-abi/provenance';
+import {
+  admitRuntimeCeilingSchema,
+  runtimeCeilingViewSchema,
+  runtimeCeilingOperation,
+} from '../../../../../../services/control-api/src/configuration/runtime-ceiling/contract';
+import {
+  moduleSuccessorOperation,
+  moduleSuccessorSchema,
+} from '../../../../../../services/module-registry/src/module-successor-contract';
 import { controlMutationForAction } from '../../../../../../packages/security-kernel/src/control-mutation-operations';
 import { participantAction } from './local-governance-api';
 import { renewPolicyActivationSchema } from '../../../../../../services/module-registry/src/policy-activation-renewal-contract';
@@ -25,13 +38,12 @@ import {
 import { deleteRawProofBatch } from '../../../../../../services/control-api/src/evidence/raw-deletion-contracts';
 import { deleteProjectionBatch } from '../../../../../../services/control-api/src/evidence/projection-deletion-contracts';
 import { deleteRuntimeArtifactBatch } from '../../../../../../services/control-api/src/evidence/runtime-artifact-deletion-contracts';
-import { transactionKinds, type TransactionKind } from '../../../../lib/transaction-workflow';
+import {
+  transactionKinds,
+  type TransactionKind,
+} from '../../../../lib/workbench-shared/lib/transaction-workflow';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import {
-  createRuntimeTargetProfileBindingSchema,
-  runtimeTargetProfileBindingResponseSchema,
-} from '../../../../../../services/control-api/src/configuration/runtime-profile/contract';
 import {
   configurationMutationForAction,
   configurationMutationOperation,
@@ -115,6 +127,11 @@ import {
   selectorFor,
 } from '../../../../../../services/control-api/src/configuration/contract-assets';
 
+import {
+  createExplorerProfileSchema,
+  registeredProfileResponseSchema,
+} from '../../../../../../services/control-api/src/configuration/privacy-explorer/profile-contract';
+
 export const transactionKindSchema = z.enum(transactionKinds);
 export type { TransactionKind };
 interface Operation {
@@ -130,7 +147,34 @@ interface Operation {
   disclosure?: { existence: string; payload: string };
 }
 
+export const walletBindingView = z.strictObject({
+  ...walletBindingCreation.shape,
+  participantId: z.uuidv7(),
+  privacyDomainId: z.uuidv7(),
+  state: z.enum(['ACTIVE', 'REVOKED']),
+  bindingEpoch: z.string().regex(/^[1-9][0-9]*$/u),
+  revision: z.string().regex(/^[1-9][0-9]*$/u),
+  operationId: z.uuidv7(),
+  permissionEffect: z.literal('NONE_WITHOUT_EFFECTIVE_AUTHORITY'),
+});
 const operations: Record<TransactionKind, Operation> = {
+  'runtime-ceiling': {
+    actionIntentId: runtimeCeilingOperation.actionIntentId,
+    evidenceClass: 'UPDATE_PARTICIPANTS',
+    collection: 'runtime-ceilings',
+    input: admitRuntimeCeilingSchema,
+    output: runtimeCeilingViewSchema,
+  },
+  'policy-activation-recovery': {
+    actionIntentId: policyActivationRecoveryOperation.actionIntentId,
+    evidenceClass: 'RECOVER_ACTIVATION_OCCURRENCE',
+    collection: 'policy-activation-recoveries',
+    readCollection: 'activation-occurrences',
+    input: recoverPolicyActivationSchema,
+    output: z
+      .object({ activationOccurrenceId: z.string(), state: z.string(), revision: z.string() })
+      .passthrough(),
+  },
   'policy-activation-renewal': {
     actionIntentId: 'ACT-POLICY_ACTIVATE_RELEASE-V1',
     evidenceClass: 'POLICY_ACTIVATION',
@@ -163,13 +207,6 @@ const operations: Record<TransactionKind, Operation> = {
     input: walletBindingCreation.extend({ participantId: z.uuidv7() }),
     output: walletBindingView,
   },
-  'runtime-profile-binding': {
-    actionIntentId: 'ACT-RUNTIME_TARGET_PROFILES_CREATE_RESOURCE-V1',
-    evidenceClass: 'RUNTIME_PROFILE_BINDING',
-    collection: 'runtime-target-profile-bindings',
-    input: createRuntimeTargetProfileBindingSchema,
-    output: runtimeTargetProfileBindingResponseSchema,
-  },
   'runtime-activation': {
     actionIntentId: 'ACT-RUNTIME_TARGETS_UPDATE_RESOURCE-V1',
     evidenceClass: 'UPDATE_RUNTIME_TARGETS',
@@ -185,6 +222,13 @@ const operations: Record<TransactionKind, Operation> = {
     suffix: 'admit',
     input: indexerAdmissionSchema,
     output: indexerProfileResponseSchema,
+  },
+  'explorer-profile': {
+    actionIntentId: createExplorerProfileSchema.shape.actionIntentId.value,
+    evidenceClass: 'EXPLORER_PROFILE_PUBLICATION',
+    collection: 'privacy-explorer-profiles',
+    input: createExplorerProfileSchema,
+    output: registeredProfileResponseSchema,
   },
   'provider-profile': {
     actionIntentId: 'ACT-PROVIDER_PROFILES_CREATE_RESOURCE-V1',
@@ -326,6 +370,15 @@ const operations: Record<TransactionKind, Operation> = {
     collection: 'modules',
     suffix: 'activate',
     input: moduleLifecycleSchema('ACT-MODULE_ACTIVATE_RESOURCE-V1'),
+    output: moduleReleaseResponseSchema,
+    disclosure: { existence: 'AUTHORIZED_TYPE_ONLY', payload: 'AUTHORIZED_MINIMAL' },
+  },
+  'module-upgrade': {
+    actionIntentId: moduleSuccessorOperation.actionIntentId,
+    evidenceClass: 'UPDATE_MODULES',
+    collection: 'modules',
+    suffix: 'upgrade',
+    input: moduleSuccessorSchema,
     output: moduleReleaseResponseSchema,
     disclosure: { existence: 'AUTHORIZED_TYPE_ONLY', payload: 'AUTHORIZED_MINIMAL' },
   },
@@ -508,17 +561,21 @@ const operations: Record<TransactionKind, Operation> = {
 export function transactionOperation(kind: TransactionKind) {
   const operation = operations[kind];
   const binding =
-    kind === 'wallet-binding'
-      ? controlMutationForAction(participantAction.id, 'ID-OP-WALLET-BINDING-CREATE')!
-      : kind === 'policy-activation-renewal'
-        ? configurationMutationOperation('CFG-OP-RENEW-POLICY-ACTIVATION')
-        : kind === 'module-registration'
-          ? moduleRegistrationOperation
-          : kind === 'module-install' || kind === 'module-enable'
-            ? moduleMutationOperation(
-                kind === 'module-install' ? 'MOD-OP-INSTALL' : 'MOD-OP-ENABLE',
-              )!
-            : configurationMutationForAction(operation.actionIntentId)!;
+    kind === 'runtime-ceiling'
+      ? runtimeCeilingOperation
+      : kind === 'module-upgrade'
+        ? moduleSuccessorOperation
+        : kind === 'wallet-binding'
+          ? controlMutationForAction(participantAction.id, 'ID-OP-WALLET-BINDING-CREATE')!
+          : kind === 'policy-activation-renewal'
+            ? configurationMutationOperation('CFG-OP-RENEW-POLICY-ACTIVATION')
+            : kind === 'module-registration'
+              ? moduleRegistrationOperation
+              : kind === 'module-install' || kind === 'module-enable'
+                ? moduleMutationOperation(
+                    kind === 'module-install' ? 'MOD-OP-INSTALL' : 'MOD-OP-ENABLE',
+                  )!
+                : configurationMutationForAction(operation.actionIntentId)!;
   // Exact existing action registry encoding (NUL-separated UTF-8), not an
   // authority assertion. The real owner independently checks this digest.
   const digest = createHash('sha256')
@@ -541,7 +598,7 @@ export function transactionOperation(kind: TransactionKind) {
     ...operation,
     binding,
     actionIntentDigest:
-      kind === 'wallet-binding'
+      kind === 'wallet-binding' || kind === 'runtime-ceiling'
         ? participantAction.digest
         : kind === 'policy-activation-renewal'
           ? 'sha256:6dd0e7edc1933d43beb79a0156559f9fc56f729fbc761cfb7770dd50bce8734c'
@@ -570,15 +627,18 @@ export function transactionCandidate(
   if (kind === 'contract-abi') {
     const source = z
       .strictObject({
+        resourceId: z.uuidv7().optional(),
         abiSource: z.string().min(1),
-        source: z.enum(['LOCAL_FIXTURE', 'SOURCE_REPOSITORY', 'AUTHENTICATED_REGISTRY']),
+        source: z.enum(abiProvenanceSources),
         locator: z.string().min(1).max(2048),
         retrievedAt: z.iso.datetime({ offset: true }),
       })
       .parse(fields);
     const abi = z.array(z.unknown()).parse(JSON.parse(source.abiSource));
     const bytes = Buffer.from(source.abiSource, 'utf8');
+    if (bytes.length > MAX_ABI_SOURCE_BYTES) throw new Error('ABI source exceeds its byte limit');
     fields = {
+      ...(source.resourceId === undefined ? {} : { resourceId: source.resourceId }),
       abi,
       sourceDocument: bytes.toString('base64'),
       abiDigest: `sha256:${createHash('sha256').update(canonicalAbiBytes(abi)).digest('hex')}`,
@@ -620,7 +680,7 @@ export function transactionMutationPath(
   targetRef?: string,
 ) {
   const operation = transactionOperation(kind);
-  if (kind === 'policy-activation-renewal') {
+  if (kind === 'policy-activation-renewal' || kind === 'policy-activation-recovery') {
     const target = z
       .string()
       .regex(/^urn:openpc:resource:[0-9a-f-]{36}$/u)
@@ -645,5 +705,9 @@ export function transactionMutationPath(
 }
 
 export function transactionKindForAction(action: string): TransactionKind | undefined {
-  return transactionKindSchema.options.find((kind) => operations[kind].actionIntentId === action);
+  // Runtime-ceiling uses the shared Participant UPDATE action. Its exact
+  // catalogue operation, retained by the owner, selects that kind separately.
+  return transactionKindSchema.options.find(
+    (kind) => kind !== 'runtime-ceiling' && operations[kind].actionIntentId === action,
+  );
 }

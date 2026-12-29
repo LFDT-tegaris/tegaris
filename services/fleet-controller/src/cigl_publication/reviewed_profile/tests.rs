@@ -57,6 +57,16 @@ async fn context<'a>(
 #[tokio::test]
 #[ignore = "requires the public analysis/review and live target producer in run-decision-owner.py --cigl-analysis"]
 async fn postgres_review_compiles_exact_sources_and_complete_shared_grants() {
+    run_reviewed_profile_publication(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires genuine public CIGL review and publication in the isolated retry source qualifier"]
+async fn postgres_review_compiles_public_retry_sources() {
+    run_reviewed_profile_publication(true).await;
+}
+
+async fn run_reviewed_profile_publication(source_qualification_only: bool) {
     let root =
         std::path::PathBuf::from(std::env::var("OPENPC_ASTRA05_DECISION_OWNER_ROOT").unwrap());
     let source: Value =
@@ -425,6 +435,14 @@ async fn postgres_review_compiles_exact_sources_and_complete_shared_grants() {
         "Reviewed graph retained; exact current shared grants pinned",
     )
     .unwrap();
+    // The selected retry qualifier owns activation and real worker failure.
+    // This supporting prefix still executes the actual compiler, publication
+    // admission and forbidden-source checks; the complete test retains its
+    // original activation, withdrawal and recovery suffix.
+    if source_qualification_only {
+        pool.close().await;
+        return;
+    }
     let queued: Value =
         serde_json::from_slice(&wait_file(&root, "profile-activation-queued.json").await).unwrap();
     let admin = sqlx::postgres::PgPoolOptions::new()
@@ -712,4 +730,69 @@ async fn postgres_review_compiles_exact_sources_and_complete_shared_grants() {
     )
     .unwrap();
     pool.close().await;
+}
+
+#[test]
+fn read_and_write_job_kind_bindings_reject_substitution() {
+    let base = serde_json::json!({
+        "analysisId":"analysis", "targetRuntimeId":"target",
+        "capsuleDigest":"ab".repeat(32), "participantId":"participant",
+        "privacyDomainId":"privacy", "workloadId":"workload",
+        "rootRuntimeBindingId":"binding", "rootContractMethodPolicyId":"method",
+        "policyGenerationDigest":"cd".repeat(32), "createdAtMs":100, "expiresAtMs":200,
+    });
+    let read = serde_json::json!({"schemaVersion":"2.0", "executionKind":"ETH_CALL",
+        "executionContextVersion":"1.0", "callIntentDigest":format!("sha256:{}", "ef".repeat(32))});
+    assert!(matches!(
+        bind_job_kind(&read, base.clone()).unwrap(),
+        AnalysisJobBindings::Read(_)
+    ));
+    let signed = serde_json::json!({"transactionHash":format!("0x{}", "01".repeat(32))});
+    assert!(matches!(
+        bind_job_kind(&signed, base.clone()).unwrap(),
+        AnalysisJobBindings::Signed(_)
+    ));
+    for (key, value) in [
+        (
+            "transactionHash",
+            serde_json::json!(format!("0x{}", "01".repeat(32))),
+        ),
+        ("schemaVersion", serde_json::json!("1.0")),
+        ("executionKind", serde_json::json!("RAW_SUBMISSION")),
+        ("executionContextVersion", serde_json::json!("2.0")),
+        ("callIntentDigest", serde_json::json!("ef".repeat(32))),
+    ] {
+        let mut wrong = read.clone();
+        wrong[key] = value;
+        assert!(
+            bind_job_kind(&wrong, base.clone()).is_err(),
+            "accepted mixed or wrong read {key}"
+        );
+    }
+    for key in [
+        "schemaVersion",
+        "executionKind",
+        "executionContextVersion",
+        "callIntentDigest",
+    ] {
+        let mut wrong = read.clone();
+        wrong.as_object_mut().unwrap().remove(key);
+        assert!(
+            bind_job_kind(&wrong, base.clone()).is_err(),
+            "accepted missing read {key}"
+        );
+    }
+    for (key, value) in [
+        ("schemaVersion", "2.0"),
+        ("executionContextVersion", "1.0"),
+        ("callIntentDigest", "sha256:bad"),
+    ] {
+        let mut wrong = signed.clone();
+        wrong[key] = serde_json::json!(value);
+        assert!(
+            bind_job_kind(&wrong, base.clone()).is_err(),
+            "accepted read field on signed job {key}"
+        );
+    }
+    assert!(bind_job_kind(&serde_json::json!({}), base).is_err());
 }

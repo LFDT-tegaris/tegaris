@@ -596,7 +596,6 @@ export function prepareNotificationDelivery(
   return prepareNotificationDeliveryCore(pool, kernel, socket, value, lease);
 }
 
-/** Leased production entry; original API remains available to existing owners. */
 export function prepareNotificationDeliveryLeased(
   lease: unknown,
   pool: Pool,

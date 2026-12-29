@@ -7,10 +7,14 @@ use std::{collections::BTreeMap, future::Future, path::Path, pin::Pin, sync::Mut
 use pc_runtime_types::{
     AttemptResolution, BrokerCapability, DecisionEffect, Digest, LocalJournal,
     PURPOSE_BROKER_CAPABILITY_V1, ProviderResponse, PurposeVerifier, RequestClass, RuntimeBindings,
-    RuntimeDecision, RuntimeError, RuntimeRequest, RuntimeResult, SignedEnvelope, canonical_bytes,
+    RuntimeDecision, RuntimeError, RuntimeRequest, RuntimeResult, SignedEnvelope,
 };
 
+mod event_query;
+pub mod event_stream;
 mod journal;
+pub mod journal_upgrade;
+mod wallet_replay;
 pub mod write_dispatch;
 use journal::BrokerJournal;
 pub use journal::{ReadAttemptMetadata, ReadAttemptStatus};
@@ -117,7 +121,10 @@ impl BrokerService {
         directory: &Path,
     ) -> RuntimeResult<Self> {
         let mut service = Self::new(capability_public_key, replay_capacity)?;
-        service.journal = Mutex::new(BrokerJournal::open(directory, target_id, replay_capacity)?);
+        service.journal = Mutex::new(BrokerJournal::open(directory, target_id, replay_capacity).map_err(|error| {
+            eprintln!("{}", serde_json::json!({"event":"broker_journal_rejected", "stage":"OPEN", "pcCode":error.pc_code()}));
+            error
+        })?);
         Ok(service)
     }
 
@@ -215,7 +222,7 @@ impl BrokerService {
         expected_anchor: &Digest,
         read_law: ReadLaw,
     ) -> RuntimeResult<PreparedReadDispatch> {
-        // M29 is inactive and unqualified, and no authenticated producer owns the exact
+        // M29 is inactive and unqualified in C17, and no authenticated producer owns the exact
         // signed-transaction hash. Reject before capability inspection, replay consumption,
         // sequence allocation or journal state. A locally synthesized request digest is never a
         // transaction identity.
@@ -347,7 +354,7 @@ impl BrokerService {
         }
         request.validate_digest()?;
         if decision.effect != DecisionEffect::AllowForward
-            || decision.pc_code != "PC-RUNTIME-0000"
+            || decision.pc_code != pc_runtime_types::RUNTIME_SUCCESS_CODE
             || claims.request_digest != request.request_digest
             || claims.request_class != request.class
             || claims.decision_digest != decision.decision_digest
@@ -435,19 +442,7 @@ impl BrokerService {
         attempt_id: &str,
         outcome: &RuntimeResult<AttemptResolution>,
     ) -> RuntimeResult<()> {
-        let mut guard = self
-            .journal
-            .lock()
-            .map_err(|_| RuntimeError::RuntimeUnavailable)?;
-        let mut next = guard.state()?.clone();
-        let record = next
-            .attempts
-            .get_mut(attempt_id)
-            .ok_or(RuntimeError::InvalidInput)?;
-        if record.status != ReadAttemptStatus::Admitted {
-            return Err(RuntimeError::Replay);
-        }
-        record.status = match outcome {
+        let status = match outcome {
             Ok(result) => ReadAttemptStatus::Completed {
                 effect: result.effect,
                 pc_code: result.pc_code.clone(),
@@ -463,6 +458,30 @@ impl BrokerService {
                 pc_code: error.pc_code().into(),
             },
         };
+        self.finish_attempt(attempt_id, status)
+    }
+
+    fn finish_attempt(&self, attempt_id: &str, status: ReadAttemptStatus) -> RuntimeResult<()> {
+        let mut guard = self
+            .journal
+            .lock()
+            .map_err(|_| RuntimeError::RuntimeUnavailable)?;
+        let mut next = guard.state()?.clone();
+        let record = next
+            .attempts
+            .get_mut(attempt_id)
+            .ok_or(RuntimeError::InvalidInput)?;
+        if record.status != ReadAttemptStatus::Admitted {
+            return Err(RuntimeError::Replay);
+        }
+        if matches!(
+            status,
+            ReadAttemptStatus::Admitted | ReadAttemptStatus::Interrupted
+        ) {
+            return Err(RuntimeError::InvalidInput);
+        }
+        status.validate(attempt_id, &record.request_digest)?;
+        record.status = status;
         guard.commit(next)
     }
 
@@ -564,12 +583,13 @@ impl BrokerService {
             request_digest: request_digest.clone(),
             signed_transaction_hash: None,
             effect: DecisionEffect::AllowForward,
-            pc_code: "PC-RUNTIME-0000".to_owned(),
-            evidence_digest: Digest::of(canonical_bytes(&(
+            pc_code: pc_runtime_types::RUNTIME_SUCCESS_CODE.to_owned(),
+            evidence_digest: ReadAttemptStatus::completion_digest(
                 attempt_id,
                 request_digest,
                 &response.response_digest,
-            ))?),
+                None,
+            )?,
             response: Some(response),
         })
     }
@@ -896,9 +916,11 @@ mod tests {
 
     #[test]
     fn rejected_prepared_dispatch_is_terminal_and_restart_safe() {
-        let root = std::env::var_os("OPENPC_TEST_TMP_ROOT")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("Agents/tmp")
             .join(format!("broker-reject-{}", std::process::id()));
         if root.exists() {
             std::fs::remove_dir_all(&root).unwrap();

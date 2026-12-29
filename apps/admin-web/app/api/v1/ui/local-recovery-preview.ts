@@ -1,6 +1,6 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { z } from 'zod';
-import { recoveryReview } from '../../../../lib/recovery-workflow';
+import { recoveryReview } from '../../../../lib/workbench-shared/lib/recovery-workflow';
 import { digest, isResponse, participantAction, uuidSchema } from './local-governance-api';
 import { responseIds, safeProblem, type IdentitySession, type LocalConfig } from './local-runtime';
 import {

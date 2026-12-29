@@ -1,0 +1,19 @@
+{
+  "original": {
+    "project": "openpc-local",
+    "network": "openpc-local_default"
+  },
+  "databases": {
+    "control": { "service": "control-pg", "name": "openpc_control", "user": "openpc_control" },
+    "fact": { "service": "fact-pg", "name": "openpc_facts", "user": "openpc_facts" }
+  },
+  "services": {
+    "api": "control-api",
+    "identity": "identity-service",
+    "issuer": "workload-issuer",
+    "fleet": "control-worker",
+    "target": "runtime-target",
+    "protectedGateway": "runtime-envoy",
+    "fact": "fact-service"
+  }
+}

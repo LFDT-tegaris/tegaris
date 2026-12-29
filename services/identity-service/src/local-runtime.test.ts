@@ -4,10 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { IdentityKernelError } from './domain/identity-errors.js';
-import * as sessionContext from './domain/session-privacy-context.js';
-import * as policyAuthorization from './domain/policy-authorization.js';
+import { afterEach, describe, expect, it } from 'vitest';
 
 import {
   buildLocalIdentityRuntime,
@@ -106,6 +103,20 @@ afterEach(async () => {
 });
 
 describe('local identity runtime boundary', () => {
+  it('keeps the Identity runtime available when Explorer registration is disabled or invalid', async () => {
+    const { environment } = await fixture();
+    const disabled = await readLocalIdentityRuntimeConfig(environment);
+    expect(disabled.explorerRegistration).toEqual({ status: 'disabled' });
+    const unavailable = await readLocalIdentityRuntimeConfig({
+      ...environment,
+      OPENPC_PRIVACY_EXPLORER_INTEGRATION: '1',
+      IDENTITY_EXPLORER_REGISTRATION_FILE: '/missing',
+    });
+    expect(unavailable.explorerRegistration).toEqual({ status: 'unavailable' });
+    expect(unavailable.IDENTITY_OIDC_ISSUER).toBe(environment.IDENTITY_OIDC_ISSUER);
+    expect(unavailable.IDENTITY_OIDC_CLIENT_ID).toBe(environment.IDENTITY_OIDC_CLIENT_ID);
+  });
+
   it('requires a complete explicit QA issuer profile and fails closed on missing installed inputs', async () => {
     const { environment, paths } = await fixture();
     const selected = {
@@ -250,6 +261,22 @@ describe('local identity runtime boundary', () => {
     await expect(
       readLocalIdentityRuntimeConfig({
         ...environment,
+        OPENPC_LOCAL_RUNTIME_QA_FIXTURE: '1',
+        OPENPC_LOCAL_QA_DURATION_PROFILE: 'LOCAL_QA_10X',
+        IDENTITY_LOCAL_QA_RUNTIME_SNAPSHOT_TTL_MS: '36000000',
+      }),
+    ).resolves.toMatchObject({ IDENTITY_LOCAL_QA_RUNTIME_SNAPSHOT_TTL_MS: 36_000_000 });
+    await expect(
+      readLocalIdentityRuntimeConfig({
+        ...environment,
+        OPENPC_LOCAL_RUNTIME_QA_FIXTURE: '1',
+        OPENPC_LOCAL_QA_DURATION_PROFILE: 'LOCAL_QA_10X',
+        IDENTITY_LOCAL_QA_RUNTIME_SNAPSHOT_TTL_MS: '36000001',
+      }),
+    ).rejects.toThrow();
+    await expect(
+      readLocalIdentityRuntimeConfig({
+        ...environment,
         IDENTITY_LOCAL_QA_SESSION_TIMEOUT_MS: '86400000',
       }),
     ).resolves.toMatchObject({ IDENTITY_LOCAL_QA_SESSION_TIMEOUT_MS: 86_400_000 });
@@ -375,106 +402,3 @@ it('validates recovery lifetimes before loading runtime secrets', async () => {
     }),
   ).rejects.toThrow();
 });
-
-it.each([
-  [new IdentityKernelError('PC-AUTH-0003'), 401, 'PC-AUTH-0005'],
-  [new Error('private database failure'), 503, 'PC-INTEGRATION-5001'],
-  [new IdentityKernelError('PC-IDENTITY-1004'), 503, 'PC-INTEGRATION-5001'],
-  [
-    Object.assign(new Error('private failure'), { code: 'PC-AUTH-0003' }),
-    503,
-    'PC-INTEGRATION-5001',
-  ],
-] as const)(
-  'distinguishes authoritative session denial from failed session reads (%s)',
-  async (error, status, code) => {
-    const { environment } = await fixture();
-    const config = await readLocalIdentityRuntimeConfig(environment);
-    const runtime = await buildLocalIdentityRuntime(config);
-    const snapshot = vi.spyOn(runtime.kernel, 'sessionSnapshot').mockRejectedValue(error);
-    try {
-      const response = await runtime.app.inject({
-        method: 'POST',
-        url: '/internal/v1/local/session/validate',
-        headers: { authorization: `Bearer ${config.internalToken}` },
-        payload: { sessionToken: 'original-private-token' },
-      });
-      expect(response.statusCode).toBe(status);
-      expect(response.json()).toEqual({ code });
-      expect(response.body).not.toContain('private');
-    } finally {
-      snapshot.mockRestore();
-      await runtime.app.close();
-      await runtime.pool.end();
-    }
-  },
-);
-
-it.each([
-  [new Error('private authority service failure'), 503],
-  [new IdentityKernelError('PC-IDENTITY-1002'), 200],
-  [new IdentityKernelError('PC-IDENTITY-1004'), 503],
-] as const)(
-  'distinguishes optional Platform eligibility denial from unavailability (%s)',
-  async (error, status) => {
-    const { environment } = await fixture();
-    const config = await readLocalIdentityRuntimeConfig(environment);
-    const runtime = await buildLocalIdentityRuntime(config);
-    const participantId = environment.IDENTITY_LOCAL_PARTICIPANT_ID;
-    const now = new Date();
-    const snapshot = vi.spyOn(runtime.kernel, 'sessionSnapshot').mockResolvedValue({
-      sessionId: '018f0000-0000-7000-8000-000000000701',
-      sessionToken: 'original-private-token',
-      principalId: environment.IDENTITY_LOCAL_OPERATOR_PRINCIPAL_ID,
-      participantId,
-      contextMode: 'PLATFORM',
-      contextEpoch: '1',
-      participantEpoch: '1',
-      authorityEpoch: '1',
-      sessionEpoch: '1',
-      refreshFamilyId: '018f0000-0000-7000-8000-000000000702',
-      state: 'ACTIVE',
-      issuedAt: now,
-      lastSeenAt: now,
-      idleExpiresAt: new Date(now.getTime() + 60000),
-      absoluteExpiresAt: new Date(now.getTime() + 60000),
-    });
-    const privacy = vi
-      .spyOn(sessionContext, 'sessionPrivacyContext')
-      .mockResolvedValue(environment.IDENTITY_LOCAL_PRIVACY_DOMAIN_ID);
-    const contexts = vi
-      .spyOn(sessionContext, 'availableSessionPrivacyContexts')
-      .mockResolvedValue([]);
-    const authority = vi
-      .spyOn(policyAuthorization, 'authorizeLocalPolicyAction')
-      .mockRejectedValue(error);
-    try {
-      const response = await runtime.app.inject({
-        method: 'POST',
-        url: '/internal/v1/local/session/validate',
-        headers: { authorization: `Bearer ${config.internalToken}` },
-        payload: { sessionToken: 'original-private-token' },
-      });
-      expect(authority).toHaveBeenCalledOnce();
-      expect(response.statusCode).toBe(status);
-      if (status === 200) {
-        expect(response.json()).toMatchObject({
-          contextMode: 'PLATFORM',
-          platformBootstrapEligible: false,
-          availableContexts: [],
-        });
-        expect(contexts).toHaveBeenCalledOnce();
-      } else {
-        expect(response.json()).toEqual({ code: 'PC-INTEGRATION-5001' });
-        expect(contexts).not.toHaveBeenCalled();
-      }
-    } finally {
-      snapshot.mockRestore();
-      privacy.mockRestore();
-      contexts.mockRestore();
-      authority.mockRestore();
-      await runtime.app.close();
-      await runtime.pool.end();
-    }
-  },
-);

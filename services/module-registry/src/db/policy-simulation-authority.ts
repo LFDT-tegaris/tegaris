@@ -13,11 +13,6 @@ interface SimulationAuthorityRow {
   readonly workloadId: string;
 }
 
-interface SimulationAuthorityChoice extends SimulationAuthorityRow {
-  readonly workloadDisplayLabel: string;
-  readonly roleDisplayName: string;
-}
-
 export interface ResolvedSimulationAuthority extends SimulationAuthorityRow {
   readonly authorityDigest: string;
   readonly credentialValidUntilNs: string;
@@ -80,13 +75,12 @@ export async function listContractSimulationAuthorities(
   client: PoolClient,
   participantId: string,
   privacyDomainId: string,
-): Promise<readonly SimulationAuthorityChoice[]> {
-  const selected = await client.query<SimulationAuthorityChoice>(
+): Promise<readonly SimulationAuthorityRow[]> {
+  const selected = await client.query<SimulationAuthorityRow>(
     `select distinct assignment.assignment_id::text as "assignmentId",
             assignment.authority_envelope_id::text as "envelopeId",
             principal.principal_id::text as "principalId",role.role_id as "roleId",
-            credential.audience as "workloadId",
-            principal.display_label as "workloadDisplayLabel",role.display_name as "roleDisplayName"
+            credential.audience as "workloadId"
        ${currentAuthority.replace('credential.audience=$3', 'credential.audience like $3')}
       order by "workloadId","assignmentId" limit 257`,
     [participantId, privacyDomainId, 'urn:openpc:workload:%', CALL_CAPABILITY],

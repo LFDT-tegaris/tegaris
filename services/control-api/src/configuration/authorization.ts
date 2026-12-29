@@ -7,6 +7,7 @@ export interface ConfigurationAuthorizationInput {
   readonly sessionToken: string;
   readonly idempotencyKey?: string;
   readonly catalogOperationId?: string;
+  readonly proposedMutation?: { readonly candidate: unknown; readonly expectedRevision: string };
   readonly participantId: string;
   readonly privacyDomainId?: string;
   readonly actionIntentId: string;

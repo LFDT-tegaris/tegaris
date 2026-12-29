@@ -14,6 +14,8 @@ impl CapturedRequestRoute {
         let request = self.acquire()?;
         let grant = request.authorize_invocation()?;
         let facts = request.acquire_required_facts()?;
+        let preflight = self.validate_required_preflight(&request, &facts)?;
+        self.validate_read_commit(preflight.as_ref(), Some(decision))?;
         let now = wall_clock_ns()?;
         if now >= grant.valid_until_ns {
             return Err(RuntimeError::ExpiredAuthorization);
@@ -52,7 +54,6 @@ impl CapturedRequestRoute {
             .ok_or(RuntimeError::InvalidAuthorization)?;
         if id != decision.decision_id
             || committed.request_digest != self.request.decoded().request().request_digest
-            || committed.capsule_digest != state.active().capsule().digest()?
             || committed.capsule_digest != decision.active_generation_digest
             || now >= committed.valid_until_ns
             || decision.effect != DecisionEffect::AllowForward
@@ -66,6 +67,12 @@ impl CapturedRequestRoute {
                     && protective_degradation == &decision.protective_degradation)
         {
             return Err(RuntimeError::InvalidAuthorization);
+        }
+        // Integrity and the exact committed capability were checked above.
+        // A later compatible data refresh is stale pre-dispatch state, not an
+        // invalid business permission. Keep the original capability unconsumed.
+        if committed.capsule_digest != state.active().capsule().digest()? {
+            return Err(RuntimeError::GenerationMismatch);
         }
         Ok(committed.valid_until_ns)
     }

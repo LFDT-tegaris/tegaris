@@ -17,10 +17,7 @@ import {
   identityEnvelopeProviderRequestSchema,
   identityEnvelopeProviderRequestDigest,
 } from '../../identity-service/src/domain/identity-envelope-signing-provider.js';
-import {
-  readIdentityEnvelopeRotationConsumer,
-  readHistoricalIdentityEnvelopeRotationConsumer,
-} from './identity-envelope-rotation-consumer.js';
+import { readIdentityEnvelopeRotationConsumer } from './identity-envelope-rotation-consumer.js';
 const owner = vi.hoisted(() => ({ creation: vi.fn(), effect: vi.fn() }));
 vi.mock('../../identity-service/src/db/identity-envelope-readback.js', () => ({
   readEnvelopeCreation: owner.creation,
@@ -161,15 +158,6 @@ function fixture() {
   };
   const read = () =>
     readIdentityEnvelopeRotationConsumer({ query } as never, input, signer as never);
-  const historicalInput = {
-    ...input,
-    operationId: request.operationId,
-    envelopeId: selected.envelopeId,
-  };
-  const readHistorical = () =>
-    readHistoricalIdentityEnvelopeRotationConsumer({ query } as never, historicalInput, {
-      verifyCanonicalAssertion: signer.verifyCanonicalAssertion,
-    } as never);
   return {
     trust,
     artifact,
@@ -184,8 +172,6 @@ function fixture() {
     signer,
     query,
     read,
-    historicalInput,
-    readHistorical,
     absent: () => (absent = true),
   };
 }
@@ -256,62 +242,3 @@ it.each([
   expect(f.signer.signCanonicalAssertion).not.toHaveBeenCalled();
   expect(f.query.mock.calls.every(([sql]) => sql.startsWith('select'))).toBe(true);
 });
-
-it('authenticates the exact historical typed371 activation without consulting current envelope state or discovering another consumer', async () => {
-  const f = fixture();
-  const value = await f.readHistorical();
-  expect(value).toEqual({
-    operationId: f.request.operationId,
-    envelopeId: f.selected.envelopeId,
-    payloadDigest: 'sha256:' + createHash('sha256').update(f.activation.payload).digest('hex'),
-    receiptDigest: 'sha256:' + f.receipt.digest.toString('hex'),
-  });
-  const first = f.query.mock.calls[0]!;
-  expect(first[0]).toContain('a.operation_id=$3 and a.envelope_id=$4');
-  expect(first[0]).not.toContain('control.authority_envelope');
-  expect(first[0]).not.toContain('order by');
-  expect(
-    f.query.mock.calls.find(([sql]) => sql.startsWith('select operation_id'))?.[0],
-  ).not.toContain('for update');
-  expect(f.query.mock.calls.every(([sql]) => sql.startsWith('select'))).toBe(true);
-  expect(f.signer.signCanonicalAssertion).not.toHaveBeenCalled();
-  expect(owner.creation).toHaveBeenCalledTimes(1);
-  expect(owner.effect).toHaveBeenCalledTimes(1);
-});
-it('fails a missing pinned historical consumer rather than discovering another activation', async () => {
-  const f = fixture();
-  f.absent();
-  await expect(f.readHistorical()).rejects.toThrow();
-  expect(f.query).toHaveBeenCalledTimes(1);
-  expect(owner.creation).not.toHaveBeenCalled();
-  expect(f.signer.verifyCanonicalAssertion).not.toHaveBeenCalled();
-});
-it.each([
-  'operation',
-  'envelope',
-  'typed-signature',
-  'receipt-signature',
-  'receipt-digest',
-  'proposal',
-  'effect',
-  'reservation',
-  'future-commit',
-] as const)(
-  'rejects historical %s mismatch without issuing or accepting a replacement',
-  async (kind) => {
-    const f = fixture();
-    if (kind === 'operation') f.selected.operationId = id(999);
-    if (kind === 'envelope') f.selected.envelopeId = id(999);
-    if (kind === 'typed-signature') f.observation.coseHex = '00'.repeat(160);
-    if (kind === 'receipt-signature') f.signer.verifyCanonicalAssertion.mockResolvedValue(false);
-    if (kind === 'receipt-digest') f.receipt.digest = Buffer.alloc(32);
-    if (kind === 'proposal') f.creation.stored.bytes = Buffer.from('altered proposal');
-    if (kind === 'effect') f.effect.operationId = id(999);
-    if (kind === 'reservation')
-      f.selected.reservedAtNs = (BigInt(f.selected.reservedAtNs) + 1000n).toString();
-    if (kind === 'future-commit') f.selected.committedAtNs = (f.input.observedAtNs + 1n).toString();
-    await expect(f.readHistorical()).rejects.toThrow();
-    expect(f.query.mock.calls.every(([sql]) => sql.startsWith('select'))).toBe(true);
-    expect(f.signer.signCanonicalAssertion).not.toHaveBeenCalled();
-  },
-);

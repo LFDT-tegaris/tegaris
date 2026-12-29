@@ -140,9 +140,8 @@ export async function completeSessionTransition(
 export async function login(page: Page, config: CliConfig): Promise<BrowserSession> {
   const started = z.object({ authorizationUri: z.url() }).safeParse(
     await browserRequest(page, '/api/v1/ui/oidc-session', {
-      role: 'viewer',
       participantId: config.participantId,
-      returnPath: '/develop/deployments',
+      returnPath: '/deployments',
       freshAuthentication: true,
       ...(config.loginHint ? { loginHint: config.loginHint } : {}),
     }),
@@ -156,7 +155,8 @@ export async function login(page: Page, config: CliConfig): Promise<BrowserSessi
     !(
       config.localDevelopment &&
       destination.protocol === 'http:' &&
-      ['localhost', '127.0.0.1', '[::1]'].includes(destination.hostname)
+      (['localhost', '127.0.0.1', '[::1]'].includes(destination.hostname) ||
+        destination.origin === 'http://openpc-idp.localhost:53006')
     )
   )
     throw new CliError('AUTHENTICATION');
@@ -178,25 +178,25 @@ export async function login(page: Page, config: CliConfig): Promise<BrowserSessi
           )
         )
           throw new CliError('CONTEXT');
-        await page
-          .getByRole('combobox', { name: /^Participant privacy context/u })
-          .selectOption(config.privacyDomainId);
-        await completeSessionTransition(
-          page,
-          '/api/v1/ui/session/context',
-          'POST',
-          () =>
-            page
-              .getByRole('button', {
-                name: 'Verify authenticator and enter Participant context',
-                exact: true,
-              })
-              .click(),
-          Math.max(1, deadline - Date.now()),
-        );
+        // V2 enters a single available context automatically.
+        if (session.availableContexts.length > 1) {
+          const chooser = page.getByRole('region', { name: 'Choose Participant context' });
+          await chooser
+            .getByRole('button')
+            .filter({ hasText: config.participantId })
+            .filter({ hasText: config.privacyDomainId })
+            .click();
+          await completeSessionTransition(
+            page,
+            '/api/v1/ui/session/context',
+            'POST',
+            () => chooser.getByRole('button', { name: 'Enter context', exact: true }).click(),
+            Math.max(1, deadline - Date.now()),
+          );
+        }
         // Await actual read responses. A browser predicate returning a Promise
         // can become truthy before the WebAuthn/context transition completes.
-        const readbackDeadline = Math.min(deadline, Date.now() + 30_000);
+        const readbackDeadline = deadline;
         while (Date.now() < readbackDeadline) {
           await delay(250);
           try {
@@ -252,7 +252,7 @@ export async function withBrowser<T>(
     page = context.pages()[0] ?? (await context.newPage());
     page.setDefaultTimeout(30_000);
     await runtime.initialize?.(context, page);
-    await page.goto(`${apiOrigin(config)}/develop/deployments`);
+    await page.goto(`${apiOrigin(config)}/deployments`);
     return await run(page);
   } catch (error) {
     if (page)

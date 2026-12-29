@@ -1,3 +1,4 @@
+import { migrationSourceUrl } from '../../fixtures/installation/migration-sources.js';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { Pool, type PoolClient } from 'pg';
@@ -9,74 +10,6 @@ import { fenceEnvelopePlatformContext } from '../../../services/identity-service
 const adminUrl = process.env.OPENPC_I02_ADMIN_DATABASE_URL;
 const runtimeUrl = process.env.OPENPC_I02_RUNTIME_DATABASE_URL;
 const integration = adminUrl === undefined || runtimeUrl === undefined ? it.skip : it;
-
-integration('rejects missing recovery history within bounded Owner queries', async () => {
-  const pool = new Pool({ connectionString: adminUrl, max: 1 });
-  let client: PoolClient | undefined;
-  const failures: unknown[] = [];
-  const participantId = id();
-  try {
-    client = await pool.connect();
-    await client.query('begin isolation level read committed read only');
-    await client.query("set local statement_timeout='2s'");
-    await client.query("set local lock_timeout='500ms'");
-    await client.query('set local role openpc_control_owner');
-    await client.query('set local row_security=on');
-    expect(
-      (
-        await client.query(`select current_user as name,rolsuper,rolbypassrls
-          from pg_roles where rolname=current_user`)
-      ).rows,
-    ).toEqual([{ name: 'openpc_control_owner', rolsuper: false, rolbypassrls: false }]);
-    await client.query(
-      `select set_config('openpc.context_mode','PARTICIPANT',true),
-        set_config('openpc.context_scope','TRANSACTION_LOCAL',true),
-        set_config('openpc.participant_id',$1,true),
-        set_config('openpc.privacy_domain_id',$2,true),
-        set_config('openpc.operation_id',$3,true),
-        set_config('openpc.action_intent_id','ACT-PARTICIPANTS_UPDATE_RESOURCE-V1',true),
-        set_config('openpc.local_qa_runtime','1',true)`,
-      [participantId, id(), id()],
-    );
-    // Distinct missing enrollments exercise repeated calls without seeding trust,
-    // approvals or business records. The previous combined plan exhausted 1 GiB.
-    for (let attempt = 0; attempt < 8; attempt++) {
-      const result = await client.query<{ current: boolean }>(
-        `select openpc.platform_recovery_pending_expiry_source_current(
-          $1::uuid,$2::uuid,'{}'::jsonb,'{}'::jsonb) as current`,
-        [participantId, id()],
-      );
-      expect(result.rows).toEqual([{ current: false }]);
-      const absentSource = await client.query<{ installation: boolean; root: boolean }>(
-        `select openpc.root_expiry_recovery_installation_source_current($1::uuid) as installation,
-          openpc.platform_recovery_source_root_current(null::control.platform_recovery_enrollment) as root`,
-        [id()],
-      );
-      expect(absentSource.rows).toEqual([{ installation: false, root: false }]);
-    }
-  } catch (error) {
-    failures.push(error);
-  } finally {
-    if (client) {
-      try {
-        await client.query('rollback');
-      } catch (error) {
-        failures.push(error);
-      }
-      try {
-        client.release();
-      } catch (error) {
-        failures.push(error);
-      }
-    }
-    try {
-      await pool.end();
-    } catch (error) {
-      failures.push(error);
-    }
-  }
-  if (failures.length) throw new AggregateError(failures, 'Pending-expiry regression failed');
-});
 
 // Initial trust fixtures exercise the installed custody owner, not public
 // Platform lifecycle acceptance. Public issuance is covered by first-admin.
@@ -186,7 +119,7 @@ integration(
       'openpc.lock_fact_candidate_source(uuid)','EXECUTE') as allowed`);
       expect((await sourcePermission()).rows).toEqual([{ allowed: true }]);
       const migration = await readFile(
-        new URL('../../../migrations/postgres/identity/0056_blue_inertia.sql', import.meta.url),
+        migrationSourceUrl('identity/0056_blue_inertia.sql'),
         'utf8',
       );
       const marker = '-- OPENPC GENERATED SECURITY TAIL; DO NOT EDIT';

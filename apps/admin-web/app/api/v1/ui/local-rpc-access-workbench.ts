@@ -1,3 +1,20 @@
+import {
+  onboardingActions,
+  onboardingActionDigests,
+} from '../../../../../../packages/security-kernel/src/onboarding-identifiers';
+import {
+  runtimeEnvelopeEffect as envelopeEffect,
+  runtimeEnvelopeReadback as envelopeReadback,
+  readRuntimeEnvelopeTarget,
+  runtimeEnvelopeCheckerOptions,
+  selectRuntimeEnvelopeChecker,
+} from './runtime-envelope-target';
+import {
+  authoredRuntimeEnvelopeScope,
+  runtimeEnvelopeSelectionFields,
+} from './runtime-envelope-authoring';
+import { hasRuntimeScope } from '../../../../../../packages/security-kernel/src/identity-envelope/scope-facets';
+import { newReviewLifetime, reviewIsCurrent, reviewLifetimeFields } from './review-lifetime';
 import { isEnvelopeCreateResumeCandidate } from '../../../../../../services/module-registry/src/envelope-create-resume-contract';
 import { randomUUID } from 'node:crypto';
 import {
@@ -7,7 +24,11 @@ import {
 import { NextResponse, type NextRequest } from 'next/server';
 import { z } from 'zod';
 
-import { typedEnvelopeCreate } from '../../../../../../services/participant-service/src/contracts/envelope';
+import {
+  typedEnvelopeCreate,
+  typedEnvelopeCreateCandidate,
+  envelopeActivationCandidate,
+} from '../../../../../../services/participant-service/src/contracts/envelope';
 import {
   platformRecoveryApprovalResumePurpose,
   platformRecoveryApprovalResumeReason,
@@ -39,6 +60,7 @@ import {
 } from './local-governance-api';
 import {
   authenticated,
+  hasCurrentStepUp,
   hasJsonContentType,
   localRuntimeConfig,
   identityCsrf,
@@ -54,7 +76,6 @@ import {
   type LocalConfig,
 } from './local-runtime';
 
-const capability = z.enum(['CALL_RESULT_DISCLOSURE', 'SIGNED_TRANSACTION_SUBMISSION']);
 const activateAction = {
   id: 'ACT-PARTICIPANT_ACTIVATE_CONTEXT-V1',
   digest: 'sha256:a3de751c7a68380154458c737a54b0d7de5328e33f83b8e37bd5ef610b2304c4',
@@ -67,6 +88,10 @@ const metadataSchema = z.strictObject({
   privacyDomainId: uuidSchema,
   actionIntentDigest: digestSchema,
   stepUpActionIntentDigest: digestSchema,
+  checkers: z
+    .array(z.object({ principalId: z.uuid(), displayName: z.string() }))
+    .max(50)
+    .optional(),
 });
 const participantRecord = z.strictObject({
   participantId: uuidSchema,
@@ -81,27 +106,6 @@ const participantRecord = z.strictObject({
   ]),
   authorityEpoch: revision,
   rowVersion: revision,
-});
-const envelopeEffect = z
-  .object({
-    id: uuidSchema,
-    participantId: uuidSchema,
-    state: z.enum(['DRAFT', 'SUBMITTED', 'APPROVED', 'ACTIVE', 'SUPERSEDED', 'REVOKED']),
-    authorityEpoch: revision,
-    revision: revision.optional(),
-    capabilityIds: z.array(capability).optional(),
-    resourceIds: z.array(z.string()),
-    privacyDomainIds: z.array(uuidSchema),
-    validFrom: z.coerce.date(),
-    validUntil: z.coerce.date().nullable(),
-    makerCheckerRequired: z.boolean(),
-    stepUpRequired: z.boolean(),
-    semanticDigest: digestSchema,
-  })
-  .passthrough();
-const envelopeReadback = z.strictObject({
-  effect: envelopeEffect,
-  operationId: uuidSchema.nullable(),
 });
 const page = <T extends z.ZodType>(item: T) =>
   z.strictObject({
@@ -127,6 +131,7 @@ const createReview = z.strictObject({
   checkerPrincipalId: uuidSchema.optional(),
   resumedApprovalRequestId: uuidSchema.optional(),
   issuedAt: z.number().int().nonnegative(),
+  ...reviewLifetimeFields,
   actor: actorBinding,
   targetParticipantId: uuidSchema,
   targetPrivacyDomainId: uuidSchema,
@@ -140,7 +145,9 @@ const submitEnvelopeReview = z.strictObject({
   version: z.literal(1),
   kind: z.literal('SUBMIT_ENVELOPE'),
   resourceReservationId: z.uuidv7().optional(),
+  checkerPrincipalId: uuidSchema.optional(),
   issuedAt: z.number().int().nonnegative(),
+  ...reviewLifetimeFields,
   actor: actorBinding,
   targetParticipantId: uuidSchema,
   targetPrivacyDomainId: uuidSchema,
@@ -155,7 +162,9 @@ const activateReview = z.strictObject({
   version: z.literal(1),
   kind: z.literal('ACTIVATE_ENVELOPE'),
   resourceReservationId: z.uuidv7().optional(),
+  checkerPrincipalId: uuidSchema.optional(),
   issuedAt: z.number().int().nonnegative(),
+  ...reviewLifetimeFields,
   actor: actorBinding,
   targetParticipantId: uuidSchema,
   targetPrivacyDomainId: uuidSchema,
@@ -182,6 +191,7 @@ const revokeReview = z.strictObject({
   kind: z.literal('REVOKE_ENVELOPE'),
   resourceReservationId: z.uuidv7().optional(),
   issuedAt: z.number().int().nonnegative(),
+  ...reviewLifetimeFields,
   actor: actorBinding,
   targetParticipantId: uuidSchema,
   targetPrivacyDomainId: uuidSchema,
@@ -201,6 +211,7 @@ type Review = z.infer<typeof reviewSchema>;
 type PlatformSession = IdentitySession & {
   readonly privacyDomainId: string;
   readonly platformStepUpActionIntentDigest: string;
+  readonly platformCheckers: z.infer<typeof runtimeEnvelopeCheckerOptions>;
 };
 const commands = z.discriminatedUnion('command', [
   z.strictObject({
@@ -228,29 +239,36 @@ const commands = z.discriminatedUnion('command', [
   }),
   z.strictObject({
     command: z.literal('PREVIEW_ENVELOPE'),
+    checkerPrincipalId: uuidSchema.optional(),
     envelopeId: z.uuidv7().optional(),
     resourceReservationId: z.uuidv7().optional(),
     targetParticipantId: uuidSchema,
     targetPrivacyDomainId: uuidSchema,
-    capabilityIds: z.array(capability).min(1).max(2),
-    resourceIds: z.array(uuidSchema).min(1).max(16),
-    targetProfileIds: z
-      .array(z.string().regex(/^[A-Za-z0-9][A-Za-z0-9:._/-]{0,159}$/u))
-      .min(1)
-      .max(16),
+    ...runtimeEnvelopeSelectionFields,
     validUntil: timestampSchema,
     makerCheckerRequired: z.boolean().default(true),
     stepUpRequired: z.boolean().default(true),
     reason: z.string().trim().min(10).max(1024),
   }),
   z.strictObject({
+    command: z.literal('RECOVER_PARTICIPANT_PREVIEW'),
+    reviewToken: z.string().min(80).max(65536),
+    checkerPrincipalId: uuidSchema,
+  }),
+  z.strictObject({
     command: z.literal('PREVIEW_SUBMIT'),
+    targetParticipantId: uuidSchema.optional(),
+    targetPrivacyDomainId: uuidSchema.optional(),
+    checkerPrincipalId: uuidSchema.optional(),
     resourceReservationId: z.uuidv7().optional(),
     envelopeId: uuidSchema,
     reason: z.string().trim().min(10).max(1024),
   }),
   z.strictObject({
     command: z.literal('PREVIEW_ACTIVATE'),
+    targetParticipantId: uuidSchema.optional(),
+    targetPrivacyDomainId: uuidSchema.optional(),
+    checkerPrincipalId: uuidSchema.optional(),
     resourceReservationId: z.uuidv7().optional(),
     envelopeId: uuidSchema,
     reason: z.string().trim().min(10).max(1024),
@@ -307,61 +325,13 @@ export async function platformSession(
     ...boundSession(current, metadata.privacyDomainId),
     privacyDomainId: metadata.privacyDomainId,
     platformStepUpActionIntentDigest: metadata.stepUpActionIntentDigest,
+    platformCheckers: metadata.checkers ?? [],
   };
 }
 
 function freshStepUp(session: IdentitySession): boolean {
-  if (!session.stepUpVerifiedAt) return false;
-  const verifiedAt = Date.parse(session.stepUpVerifiedAt);
-  return (
-    Number.isFinite(verifiedAt) &&
-    verifiedAt <= Date.now() &&
-    Date.now() - verifiedAt < 5 * 60 * 1000
-  );
+  return hasCurrentStepUp(session);
 }
-
-const policyAuthoringContextSchema = z
-  .object({
-    moduleBindings: z.array(
-      z.strictObject({
-        moduleId: z.string(),
-        semanticVersion: z.string(),
-        manifestDigest: digestSchema,
-        configurationDigest: digestSchema,
-        installationId: uuidSchema,
-        revision,
-      }),
-    ),
-    simulationAuthorities: z.array(
-      z.strictObject({
-        assignmentId: uuidSchema,
-        envelopeId: uuidSchema,
-        principalId: uuidSchema,
-        roleId: z.string().min(1).max(256),
-        workloadDisplayLabel: z.string().min(1).max(160).optional(),
-        roleDisplayName: z.string().min(1).max(160).optional(),
-        workloadId: z
-          .string()
-          .regex(
-            /^urn:openpc:workload:[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u,
-          ),
-      }),
-    ),
-    simulationWorkloads: z.array(
-      z.strictObject({
-        principalId: uuidSchema,
-        workloadId: z
-          .string()
-          .regex(
-            /^urn:openpc:workload:[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u,
-          ),
-      }),
-    ),
-    observedAt: timestampSchema,
-    completeness: z.literal('COMPLETE'),
-    authorizedEmpty: z.boolean(),
-  })
-  .strict();
 
 function actorFor(session: IdentitySession) {
   if (!session.privacyDomainId) return undefined;
@@ -376,16 +346,22 @@ function actorFor(session: IdentitySession) {
   });
 }
 
-async function approvals(runtime: LocalConfig, session: IdentitySession, request: NextRequest) {
-  const filter = `${session.role === 'viewer' ? 'checkerSubjectRef' : 'makerSubjectRef'}:eq:urn:openpc:resource:${session.principalId}`;
+async function approvals(
+  runtime: LocalConfig,
+  session: IdentitySession,
+  request: NextRequest,
+  exactRef?: string,
+) {
+  // Use the same owner-scoped family for the table and exact review.
+  const query = new URLSearchParams({ limit: '25', family: 'rpc-envelope', sort: '-updatedAt' });
+  const cursor = request.nextUrl.searchParams.get('approvalCursor');
+  if (exactRef) query.set('filter', `approvalRequestId:eq:${exactRef}`);
+  else if (cursor) query.set('cursor', cursor);
   return ownerJson(
-    await fetch(
-      `${runtime.publicApiUrl}/api/v1/approval-requests?limit=50&sort=-updatedAt&filter=${encodeURIComponent(filter)}`,
-      {
-        cache: 'no-store',
-        headers: publicHeaders(runtime, session, responseIds(request)),
-      },
-    ).catch(() => undefined),
+    await fetch(`${runtime.publicApiUrl}/api/v1/approval-requests?${query}`, {
+      cache: 'no-store',
+      headers: publicHeaders(runtime, session, responseIds(request)),
+    }).catch(() => undefined),
     approvalPageSchema,
     request,
   );
@@ -590,10 +566,29 @@ async function resumeEnvelopeActivation(
       candidate.candidateDigest !== review.candidateDigest ||
       candidate.resourceRef !== `urn:openpc:resource:${review.envelopeId}` ||
       candidate.successorApprovalRef !== null ||
-      !candidate.canRequestResume ||
       candidate.businessIdempotencyKey === null
     )
       continue;
+    // A browser restart does not expire a current, unused approval. Reopen the
+    // same attempt; the execution owner still revalidates authority and proof.
+    const current = approvalCandidateResponseSchema.safeParse(candidate);
+    if (
+      item.state === 'APPROVED' &&
+      current.success &&
+      current.data.state === 'APPROVED' &&
+      current.data.approvalRequestId === item.approvalRequestId &&
+      current.data.expectedRevision === review.expectedRevision &&
+      current.data.approvalUsable === true &&
+      current.data.makerSessionMatches === true &&
+      current.data.operationRef === null &&
+      digest(current.data.candidate) === review.candidateDigest
+    )
+      return {
+        approvalRequestId: item.approvalRequestId.slice(-36),
+        idempotencyKey: candidate.businessIdempotencyKey,
+        reuseApproved: true,
+      };
+    if (!candidate.canRequestResume) continue;
     const token = await csrf(runtime, session, approvalUpdateAction.id);
     if (!token) {
       process.stderr.write('OPENPC_RPC_ENVELOPE_RESUME|stage=csrf|status=denied\n');
@@ -633,6 +628,7 @@ async function resumeEnvelopeActivation(
     return {
       approvalRequestId: operation.resourceRef.slice(-36),
       idempotencyKey: candidate.businessIdempotencyKey,
+      reuseApproved: false,
     };
   }
   return undefined;
@@ -644,7 +640,10 @@ function approvalViews(
 ) {
   return items.map((item) => ({
     ...item,
-    ...(session.role === 'viewer' && item.state === 'REQUESTED'
+    ...(item.state === 'REQUESTED' &&
+    (item.checkerSubjectRef === `urn:openpc:resource:${session.principalId}` ||
+      (session.contextMode === 'PARTICIPANT' && item.checkerSubjectRef === null)) &&
+    item.makerSubjectRef !== `urn:openpc:resource:${session.principalId}`
       ? {
           stepUp: {
             actionIntentId: approvalDecisionAction.id,
@@ -669,10 +668,11 @@ async function participantEnvelopes(
   participantId: string,
   state: string,
   request: NextRequest,
+  after?: string,
 ) {
   return ownerJson(
     await fetch(
-      `${runtime.publicApiUrl}/v1/participants/${participantId}/envelopes?${new URLSearchParams({ state, limit: '50' })}`,
+      `${runtime.publicApiUrl}/v1/participants/${participantId}/envelopes?${new URLSearchParams({ state, limit: '50', ...(after ? { after } : {}) })}`,
       {
         cache: 'no-store',
         headers: {
@@ -686,12 +686,55 @@ async function participantEnvelopes(
   );
 }
 
+const simulationCatalogueSchema = z
+  .object({
+    moduleBindings: z.array(
+      z.strictObject({
+        moduleId: z.string(),
+        semanticVersion: z.string(),
+        manifestDigest: digestSchema,
+        configurationDigest: digestSchema,
+        installationId: uuidSchema,
+        revision,
+      }),
+    ),
+    simulationAuthorities: z.array(
+      z.strictObject({
+        assignmentId: uuidSchema,
+        envelopeId: uuidSchema,
+        principalId: uuidSchema,
+        roleId: z.string().min(1).max(256),
+        workloadId: z
+          .string()
+          .regex(
+            /^urn:openpc:workload:[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u,
+          ),
+      }),
+    ),
+    simulationWorkloads: z.array(
+      z.strictObject({
+        principalId: uuidSchema,
+        workloadId: z
+          .string()
+          .regex(
+            /^urn:openpc:workload:[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u,
+          ),
+      }),
+    ),
+    observedAt: timestampSchema,
+    completeness: z.literal('COMPLETE'),
+    authorizedEmpty: z.boolean(),
+  })
+  .strict();
+
 export async function readRpcAccessWorkbench(request: NextRequest): Promise<NextResponse> {
   const runtime = await localRuntimeConfig().catch(() => undefined);
   const current = runtime && (await authenticated(request, runtime));
   if (!runtime || !current) return safeProblem('PC-AUTH-0005', request);
   const mode = request.nextUrl.searchParams.get('mode');
   if (mode === 'platform-handoff') {
+    const keys = [...request.nextUrl.searchParams.keys()];
+    if (new Set(keys).size !== keys.length) return safeProblem('PC-DATA-6004', request);
     const selected = await platformSession(runtime, current, request);
     if (!selected || isResponse(selected)) return selected ?? safeProblem('PC-AUTH-0005', request);
     const approvalId = request.nextUrl.searchParams.get('preparationApprovalId');
@@ -703,6 +746,9 @@ export async function readRpcAccessWorkbench(request: NextRequest): Promise<Next
       return safeProblem('PC-DATA-6004', request);
     const approvalIdSelector = request.nextUrl.searchParams.get('approvalRequestId');
     if (approvalIdSelector && !uuidSchema.safeParse(approvalIdSelector).success)
+      return safeProblem('PC-DATA-6004', request);
+    const includeCandidate = request.nextUrl.searchParams.get('includeCandidate');
+    if (includeCandidate !== null && (includeCandidate !== '1' || !approvalIdSelector))
       return safeProblem('PC-DATA-6004', request);
     if (approvalId && principalId && !freshStepUp(selected)) {
       const preparation = await readPendingAdministratorPreparation(
@@ -741,6 +787,59 @@ export async function readRpcAccessWorkbench(request: NextRequest): Promise<Next
       ? await approval(runtime, selected, approvalIdSelector, request)
       : undefined;
     if (isResponse(selectedApproval)) return selectedApproval;
+    let reviewCandidate:
+      | { kind: 'CREATE'; body: z.infer<typeof typedEnvelopeCreateCandidate>; state: string }
+      | { kind: 'ACTIVATE'; body: z.infer<typeof envelopeActivationCandidate>; state: string }
+      | undefined;
+    if (includeCandidate === '1' && selectedApproval && approvalIdSelector) {
+      if (
+        (selectedApproval.actionIntentId !== participantAction.id &&
+          selectedApproval.actionIntentId !== activateAction.id) ||
+        selectedApproval.checkerSubjectRef !== `urn:openpc:resource:${selected.principalId}` ||
+        selectedApproval.makerSubjectRef === selectedApproval.checkerSubjectRef
+      )
+        return safeProblem('PC-AUTH-0005', request);
+      const candidate = await activationCandidate(runtime, selected, approvalIdSelector, request);
+      if (isResponse(candidate)) return candidate;
+      const parsedCandidate =
+        selectedApproval.actionIntentId === participantAction.id
+          ? typedEnvelopeCreateCandidate.safeParse(candidate.candidate)
+          : envelopeActivationCandidate.safeParse(candidate.candidate);
+      if (
+        !parsedCandidate.success ||
+        candidate.approvalRequestId !== selectedApproval.approvalRequestId ||
+        candidate.actionIntentId !== selectedApproval.actionIntentId ||
+        candidate.candidateDigest !== selectedApproval.candidateDigest ||
+        candidate.candidateDigest !== digest(parsedCandidate.data) ||
+        candidate.resourceRef !== `urn:openpc:resource:${parsedCandidate.data.envelopeId}` ||
+        (selectedApproval.actionIntentId === participantAction.id &&
+          candidate.expectedRevision !== '0') ||
+        candidate.redactedFields.length !== 0
+      )
+        return safeProblem('PC-INTEGRATION-5001', request);
+      const fresh = await authenticated(request, runtime);
+      if (
+        !fresh ||
+        fresh.sessionId !== current.sessionId ||
+        fresh.principalId !== current.principalId ||
+        fresh.participantId !== current.participantId ||
+        fresh.contextMode !== current.contextMode ||
+        fresh.contextEpoch !== current.contextEpoch
+      )
+        return safeProblem('PC-AUTH-0005', request);
+      reviewCandidate =
+        selectedApproval.actionIntentId === participantAction.id
+          ? {
+              kind: 'CREATE',
+              body: typedEnvelopeCreateCandidate.parse(parsedCandidate.data),
+              state: candidate.state,
+            }
+          : {
+              kind: 'ACTIVATE',
+              body: envelopeActivationCandidate.parse(parsedCandidate.data),
+              state: candidate.state,
+            };
+    }
     let envelope;
     if (handoff) {
       const response = await fetch(
@@ -777,6 +876,7 @@ export async function readRpcAccessWorkbench(request: NextRequest): Promise<Next
         authorizedEmpty: false,
         approvals: approvalViews(selected, selectedApproval ? [selectedApproval] : []),
         approvalsLoaded: !!selectedApproval,
+        ...(reviewCandidate ? { reviewCandidate } : {}),
         ...(handoff
           ? {
               handoff: {
@@ -818,17 +918,45 @@ export async function readRpcAccessWorkbench(request: NextRequest): Promise<Next
         ? { after: request.nextUrl.searchParams.get('after')! }
         : {}),
     });
-    const participants = await ownerJson(
-      await fetch(`${runtime.publicApiUrl}/v1/participants?${parameters}`, {
-        cache: 'no-store',
-        headers: {
-          'Authorization': `Bearer ${session.sessionToken}`,
-          'OpenPC-Privacy-Domain-ID': `urn:openpc:privacy-domain:${session.privacyDomainId}`,
-        },
-      }).catch(() => undefined),
-      page(participantRecord),
-      request,
-    );
+    const selectedParticipant = request.nextUrl.searchParams.get('participantId');
+    const envelopeAfter = request.nextUrl.searchParams.get('envelopeAfter');
+    if (envelopeAfter && (!selectedParticipant || !uuidSchema.safeParse(envelopeAfter).success))
+      return safeProblem('PC-DATA-6004', request);
+    if (selectedParticipant && !uuidSchema.safeParse(selectedParticipant).success)
+      return safeProblem('PC-DATA-6004', request);
+    const selectedRecord = selectedParticipant
+      ? await ownerJson(
+          await fetch(`${runtime.publicApiUrl}/v1/participants/${selectedParticipant}`, {
+            cache: 'no-store',
+            headers: {
+              'Authorization': `Bearer ${session.sessionToken}`,
+              'OpenPC-Privacy-Domain-ID': `urn:openpc:privacy-domain:${session.privacyDomainId}`,
+            },
+          }).catch(() => undefined),
+          participantRecord,
+          request,
+        )
+      : undefined;
+    if (selectedRecord && isResponse(selectedRecord)) return selectedRecord;
+    const participants = selectedRecord
+      ? {
+          items: [selectedRecord],
+          nextCursor: null,
+          authorizedEmpty: false,
+          completeness: 'COMPLETE',
+          observedAt: new Date().toISOString(),
+        }
+      : await ownerJson(
+          await fetch(`${runtime.publicApiUrl}/v1/participants?${parameters}`, {
+            cache: 'no-store',
+            headers: {
+              'Authorization': `Bearer ${session.sessionToken}`,
+              'OpenPC-Privacy-Domain-ID': `urn:openpc:privacy-domain:${session.privacyDomainId}`,
+            },
+          }).catch(() => undefined),
+          page(participantRecord),
+          request,
+        );
     if (isResponse(participants)) return participants;
     const listed = [];
     for (const participant of participants.items) {
@@ -838,24 +966,31 @@ export async function readRpcAccessWorkbench(request: NextRequest): Promise<Next
         participant.participantId,
         'ALL',
         request,
+        envelopeAfter ?? undefined,
       );
       if (isResponse(envelopes)) return envelopes;
-      listed.push({ participant, envelopes: envelopes.items });
+      listed.push({
+        participant,
+        envelopes: envelopes.items,
+        envelopeNextCursor: envelopes.nextCursor,
+      });
     }
     const inbox = await approvals(runtime, session, request);
     if (isResponse(inbox)) return inbox;
     return NextResponse.json(
       {
         actor: actorFor(session),
+        checkers: session.platformCheckers,
         ...participants,
         items: listed,
         approvals: approvalViews(session, inbox.items),
+        approvalNextCursor: inbox.nextCursor,
       },
       { headers: noStore },
     );
   }
   if (
-    (mode !== 'participant' && mode !== 'simulation') ||
+    !['participant', 'participant-envelopes', 'simulation'].includes(mode ?? '') ||
     current.contextMode !== 'PARTICIPANT' ||
     !current.privacyDomainId
   )
@@ -877,8 +1012,8 @@ export async function readRpcAccessWorkbench(request: NextRequest): Promise<Next
         policySets: [],
         approvals: [],
         requiresStepUp: {
-          actionIntentId: participantAction.id,
-          actionIntentDigest: participantAction.digest,
+          actionIntentId: onboardingActions.readParticipant,
+          actionIntentDigest: onboardingActionDigests.readParticipant,
           resourceId: session.participantId,
           resourceDigest: digest({
             purpose: 'rpc-participant-catalogue',
@@ -897,12 +1032,153 @@ export async function readRpcAccessWorkbench(request: NextRequest): Promise<Next
         Authorization: `Bearer ${session.sessionToken}`,
       },
     }).catch(() => undefined);
+  if (mode === 'participant-envelopes') {
+    const section = request.nextUrl.searchParams.get('section');
+    if (section !== null && section !== 'envelopes' && section !== 'approvals')
+      return safeProblem('PC-DATA-6004', request);
+    const candidateId = request.nextUrl.searchParams.get('approvalRequestId');
+    const view = request.nextUrl.searchParams.get('view');
+    if (view !== null && (view !== 'summary' || section !== 'envelopes' || candidateId))
+      return safeProblem('PC-DATA-6004', request);
+    const envelopeId = request.nextUrl.searchParams.get('envelopeId');
+    if (envelopeId !== null) {
+      if (
+        section !== 'envelopes' ||
+        view !== null ||
+        candidateId !== null ||
+        request.nextUrl.searchParams.has('envelopeAfter') ||
+        request.nextUrl.searchParams.has('approvalCursor') ||
+        !uuidSchema.safeParse(envelopeId).success
+      )
+        return safeProblem('PC-DATA-6004', request);
+      const selected = await ownerJson(
+        await fetch(
+          `${runtime.publicApiUrl}/v1/participants/${session.participantId}/envelopes/${envelopeId}`,
+          {
+            cache: 'no-store',
+            headers: {
+              'Authorization': `Bearer ${session.sessionToken}`,
+              'OpenPC-Privacy-Domain-ID': `urn:openpc:privacy-domain:${session.privacyDomainId}`,
+            },
+          },
+        ).catch(() => undefined),
+        envelopeReadback,
+        request,
+      );
+      if (isResponse(selected)) return selected;
+      if (
+        selected.effect.id !== envelopeId ||
+        selected.effect.participantId !== session.participantId ||
+        !selected.effect.privacyDomainIds.includes(current.privacyDomainId)
+      )
+        return safeProblem('PC-AUTH-0005', request);
+      return NextResponse.json(
+        { actor: actorFor(session), envelopes: [selected] },
+        { headers: noStore },
+      );
+    }
+    if (candidateId) {
+      if (!uuidSchema.safeParse(candidateId).success) return safeProblem('PC-DATA-6004', request);
+      const ref = `urn:openpc:resource:${candidateId}`;
+      const inbox = await approvals(runtime, session, request, ref);
+      if (isResponse(inbox)) return inbox;
+      const [selected] = approvalViews(session, inbox.items);
+      if (inbox.items.length !== 1 || inbox.nextCursor || selected?.approvalRequestId !== ref)
+        return safeProblem('PC-AUTH-0005', request);
+      const detail = await ownerJson(
+        await owner(
+          `/api/v1/approval-requests/${encodeURIComponent('urn:openpc:resource:' + candidateId)}/candidate`,
+        ),
+        approvalCandidateResponseSchema,
+        request,
+      );
+      if (isResponse(detail)) return detail;
+      if (
+        detail.approvalRequestId !== ref ||
+        detail.candidateDigest !== selected.candidateDigest ||
+        detail.actionIntentId !== selected.actionIntentId
+      )
+        return safeProblem('PC-RUNTIME-3007', request);
+      const result = { ...detail, actor: actorFor(session), approval: selected };
+      if (
+        typeof detail.candidate.envelopeId === 'string' &&
+        detail.candidate.usable === undefined
+      ) {
+        const envelope = await readRuntimeEnvelopeTarget(
+          runtime,
+          session,
+          request,
+          {
+            envelopeId: detail.candidate.envelopeId,
+            targetParticipantId: session.participantId,
+            targetPrivacyDomainId: session.privacyDomainId,
+          },
+          selected.state === 'APPROVED' && detail.state === 'CONSUMED' ? 'HISTORY' : 'APPROVED',
+        );
+        if (isResponse(envelope)) return envelope;
+        return NextResponse.json({ ...result, envelope: envelope.effect }, { headers: noStore });
+      }
+      return NextResponse.json(result, { headers: noStore });
+    }
+    if (section === 'approvals') {
+      const inbox = await approvals(runtime, session, request);
+      if (isResponse(inbox)) return inbox;
+      return NextResponse.json(
+        {
+          actor: actorFor(session),
+          approvals: approvalViews(session, inbox.items),
+          approvalNextCursor: inbox.nextCursor,
+        },
+        { headers: noStore },
+      );
+    }
+    const values = await participantEnvelopes(
+      runtime,
+      session,
+      session.participantId,
+      'ALL',
+      request,
+      request.nextUrl.searchParams.get('envelopeAfter') ?? undefined,
+    );
+    if (isResponse(values)) return values;
+    if (section === 'envelopes')
+      return NextResponse.json(
+        {
+          actor: actorFor(session),
+          envelopes:
+            view === 'summary'
+              ? values.items.map(({ effect }) => ({
+                  effect: {
+                    id: effect.id,
+                    state: effect.state,
+                    privacyDomainIds: effect.privacyDomainIds,
+                    validUntil: effect.validUntil,
+                  },
+                }))
+              : values.items,
+          envelopeNextCursor: values.nextCursor,
+        },
+        { headers: noStore },
+      );
+    const inbox = await approvals(runtime, session, request);
+    if (isResponse(inbox)) return inbox;
+    return NextResponse.json(
+      {
+        actor: actorFor(session),
+        envelopes: values.items,
+        envelopeNextCursor: values.nextCursor,
+        approvals: approvalViews(session, inbox.items),
+        approvalNextCursor: inbox.nextCursor,
+      },
+      { headers: noStore },
+    );
+  }
+  // Simulation needs the scoped module/workload owner, not role, envelope,
+  // policy-set or approval administration. Keep the same fresh UI step-up gate.
   if (mode === 'simulation') {
-    // Simulation consumes the policy owner's current workload assignments. It
-    // does not need authority to browse unrelated administrative envelopes.
     const response = await owner('/api/v1/policy-authoring-context');
-    if (!response?.ok) await logOwnerFailure('simulation-authorities', response);
-    const modules = await ownerJson(response, policyAuthoringContextSchema, request);
+    if (!response?.ok) await logOwnerFailure('policy-simulation-catalogue', response);
+    const modules = await ownerJson(response, simulationCatalogueSchema, request);
     if (isResponse(modules)) return modules;
     return NextResponse.json({ actor: actorFor(session), modules }, { headers: noStore });
   }
@@ -933,7 +1209,7 @@ export async function readRpcAccessWorkbench(request: NextRequest): Promise<Next
   const workloads = await ownerJson(workloadsResponse, loosePage, request);
   const roles = await ownerJson(rolesResponse, loosePage, request);
   const envelopes = await ownerJson(envelopesResponse, page(envelopeReadback), request);
-  const modules = await ownerJson(modulesResponse, policyAuthoringContextSchema, request);
+  const modules = await ownerJson(modulesResponse, simulationCatalogueSchema, request);
   for (const result of [workloads, roles, envelopes, modules])
     if (isResponse(result)) return result;
   let preview: unknown;
@@ -986,9 +1262,11 @@ function reviewResponse(review: Review, runtime: LocalConfig) {
   return {
     reviewToken: sealBffPayload(review, runtime.cookieKey, 'rpc-access-review'),
     review: {
+      reviewExpiresAt: review.expiresAt ?? review.issuedAt + 1_800_000,
       kind: review.kind,
       targetParticipantId: review.targetParticipantId,
       targetPrivacyDomainId: review.targetPrivacyDomainId,
+      ...('checkerPrincipalId' in review ? { checkerPrincipalId: review.checkerPrincipalId } : {}),
       resourceId,
       candidateDigest: review.candidateDigest,
       expectedRevision: review.expectedRevision,
@@ -1016,6 +1294,23 @@ function reviewResponse(review: Review, runtime: LocalConfig) {
         : {}),
       ...(review.kind === 'CREATE_ENVELOPE'
         ? {
+            validFrom: new Date(
+              Number(BigInt(review.body.usable.validFromNs) / 1000000n),
+            ).toISOString(),
+            validUntil: new Date(
+              Number(BigInt(review.body.usable.validUntilNs) / 1000000n),
+            ).toISOString(),
+            scopeKind: hasRuntimeScope(review.body.usable)
+              ? 'RUNTIME'
+              : review.body.platformScopeReplacementId
+                ? undefined
+                : 'FACT_PRODUCER',
+            scopedResourceIds: hasRuntimeScope(review.body.usable)
+              ? review.body.usable.runtime.resourceIds
+              : review.body.usable.administration.resourceIds,
+            riskClasses: hasRuntimeScope(review.body.usable)
+              ? review.body.usable.runtime.riskClasses
+              : review.body.usable.administration.riskClasses,
             capabilityIds: review.body.usable.runtime.capabilityIds,
             makerCheckerRequired: review.body.usable.makerCheckerRequired,
             stepUpRequired: review.body.usable.stepUpRequired,
@@ -1046,8 +1341,7 @@ function openReview(token: string, runtime: LocalConfig, session: IdentitySessio
   if (
     !value.success ||
     !actor ||
-    value.data.issuedAt > Date.now() ||
-    Date.now() - value.data.issuedAt >= 30 * 60 * 1000 ||
+    !reviewIsCurrent(value.data) ||
     digest(value.data.actor) !== digest(actor)
   )
     return undefined;
@@ -1070,6 +1364,51 @@ export async function mutateRpcAccessWorkbench(request: NextRequest) {
   const session = selected;
   const actor = actorFor(session);
   if (!actor) return safeProblem('PC-AUTH-0005', request);
+  const checkerOptions = runtimeEnvelopeCheckerOptions.parse(
+    'platformCheckers' in session ? session.platformCheckers : [],
+  );
+  const selectChecker = async (requested?: string) => {
+    if (session.contextMode !== 'PARTICIPANT')
+      return selectRuntimeEnvelopeChecker(checkerOptions, session.principalId, requested);
+    if (!requested || requested === session.principalId) return undefined;
+    const response = await fetch(`${runtime.publicApiUrl}/v1/identity/principals/${requested}`, {
+      cache: 'no-store',
+      headers: publicHeaders(runtime, session),
+    }).catch(() => undefined);
+    const principal = z
+      .object({
+        effect: z.object({
+          principalId: uuidSchema,
+          participantId: uuidSchema,
+          kind: z.literal('USER'),
+          state: z.literal('ACTIVE'),
+        }),
+      })
+      .safeParse(await response?.json().catch(() => undefined));
+    return response?.ok &&
+      principal.success &&
+      principal.data.effect.principalId === requested &&
+      principal.data.effect.participantId === session.participantId
+      ? requested
+      : undefined;
+  };
+  if (input.data.command === 'RECOVER_PARTICIPANT_PREVIEW') {
+    if (session.contextMode !== 'PARTICIPANT') return safeProblem('PC-AUTH-0005', request);
+    const original = openReview(input.data.reviewToken, runtime, session);
+    const checker = await selectChecker(input.data.checkerPrincipalId);
+    if (
+      !original ||
+      original.kind !== 'CREATE_ENVELOPE' ||
+      original.checkerPrincipalId ||
+      !checker ||
+      original.body.issuance !== 'PARTICIPANT_ROOT'
+    )
+      return safeProblem('PC-AUTH-0005', request);
+    return NextResponse.json(
+      reviewResponse(createReview.parse({ ...original, checkerPrincipalId: checker }), runtime),
+      { headers: noStore },
+    );
+  }
   if (
     input.data.command === 'RESUME_CREATE' ||
     input.data.command === 'PREVIEW_CONTINUE_CREATION'
@@ -1210,7 +1549,7 @@ export async function mutateRpcAccessWorkbench(request: NextRequest) {
     const review = createReview.parse({
       version: 1,
       kind: 'CREATE_ENVELOPE',
-      issuedAt: Date.now(),
+      ...newReviewLifetime(),
       actor,
       targetParticipantId: session.participantId,
       targetPrivacyDomainId: session.privacyDomainId,
@@ -1277,7 +1616,7 @@ export async function mutateRpcAccessWorkbench(request: NextRequest) {
     const review = activateReview.parse({
       version: 1,
       kind: 'ACTIVATE_ENVELOPE',
-      issuedAt: Date.now(),
+      ...newReviewLifetime(),
       actor,
       targetParticipantId: session.participantId,
       targetPrivacyDomainId: session.privacyDomainId,
@@ -1341,7 +1680,7 @@ export async function mutateRpcAccessWorkbench(request: NextRequest) {
       version: 1,
       kind: 'CREATE_ENVELOPE',
       resourceReservationId: input.data.resourceReservationId,
-      issuedAt: Date.now(),
+      ...newReviewLifetime(),
       actor,
       targetParticipantId: session.participantId,
       targetPrivacyDomainId: session.privacyDomainId,
@@ -1360,7 +1699,17 @@ export async function mutateRpcAccessWorkbench(request: NextRequest) {
     return NextResponse.json(reviewResponse(review, runtime), { headers: noStore });
   }
   if (input.data.command === 'PREVIEW_ENVELOPE') {
-    if (session.contextMode !== 'PLATFORM' || session.role !== 'operator')
+    const independentChecker = await selectChecker(input.data.checkerPrincipalId);
+    if (
+      (session.contextMode === 'PLATFORM' || input.data.checkerPrincipalId) &&
+      !independentChecker
+    )
+      return safeProblem('PC-DATA-6004', request);
+    if (
+      session.contextMode === 'PARTICIPANT' &&
+      (input.data.targetParticipantId !== session.participantId ||
+        input.data.targetPrivacyDomainId !== session.privacyDomainId)
+    )
       return safeProblem('PC-AUTH-0005', request);
     const envelopeId = input.data.envelopeId ?? responseIds().requestId;
     const validUntil = Date.parse(input.data.validUntil);
@@ -1369,51 +1718,15 @@ export async function mutateRpcAccessWorkbench(request: NextRequest) {
     // A child scope starts at its actual review issuance, after the parent exists.
     const nowNs = (BigInt(Date.now()) * 1_000_000n).toString();
     const untilNs = (BigInt(validUntil) * 1_000_000n).toString();
-    const emptyDimensions = {
-      participantIds: [],
-      privacyDomainIds: [],
-      resourceIds: [],
-      dataClasses: [],
-      targetProfileIds: [],
-      riskClasses: [] as const,
-    };
-    const runtimeDimensions = {
-      participantIds: [input.data.targetParticipantId],
-      privacyDomainIds: [input.data.targetPrivacyDomainId],
-      resourceIds: [...new Set(input.data.resourceIds)].sort(),
-      dataClasses: [
-        ...new Set(
-          input.data.capabilityIds.map((selected) =>
-            selected === 'CALL_RESULT_DISCLOSURE' ? 'STATE_CALL' : 'transaction',
-          ),
-        ),
-      ].sort(),
-      targetProfileIds: [...new Set(input.data.targetProfileIds)].sort(),
-      riskClasses: ['LOW'] as const,
-    };
+    const scope = authoredRuntimeEnvelopeScope(input.data, nowNs, untilNs);
+    if (!scope) return safeProblem('PC-DATA-6004', request);
     const body = typedEnvelopeCreate.parse({
       schema: 'pc.identity.authority-envelope-proposal',
       schemaVersion: 1,
       envelopeId,
-      issuance: 'PLATFORM_ROOT',
-      usable: {
-        administration: { ...emptyDimensions, actionIntentIds: [] },
-        runtime: { ...runtimeDimensions, capabilityIds: [...input.data.capabilityIds].sort() },
-        validFromNs: nowNs,
-        validUntilNs: untilNs,
-        makerCheckerRequired: input.data.makerCheckerRequired,
-        stepUpRequired: input.data.stepUpRequired,
-        onwardDelegationDepth: 0,
-      },
-      grantable: {
-        administration: { ...emptyDimensions, actionIntentIds: [] },
-        runtime: { ...runtimeDimensions, capabilityIds: [...input.data.capabilityIds].sort() },
-        validFromNs: nowNs,
-        validUntilNs: untilNs,
-        makerCheckerRequired: input.data.makerCheckerRequired,
-        stepUpRequired: input.data.stepUpRequired,
-        onwardDelegationDepth: 0,
-      },
+      issuance: session.contextMode === 'PARTICIPANT' ? 'PARTICIPANT_ROOT' : 'PLATFORM_ROOT',
+      usable: scope,
+      grantable: scope,
     });
     const candidateDigest = digest({
       ...body,
@@ -1424,8 +1737,9 @@ export async function mutateRpcAccessWorkbench(request: NextRequest) {
     const review = createReview.parse({
       version: 1,
       kind: 'CREATE_ENVELOPE',
+      checkerPrincipalId: independentChecker,
       resourceReservationId: input.data.resourceReservationId,
-      issuedAt: Date.now(),
+      ...newReviewLifetime(),
       actor,
       targetParticipantId: input.data.targetParticipantId,
       targetPrivacyDomainId: input.data.targetPrivacyDomainId,
@@ -1435,6 +1749,39 @@ export async function mutateRpcAccessWorkbench(request: NextRequest) {
       idempotencyKey: `rpc-envelope-${randomUUID()}`,
       body,
     });
+    const mutationCsrf = await csrf(runtime, session, participantAction.id);
+    if (!mutationCsrf) return safeProblem('PC-AUTH-0005', request);
+    const staged = await fetch(
+      `${runtime.publicApiUrl}/v1/participants/${review.targetParticipantId}/envelopes`,
+      {
+        method: 'POST',
+        cache: 'no-store',
+        headers: {
+          ...publicHeaders(runtime, session),
+          'Authorization': `Bearer ${session.sessionToken}`,
+          'Content-Type': 'application/json',
+          'X-CSRF-Token': mutationCsrf,
+          'Idempotency-Key': review.idempotencyKey,
+          'X-OpenPC-Aggregate-Version': '0',
+          'X-OpenPC-Approval-Request-ID': '00000000-0000-7000-8000-000000000000',
+          'OpenPC-Action-Intent-Digest': participantAction.digest,
+        },
+        body: JSON.stringify(review.body),
+      },
+    ).catch(() => undefined);
+    const stageProblem = z
+      .object({ error: z.object({ code: z.literal('PC-IDENTITY-1004') }).passthrough() })
+      .passthrough()
+      .safeParse(
+        await staged
+          ?.clone()
+          .json()
+          .catch(() => undefined),
+      );
+    if (!staged || staged.status !== 403 || !stageProblem.success) {
+      await logOwnerFailure('rpc-envelope-creation-stage', staged);
+      return safeProblem('PC-AUTH-0005', request);
+    }
     process.stderr.write(
       JSON.stringify({
         level: 'info',
@@ -1445,7 +1792,8 @@ export async function mutateRpcAccessWorkbench(request: NextRequest) {
         privacyDomainId: input.data.targetPrivacyDomainId,
         makerCheckerRequired: body.usable.makerCheckerRequired,
         stepUpRequired: body.usable.stepUpRequired,
-        resourceCount: body.usable.runtime.resourceIds.length,
+        scopeKind: input.data.scopeKind,
+        resourceCount: input.data.resourceIds.length,
         capabilityCount: body.usable.runtime.capabilityIds.length,
         validUntilNs: body.usable.validUntilNs,
         candidateDigest,
@@ -1455,16 +1803,25 @@ export async function mutateRpcAccessWorkbench(request: NextRequest) {
     return NextResponse.json(reviewResponse(review, runtime), { status: 201, headers: noStore });
   }
   if (input.data.command === 'PREVIEW_ACTIVATE') {
-    if (session.contextMode !== 'PLATFORM' || session.role !== 'operator')
-      return safeProblem('PC-AUTH-0005', request);
+    const independentChecker = await selectChecker(input.data.checkerPrincipalId);
+    if (
+      (session.contextMode === 'PLATFORM' || input.data.checkerPrincipalId) &&
+      !independentChecker
+    )
+      return safeProblem('PC-DATA-6004', request);
+    const targetEnvelope = input.data.targetParticipantId
+      ? await readRuntimeEnvelopeTarget(runtime, session, request, input.data, 'APPROVED')
+      : undefined;
+    if (targetEnvelope && isResponse(targetEnvelope)) return targetEnvelope;
     let review = activateReview.parse({
       version: 1,
       kind: 'ACTIVATE_ENVELOPE',
+      checkerPrincipalId: independentChecker,
       resourceReservationId: input.data.resourceReservationId,
-      issuedAt: Date.now(),
+      ...newReviewLifetime(),
       actor,
-      targetParticipantId: session.participantId,
-      targetPrivacyDomainId: session.privacyDomainId,
+      targetParticipantId: targetEnvelope?.effect.participantId ?? session.participantId,
+      targetPrivacyDomainId: targetEnvelope?.effect.privacyDomainIds[0] ?? session.privacyDomainId,
       reason: input.data.reason,
       candidateDigest: digest({ envelopeId: input.data.envelopeId }),
       expectedRevision: '3',
@@ -1518,16 +1875,9 @@ export async function mutateRpcAccessWorkbench(request: NextRequest) {
       stageCode.success &&
       stageCode.data.error.code === 'PC-IDENTITY-1009'
     ) {
-      const resumed = await resumeEnvelopeActivation(runtime, session, review, request);
-      if (!resumed || isResponse(resumed)) {
-        if (!resumed) await logOwnerFailure('rpc-envelope-activation-resume-missing', staged);
-        return resumed ?? ownerFailure(staged, request);
-      }
-      review = activateReview.parse({
-        ...review,
-        idempotencyKey: resumed.idempotencyKey,
-        resumedApprovalRequestId: resumed.approvalRequestId,
-      });
+      // The existing approval projection does not expose its original reason.
+      // Preserve that attempt and do not present it as the new request.
+      return safeProblem('PC-RUNTIME-3007', request);
     } else if (!staged || staged.status !== 403 || !stagedProblem.success) {
       await logOwnerFailure('rpc-envelope-activation-stage', staged);
       return ownerFailure(staged, request);
@@ -1564,7 +1914,7 @@ export async function mutateRpcAccessWorkbench(request: NextRequest) {
       version: 1,
       kind: 'REVOKE_ENVELOPE',
       resourceReservationId: input.data.resourceReservationId,
-      issuedAt: Date.now(),
+      ...newReviewLifetime(),
       actor,
       targetParticipantId: session.participantId,
       targetPrivacyDomainId: session.privacyDomainId,
@@ -1577,29 +1927,20 @@ export async function mutateRpcAccessWorkbench(request: NextRequest) {
     return NextResponse.json(reviewResponse(review, runtime), { status: 201, headers: noStore });
   }
   if (input.data.command === 'PREVIEW_SUBMIT') {
-    if (session.contextMode !== 'PLATFORM' || session.role !== 'operator')
-      return safeProblem('PC-AUTH-0005', request);
-    const currentEnvelope = await ownerJson(
-      await fetch(
-        `${runtime.publicApiUrl}/v1/participants/${session.participantId}/envelopes/${input.data.envelopeId}`,
-        {
-          cache: 'no-store',
-          headers: {
-            'Authorization': `Bearer ${session.sessionToken}`,
-            'OpenPC-Privacy-Domain-ID': `urn:openpc:privacy-domain:${session.privacyDomainId}`,
-          },
-        },
-      ).catch(() => undefined),
-      envelopeReadback,
+    const independentChecker = await selectChecker(input.data.checkerPrincipalId);
+    if (
+      (session.contextMode === 'PLATFORM' || input.data.checkerPrincipalId) &&
+      !independentChecker
+    )
+      return safeProblem('PC-DATA-6004', request);
+    const currentEnvelope = await readRuntimeEnvelopeTarget(
+      runtime,
+      session,
       request,
+      input.data,
+      'DRAFT',
     );
     if (isResponse(currentEnvelope)) return currentEnvelope;
-    if (
-      currentEnvelope.effect.participantId !== session.participantId ||
-      currentEnvelope.effect.id !== input.data.envelopeId ||
-      currentEnvelope.effect.state !== 'DRAFT'
-    )
-      return safeProblem('PC-AUTH-0005', request);
     const reason = input.data.reason;
     const approvalRequest = {
       actionIntentId: approvalCreateAction.id,
@@ -1609,17 +1950,18 @@ export async function mutateRpcAccessWorkbench(request: NextRequest) {
         ? { resourceReservationId: input.data.resourceReservationId }
         : {}),
       makerSubjectRef: `urn:openpc:resource:${session.principalId}`,
-      checkerSubjectRef: `urn:openpc:resource:${checkerPrincipalId}`,
+      checkerSubjectRef: independentChecker ? `urn:openpc:resource:${independentChecker}` : null,
       reason,
     };
     const review = submitEnvelopeReview.parse({
       version: 1,
       kind: 'SUBMIT_ENVELOPE',
+      checkerPrincipalId: independentChecker,
       resourceReservationId: input.data.resourceReservationId,
-      issuedAt: Date.now(),
+      ...newReviewLifetime(),
       actor,
-      targetParticipantId: session.participantId,
-      targetPrivacyDomainId: session.privacyDomainId,
+      targetParticipantId: currentEnvelope.effect.participantId,
+      targetPrivacyDomainId: currentEnvelope.effect.privacyDomainIds[0],
       reason,
       candidateDigest: currentEnvelope.effect.semanticDigest,
       stepUpDigest: approvalCreateIntent(approvalRequest).intentDigest,
@@ -1630,18 +1972,21 @@ export async function mutateRpcAccessWorkbench(request: NextRequest) {
     return NextResponse.json(reviewResponse(review, runtime), { status: 201, headers: noStore });
   }
   if (input.data.command === 'APPROVE') {
-    if (session.role !== 'viewer') return safeProblem('PC-AUTH-0005', request);
     const checked = await approval(runtime, session, input.data.approvalRequestId, request);
     if (
       isResponse(checked) ||
       checked.candidateDigest !== input.data.candidateDigest ||
-      checked.checkerSubjectRef !== `urn:openpc:resource:${session.principalId}`
+      (checked.checkerSubjectRef !== `urn:openpc:resource:${session.principalId}` &&
+        !(session.contextMode === 'PARTICIPANT' && checked.checkerSubjectRef === null)) ||
+      checked.makerSubjectRef === `urn:openpc:resource:${session.principalId}`
     )
       return isResponse(checked) ? checked : safeProblem('PC-AUTH-0002', request);
-    return approveGovernanceRequest(runtime, session, input.data.approvalRequestId, request);
+    return approveGovernanceRequest(runtime, session, input.data.approvalRequestId, request, {
+      allowUnassignedChecker: session.contextMode === 'PARTICIPANT',
+    });
   }
   const review = openReview(input.data.reviewToken, runtime, session);
-  if (!review || session.role !== 'operator') {
+  if (!review) {
     process.stderr.write('OPENPC_RPC_ACCESS_FAILURE|stage=review-open\n');
     return safeProblem('PC-AUTH-0005', request);
   }
@@ -1776,7 +2121,11 @@ export async function mutateRpcAccessWorkbench(request: NextRequest) {
         candidateDigest: review.candidateDigest,
         resourceReservationId: review.resourceReservationId,
         makerSubjectRef: `urn:openpc:resource:${session.principalId}`,
-        checkerSubjectRef: `urn:openpc:resource:${checkerPrincipalId}`,
+        checkerSubjectRef: review.checkerPrincipalId
+          ? `urn:openpc:resource:${review.checkerPrincipalId}`
+          : session.contextMode === 'PARTICIPANT'
+            ? null
+            : `urn:openpc:resource:${checkerPrincipalId}`,
         reason: review.reason,
       }),
     }).catch(() => undefined);
@@ -1867,7 +2216,12 @@ export async function mutateRpcAccessWorkbench(request: NextRequest) {
           candidateDigest: review.candidateDigest,
           resourceReservationId: review.resourceReservationId,
           makerSubjectRef: `urn:openpc:resource:${session.principalId}`,
-          checkerSubjectRef: `urn:openpc:resource:${review.kind === 'CREATE_ENVELOPE' ? (review.checkerPrincipalId ?? checkerPrincipalId) : checkerPrincipalId}`,
+          checkerSubjectRef:
+            'checkerPrincipalId' in review && review.checkerPrincipalId
+              ? `urn:openpc:resource:${review.checkerPrincipalId}`
+              : session.contextMode === 'PARTICIPANT'
+                ? null
+                : `urn:openpc:resource:${checkerPrincipalId}`,
           reason: review.reason,
         }),
       }).catch(() => undefined),
@@ -1884,6 +2238,9 @@ export async function mutateRpcAccessWorkbench(request: NextRequest) {
   if (
     isResponse(checked) ||
     checked.state !== 'APPROVED' ||
+    ('checkerPrincipalId' in review &&
+      review.checkerPrincipalId !== undefined &&
+      checked.checkerSubjectRef !== `urn:openpc:resource:${review.checkerPrincipalId}`) ||
     checked.candidateDigest !== review.candidateDigest ||
     checked.makerSubjectRef !== `urn:openpc:resource:${session.principalId}`
   )

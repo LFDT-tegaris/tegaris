@@ -10,7 +10,7 @@ import { expect, it } from 'vitest';
 import {
   createNotificationBuildAttestationFixture,
   type NotificationBuildAttestationFixture,
-} from '../local-runtime/notification-build-attestation-fixture.js';
+} from '../runtime-fixtures/notification-build-attestation-fixture.js';
 import {
   canonical,
   digest,
@@ -21,7 +21,7 @@ import type { NotificationQualificationPeer } from '../../../services/identity-s
 
 const helpers = () =>
   import(
-    new URL('../local-runtime/notification-build-attestation-build.mjs', import.meta.url).href
+    new URL('../runtime-fixtures/notification-build-attestation-build.mjs', import.meta.url).href
   );
 const id = (n: number) => `019a0000-0000-7000-8000-${n.toString(16).padStart(12, '0')}`;
 const h = (value: string) => digest(Buffer.from(value));

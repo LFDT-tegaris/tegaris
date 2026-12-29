@@ -1,4 +1,4 @@
-/** Public notification action bindings. These describe authority requirements; they do
+/** C17 public action bindings. These describe authority requirements; they do
  * not grant a human session, a worker identity, signing capability or delivery. */
 export const notificationMutationOperations = [
   {

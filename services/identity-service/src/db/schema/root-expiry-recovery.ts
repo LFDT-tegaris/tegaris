@@ -101,19 +101,7 @@ export const rootExpiryRecoveryTrust = control
       ...rootExpiryAdministrationReceiptPolicies(
         t.participantId,
         t.privacyDomainId,
-        sql`(source.source_purpose='PENDING_ADMINISTRATION_EXPIRY_RECOVERY'
-          or (source.source_purpose='ROOT_EXPIRY_RECOVERY' and source.document->>'schemaVersion'='2'
-            and source.document#>>'{uneffectedPredecessor,schema}'='pc.identity.platform-expired-uneffected-recovery'
-            and source.document#>>'{uneffectedPredecessor,schemaVersion}'='1'
-            and lease.intent->'supersession'=jsonb_build_object(
-              'recoveryId',source.document#>>'{uneffectedPredecessor,recoveryId}',
-              'intentDigest',source.document#>>'{uneffectedPredecessor,intentDigest}',
-              'replacementId',source.document#>>'{uneffectedPredecessor,replacementId}',
-              'preparationDigest',source.document#>>'{uneffectedPredecessor,preparationDigest}',
-              'preparationOperationId',source.document#>>'{uneffectedPredecessor,preparationOperationId}',
-              'preparationApprovalId',source.document#>>'{uneffectedPredecessor,preparationApprovalId}',
-              'expectedRevision',source.document#>>'{uneffectedPredecessor,expectedRevision}',
-              'successorDigest',source.document#>>'{uneffectedPredecessor,successorDigest}')))
+        sql`source.source_purpose='PENDING_ADMINISTRATION_EXPIRY_RECOVERY'
           and exists(select 1 from control.root_expiry_recovery_case completed
             join control.root_expiry_recovery_enrollment custody on custody.enrollment_id=completed.enrollment_id
               and custody.participant_id=completed.participant_id and custody.privacy_domain_id=completed.privacy_domain_id
@@ -123,13 +111,20 @@ export const rootExpiryRecoveryTrust = control
               and root.authority_epoch=source.root_epoch and root.row_version=source.root_revision
             where completed.participant_id=source.participant_id and completed.privacy_domain_id=source.privacy_domain_id
               and completed.recovery_id=source.root_expiry_recovery_id and completed.state='COMPLETED'
-              and completed.intent->>'schemaVersion'='2' and completed.intent->>'purpose'='LOCAL_ROOT_EXPIRY_PENDING_RECOVERY_ONLY'
+              and ((completed.intent->>'schemaVersion'='2' and completed.intent->>'purpose'='LOCAL_ROOT_EXPIRY_PENDING_RECOVERY_ONLY'
+                and custody.document->>'schemaVersion'='2'
+                and custody.document->>'purpose'='pc.installation.local-root-expiry-pending-recovery-custody.v2')
+                or (completed.intent->>'schemaVersion'='3' and completed.intent->>'purpose'='LOCAL_ROOT_EXPIRY_PENDING_ANCESTRY_RECOVERY_ONLY'
+                  and custody.document->>'schemaVersion'='3'
+                  and custody.document->>'purpose'='pc.installation.local-root-expiry-pending-ancestry-custody.v3'
+                  and completed.intent->'rootAncestry'=custody.document->'rootAncestry'))
               and completed.intent->'pending'=custody.document->'pending'
-              and custody.state='ACTIVE' and custody.document->>'schemaVersion'='2'
-              and custody.document->>'purpose'='pc.installation.local-root-expiry-pending-recovery-custody.v2'
+              and custody.state='ACTIVE'
               and custody.custody_trust_id=${t.custodyTrustId} and custody.custody_trust_digest=${t.documentDigest}
               and ${t.state}='ACTIVE' and ${t.rowVersion}=1 and ${t.document}->'pending'=custody.document->'pending'
-              and ${t.document}->>'schemaVersion'='2' and ${t.document}->>'purpose'=custody.document->>'purpose'
+              and ${t.document}->>'schemaVersion'=custody.document->>'schemaVersion'
+              and ${t.document}->>'purpose'=custody.document->>'purpose'
+              and ${t.document}->'rootAncestry' is not distinct from custody.document->'rootAncestry'
               and source.document#>>'{source,enrollmentId}'=completed.enrollment_id::text
               and source.document#>>'{source,activationOperationId}'=completed.operation_id::text
               and source.document#>>'{source,receiptDigest}'='sha256:'||encode(completed.evidence_digest,'hex')
@@ -505,19 +500,7 @@ export const rootExpiryRecoveryProofs = control
       ...rootExpiryAdministrationReceiptPolicies(
         t.participantId,
         t.privacyDomainId,
-        sql`(source.source_purpose='PENDING_ADMINISTRATION_EXPIRY_RECOVERY'
-          or (source.source_purpose='ROOT_EXPIRY_RECOVERY' and source.document->>'schemaVersion'='2'
-            and source.document#>>'{uneffectedPredecessor,schema}'='pc.identity.platform-expired-uneffected-recovery'
-            and source.document#>>'{uneffectedPredecessor,schemaVersion}'='1'
-            and lease.intent->'supersession'=jsonb_build_object(
-              'recoveryId',source.document#>>'{uneffectedPredecessor,recoveryId}',
-              'intentDigest',source.document#>>'{uneffectedPredecessor,intentDigest}',
-              'replacementId',source.document#>>'{uneffectedPredecessor,replacementId}',
-              'preparationDigest',source.document#>>'{uneffectedPredecessor,preparationDigest}',
-              'preparationOperationId',source.document#>>'{uneffectedPredecessor,preparationOperationId}',
-              'preparationApprovalId',source.document#>>'{uneffectedPredecessor,preparationApprovalId}',
-              'expectedRevision',source.document#>>'{uneffectedPredecessor,expectedRevision}',
-              'successorDigest',source.document#>>'{uneffectedPredecessor,successorDigest}')))
+        sql`source.source_purpose='PENDING_ADMINISTRATION_EXPIRY_RECOVERY'
           and source.root_expiry_recovery_id=${t.recoveryId}
           and exists(select 1 from control.root_expiry_recovery_case completed
             join control.root_expiry_recovery_enrollment custody on custody.enrollment_id=completed.enrollment_id
@@ -529,10 +512,15 @@ export const rootExpiryRecoveryProofs = control
             where completed.participant_id=source.participant_id and completed.privacy_domain_id=source.privacy_domain_id
               and completed.recovery_id=${t.recoveryId} and completed.state='COMPLETED'
               and completed.intent_digest=${t.intentDigest}
-              and completed.intent->>'schemaVersion'='2' and completed.intent->>'purpose'='LOCAL_ROOT_EXPIRY_PENDING_RECOVERY_ONLY'
+              and ((completed.intent->>'schemaVersion'='2' and completed.intent->>'purpose'='LOCAL_ROOT_EXPIRY_PENDING_RECOVERY_ONLY'
+                and custody.document->>'schemaVersion'='2'
+                and custody.document->>'purpose'='pc.installation.local-root-expiry-pending-recovery-custody.v2')
+                or (completed.intent->>'schemaVersion'='3' and completed.intent->>'purpose'='LOCAL_ROOT_EXPIRY_PENDING_ANCESTRY_RECOVERY_ONLY'
+                  and custody.document->>'schemaVersion'='3'
+                  and custody.document->>'purpose'='pc.installation.local-root-expiry-pending-ancestry-custody.v3'
+                  and completed.intent->'rootAncestry'=custody.document->'rootAncestry'))
               and completed.intent->'pending'=custody.document->'pending'
-              and custody.state='ACTIVE' and custody.document->>'schemaVersion'='2'
-              and custody.document->>'purpose'='pc.installation.local-root-expiry-pending-recovery-custody.v2'
+              and custody.state='ACTIVE'
               and source.document#>>'{source,enrollmentId}'=completed.enrollment_id::text
               and source.document#>>'{source,activationOperationId}'=completed.operation_id::text
               and source.document#>>'{source,receiptDigest}'='sha256:'||encode(completed.evidence_digest,'hex')
@@ -578,8 +566,43 @@ export const rootExpiryRecoveryScopes = control
         .notNull()
         .default(sql`clock_timestamp()`),
     },
-    (t) => {
-      const receipts = rootExpiryAdministrationReceiptPolicies(
+    (t) => [
+      primaryKey({
+        name: 'root_expiry_scope_pk',
+        columns: [t.platformContextId, t.platformAuthorityEpoch],
+      }),
+      foreignKey({
+        columns: [t.ownerParticipantId, t.installationPrivacyDomainId, t.recoveryId],
+        foreignColumns: [
+          rootExpiryRecoveryCases.participantId,
+          rootExpiryRecoveryCases.privacyDomainId,
+          rootExpiryRecoveryCases.recoveryId,
+        ],
+      }).onDelete('restrict'),
+      check(
+        'root_expiry_scope_epoch_ck',
+        sql`${t.platformAuthorityEpoch} between 2 and 18446744073709551615 and ${t.predecessorEpoch}=${t.platformAuthorityEpoch}-1`,
+      ),
+      check(
+        'root_expiry_scope_bytes_ck',
+        sql`octet_length(${t.scopeCbor}) between 1 and 60000 and octet_length(${t.admissionPreimage}) between 1 and 65536 and octet_length(${t.admissionDigest})=32 and ${t.admissionDigest}=sha256(${t.admissionPreimage}) and octet_length(${t.enrollmentDigest})=32 and octet_length(${t.intentDigest})=32 and octet_length(${t.predecessorDigest})=32`,
+      ),
+      pgPolicy('root_expiry_scope_read', {
+        for: 'select',
+        to: [...readers, controlReaderRole, controlWorkerRole],
+        using: sql`case when current_user='openpc_control_owner'
+          and openpc.matches_participant(${t.ownerParticipantId}) and openpc.matches_privacy(${t.installationPrivacyDomainId})
+          and openpc.current_action_intent_id()='ACT-PARTICIPANTS_UPDATE_RESOURCE-V1'
+          then false else exists(select 1 from control.authority_envelope e where e.platform_context_id=${t.platformContextId} and openpc.matches_participant(e.participant_id)
+          and openpc.current_privacy_domain_id()::text=any(e.privacy_domain_ids)) end`,
+      }),
+      pgPolicy('root_expiry_scope_owner_read', {
+        for: 'select',
+        to: [controlOwnerRole],
+        using: sql`openpc.matches_participant(${t.ownerParticipantId}) and openpc.matches_privacy(${t.installationPrivacyDomainId})
+          and openpc.current_action_intent_id()='ACT-PARTICIPANTS_UPDATE_RESOURCE-V1'`,
+      }),
+      ...rootExpiryAdministrationReceiptPolicies(
         t.ownerParticipantId,
         t.installationPrivacyDomainId,
         sql`
@@ -589,54 +612,12 @@ export const rootExpiryRecoveryScopes = control
         sql`declared->>'recoveryId'=${t.recoveryId}::text and source.platform_context_id=${t.platformContextId}
           and ${t.platformAuthorityEpoch}<source.root_epoch
           and declared->>'activationOperationId'=${t.activationOperationId}::text`,
-      );
-      const exactReceipt = receipts[0]!.using!;
-      // The same receipt policy already admits this exact owner read. Avoid
-      // re-entering envelope recovery checks through the general scope reader.
-      // Other roles and owner reads without that receipt keep their normal path.
-      return [
-        primaryKey({
-          name: 'root_expiry_scope_pk',
-          columns: [t.platformContextId, t.platformAuthorityEpoch],
-        }),
-        foreignKey({
-          columns: [t.ownerParticipantId, t.installationPrivacyDomainId, t.recoveryId],
-          foreignColumns: [
-            rootExpiryRecoveryCases.participantId,
-            rootExpiryRecoveryCases.privacyDomainId,
-            rootExpiryRecoveryCases.recoveryId,
-          ],
-        }).onDelete('restrict'),
-        check(
-          'root_expiry_scope_epoch_ck',
-          sql`${t.platformAuthorityEpoch} between 2 and 18446744073709551615 and ${t.predecessorEpoch}=${t.platformAuthorityEpoch}-1`,
-        ),
-        check(
-          'root_expiry_scope_bytes_ck',
-          sql`octet_length(${t.scopeCbor}) between 1 and 60000 and octet_length(${t.admissionPreimage}) between 1 and 65536 and octet_length(${t.admissionDigest})=32 and ${t.admissionDigest}=sha256(${t.admissionPreimage}) and octet_length(${t.enrollmentDigest})=32 and octet_length(${t.intentDigest})=32 and octet_length(${t.predecessorDigest})=32`,
-        ),
-        pgPolicy('root_expiry_scope_read', {
-          for: 'select',
-          to: [...readers, controlReaderRole, controlWorkerRole],
-          using: sql`case when current_user='openpc_control_owner'
-          and openpc.matches_participant(${t.ownerParticipantId}) and openpc.matches_privacy(${t.installationPrivacyDomainId})
-          and (openpc.current_action_intent_id()='ACT-PARTICIPANTS_UPDATE_RESOURCE-V1' or (${exactReceipt}))
-          then false else exists(select 1 from control.authority_envelope e where e.platform_context_id=${t.platformContextId} and openpc.matches_participant(e.participant_id)
-          and openpc.current_privacy_domain_id()::text=any(e.privacy_domain_ids)) end`,
-        }),
-        pgPolicy('root_expiry_scope_owner_read', {
-          for: 'select',
-          to: [controlOwnerRole],
-          using: sql`openpc.matches_participant(${t.ownerParticipantId}) and openpc.matches_privacy(${t.installationPrivacyDomainId})
-          and openpc.current_action_intent_id()='ACT-PARTICIPANTS_UPDATE_RESOURCE-V1'`,
-        }),
-        ...receipts,
-        pgPolicy('root_expiry_scope_owner', {
-          for: 'insert',
-          to: [controlOwnerRole],
-          withCheck: sql`openpc.matches_participant(${t.ownerParticipantId}) and openpc.matches_privacy(${t.installationPrivacyDomainId})`,
-        }),
-      ];
-    },
+      ),
+      pgPolicy('root_expiry_scope_owner', {
+        for: 'insert',
+        to: [controlOwnerRole],
+        withCheck: sql`openpc.matches_participant(${t.ownerParticipantId}) and openpc.matches_privacy(${t.installationPrivacyDomainId})`,
+      }),
+    ],
   )
   .enableRLS();

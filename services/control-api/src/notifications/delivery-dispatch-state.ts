@@ -231,7 +231,6 @@ export async function claimNotificationDeliveryDispatch(
   }
 }
 
-/** Leased production entry; original API remains available to existing owners. */
 export function claimNotificationDeliveryDispatchLeased(
   lease: unknown,
   pool: Pool,

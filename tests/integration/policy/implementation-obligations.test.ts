@@ -1,9 +1,10 @@
-import { generateKeyPairSync, sign } from 'node:crypto';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { migrationSources } from '../../fixtures/installation/migration-sources.js';
 import {
   ContractError,
   createImmutableVersion,
@@ -29,6 +30,7 @@ import {
 import {
   installEdges,
   installOrder,
+  privacyExplorerModuleId,
 } from '../../../services/module-registry/src/generated/contracts.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -443,13 +445,22 @@ function executeDeclaredTraceOwner(
 }
 
 describe('I03 seven frozen implementation gate classes', () => {
-  it('G1 validates the complete 33-manifest exact dependency closure', async () => {
+  it('G1 validates the frozen registry plus the Explorer dependency closure', async () => {
     const registry = await readJson('module-registry.json');
     const modules = registry.modules as Array<{
       moduleId: string;
       manifestPath: string;
       manifestSha256: string;
     }>;
+    expect(modules).toHaveLength(33);
+    const manifestPath = `manifests/${privacyExplorerModuleId}.json`;
+    const bytes = await readFile(path.join(generated, manifestPath));
+    expect(JSON.parse(bytes.toString('utf8')).metadata.id).toBe(privacyExplorerModuleId);
+    modules.push({
+      moduleId: privacyExplorerModuleId,
+      manifestPath,
+      manifestSha256: createHash('sha256').update(bytes).digest('hex'),
+    });
     const edges = installEdges.map((edge) => {
       const provider = modules.find((item) => item.moduleId === edge.from)!;
       return {
@@ -470,8 +481,8 @@ describe('I03 seven frozen implementation gate classes', () => {
         .map((edge) => edge.capabilityId),
     }));
     const result = resolveDependencies(nodes, edges);
-    expect(edges).toHaveLength(69);
-    expect(result.order).toHaveLength(33);
+    expect(edges).toHaveLength(72);
+    expect(result.order).toHaveLength(34);
     expect(new Set(result.order)).toEqual(new Set(installOrder));
     const positions = new Map(result.order.map((moduleId, index) => [moduleId, index]));
     for (const edge of installEdges)
@@ -579,7 +590,7 @@ describe('I03 seven frozen implementation gate classes', () => {
           providerManifestDigest:
             item.profile === 'DIGEST_MISMATCH' ? digest('d') : provider.manifestDigest,
         },
-      ];
+      ] as const;
       if (item.profile === 'CONFLICTING_PROVIDER') {
         const second = { ...provider, moduleId: 'pc.fixture.provider-two' };
         resolveDependencies(
@@ -809,7 +820,7 @@ describe('I03 seven frozen implementation gate classes', () => {
     );
     expect(release.state).toBe('DESIRED');
     const sql = await readFile(
-      path.join(root, 'migrations/postgres/policy/0000_yummy_plazm.sql'),
+      path.join(migrationSources(), 'policy/0000_yummy_plazm.sql'),
       'utf8',
     );
     expect(sql).toContain('policy_activation_prerequisite');
@@ -834,7 +845,7 @@ describe('I03 5470-row trace denominator', () => {
     const rows = (await readFile(path.join(generated, 'module-traceability.jsonl'), 'utf8'))
       .trim()
       .split('\n')
-      .map((line) => JSON.parse(line) as Record<string, unknown>);
+      .map((line) => JSON.parse(line) as TraceObligation);
     const authorityCatalogBytes = await readFile(
       path.join(generated, 'module-trace-authority-catalog.json'),
     );
@@ -925,8 +936,7 @@ describe('I03 5470-row trace denominator', () => {
     }
     expect(corpusManifest.reconstructionCommand).toContain('pnpm --filter @openpc/module-registry');
     const authorityExecutions = new Map<string, TraceAuthorityExecution>();
-    for (const row of rows) {
-      const obligation = row as unknown as TraceObligation;
+    for (const obligation of rows) {
       const oracle = behaviorOracles.get(obligation.traceId);
       const semanticRecord = semanticRecords.get(obligation.traceId);
       expect(oracle, obligation.traceId).toBeDefined();
@@ -1027,7 +1037,7 @@ describe('I03 5470-row trace denominator', () => {
     expect(rustNativeExecutions).toBe(2_619);
     expect(typescriptExecutions).toBe(2_429);
     expect(policyStoreLiveExecutions).toBe(422);
-    const first = rows[0] as unknown as TraceObligation;
+    const first = rows[0]!;
     const firstOracle: TraceBehaviorOracle = {
       ...structuredClone(behaviorOracles.get(first.traceId)!),
       negativeBehaviorSha256: '00'.repeat(32),
@@ -1043,8 +1053,7 @@ describe('I03 5470-row trace denominator', () => {
         semanticRecords.get(first.traceId)!,
       ),
     ).toThrow('TRACE_AUTHORITY_INVALID');
-    const rustRow = rows.find((row) => row.targetSectionId === 'MOD-POLICY') as unknown as
-      TraceObligation | undefined;
+    const rustRow = rows.find((row) => row.targetSectionId === 'MOD-POLICY');
     expect(rustRow).toBeDefined();
     const rustOracle = behaviorOracles.get(rustRow!.traceId)!;
     const rustRecord = semanticRecords.get(rustRow!.traceId)!;

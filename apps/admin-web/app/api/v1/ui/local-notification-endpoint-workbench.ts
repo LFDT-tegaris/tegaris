@@ -15,8 +15,8 @@ import {
   endpointRequestKey,
   endpointRef,
   type EndpointView,
-} from '../../../../lib/notification-endpoint-workflow';
-import { notificationBinding } from '../../../../lib/notification-workflow';
+} from '../../../../lib/workbench-shared/lib/notification-endpoint-workflow';
+import { notificationBinding } from '../../../../lib/workbench-shared/lib/notification-workflow';
 import {
   createNotificationEndpointSchema,
   updateNotificationEndpointSchema,
@@ -159,7 +159,11 @@ export async function readNotificationEndpointWorkbench(request: NextRequest) {
   if (new Set(entries.map(([key]) => key)).size !== entries.length || !query.success)
     return safeProblem('PC-DATA-6004', request);
   const input = query.data;
-  if ('actorKey' in input && input.actorKey !== authorized.binding.actorKey)
+  if (
+    'actorKey' in input &&
+    input.actorKey !== undefined &&
+    input.actorKey !== authorized.binding.actorKey
+  )
     return safeProblem('PC-AUTH-0005', request);
   if (input.view === 'LIST') {
     const parameters = new URLSearchParams({ limit: input.limit, sort: input.sort });

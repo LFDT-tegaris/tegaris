@@ -4,11 +4,15 @@ import {
   decodeIdentityAuthorityEnvelope,
   evidenceKeyId,
   identityEnvelopeContext,
+  participantEnvelopeContext,
+  participantEnvelopeSigningProfile,
+  participantEnvelopeSigningProfileDigest,
   identityEnvelopeSigningProfile,
   identityEnvelopeSigningProfileDigest,
   isExactSigningSecretReference,
   verifyIdentityAuthorityEnvelopeCose,
 } from '@openpc/security-kernel';
+import { envelopeContextForBytes } from '../../../../packages/security-kernel/src/identity-envelope/contexts.js';
 import { canonicalDefinitionJson } from '../../../../packages/security-kernel/src/business-transition/definition.js';
 
 const uuid = z.uuidv7();
@@ -29,16 +33,55 @@ const binding = {
   secretClass: z.literal('SECRET-SIGNING-KEY'),
   reference: z.string().min(1).max(331),
   version: z.string().min(1).max(96),
-  purpose: z.literal(identityEnvelopeContext.purpose),
-  purposeCode: z.literal(371),
-  schemaId: z.literal(24034),
+  purpose: z.union([
+    z.literal(identityEnvelopeContext.purpose),
+    z.literal(participantEnvelopeContext.purpose),
+  ]),
+  purposeCode: z.union([z.literal(371), z.literal(377)]),
+  schemaId: z.union([z.literal(24034), z.literal(24040)]),
   schemaVersion: z.literal(1),
-  schemaDefinitionDigest: z.literal(identityEnvelopeContext.definitionDigest),
-  profileId: z.literal(identityEnvelopeSigningProfile.profileId),
+  schemaDefinitionDigest: z.union([
+    z.literal(identityEnvelopeContext.definitionDigest),
+    z.literal(participantEnvelopeContext.definitionDigest),
+  ]),
+  profileId: z.union([
+    z.literal(identityEnvelopeSigningProfile.profileId),
+    z.literal(participantEnvelopeSigningProfile.profileId),
+  ]),
   profileVersion: z.literal(1),
-  profileDigest: z.literal(identityEnvelopeSigningProfileDigest),
+  profileDigest: z.union([
+    z.literal(identityEnvelopeSigningProfileDigest),
+    z.literal(participantEnvelopeSigningProfileDigest),
+  ]),
   trustContextDigest: digest,
 };
+/** Exact profile tuples only; independent unions must not admit a mixed profile. */
+function assertProfileBinding(value: {
+  purpose: string;
+  purposeCode: number;
+  schemaId: number;
+  schemaVersion: number;
+  schemaDefinitionDigest: string;
+  profileId: string;
+  profileDigest: string;
+}) {
+  const participant = value.purpose === participantEnvelopeContext.purpose;
+  const context = participant ? participantEnvelopeContext : identityEnvelopeContext;
+  const profile = participant ? participantEnvelopeSigningProfile : identityEnvelopeSigningProfile;
+  const digest = participant
+    ? participantEnvelopeSigningProfileDigest
+    : identityEnvelopeSigningProfileDigest;
+  if (
+    value.purpose !== context.purpose ||
+    value.purposeCode !== context.purposeCode ||
+    value.schemaId !== context.schemaId ||
+    value.schemaVersion !== context.schemaVersion ||
+    value.schemaDefinitionDigest !== context.definitionDigest ||
+    value.profileId !== profile.profileId ||
+    value.profileDigest !== digest
+  )
+    throw new Error('Envelope profile tuple mismatch');
+}
 export const identityEnvelopeProviderRequestSchema = z
   .strictObject({
     ...binding,
@@ -55,8 +98,11 @@ export const identityEnvelopeProviderRequestSchema = z
   })
   .superRefine((value, context) => {
     try {
+      assertProfileBinding(value);
       if (!isExactSigningSecretReference(value.reference, value.version)) throw new Error();
       const envelope = decodeIdentityAuthorityEnvelope(Buffer.from(value.payloadHex, 'hex'));
+      if (envelopeContextForBytes(Buffer.from(value.payloadHex, 'hex')).schemaId !== value.schemaId)
+        throw new Error('Envelope definition mismatch');
       const signer = envelope.signer;
       if (
         envelope.activation.operationId !== value.operationId ||
@@ -91,6 +137,7 @@ export const identityEnvelopeProviderDescriptorSchema = z
   })
   .superRefine((value, context) => {
     try {
+      assertProfileBinding(value);
       if (
         !isExactSigningSecretReference(value.reference, value.version) ||
         evidenceKeyId(Buffer.from(value.publicKeySpkiHex, 'hex')) !== value.fingerprint ||

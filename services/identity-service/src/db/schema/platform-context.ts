@@ -49,9 +49,9 @@ export const platformContexts = control
           controlReaderRole,
           controlWorkerRole,
         ],
-        // The function preserves the same invoker-scoped envelope read while
-        // keeping its RLS plan out of the surrounding authority query.
-        using: sql`openpc.platform_context_scoped_read_current(${t.platformContextId},${t.ownerParticipantId})`,
+        using: sql`exists(select 1 from control.authority_envelope envelope
+          where envelope.platform_context_id=${t.platformContextId}
+            and openpc.matches_participant(envelope.participant_id))`,
       }),
       pgPolicy('platform_context_installation_read', {
         for: 'select',

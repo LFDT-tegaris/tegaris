@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { NextResponse, type NextRequest } from 'next/server';
 import { z } from 'zod';
 import {
+  directoryWorkbenchReads,
   directoryChange,
   directoryReadback,
   directoryProposal,
@@ -13,12 +14,12 @@ import {
   directoryProfiles,
   directoryMemberReadback,
   directoryPrepared,
-} from '../../../../lib/directory-workflow';
-import { recoveryActor } from '../../../../lib/recovery-workflow';
+} from '../../../../lib/workbench-shared/lib/directory-workflow';
+import { recoveryActor } from '../../../../lib/workbench-shared/lib/recovery-workflow';
 import {
   directoryGroupChange,
   directoryGroupReadback,
-} from '../../../../lib/directory-group-workflow';
+} from '../../../../lib/workbench-shared/lib/directory-group-workflow';
 import { actorBinding } from './local-recovery-model';
 import {
   approval,
@@ -588,6 +589,9 @@ export async function readDirectoryWorkbench(request: NextRequest) {
   const query = z
     .strictObject({
       lane: z.enum(['maker', 'checker']).default('checker'),
+      limit: z.coerce.number().int().min(1).max(50).default(50),
+      read: z.enum(directoryWorkbenchReads).optional(),
+      detailApprovalId: uuid.optional(),
       cursor: z.string().max(8192).optional(),
       connectorId: uuid.optional(),
       groupId: uuid.optional(),
@@ -597,7 +601,15 @@ export async function readDirectoryWorkbench(request: NextRequest) {
   if (
     !query.success ||
     [...request.nextUrl.searchParams.keys()].length !==
-      new Set(request.nextUrl.searchParams.keys()).size
+      new Set(request.nextUrl.searchParams.keys()).size ||
+    ((query.data.detailApprovalId !== undefined || query.data.read !== undefined) &&
+      (query.data.groupId !== undefined ||
+        query.data.connectorId !== undefined ||
+        query.data.externalId !== undefined ||
+        (query.data.cursor !== undefined &&
+          query.data.read !== directoryWorkbenchReads.approvals &&
+          query.data.read !== directoryWorkbenchReads.approvalSummaries))) ||
+    (query.data.detailApprovalId !== undefined && query.data.read !== undefined)
   )
     return safeProblem('PC-DATA-6004', request);
   if (query.data.groupId) {
@@ -635,26 +647,134 @@ export async function readDirectoryWorkbench(request: NextRequest) {
     const result = await readDirectory(runtime, session, query.data.connectorId, request);
     return isResponse(result) ? result : NextResponse.json(result, { headers: noStore });
   }
+  if (query.data.read === directoryWorkbenchReads.context)
+    return NextResponse.json(
+      { actor, profiles: [], approvals: [], nextCursor: null },
+      { headers: noStore },
+    );
+  const selected = query.data.detailApprovalId
+    ? await approval(runtime, session, query.data.detailApprovalId, request)
+    : undefined;
+  if (isResponse(selected)) return selected;
   const params = new URLSearchParams({
-    limit: '50',
+    limit: String(query.data.limit),
     sort: '-updatedAt',
     filter: `${query.data.lane === 'maker' ? 'makerSubjectRef' : 'checkerSubjectRef'}:eq:urn:openpc:resource:${actor.principalId}`,
     ...(query.data.cursor ? { cursor: query.data.cursor } : {}),
   });
-  const page = await ownerJson(
-    await fetch(`${runtime.publicApiUrl}/api/v1/approval-requests?${params}`, {
-      cache: 'no-store',
-      headers: publicHeaders(runtime, session),
-    }).catch(() => undefined),
-    approvalPageSchema,
-    request,
-  );
+  const page = selected
+    ? { items: [selected], nextCursor: null }
+    : query.data.read === directoryWorkbenchReads.profiles
+      ? { items: [], nextCursor: null }
+      : await ownerJson(
+          await fetch(`${runtime.publicApiUrl}/api/v1/approval-requests?${params}`, {
+            cache: 'no-store',
+            headers: publicHeaders(runtime, session),
+          }).catch(() => undefined),
+          approvalPageSchema,
+          request,
+        );
   if (isResponse(page)) return page;
+  if (query.data.read === directoryWorkbenchReads.approvalSummaries) {
+    if (
+      page.items.some(
+        (item) =>
+          (query.data.lane === 'maker' ? item.makerSubjectRef : item.checkerSubjectRef) !==
+          `urn:openpc:resource:${actor.principalId}`,
+      )
+    )
+      return safeProblem('PC-INTEGRATION-5001', request);
+    const schema = z.strictObject({
+      items: z
+        .array(
+          z.strictObject({
+            candidateDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/u),
+            approvalRequestId: uuid,
+            makerPrincipalId: uuid,
+            catalogOperationId: z.string().min(1).max(128),
+            state: z.string(),
+          }),
+        )
+        .max(50),
+    });
+    const fetchSummaries = async (items: typeof page.items, group: boolean) => {
+      if (!items.length) return { items: [] };
+      const params = new URLSearchParams({
+        digests: items.map((item) => item.candidateDigest).join(','),
+        approvalRequestIds: items.map((item) => item.approvalRequestId.slice(-36)).join(','),
+      });
+      return readOwner(
+        runtime,
+        session,
+        `${group ? 'group' : 'directory'}-proposal-summaries?${params}`,
+        schema,
+        request,
+        group,
+      );
+    };
+    const identity = await fetchSummaries(page.items, false);
+    if (isResponse(identity)) return identity;
+    const seen = new Set(identity.items.map((item) => item.approvalRequestId));
+    const group = await fetchSummaries(
+      page.items.filter((item) => !seen.has(item.approvalRequestId.slice(-36))),
+      true,
+    );
+    if (isResponse(group)) return group;
+    const values = [
+      ...identity.items,
+      ...group.items.filter((item) => item.catalogOperationId.startsWith('ID-OP-GROUP-DIRECTORY-')),
+    ];
+    const summaries = new Map(values.map((item) => [item.approvalRequestId, item]));
+    if (
+      summaries.size !== values.length ||
+      values.some(
+        (summary) =>
+          !page.items.some(
+            (item) =>
+              item.approvalRequestId.slice(-36) === summary.approvalRequestId &&
+              item.candidateDigest === summary.candidateDigest &&
+              item.makerSubjectRef === `urn:openpc:resource:${summary.makerPrincipalId}`,
+          ),
+      )
+    )
+      return safeProblem('PC-INTEGRATION-5001', request);
+    const current = await authenticated(request, runtime);
+    if (!current || digest(actorBinding(current)) !== digest(actor))
+      return safeProblem('PC-AUTH-0005', request);
+    return NextResponse.json(
+      {
+        actor,
+        profiles: [],
+        approvals: page.items.flatMap((item) => {
+          const summary = summaries.get(item.approvalRequestId.slice(-36));
+          return summary
+            ? [
+                {
+                  approvalRequestId: item.approvalRequestId,
+                  candidateDigest: item.candidateDigest,
+                  state: item.state,
+                  makerSubjectRef: item.makerSubjectRef,
+                  checkerSubjectRef: item.checkerSubjectRef,
+                  summary: {
+                    candidateDigest: summary.candidateDigest,
+                    catalogOperationId: summary.catalogOperationId,
+                    state: summary.state,
+                  },
+                },
+              ]
+            : [];
+        }),
+        nextCursor: page.nextCursor,
+      },
+      { headers: noStore },
+    );
+  }
   const approvals = [];
   for (const item of page.items) {
     if (
+      !query.data.detailApprovalId &&
       (query.data.lane === 'maker' ? item.makerSubjectRef : item.checkerSubjectRef) !==
-      `urn:openpc:resource:${actor.principalId}`
+        `urn:openpc:resource:${actor.principalId}`
     )
       return safeProblem('PC-INTEGRATION-5001', request);
     const detail = await proposal(
@@ -665,6 +785,7 @@ export async function readDirectoryWorkbench(request: NextRequest) {
       request,
     );
     if (isResponse(detail)) {
+      if (query.data.detailApprovalId) return detail;
       if ([403, 404].includes(detail.status)) continue;
       return detail;
     }
@@ -687,13 +808,12 @@ export async function readDirectoryWorkbench(request: NextRequest) {
       },
     });
   }
-  const registered = await readOwner(
-    runtime,
-    session,
-    'directory-profiles',
-    directoryProfiles,
-    request,
-  );
+  if (query.data.detailApprovalId)
+    return NextResponse.json({ actor, approval: approvals[0] }, { headers: noStore });
+  const registered =
+    query.data.read === directoryWorkbenchReads.approvals
+      ? { profiles: [] }
+      : await readOwner(runtime, session, 'directory-profiles', directoryProfiles, request);
   if (isResponse(registered)) return registered;
   return NextResponse.json(
     { actor, profiles: registered.profiles, approvals, nextCursor: page.nextCursor },

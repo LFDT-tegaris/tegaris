@@ -39,7 +39,7 @@ const base = fileURLToPath(new URL('../../deploy/kustomize/base/', import.meta.u
 
 /** These bytes identify inputs, not an authenticated archive or signed profile.
  * The canonical installer must bind authentication and release qualification.
- * All rendering inputs are packaged. An optional historical source root compares the
+ * All rendering inputs are packaged. An optional explicit C17 root compares the
  * exact original bytes; this comparison is not archive/signature authentication.
  * There is no arbitrary rendered-config or environment fallback.
  */

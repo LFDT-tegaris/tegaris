@@ -1,4 +1,3 @@
-import { tmpdir } from 'node:os';
 import { createHash, generateKeyPairSync, X509Certificate } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
@@ -11,7 +10,7 @@ import {
   startLocalSigningProviderRuntime,
   localSigningProviderCredentialBindings,
 } from '../../../../scripts/operations/local-signing-provider-runtime.js';
-import { createEnvelopeFixtureStore } from '../../../../tests/integration/local-runtime/signing-provider-envelope-store.js';
+import { createEnvelopeFixtureStore } from '../../../../deploy/local/providers/signing-provider-envelope-store.js';
 import {
   identityEnvelopeFixture,
   envelopeFixtureId as id,
@@ -80,7 +79,9 @@ it('rejects missing state custody and unsupported fixture flags before startup',
   ).rejects.toThrow('LOCAL_PROVIDER_CONFIGURATION_INVALID');
 });
 async function fixture(distributeKey = true, continuedCredential = false) {
-  const parent = process.env.OPENPC_TEST_TMP_ROOT ?? tmpdir();
+  const parent =
+    process.env.OPENPC_TEST_TMP_ROOT ??
+    join(import.meta.dirname, '../../../../../Agents/tmp');
   await mkdir(parent, { recursive: true });
   const root = await mkdtemp(join(parent, 'envelope-provider-unit.'));
   temporary.push(root);

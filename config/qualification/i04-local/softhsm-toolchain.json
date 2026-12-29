@@ -1,0 +1,129 @@
+{
+  "schemaVersion": "1.0",
+  "fixtureId": "OPENPC-I04-LOCAL-SOFTHSM-PKCS11-TOOLCHAIN-20260829-01",
+  "scope": "LOCAL_NON_PRODUCTION_SOFTWARE_HSM_EMULATION_ONLY",
+  "acquisition": {
+    "distribution": "Ubuntu 24.04 noble official archive",
+    "method": "apt-get download exact-version Debian packages; verify APT-advertised SHA-256; extract with dpkg-deb beneath Agents/tmp; execute only the exact extracted files",
+    "networkNeededOnlyForInitialAcquisition": true,
+    "offlineRerunFromReceiptedPackages": true,
+    "packages": [
+      {
+        "name": "softhsm2",
+        "version": "2.6.1-2.2ubuntu3",
+        "filename": "softhsm2_2.6.1-2.2ubuntu3_amd64.deb",
+        "bytes": 174554,
+        "sha256": "a15bf02be5d087c576d59ec16ea25b4a6302ed757d1c44d4295c79845be2d959"
+      },
+      {
+        "name": "libsofthsm2",
+        "version": "2.6.1-2.2ubuntu3",
+        "filename": "libsofthsm2_2.6.1-2.2ubuntu3_amd64.deb",
+        "bytes": 265760,
+        "sha256": "438467b5602f4b936b7009eaf3a934eedbef6e9565a494a276e87739d89f0650"
+      },
+      {
+        "name": "softhsm2-common",
+        "version": "2.6.1-2.2ubuntu3",
+        "filename": "softhsm2-common_2.6.1-2.2ubuntu3_amd64.deb",
+        "bytes": 6198,
+        "sha256": "ccea2d087866ba44e3ff186c16f2cb88203546198df7bbfe07afc0595244dffc"
+      },
+      {
+        "name": "opensc",
+        "version": "0.25.0~rc1-1ubuntu0.2",
+        "filename": "opensc_0.25.0~rc1-1ubuntu0.2_amd64.deb",
+        "bytes": 369772,
+        "sha256": "5c9201202e04e97a7df34cbcf5ffce58466fdda1d4e14d19c7214e98dddbdcb3"
+      },
+      {
+        "name": "opensc-pkcs11",
+        "version": "0.25.0~rc1-1ubuntu0.2",
+        "filename": "opensc-pkcs11_0.25.0~rc1-1ubuntu0.2_amd64.deb",
+        "bytes": 936072,
+        "sha256": "fa835a9bf4c50dfc4035557d51cc336f773c9ad5cf67770d3fe13859fb621c5b"
+      },
+      {
+        "name": "libeac3",
+        "version": "1.1.2+ds+git20220117+453c3d6b03a0-1.1build2",
+        "filename": "libeac3_1.1.2+ds+git20220117+453c3d6b03a0-1.1build2_amd64.deb",
+        "bytes": 54308,
+        "sha256": "bcaefd850a979e7b0c85dfd94194b3cfd87601f609fcf599fccd0ed84946ed6a"
+      },
+      {
+        "name": "libengine-pkcs11-openssl",
+        "version": "0.4.12-1.1ubuntu1",
+        "filename": "libengine-pkcs11-openssl_0.4.12-1.1ubuntu1_amd64.deb",
+        "bytes": 33888,
+        "sha256": "d5a3106008c9ceec1b77fbd764ca66e03b8dd5ee14ab5529342cb847c0476baf"
+      }
+    ]
+  },
+  "extractedFiles": [
+    {
+      "path": "usr/bin/softhsm2-util",
+      "sha256": "82b5b88f8e4c74b708dbbf05fd5f37cc1cfec8e042e8221be735be34a90ffeab"
+    },
+    {
+      "path": "usr/bin/pkcs11-tool",
+      "sha256": "8beede49f1dddaa417dd106a8df8463b6457f762ed902c235b07bc1a3214c446"
+    },
+    {
+      "path": "usr/lib/x86_64-linux-gnu/softhsm/libsofthsm2.so",
+      "sha256": "b4e608e4ff3158212e9446a2ee5b82c22d5faf15d4dcb8609635888837944ba6"
+    },
+    {
+      "path": "usr/lib/x86_64-linux-gnu/engines-3/pkcs11.so",
+      "sha256": "03561935f4ed89c53686aa81d328514677d991d0eb7ed534e264d99253e7f91a"
+    },
+    {
+      "path": "usr/lib/x86_64-linux-gnu/libopensc.so.11.0.0",
+      "sha256": "41d8a53d344818ae9777167dc652b69370246bd7f4c89d62ce71014cd93da459"
+    }
+  ],
+  "runtimeBoundary": {
+    "toolRootEnvironmentVariable": "OPENPC_I04_PKCS11_TOOL_ROOT",
+    "requiredLocation": "CHILD_OF_AGENTS_TMP",
+    "tokenStoreLocation": "SIGNER_IDENTITY_ONLY_AGENTS_TMP_VOLUME_MOUNTED_ONLY_IN_DISTINCT_KUBERNETES_SIGNER_POD",
+    "signerRuntimeUid": 10001,
+    "harnessRuntimeUid": 20001,
+    "pinStorage": "SIGNER_IDENTITY_ONLY_MODE_0600_FILES; VALUES_NEVER_IN_ENVIRONMENT_ARGV_PKCS11_URI_LOGS_OR_TRACKED_FILES",
+    "rootCustody": "PROVISIONING_ONLY_TOKEN_AND_PIN_DESTROYED_BEFORE_SIGNING_API_READY",
+    "signingInterface": "TLS_1_3_PROJECTED_KUBERNETES_JWT_AUTHENTICATED_PURPOSE_SPECIFIC_API",
+    "signerValidation": "EXACT_CALLER_IDENTITY_PURPOSE_TOKENREQUEST_DIGEST_ISSUER_SUBJECT_SINGLETON_AUDIENCE_TEMPORAL_CLUSTER_REVIEWER_TRUST_ROOT_KEY_AND_REPLAY_CONTEXT_BEFORE_PKCS11_UNLOCK",
+    "privateKeys": "GENERATED_INSIDE_SEPARATE_SOFTHSM_TOKENS_AND_NEVER_EXPORTED",
+    "onlineKeyPolicy": [
+      "P-256",
+      "CKA_PRIVATE_TRUE",
+      "CKA_SENSITIVE_TRUE",
+      "CKA_ALWAYS_SENSITIVE_TRUE",
+      "CKA_EXTRACTABLE_FALSE",
+      "CKA_NEVER_EXTRACTABLE_TRUE",
+      "CKA_ALLOWED_MECHANISMS_CKM_ECDSA"
+    ]
+  },
+  "containerFixture": {
+    "baseImage": "ubuntu@sha256:33ceb71981b602c1a7443a53469e4dba065f7503eab3078a2d7a57a2ab987517",
+    "nodeVersion": "24.19.0",
+    "nodeBinarySha256": "bc17c508ffeed0ec622934f9b7fa72f8e78da65350e63c3eceb56fa688aa5e12",
+    "expectVersion": "5.45.4",
+    "expectPackageSha256": {
+      "expect_5.45.4-3_amd64.deb": "c674010c394cbd3a40fe0635fd4a660c95c5faf5bda29b74d15be3866a1d93f3",
+      "libtcl8.6_8.6.14+dfsg-1build1_amd64.deb": "7534eb825f6317514d747ce53b4d6c23bf24df1dc1785f9599610ece5515e685",
+      "tcl-expect_5.45.4-3_amd64.deb": "622bac80cc9e896dcef94f191103cb1ce36ff7ce6e819ca8e3d31716cb2085b8",
+      "tcl8.6_8.6.14+dfsg-1build1_amd64.deb": "c262c559f67f37a150376c164642f63519469ed288559257f7502aae5448748c",
+      "tzdata_2026c-0ubuntu0.24.04.1_all.deb": "ef12c9ef81905b5ac558504b2f8c20da9be5f28861020b3fb5e8b15fb3fae2f6"
+    },
+    "expectDriver": "tests/conformance/runtime/i04-pkcs11-expect.tcl",
+    "expectInput": "SIGNER_INTERNAL_STDIN_ONLY",
+    "pinValueInEnvironmentArgvOrUri": false
+  },
+  "limitations": [
+    "SOFTHSM_IS_SOFTWARE_EMULATION_NOT_CERTIFIED_HARDWARE",
+    "SOFTWARE_ENFORCED_NONEXTRACTABILITY_IS_NOT_HARDWARE_NONEXTRACTABILITY",
+    "LOCAL_UBUNTU_PACKAGES_ARE_NOT_PROVIDER_QUALIFICATION",
+    "NOT_A_C17_QUALIFICATION_AUTHORITY_OR_PRODUCTION_SIGNER",
+    "HOST_DOCKER_OR_KUBERNETES_ADMINISTRATOR_CAN_OVERRIDE_THE_LOCAL_SOFTWARE_BOUNDARY",
+    "NOT_ORGANIZATIONAL_SIGNER_REVIEWER_OR_TRUST_ROOT_INDEPENDENCE"
+  ]
+}

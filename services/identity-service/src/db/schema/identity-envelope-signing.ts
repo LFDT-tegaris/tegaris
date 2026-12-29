@@ -1,3 +1,9 @@
+import {
+  participantEnvelopeContext,
+  participantEnvelopeSigningProfile,
+  participantEnvelopeSigningProfileJson,
+  participantEnvelopeSigningProfileDigest,
+} from '../../../../../packages/security-kernel/src/identity-envelope/participant-generated.js';
 import { identityEnvelopeRecoverySigningSourcePolicies } from './identity-envelope-recovery-source.js';
 import { sql } from 'drizzle-orm';
 import {
@@ -44,12 +50,18 @@ export const identityEnvelopeSigningProfiles = control.table(
     ),
     check(
       'identity_envelope_signing_profile_exact_ck',
-      sql`${table.profileId}=${literal(identityEnvelopeSigningProfile.profileId)}
+      sql`(${table.profileId}=${literal(identityEnvelopeSigningProfile.profileId)}
     and ${table.profileVersion}=1 and ${table.signingPurposeCode}=371
     and ${table.profileDigest}=decode(${literal(identityEnvelopeSigningProfileDigest.slice(7))},'hex')
     and ${table.schemaDefinitionDigest}=decode(${literal(identityEnvelopeContext.definitionDigest.slice(7))},'hex')
     and ${table.definitionCanonicalJson}=convert_to(${literal(identityEnvelopeSigningProfileJson)},'UTF8')
-    and ${table.profileDigest}=sha256(${table.definitionCanonicalJson})`,
+    and ${table.profileDigest}=sha256(${table.definitionCanonicalJson})) or
+    (${table.profileId}=${literal(participantEnvelopeSigningProfile.profileId)}
+    and ${table.profileVersion}=1 and ${table.signingPurposeCode}=377
+    and ${table.profileDigest}=decode(${literal(participantEnvelopeSigningProfileDigest.slice(7))},'hex')
+    and ${table.schemaDefinitionDigest}=decode(${literal(participantEnvelopeContext.definitionDigest.slice(7))},'hex')
+    and ${table.definitionCanonicalJson}=convert_to(${literal(participantEnvelopeSigningProfileJson)},'UTF8')
+    and ${table.profileDigest}=sha256(${table.definitionCanonicalJson}))`,
     ),
   ],
 );
@@ -90,7 +102,10 @@ export const identityEnvelopeSigningGrants = control
           businessSigningKeys.signingPurposeCode,
         ],
       }).onDelete('restrict'),
-      check('identity_envelope_signing_grant_purpose_ck', sql`${table.signingPurposeCode}=371`),
+      check(
+        'identity_envelope_signing_grant_purpose_ck',
+        sql`(${table.signingPurposeCode}=371 and ${table.profileDigest}=decode(${literal(identityEnvelopeSigningProfileDigest.slice(7))},'hex')) or (${table.signingPurposeCode}=377 and ${table.profileDigest}=decode(${literal(participantEnvelopeSigningProfileDigest.slice(7))},'hex'))`,
+      ),
       participantIsolationPolicy(table.participantId),
       ...identityEnvelopeRecoverySigningSourcePolicies(
         table.participantId,

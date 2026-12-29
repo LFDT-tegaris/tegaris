@@ -1,12 +1,70 @@
 //! Historical verification for a fresh denial. No original permit is recovered
 //! and no old confirmation is returned as current serving authority.
 use super::*;
-use pc_policy_core::runtime_wire::{Profile, Verifier};
+use pc_policy_core::{identity_runtime_cose::IdentityRuntimeVerifier, runtime_wire::Profile};
+use pc_runtime_types::target_disposition::TargetDispositionAction;
 use serde_json::Value;
 
 impl TargetDispositionStore {
+    pub(super) async fn verify_undelivered_confirmation_recovery(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        target: &str,
+    ) -> Result<()> {
+        let head = sqlx::query(r#"select a.revision::bigint,a.admission_digest,a.binding,
+           exists(select 1 from control.runtime_target_disposition_delivery d
+             where d.participant_id=a.participant_id and d.privacy_domain_id=a.privacy_domain_id
+              and d.runtime_target_id=a.runtime_target_id and d.revision=a.revision) delivered
+           from control.runtime_target_disposition_admission a
+           where a.participant_id=openpc.current_participant_id() and a.privacy_domain_id=openpc.current_privacy_domain_id()
+            and a.runtime_target_id=$1::text::uuid order by a.revision desc limit 1"#)
+            .bind(target).fetch_optional(&mut **tx).await.map_err(database_error)?;
+        let Some(head) = head else { return Ok(()) };
+        let binding: Value = head.try_get("binding").map_err(database_error)?;
+        if (binding["action"] != "ConfirmActivation"
+            && binding["cause"]["kind"] != "UndeliveredConfirmationRecovery")
+            || head.try_get::<bool, _>("delivered").map_err(database_error)?
+        {
+            return Ok(());
+        }
+        let revision: i64 = head.try_get("revision").map_err(database_error)?;
+        let digest: String = head.try_get("admission_digest").map_err(database_error)?;
+        let previous = binding["previous_revision"].as_i64().ok_or_else(unavailable)?;
+        let recoverable: bool = sqlx::query_scalar("select openpc.runtime_undelivered_confirmation_recoverable($1::text::uuid,$2,$3)")
+            .bind(target).bind(revision).bind(digest).fetch_one(&mut **tx).await.map_err(database_error)?;
+        if !recoverable {
+            return Err(unavailable());
+        }
+        let anchor = sqlx::query(r#"select a.binding,d.signed_delivery,k.signed_acknowledgement
+          from control.runtime_target_disposition_admission a
+          join control.runtime_target_disposition_delivery d using(participant_id,privacy_domain_id,runtime_target_id,revision)
+          join control.runtime_target_disposition_acknowledgement k using(participant_id,privacy_domain_id,runtime_target_id,delivery_digest)
+          where a.participant_id=openpc.current_participant_id() and a.privacy_domain_id=openpc.current_privacy_domain_id()
+           and a.runtime_target_id=$1::text::uuid and a.revision=$2::bigint"#)
+            .bind(target).bind(previous).fetch_one(&mut **tx).await.map_err(database_error)?;
+        let prior: Value = anchor.try_get("binding").map_err(database_error)?;
+        let identity = serde_json::from_value(binding["target"].clone()).map_err(|_| unavailable())?;
+        let prior_source = serde_json::from_value(prior["source"].clone()).map_err(|_| unavailable())?;
+        let target_key = self.target_keys.lock().map_err(|_| unavailable())?
+            .get(target).cloned().ok_or_else(unavailable)?;
+        let verifier = TargetDispositionVerifier::from_host_keys(
+            identity, &self.control_signer.verifier().sec1_bytes(), &target_key,
+        ).map_err(|_| unavailable())?;
+        let bytes: Vec<u8> = anchor.try_get("signed_delivery").map_err(database_error)?;
+        let delivery = verifier.verify_delivery(&bytes, &prior_source).map_err(|_| unavailable())?;
+        let ack: Vec<u8> = anchor.try_get("signed_acknowledgement").map_err(database_error)?;
+        verifier.verify_acknowledgement(&ack, &delivery).map_err(|_| unavailable())?;
+        if delivery.claims().action != TargetDispositionAction::Withdraw
+            || i64::try_from(delivery.claims().revision).ok() != Some(previous)
+            || binding["previous_delivery_digest"].as_str() != Some(delivery.signed_digest().as_str())
+        {
+            return Err(unavailable());
+        }
+        Ok(())
+    }
+
     pub fn with_identity_runtime_trust(mut self, spki: &[u8]) -> Result<Self> {
-        Verifier::from_spki_der(spki).map_err(|_| unavailable())?;
+        IdentityRuntimeVerifier::from_spki_der(spki).map_err(|_| unavailable())?;
         self.identity_runtime_trust = Some(spki.to_vec());
         Ok(self)
     }
@@ -106,7 +164,7 @@ impl TargetDispositionStore {
         {
             return Err(unavailable());
         }
-        let verifier = Verifier::from_spki_der(
+        let verifier = IdentityRuntimeVerifier::from_spki_der(
             self.identity_runtime_trust
                 .as_deref()
                 .ok_or_else(unavailable)?,

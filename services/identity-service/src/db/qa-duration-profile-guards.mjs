@@ -35,12 +35,12 @@ RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog,con
 BEGIN
  IF TG_OP='UPDATE' AND
   (NEW.participant_id,NEW.principal_id,NEW.refresh_family_id,NEW.issued_at,NEW.absolute_expires_at,
-   NEW.duration_profile,NEW.idle_timeout_ms,NEW.absolute_timeout_ms) IS DISTINCT FROM
+   NEW.duration_profile,NEW.idle_timeout_ms,NEW.absolute_timeout_ms,NEW.duration_policy_digest) IS DISTINCT FROM
   (OLD.participant_id,OLD.principal_id,OLD.refresh_family_id,OLD.issued_at,OLD.absolute_expires_at,
-   OLD.duration_profile,OLD.idle_timeout_ms,OLD.absolute_timeout_ms) THEN
+   OLD.duration_profile,OLD.idle_timeout_ms,OLD.absolute_timeout_ms,OLD.duration_policy_digest) THEN
   RAISE EXCEPTION 'PC-AUTH-0005-SESSION-DURATION';
  END IF;
- IF TG_OP='INSERT' AND NEW.duration_profile<>'C17' AND
+ IF TG_OP='INSERT' AND NEW.duration_profile NOT IN ('C17','LOCAL_TEST') AND
   (current_setting('openpc.local_qa_runtime',true) IS DISTINCT FROM '1' OR
    (NEW.duration_profile='LOCAL_QA_10X' AND
     current_setting('openpc.local_qa_duration_profile',true) IS DISTINCT FROM 'LOCAL_QA_10X')) THEN
@@ -48,11 +48,20 @@ BEGIN
  END IF;
  IF TG_OP='INSERT' THEN
   PERFORM pg_advisory_xact_lock(hashtextextended('openpc-session-duration-family:'||NEW.participant_id::text||':'||NEW.refresh_family_id::text,0));
+  IF NEW.duration_profile='LOCAL_TEST' AND NOT EXISTS(
+    SELECT 1 FROM control.session s WHERE s.participant_id=NEW.participant_id
+      AND s.refresh_family_id=NEW.refresh_family_id
+  ) AND (
+    current_setting('openpc.test_ttl_profile',true) IS DISTINCT FROM 'LOCAL_TEST'
+    OR NEW.duration_policy_digest IS DISTINCT FROM current_setting('openpc.test_ttl_digest',true)
+    OR NEW.idle_timeout_ms::text IS DISTINCT FROM current_setting('openpc.test_session_idle_ms',true)
+    OR NEW.absolute_timeout_ms::text IS DISTINCT FROM current_setting('openpc.test_session_absolute_ms',true)
+  ) THEN RAISE EXCEPTION 'PC-AUTH-0005-SESSION-DURATION'; END IF;
   IF EXISTS(SELECT 1 FROM control.session s
     WHERE s.participant_id=NEW.participant_id AND s.refresh_family_id=NEW.refresh_family_id
-      AND (s.principal_id,s.issued_at,s.absolute_expires_at,s.duration_profile,s.idle_timeout_ms,s.absolute_timeout_ms)
+      AND (s.principal_id,s.issued_at,s.absolute_expires_at,s.duration_profile,s.idle_timeout_ms,s.absolute_timeout_ms,s.duration_policy_digest)
        IS DISTINCT FROM
-          (NEW.principal_id,NEW.issued_at,NEW.absolute_expires_at,NEW.duration_profile,NEW.idle_timeout_ms,NEW.absolute_timeout_ms)) THEN
+          (NEW.principal_id,NEW.issued_at,NEW.absolute_expires_at,NEW.duration_profile,NEW.idle_timeout_ms,NEW.absolute_timeout_ms,NEW.duration_policy_digest)) THEN
    RAISE EXCEPTION 'PC-AUTH-0005-SESSION-DURATION';
   END IF;
  END IF;

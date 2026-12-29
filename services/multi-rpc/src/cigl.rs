@@ -9,10 +9,13 @@ use serde_json::Value;
 
 pub mod analysis;
 pub mod authorization;
+pub mod configuration_transition;
 mod geth;
 pub mod observer;
 mod opcodes;
+pub mod read_observer;
 pub mod reconciliation;
+pub mod unsigned_call;
 
 /// Exact transaction fields from the signed-byte owner, also usable by the
 /// separately authenticated read/prepare owner. This grants no tracing rights.

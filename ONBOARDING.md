@@ -1,85 +1,41 @@
 # Get started with Tegaris Application Layer Privacy
 
-Tegaris brings application identity, scoped permissions, policy review and runtime controls into one administration environment for shared EVM networks. Start here to inspect the source and establish a workspace for an application or platform team.
-
-The first public source release is being prepared as **v0.9.0**. Read its [release notes](docs/releases/v0.9.0.md) before selecting tests. The initial checks cover setup, workspace access, console inspection and selected component tests. The [hosted demo](docs/demo.md) supports three permitted contract reads and three access-boundary examples. A separate synthetic balance-read workflow remains unqualified; its limitation is recorded in the release notes.
+You can [follow a payment example](docs/demo.md) without running a service. To try the administrative workflow, use the local installation below. Read the [v0.10.0 scope](docs/releases/v0.10.0.md) and [licensing and attribution](LICENSING.md) first.
 
 ## 1. Choose the test boundary
 
-Use a dedicated Linux machine or VM with synthetic data. The full-stack helper requires systemd, a local Docker Engine, Compose and Buildx. Plan for 32 GiB RAM and at least 130 GiB free disk for the documented image build. Retained environments require additional capacity.
-
-Select the reviewed source revision and keep it with your test record. Use the pinned Node.js, pnpm and Rust versions in the [setup guide](docs/getting-started.md). A cold setup includes dependencies, seven service-image builds and database initialization; no fixed setup duration is promised.
+Use a dedicated Linux x86-64 machine or VM with synthetic data. Record the source revision and keep its configuration, storage and signing material together. A clean installation starts with empty storage. Check the [database compatibility limits](docs/releases/compatibility.md) before considering existing data.
 
 Tegaris governs configured application interfaces. Access to the underlying node or database must be considered separately. The [architecture guide](docs/architecture.md) explains the request path and trust boundaries.
 
-## 2. Check the machine
+## 2. Build and start the workspace
 
-From the repository root:
+1. Read the [supported environment](docs/getting-started.md) and make sure the host is isolated.
+2. Use the [Docker instructions](deploy/local/README.md) to initialize storage and check service health.
+3. Follow the [operator guide](deploy/local/onboarding.md) for the five accounts, independent confirmations, module profile and invitations.
+4. Continue with [access configuration](docs/user-guide/README.md) only after confirming the ordinary member is active.
 
-```sh
-bash scripts/operations/policy-testing.sh check
-```
+## 3. Enter the console
 
-**Expected result:** the prerequisite check passes without starting services. If it reports a missing tool, unsupported Docker connection or resource issue, resolve that specific requirement before continuing.
+Use a separate browser profile for each account. One operator proposes the Platform configuration and the other confirms the same intent. Keep each original invitation link in the custody of its intended recipient. Verify the two initial administrators have active membership in the same Participant and privacy domain. Confirm the selected modules are enabled before inviting the ordinary user.
 
-## 3. Build and start the workspace
+A successful first session should show the right account and context. Confirm an accepted invitation and active membership independently. A new member still needs an assignment and wallet binding for a protected wallet request.
 
-Follow the [local setup guide](docs/getting-started.md) in order: locked dependency installation, service-image build, then workspace startup. Keep the private data directory outside the checkout. After the prerequisite, dependency and image-build stages pass, start and inspect the workspace:
+## 4. Run a defined first check
 
-```sh
-bash scripts/operations/policy-testing.sh qa-start \
-  --local-qa-fixture --data-dir "$HOME/tegaris-dev"
-
-bash scripts/operations/policy-testing.sh qa-status \
-  --data-dir "$HOME/tegaris-dev"
-```
-
-**Expected result:** the expected long-running services are healthy and status identifies the retained workspace and private accounts-file location. A completed migration job may be stopped with exit code zero. Keep the private account file out of shared logs and support reports.
-
-Use [troubleshooting](docs/user-guide/troubleshooting.md) if startup fails. Retain the failed result and data directory rather than repeating initialization or deleting volumes.
-
-## 4. Enter the console
-
-Open **http://localhost:8080/signin** on the development machine. Use a generated synthetic account, register its authenticator when prompted and select the intended organization.
-
-**Expected result:** the account and workspace are clear, and the console opens in that context. Authentication and authorization are part of workspace testing; a page loading successfully does not establish permission to execute an application request.
-
-Use the [console guide](docs/user-guide/README.md) to inspect:
-
-| Area                     | What to inspect                                                             |
-| ------------------------ | --------------------------------------------------------------------------- |
-| Account and organization | Selected account, workspace and available roles                             |
-| Contracts and ABI        | Contract identity, method definitions and network binding                   |
-| Policies                 | Drafts, immutable versions and their stated scope                           |
-| Approvals and releases   | Requester, independent reviewer and distinct approval/release states        |
-| Runtime and evidence     | Observed target state, operation references and available decision evidence |
-
-Empty lists are valid in a new workspace. Record which resources were preconfigured and which you created during testing. Test keyboard navigation, invalid inputs and context changes alongside the normal screens.
-
-## 5. Run a defined first test
-
-Follow tests E01–E06 in the [getting-started checks](docs/releases/v0.9.0.md#getting-started-checks). The documentation check is a useful first source check:
+From the source root, check the documentation links locally. This command only checks documentation.
 
 ```sh
 python3 scripts/docs/check-docs.py
 ```
 
-For application testing, define one synthetic contract method, an intended permitted caller and a caller that must be denied. Follow the [integration guide](docs/development/integration.md) and record both results independently. An approval or successful activation does not prove the permitted request succeeded. Do not treat the known synthetic balance-read failure as an expected pass.
+For application testing, define one synthetic contract method, an intended permitted caller and a caller that must be denied. Follow the [integration guide](docs/development/integration.md) and record both results independently. An approval or successful activation does not prove the permitted request succeeded.
 
 The [interface reference](docs/reference/interfaces.md) links to OpenAPI, event contracts and owning schemas. It identifies incomplete API coverage so an integration does not assume an undocumented endpoint or authentication model.
 
-## 6. Record the result and stop safely
+## 5. Record the result and stop safely
 
-Keep a short test record: revision, tool versions, selected test, input, expected outcome, observed outcome and passed/failed/not-run status. Include only synthetic, redacted reproductions in public reports.
-
-Stop the workspace while preserving its data:
-
-```sh
-bash scripts/operations/policy-testing.sh qa-stop \
-  --data-dir "$HOME/tegaris-dev"
-```
-
-Resume with `qa-start --local-qa-fixture` using that same directory, then inspect `qa-status`. A restart does not renew expired credentials or runtime authority. Consult the [hosted development guide](docs/development/hosted-demo.md) before keeping a workspace running for a scheduled demonstration.
+Record the revision, tool versions, synthetic input, expected and observed outcomes, and which steps passed, failed or were skipped. Follow the [stop and resume procedure](docs/getting-started.md#stop-and-resume) for this project. Keep the installation ID, original work references and secrets private.
 
 ## Continue according to your role
 

@@ -2,10 +2,11 @@ import type { PoolClient } from 'pg';
 import { canonicalAuthorizationDigest } from '../../../identity-service/src/contracts/authorization.js';
 import type { BootstrapIssuanceAuthority } from '../../../identity-service/src/domain/bootstrap-authority.js';
 import {
-  firstAdministratorProposal,
+  twoInitialAdministratorsProposal,
   type FirstAdministratorProposal,
 } from '../contracts/first-administrator.js';
 import { ParticipantKernelError } from './participant-errors.js';
+import { createInitialAdministratorInvitations } from './participant-bootstrap-invitations.js';
 
 const bytes = (value: string) => Buffer.from(value.slice(7), 'hex');
 
@@ -16,7 +17,18 @@ export async function createParticipantBootstrap(
   candidate: FirstAdministratorProposal,
   authority: BootstrapIssuanceAuthority,
 ) {
-  const parsed = firstAdministratorProposal.parse(candidate);
+  const parsed = twoInitialAdministratorsProposal.parse(candidate);
+  if (
+    !parsed.secondAdministrator ||
+    !parsed.recipientEmail ||
+    !parsed.administrationRoot ||
+    authority.version !== 2 ||
+    !authority.platformContext ||
+    !authority.provisioningPolicyDigest ||
+    !authority.provisioningPolicyValidUntilMs ||
+    Date.parse(parsed.administrationRoot.validUntil) !== authority.provisioningPolicyValidUntilMs
+  )
+    throw new ParticipantKernelError('PC-IDENTITY-1005');
   if (authority.participantId === participantId)
     throw new ParticipantKernelError('PC-IDENTITY-1005');
   const maker = authority.signers[0]!;
@@ -82,50 +94,17 @@ export async function createParticipantBootstrap(
     `select openpc.set_request_context('PARTICIPANT',$1,$2,$3,'ACT-PARTICIPANTS_CREATE_RESOURCE-V1',true),openpc.assert_request_context(true)`,
     [participantId, parsed.privacyDomainId, authority.operationId],
   );
-  await client.query(
-    `insert into control.participant_invitation
-    (invitation_id,participant_id,privacy_domain_id,display_name,recipient_issuer,recipient_subject,recipient_audience,intended_role_id,
-     created_by_principal_id,bootstrap_mandate_id,bootstrap_platform_participant_id,expires_at,last_mutation_operation_id,created_at)
-    values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
-    [
-      parsed.invitationId,
-      participantId,
-      parsed.privacyDomainId,
-      parsed.displayName,
-      parsed.recipientIssuer,
-      parsed.recipientSubject,
-      parsed.recipientAudience,
-      parsed.roleId,
-      maker.principalId,
-      parsed.mandateId,
-      authority.participantId,
-      deadline.expires_at,
-      authority.operationId,
-      deadline.created_at,
-    ],
-  );
-  // Cross-Participant provenance is retained by the custody owner; ordinary tokens continue requiring their own issuance authority.
-  await client.query(
-    `insert into control.participant_invitation_token
-    (participant_id,privacy_domain_id,invitation_id,token_version,token_digest,ttl_seconds,expires_at,operation_id,created_at)
-    values($1,$2,$3,1,$4,$5,$6,$7,$8)`,
-    [
-      participantId,
-      parsed.privacyDomainId,
-      parsed.invitationId,
-      bytes(parsed.tokenDigest),
-      Math.ceil(ttlMs / 1000),
-      deadline.expires_at,
-      authority.operationId,
-      deadline.created_at,
-    ],
-  );
-  // Resolve the target's deferred token invariant before the shared mutation owner
-  // returns to the Platform scope to publish its approval/evidence receipt.
-  await client.query('set constraints control.invitation_current_token immediate');
+  const invitationIds = await createInitialAdministratorInvitations(client, {
+    participantId,
+    proposal: parsed,
+    authority,
+    createdAt: deadline.created_at,
+    expiresAt: deadline.expires_at,
+  });
   return {
     mandateId: parsed.mandateId,
     invitationId: parsed.invitationId,
+    invitationIds,
     privacyDomainId: parsed.privacyDomainId,
     state: 'ACTIVE' as const,
     expiresAt: deadline.expires_at.toISOString(),

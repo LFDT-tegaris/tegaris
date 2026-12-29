@@ -1,0 +1,14 @@
+{
+  "profile": {
+    "evidence.local_spool_capacity": 67108864,
+    "evidence.high_watermark": 80,
+    "evidence.critical_watermark": 95,
+    "segment_bytes": 1048576,
+    "working_set_bytes": 4194304
+  },
+  "poll_interval_millis": 1000,
+  "archive": {
+    "capacity_bytes": 1073741824,
+    "retention_seconds": 315360000
+  }
+}

@@ -39,10 +39,6 @@ use std::{
 /// Installed by the target bootstrap from the owning trust roots and scoped
 /// readers. No request parser accepts this object or any of its owner handles.
 pub struct TargetState {
-    #[cfg(test)]
-    evaluation_test_gate: std::sync::OnceLock<Arc<tokio::sync::RwLock<()>>>,
-    #[cfg(test)]
-    revalidation_attempts: std::sync::atomic::AtomicUsize,
     agent: Arc<RuntimeAgent>,
     protected_class_set: Digest,
     privacy_domain_id: String,
@@ -56,6 +52,7 @@ pub struct TargetState {
     routing: Arc<RoutingArtifactAdmission>,
     route_evidence_trust: RouteEvidenceTrust,
     evidence: Arc<DecisionEvidenceStore>,
+    ptv: Option<Arc<crate::ptv_custody::PtvArtifactAdmission>>,
 }
 
 pub struct TargetStateOwners {
@@ -76,10 +73,33 @@ pub struct TargetStateOwners {
 /// Reusing a request digest cannot select another capture's identity or capsule.
 pub struct CapturedTargetState {
     owner: Arc<TargetState>,
-    peer: WorkloadPeer,
-    generation: EnvoyGeneration,
+    peer: crate::request_peer::RequestPeer,
+    generation: Option<EnvoyGeneration>,
     capsule_digest: Digest,
+    configuration_digest: Option<Digest>,
+    submission_data_refresh: bool,
+    event_data_fence: Option<Arc<event_read::EventReadDataFence>>,
+    read_routing: Option<CallRoute>,
     trace: RequestTraceId,
+}
+
+// eth_call never consumes transaction audience data. Reuse only the original
+// routing artifact across verified refreshes of that single index.
+struct CallRoute {
+    routing: Arc<InstalledRoutingAuthority>,
+    fingerprint: Digest,
+}
+
+impl CallRoute {
+    fn fingerprint(active: &ActiveCapsuleLease<'_>, base: &Digest) -> RuntimeResult<Digest> {
+        let capsule = active.capsule();
+        Ok(Digest::of(pc_policy_core::pc_cbor_1(&(
+            event_read::EventReadDataFence::fingerprint(active, base)?,
+            &capsule.routing_snapshot_digest,
+            &capsule.provider_certification_registry_digest,
+            capsule.emergency_deny_generation,
+        ))))
+    }
 }
 
 /// Exactly one decoded workload request and its externally issued identity
@@ -87,7 +107,7 @@ pub struct CapturedTargetState {
 pub struct CapturedTargetRequest {
     context: CapturedTargetState,
     decoded: Arc<DecodedProtectedRequest>,
-    assertion: IdentityAssertionEvidence,
+    assertion: Option<IdentityAssertionEvidence>,
 }
 
 pub struct CapturedRequestLease<'a> {
@@ -109,7 +129,7 @@ pub struct CapturedDecisionFence<'a> {
 pub struct TargetStateLease<'a> {
     active: ActiveCapsuleLease<'a>,
     captured: &'a CapturedTargetState,
-    identities: InstalledWorkloadIdentities,
+    identities: Arc<InstalledWorkloadIdentities>,
     policies: Vec<ValidatedInvocationPolicy>,
     deployment_policies: Vec<pc_policy_core::deployment_policy::ValidatedDeploymentPolicy>,
     cigl_settings: pc_policy_core::cigl::settings::InstalledCiglSettings,
@@ -118,51 +138,20 @@ pub struct TargetStateLease<'a> {
     pub(crate) visibility_policies: Vec<pc_policy_core::visibility_policy::VisibilityPolicy>,
     pub(crate) visibility_resources:
         Vec<pc_policy_core::visibility_policy::AdmittedVisibilityResource>,
+    /// Immutable ABI descriptors validate whole receipts independently of
+    /// current standalone event allocation. These never authorize an event read.
+    pub(crate) receipt_event_descriptors:
+        Vec<pc_policy_core::visibility_policy::AdmittedVisibilityResource>,
     invocation_profile: InvocationProfileMaterial,
     facts: InstalledFactState,
     pub(crate) required_facts: Vec<FactReference>,
     fact_conditions: Vec<pc_policy_core::fact_condition::FactCondition>,
     mrpc: MrpcRuntimeProfile,
-    routing: InstalledRoutingAuthority,
+    routing: Arc<InstalledRoutingAuthority>,
+    ptv: Option<crate::ptv_custody::InstalledPtvState>,
 }
 
 impl TargetState {
-    #[cfg(test)]
-    pub(crate) fn revalidation_attempts(&self) -> usize {
-        self.revalidation_attempts
-            .load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_evaluation_test_gate(&self, gate: Arc<tokio::sync::RwLock<()>>) {
-        self.evaluation_test_gate.set(gate).unwrap();
-    }
-
-    pub(crate) async fn coordinate_evaluation(
-        &self,
-        deadline_at_ms: u64,
-    ) -> RuntimeResult<Option<crate::target_disposition::OwnedResponseReleasePermit>> {
-        #[cfg(test)]
-        if let Some(gate) = self.evaluation_test_gate.get() {
-            return crate::target_disposition::OwnedResponseReleasePermit::acquire(
-                gate.clone(),
-                deadline_at_ms,
-            )
-            .await
-            .map(Some);
-        }
-        self.agent
-            .coordinate_response_release_owned(deadline_at_ms)
-            .await
-    }
-
-    pub(crate) async fn coordinate_response_release(
-        &self,
-        deadline_at_ms: u64,
-    ) -> RuntimeResult<Option<crate::target_disposition::ResponseReleasePermit<'_>>> {
-        self.agent.coordinate_response_release(deadline_at_ms).await
-    }
-
     /// Source reads in a mixed capsule use the same signed policy admission
     /// and exact current Fact references as its protected invocation owner.
     /// Drop this lease before provider I/O and reacquire it for final release.
@@ -206,13 +195,25 @@ impl TargetState {
         privacy_domain_id: String,
         owners: TargetStateOwners,
     ) -> RuntimeResult<Arc<Self>> {
+        Self::build(protected_class_set, privacy_domain_id, owners, None)
+    }
+    pub fn new_with_ptv(
+        protected_class_set: Digest,
+        privacy_domain_id: String,
+        owners: TargetStateOwners,
+        ptv: Arc<crate::ptv_custody::PtvArtifactAdmission>,
+    ) -> RuntimeResult<Arc<Self>> {
+        Self::build(protected_class_set, privacy_domain_id, owners, Some(ptv))
+    }
+    fn build(
+        protected_class_set: Digest,
+        privacy_domain_id: String,
+        owners: TargetStateOwners,
+        ptv: Option<Arc<crate::ptv_custody::PtvArtifactAdmission>>,
+    ) -> RuntimeResult<Arc<Self>> {
         crate::capsule::digest(&protected_class_set)?;
         crate::capsule::text(&privacy_domain_id, 160)?;
         Ok(Arc::new(Self {
-            #[cfg(test)]
-            evaluation_test_gate: std::sync::OnceLock::new(),
-            #[cfg(test)]
-            revalidation_attempts: std::sync::atomic::AtomicUsize::new(0),
             agent: owners.agent,
             protected_class_set,
             privacy_domain_id,
@@ -226,12 +227,36 @@ impl TargetState {
             routing: owners.routing,
             route_evidence_trust: owners.route_evidence_trust,
             evidence: owners.evidence,
+            ptv,
         }))
+    }
+
+    fn configuration_digest(&self, active: &ActiveCapsuleLease<'_>) -> RuntimeResult<Digest> {
+        match active.policy_lineage()? {
+            Some(lineage) => {
+                let (base, _) = lineage
+                    .verify_historical_base(&self.agent.wire()?.verifier, active.capsule())?;
+                base.digest()
+            }
+            None => active.capsule().digest(),
+        }
     }
 
     pub fn capture(
         self: &Arc<Self>,
         peer: &WorkloadPeer,
+        generation: &EnvoyGeneration,
+        trace: &RequestTraceId,
+    ) -> RuntimeResult<CapturedTargetState> {
+        self.capture_peer(
+            crate::request_peer::RequestPeer::Workload(peer.clone()),
+            generation,
+            trace,
+        )
+    }
+    fn capture_peer(
+        self: &Arc<Self>,
+        peer: crate::request_peer::RequestPeer,
         generation: &EnvoyGeneration,
         trace: &RequestTraceId,
     ) -> RuntimeResult<CapturedTargetState> {
@@ -247,21 +272,48 @@ impl TargetState {
         )?;
         Ok(CapturedTargetState {
             owner: self.clone(),
-            peer: peer.clone(),
-            generation: generation.clone(),
+            peer,
+            generation: Some(generation.clone()),
             capsule_digest: active.capsule().digest()?,
+            configuration_digest: Some(self.configuration_digest(&active)?),
+            submission_data_refresh: false,
+            read_routing: None,
+            event_data_fence: None,
             trace: trace.clone(),
         })
     }
 }
 
+mod bindings;
+#[path = "target_deployment_close.rs"]
+mod deployment_close;
+mod event_context;
+mod event_decision;
+mod event_read;
+mod explorer;
+pub use event_read::CapturedEventRead;
+pub(crate) use event_read::{EventReadAcquisitionBudget, EventReadQueryTransport};
+pub use explorer::{
+    ExplorerIdentityLease, ExplorerIdentityRejection, ExplorerIdentityScope,
+    ExplorerInstalledPolicies, ExplorerServingRegistration, ExplorerWalletObservation,
+};
+#[path = "target_state/human.rs"]
+mod human;
+pub use event_decision::{CapturedEventRequest, ReleasedEventFrame};
 #[path = "operation_status_owner.rs"]
 mod operation_status;
+#[path = "target_state/ptv.rs"]
+mod ptv;
 #[path = "submission_recovery.rs"]
 mod recovery;
+pub(crate) mod socket;
 pub use recovery::CapturedRecovery;
+pub use socket::{CapturedWalletSocket, EventSubscriptionRoutes};
 
 impl CapturedTargetState {
+    pub(crate) fn captured_capsule_digest(&self) -> &Digest {
+        &self.capsule_digest
+    }
     pub fn bind_deployment_request(
         self,
         body: &[u8],
@@ -293,7 +345,7 @@ impl CapturedTargetState {
         Ok(CapturedTargetRequest {
             context: self,
             decoded,
-            assertion,
+            assertion: Some(assertion),
         })
     }
     pub fn bind_request(
@@ -302,6 +354,16 @@ impl CapturedTargetState {
         limits: RequestDecodeLimits<'_>,
         assertion: IdentityAssertionEvidence,
     ) -> RuntimeResult<CapturedTargetRequest> {
+        self.bind_request_with_read_block_authority(body, limits, assertion, None)
+    }
+
+    pub(crate) fn bind_request_with_read_block_authority(
+        mut self,
+        body: &[u8],
+        limits: RequestDecodeLimits<'_>,
+        assertion: IdentityAssertionEvidence,
+        read_blocks: Option<&openpc_multi_rpc::read_block_authority::ReadBlockAuthority>,
+    ) -> RuntimeResult<CapturedTargetRequest> {
         if assertion.payload_cbor.is_empty()
             || assertion.payload_cbor.len() > 262_144
             || assertion.cose_sign1.is_empty()
@@ -309,43 +371,115 @@ impl CapturedTargetState {
         {
             return Err(RuntimeError::InvalidInput);
         }
-        let decoded = {
+        self.submission_data_refresh =
+            crate::request_decode::ordinary_submission_body(body, limits.maximum_request_bytes)?;
+        let (decoded, routing) = {
             let lease = self.acquire()?;
-            Arc::new(lease.decode(body, limits)?)
+            let decoded = lease.decode_with_read_block_authority(body, limits, read_blocks)?;
+            let route = self.capture_call_route(&lease, &decoded)?;
+            (Arc::new(decoded), route)
         };
+        self.read_routing = routing;
         Ok(CapturedTargetRequest {
             context: self,
             decoded,
-            assertion,
+            assertion: Some(assertion),
         })
     }
 
+    fn capture_call_route(&self, lease: &TargetStateLease<'_>, decoded: &DecodedProtectedRequest) -> RuntimeResult<Option<CallRoute>> {
+        if decoded.request().method != "eth_call" || decoded.request().visibility.is_some() {
+            return Ok(None);
+        }
+        let base = self.configuration_digest.as_ref().ok_or(RuntimeError::GenerationMismatch)?;
+        Ok(Some(CallRoute {
+            fingerprint: CallRoute::fingerprint(lease.active(), base)?,
+            routing: Arc::clone(&lease.routing),
+        }))
+    }
+
     pub fn acquire(&self) -> RuntimeResult<TargetStateLease<'_>> {
-        let active = self.owner.agent.acquire_observed_capsule(
-            &self.owner.protected_class_set,
-            &self.generation,
-            wall_clock_ns()?,
-        ).inspect_err(|error| {
-            eprintln!("{}", serde_json::json!({"event":"protected_request_rejected","stage":"current_capsule","pcCode":error.pc_code(),"traceId":self.trace.as_str()}));
-        })?;
-        if active.capsule().digest()? != self.capsule_digest {
+        let active = match &self.generation {
+            Some(generation) => self.owner.agent.acquire_observed_capsule(
+                &self.owner.protected_class_set,
+                generation,
+                wall_clock_ns()?,
+            )?,
+            None if self.peer.socket().is_some() => self
+                .owner
+                .agent
+                .acquire_fresh_active_capsule(&self.owner.protected_class_set, wall_clock_ns()?)?,
+            _ => return Err(RuntimeError::InvalidAuthorization),
+        };
+        let actual_digest = active.capsule().digest()?;
+        let compatible_submission = self.submission_data_refresh
+            && self.configuration_digest.as_ref()
+                == Some(&self.owner.configuration_digest(&active)?);
+        let compatible_event = match &self.event_data_fence {
+            Some(fence) if actual_digest != self.capsule_digest =>
+                fence.admit(&active, &self.owner.configuration_digest(&active)?)?,
+            _ => false,
+        };
+        let compatible_call = match &self.read_routing {
+            Some(route) if actual_digest != self.capsule_digest =>
+                route.fingerprint == CallRoute::fingerprint(&active, &self.owner.configuration_digest(&active)?)?,
+            _ => false,
+        };
+        if actual_digest != self.capsule_digest && !compatible_submission && !compatible_event && !compatible_call {
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "event":"target_capture_generation_mismatch", "traceId":self.trace.as_str(),
+                    "capturedCapsule":self.capsule_digest.as_str(), "activeCapsule":actual_digest.as_str(),
+                    "activeGeneration":active.capsule().generation, "socket":self.peer.socket().is_some(),
+                })
+            );
             return Err(RuntimeError::GenerationMismatch);
         }
         let capsule = active.capsule();
         let artifacts = active.artifacts()?;
-        let (identities, _) = self.owner.identity.admit_identity(capsule, artifacts)?;
-        let (invocation, _) = self.owner.invocation.admit_policies(capsule, artifacts)?;
+        let decoded = self.event_data_fence.as_ref()
+            .and_then(|fence| fence.decoded.get())
+            .filter(|entry| entry.digest == actual_digest);
+        let (identities, invocation) = match decoded {
+            Some(entry) => (entry.identities.clone(), entry.invocation.clone()),
+            None => (
+                Arc::new(self.owner.identity.admit_identity(capsule, artifacts)?.0),
+                self.owner.invocation.admit_policies(capsule, artifacts)?.0,
+            ),
+        };
         let policies = invocation
-            .policies_for(&self.peer, &self.owner.privacy_domain_id, capsule)?
+            .policies_for_actor(
+                self.peer.participant_id(),
+                &self.peer.subject(),
+                &self.owner.privacy_domain_id,
+                capsule,
+            )?
             .to_vec();
         let deployment_policies = invocation
-            .deployment_policies_for(&self.peer, &self.owner.privacy_domain_id, capsule)?
+            .deployment_policies_for_actor(
+                self.peer.participant_id(),
+                &self.peer.subject(),
+                &self.owner.privacy_domain_id,
+                capsule,
+            )?
             .to_vec();
         for policy in &policies {
             policy.configured_identity()?;
         }
+        let mut allowed = Vec::with_capacity(policies.len());
+        for policy in policies {
+            if crate::allocation::method_allowed(&active, &policy)? {
+                allowed.push(policy);
+            }
+        }
         let required_facts = invocation
-            .required_facts_for(&self.peer, &self.owner.privacy_domain_id, capsule)?
+            .required_facts_for_actor(
+                self.peer.participant_id(),
+                &self.peer.subject(),
+                &self.owner.privacy_domain_id,
+                capsule,
+            )?
             .to_vec();
         let facts = if capsule.policy_fact_state_digest
             == Digest::of(crate::indexer_custody::NO_FACT_PUBLICATION)
@@ -362,25 +496,65 @@ impl CapturedTargetState {
             .invocation_profile
             .admit_profile(capsule, artifacts)?;
         let (mrpc, _) = self.owner.mrpc.admit_profile(capsule, artifacts)?;
-        let (routing, _) = self.owner.routing.admit(capsule, artifacts)?;
+        // Only immutable, verified routing artifacts can follow the original
+        // eth_call. Every acquire still fences the capsule and live authority.
+        let routing = match (&self.read_routing, decoded) {
+            (Some(verified), _) if actual_digest == self.capsule_digest || compatible_call => Arc::clone(&verified.routing),
+            (_, Some(entry)) => Arc::clone(&entry.routing),
+            _ => Arc::new(self.owner.routing.admit_active(&active)?.0),
+        };
+        if let Some(fence) = &self.event_data_fence {
+            fence.decoded.get_or_init(|| event_read::EventArtifacts {
+                digest: actual_digest,
+                identities: identities.clone(),
+                invocation: invocation.clone(),
+                routing: routing.clone(),
+            });
+        }
+        // Active capsule custody already verified the signed PTV publication.
+        // A bound Event operation cannot consume transaction audiences. Do
+        // not reconstruct that index on every header, log and socket check.
+        let ptv = match (&self.event_data_fence, &self.owner.ptv) {
+            (None, Some(owner)) => owner.installed_state(&active, wall_clock_ns()?)?,
+            _ => None,
+        };
+        let receipt_event_descriptors = invocation
+            .visibility_resources
+            .iter()
+            .filter(|resource| {
+                matches!(
+                    resource.selector,
+                    pc_policy_core::visibility_policy::VisibilitySelector::Event { .. }
+                )
+            })
+            .cloned()
+            .collect();
+        let mut visibility_resources = Vec::with_capacity(invocation.visibility_resources.len());
+        for resource in invocation.visibility_resources {
+            if crate::allocation::event_allowed(&active, &resource)? {
+                visibility_resources.push(resource);
+            }
+        }
         active.revalidate(wall_clock_ns()?)?;
         Ok(TargetStateLease {
             active,
             captured: self,
             identities,
-            policies,
+            policies: allowed,
             deployment_policies,
             cigl_profiles: invocation.cigl_profiles,
             cigl_settings: invocation.cigl_settings,
             rpc_policies: invocation.rpc_policies,
             visibility_policies: invocation.visibility_policies,
-            visibility_resources: invocation.visibility_resources,
+            visibility_resources,
+            receipt_event_descriptors,
             invocation_profile,
             facts,
             required_facts,
             fact_conditions: invocation.fact_conditions,
             mrpc,
             routing,
+            ptv,
         })
     }
 
@@ -390,21 +564,10 @@ impl CapturedTargetState {
 }
 
 impl CapturedTargetRequest {
-    pub(crate) async fn coordinate_revalidation(
-        &self,
-    ) -> RuntimeResult<Option<crate::target_disposition::OwnedResponseReleasePermit>> {
-        #[cfg(test)]
-        self.context
-            .owner
-            .revalidation_attempts
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.context
-            .owner
-            .coordinate_evaluation(self.decoded.request().deadline_at_ms)
-            .await
+    pub(crate) fn captured_capsule_digest(&self) -> &Digest {
+        &self.context.capsule_digest
     }
-
-    pub(crate) fn peer(&self) -> &WorkloadPeer {
+    pub(crate) fn peer(&self) -> &crate::request_peer::RequestPeer {
         &self.context.peer
     }
     pub fn acquire_decision_fence(&self) -> RuntimeResult<CapturedDecisionFence<'_>> {
@@ -453,6 +616,7 @@ impl CapturedTargetRequest {
         EvaluationInput {
             request: self.decoded.request().clone(),
             identity_assertion: self.assertion.clone(),
+            wallet_request: self.context.peer.human().map(|peer| peer.evidence.clone()),
         }
     }
     pub fn decoded(&self) -> &Arc<DecodedProtectedRequest> {
@@ -568,13 +732,41 @@ impl<'a> CapturedRequestLease<'a> {
         )? && settings.definition.mode == GovernanceMode::HybridStrict
             && settings.definition.enforcement.deployment_constructors
         {
-            // Constructor observation has its own owner; never skip a required gate.
-            return Err(RuntimeError::Denied);
+            // Only the implemented closed constructor grammar is supported.
+            // Selection is not observation: the route/PDS/dispatch path must
+            // separately carry and revalidate its genuine sealed trace proof.
+            openpc_multi_rpc::deployment::constructor_cigl::RestrictedConstructorSelectionV1::from_governed(policy.publication(), settings)?;
         }
         Ok(policy)
     }
+    pub(crate) fn constructor_cigl_selection(
+        &self,
+    ) -> RuntimeResult<
+        Option<openpc_multi_rpc::deployment::constructor_cigl::RestrictedConstructorSelectionV1>,
+    > {
+        use pc_policy_core::cigl::settings::GovernanceMode;
+        let policy = self.selected_deployment_policy()?;
+        let publication = policy.publication();
+        let definition = &publication.definition;
+        let genesis = Digest::parse(
+            definition
+                .genesis_digest
+                .strip_prefix("sha256:")
+                .ok_or(RuntimeError::InvalidDigest)?,
+        )?;
+        self.state.cigl_settings.for_environment(&publication.participant_id,&publication.privacy_domain_id,
+            &definition.chain_id,&definition.network_id,&genesis)?
+            .filter(|settings|settings.definition.mode==GovernanceMode::HybridStrict && settings.definition.enforcement.deployment_constructors)
+            .map(|settings| openpc_multi_rpc::deployment::constructor_cigl::RestrictedConstructorSelectionV1::from_governed(publication,settings)).transpose()
+    }
     pub(crate) fn selected_policy(&self) -> RuntimeResult<&ValidatedInvocationPolicy> {
         self.state.selected_policy(self.request.decoded.request())
+    }
+    pub(crate) fn base_activation_digest(&self) -> RuntimeResult<Digest> {
+        self.request
+            .context
+            .owner
+            .configuration_digest(self.state.active())
     }
     pub(crate) fn selected_cigl_profile(
         &self,
@@ -622,7 +814,9 @@ impl<'a> CapturedRequestLease<'a> {
     }
 
     pub(crate) fn cigl_post_mine_required(&self) -> RuntimeResult<bool> {
-        if self.request.decoded.request().deployment.is_some() {
+        if self.request.decoded.request().deployment.is_some()
+            || self.request.decoded.request().class != pc_runtime_types::RequestClass::Write
+        {
             return Ok(false);
         }
         Ok(self
@@ -644,6 +838,10 @@ impl<'a> CapturedRequestLease<'a> {
         if let Some(source) = self.state.cigl_settings.for_method(method)? {
             if source.definition.mode != GovernanceMode::HybridStrict
                 || source.definition.trace_provider != TraceProvider::DebugTraceCall
+                || (self.request.decoded.request().method == "eth_call"
+                    && (source.definition.readiness_scope
+                        != pc_policy_core::cigl::settings::ReadinessScope::Method
+                        || source.definition.post_mine.freeze_on_divergence))
             {
                 return Err(RuntimeError::Denied);
             }
@@ -664,23 +862,32 @@ impl<'a> CapturedRequestLease<'a> {
     }
 
     pub fn authorize_invocation(&self) -> RuntimeResult<WorkloadAuthorization> {
+        if let Some(grant) = self.socket_authorization()? {
+            return Ok(grant);
+        }
+        if let Some(grant) = self.human_authorization()? {
+            return Ok(grant);
+        }
         let route = self
             .state
             .route_for_request(self.request.decoded.request())?;
         if self.request.decoded.request().visibility.is_some() {
             let now = wall_clock_ns()?;
             let mut grant = self.state.identities.authorize(
-                &self.state.captured.peer,
+                self.state.captured.peer.workload()?,
                 &crate::identity_state::RuntimeAuthorityRequest {
-                    action_intent_id: "ACT-RUNTIME_READ_RPC-V1",
+                    action_intent_id: pc_policy_core::rpc_policy::RPC_READ_ACTION_INTENT_ID,
                     resource_id: &route.assignment.runtime_binding_id,
                     risk_class: &route.assignment.risk_class,
                 },
                 now,
             )?;
             let verified = self.state.captured.owner.identity_assertions.verify(
-                &self.request.assertion,
-                &grant.identity,
+                self.request
+                    .assertion
+                    .as_ref()
+                    .ok_or(RuntimeError::InvalidAuthorization)?,
+                grant.identity.workload()?,
                 now / 1_000_000,
             )?;
             self.state.check_emergency_scopes(
@@ -741,14 +948,38 @@ impl<'a> CapturedRequestLease<'a> {
         Ok(required.into_values().collect())
     }
 
+    /// Recheck liveness while retaining this exact synchronous state lease.
+    pub fn revalidate_current(&self) -> RuntimeResult<()> {
+        self.request.revalidate_time()?;
+        self.revalidate_identity()
+    }
+
     fn revalidate_identity(&self) -> RuntimeResult<()> {
         let now_ns = wall_clock_ns()?;
+        let request = self.request.decoded.request();
+        if request.invocation.is_some()
+            || matches!(
+                request.visibility.as_ref().map(|read| &read.query),
+                Some(
+                    pc_runtime_types::VisibilityReadQuery::Logs { .. }
+                        | pc_runtime_types::VisibilityReadQuery::Events { .. }
+                )
+            )
+        {
+            self.state.active.require_allocation_current(now_ns)?;
+        }
+        if self.socket_authorization()?.is_some() || self.human_authorization()?.is_some() {
+            return self.state.active.revalidate(now_ns);
+        }
         let (identity, principal) = self
             .state
             .identities
-            .identity_for_peer(&self.state.captured.peer, now_ns)?;
+            .identity_for_peer(self.state.captured.peer.workload()?, now_ns)?;
         self.state.captured.owner.identity_assertions.verify(
-            &self.request.assertion,
+            self.request
+                .assertion
+                .as_ref()
+                .ok_or(RuntimeError::InvalidAuthorization)?,
             &identity,
             now_ns / 1_000_000,
         )?;
@@ -822,10 +1053,13 @@ impl<'a> CapturedRequestLease<'a> {
         let request = self.request.decoded.request();
         if request.invocation.is_some()
             && request.class != pc_runtime_types::RequestClass::Write
+            && !(request.method == "eth_call"
+                && request.class == pc_runtime_types::RequestClass::Read
+                && request.visibility.is_none())
             && self.selected_cigl_profile()?.is_some()
         {
-            // Until the corresponding observed read/preparation owner is wired,
-            // a required CIGL profile must never be silently bypassed.
+            // Ordinary reads now use the sealed acquisition/PDS/Broker/release
+            // chain. Other preparation surfaces still have no observed owner.
             return Err(RuntimeError::Denied);
         }
         let route = self.state.route_for_request(request)?;
@@ -857,24 +1091,12 @@ impl<'a> CapturedRequestLease<'a> {
         }
         let mut grant = self.state.authorize_identity_with_transaction(
             invocation,
-            &self.request.assertion,
+            self.request
+                .assertion
+                .as_ref()
+                .ok_or(RuntimeError::InvalidAuthorization)?,
             transaction,
         )?;
-        if let Some(sender) = self.request.decoded.call_sender() {
-            let chain_id = request
-                .invocation
-                .as_ref()
-                .ok_or(RuntimeError::InvalidAuthorization)?
-                .chain_id
-                .parse()
-                .map_err(|_| RuntimeError::InvalidAuthorization)?;
-            self.state.identities.validate_call_sender(
-                &self.state.captured.peer,
-                chain_id,
-                sender,
-                wall_clock_ns()?,
-            )?;
-        }
         if let Some(deployment) = self.request.decoded.deployment() {
             let context = deployment.preparation().context();
             let claims = deployment.handoff().claims();
@@ -883,7 +1105,7 @@ impl<'a> CapturedRequestLease<'a> {
             let vector = Digest::parse(
                 grant
                     .identity
-                    .authority_vector_digest
+                    .authority_vector_digest()
                     .iter()
                     .map(|b| format!("{b:02x}"))
                     .collect::<String>(),
@@ -902,7 +1124,11 @@ impl<'a> CapturedRequestLease<'a> {
                 || context.chain_environment_id != route.assignment.chain_environment_id
                 || claims.identity_vector_digest != vector
                 || claims.workload_peer_binding_digest
-                    != self.request.peer().submission_binding_digest()?
+                    != self
+                        .request
+                        .peer()
+                        .workload()?
+                        .submission_binding_digest()?
                 || wall_clock_ns()? / 1_000_000 >= claims.expires_at_ms
             {
                 return Err(RuntimeError::InvalidAuthorization);
@@ -1005,6 +1231,24 @@ impl TargetStateLease<'_> {
             self.routing
                 .select(self.runtime_resource(request)?, request)?
         };
+        self.admit_route(route)
+    }
+
+    /// Resolve the exact signed HTTP assignment for this subscription's binding.
+    /// This selects observation custody only; it cannot execute a caller request.
+    pub fn event_companion_route(
+        &self,
+        request: &pc_runtime_types::RuntimeRequest,
+    ) -> RuntimeResult<AdmittedRequestRoute<'_>> {
+        let resource =
+            pc_policy_core::visibility_policy::read_resource(&self.visibility_resources, request)?;
+        self.admit_route(self.routing.select_event_companion(resource, request)?)
+    }
+
+    fn admit_route<'a>(
+        &'a self,
+        route: AdmittedRequestRoute<'a>,
+    ) -> RuntimeResult<AdmittedRequestRoute<'a>> {
         route.validate_emergency(&self.active)?;
         let configured = self.captured.owner.invocation.admit_provider_profile(
             self.active.capsule(),
@@ -1040,18 +1284,47 @@ impl TargetStateLease<'_> {
         body: &[u8],
         limits: RequestDecodeLimits<'_>,
     ) -> RuntimeResult<DecodedProtectedRequest> {
+        self.decode_with_read_block_authority(body, limits, None)
+    }
+
+    fn decode_with_read_block_authority(
+        &self,
+        body: &[u8],
+        limits: RequestDecodeLimits<'_>,
+        read_blocks: Option<&openpc_multi_rpc::read_block_authority::ReadBlockAuthority>,
+    ) -> RuntimeResult<DecodedProtectedRequest> {
         let now_ns = wall_clock_ns()?;
         self.active.revalidate(now_ns)?;
+        if self.visibility_policies.iter().any(|policy| {
+            matches!(
+                policy.subject,
+                pc_policy_core::visibility_policy::VisibilitySubject::Role { .. }
+            )
+        }) {
+            if let Some(decoded) = DecodedProtectedRequest::decode_event_logs(
+                body,
+                &self.visibility_resources,
+                limits,
+                now_ns / 1_000_000,
+                read_blocks,
+            )? {
+                return Ok(decoded);
+            }
+        }
         if let Some(decoded) = DecodedProtectedRequest::decode_visibility(
             body,
             &self.visibility_resources,
             limits,
             now_ns / 1_000_000,
+            self.ptv
+                .as_ref()
+                .map(|state| state.index(&self.active))
+                .transpose()?,
         )? {
             return Ok(decoded);
         }
-        let decoded =
-            DecodedProtectedRequest::decode(body, &self.policies, limits, now_ns / 1_000_000)
+        let mut decoded =
+            DecodedProtectedRequest::decode_with_read_block_authority(body, &self.policies, limits, now_ns / 1_000_000, read_blocks)
                 .inspect_err(|error| {
                     eprintln!("{}", serde_json::json!({"event":"protected_request_rejected","stage":"contract_decode","pcCode":error.pc_code(),"traceId":self.captured.trace.as_str()}));
                 })?;
@@ -1060,6 +1333,13 @@ impl TargetStateLease<'_> {
             .inspect_err(|error| {
                 eprintln!("{}", serde_json::json!({"event":"protected_request_rejected","stage":"invocation_profile","pcCode":error.pc_code(),"traceId":self.captured.trace.as_str()}));
             })?;
+        if decoded.signed_transaction().is_some() {
+            let route = self.route_for_request(decoded.request())?;
+            decoded.set_submission_timeout(route.provider_profile()?.timeout_budget_millis)?;
+        } else if decoded.request().method == "eth_call" {
+            let route = self.route_for_request(decoded.request())?;
+            decoded.set_read_timeout(route.provider_profile()?.timeout_budget_millis)?;
+        }
         Ok(decoded)
     }
 
@@ -1090,21 +1370,21 @@ impl TargetStateLease<'_> {
                 return Err(RuntimeError::InvalidAuthorization);
             }
             Some(transaction) => self.identities.authorize_submission(
-                &self.captured.peer,
+                self.captured.peer.workload()?,
                 transaction,
                 invocation,
                 now_ns,
             )?,
             None => self
                 .identities
-                .authorize_runtime(&self.captured.peer, invocation, now_ns)?,
+                .authorize_runtime(self.captured.peer.workload()?, invocation, now_ns)?,
         };
         if grant.authorization.facts().privacy_domain_id != self.captured.owner.privacy_domain_id {
             return Err(RuntimeError::TargetIdentity);
         }
         let verified = self.captured.owner.identity_assertions.verify(
             assertion,
-            &grant.identity,
+            grant.identity.workload()?,
             now_ns / 1_000_000,
         )?;
         self.check_emergency_scopes(
@@ -1195,13 +1475,33 @@ impl TargetStateLease<'_> {
         grant: &WorkloadAuthorization,
         anchor: &openpc_multi_rpc::route_witness::ChainAnchor,
     ) -> RuntimeResult<pc_policy_core::visibility_policy::ValidatedVisibilityRead> {
+        self.require_ptv_read(request, grant, Some(anchor))?;
+        self.evaluate_visibility_in_context(
+            request,
+            grant,
+            &openpc_fact_service::LocalFactContext {
+                participant_id: self.captured.peer.participant_id(),
+                privacy_domain_id: &self.captured.owner.privacy_domain_id,
+                workload_id: self.captured.peer.workload_id(),
+                chain_id: anchor.chain_id,
+                block_number: anchor.block_number,
+                block_hash: &anchor.block_hash,
+            },
+        )
+    }
+    fn evaluate_visibility_in_context(
+        &self,
+        request: &pc_runtime_types::RuntimeRequest,
+        grant: &WorkloadAuthorization,
+        context: &openpc_fact_service::LocalFactContext<'_>,
+    ) -> RuntimeResult<pc_policy_core::visibility_policy::ValidatedVisibilityRead> {
         let resource =
             pc_policy_core::visibility_policy::read_resource(&self.visibility_resources, request)?;
         let binding = resource
             .contract_binding
             .as_ref()
             .ok_or(RuntimeError::Denied)?;
-        if binding.chain_id != anchor.chain_id.to_string() {
+        if binding.chain_id != context.chain_id.to_string() {
             return Err(RuntimeError::InvalidAuthorization);
         }
         pc_policy_core::visibility_policy::ValidatedVisibilityRead::evaluate(
@@ -1209,6 +1509,7 @@ impl TargetStateLease<'_> {
             &self.active.capsule().policy_bundle_digest,
             pc_policy_core::visibility_policy::VisibilityReadPolicySet {
                 resource,
+                resources: &self.visibility_resources,
                 policies: &self.visibility_policies,
                 rpc: &self.rpc_policies,
                 required: &self.required_facts,
@@ -1217,22 +1518,16 @@ impl TargetStateLease<'_> {
             |condition| {
                 if matches!(
                     request.visibility.as_ref().map(|read| &read.query),
-                    Some(pc_runtime_types::VisibilityReadQuery::Logs { .. })
-                ) {
-                    self.facts.permits_any_occurrence(
-                        &self.active,
-                        condition,
-                        &openpc_fact_service::LocalFactContext {
-                            participant_id: self.captured.peer.participant_id(),
-                            privacy_domain_id: &self.captured.owner.privacy_domain_id,
-                            workload_id: self.captured.peer.workload_id(),
-                            chain_id: anchor.chain_id,
-                            block_number: anchor.block_number,
-                            block_hash: &anchor.block_hash,
-                        },
+                    Some(
+                        pc_runtime_types::VisibilityReadQuery::Logs { .. }
+                            | pc_runtime_types::VisibilityReadQuery::Events { .. }
                     )
+                ) {
+                    self.facts
+                        .permits_any_occurrence(&self.active, condition, context)
                 } else {
-                    self.validate_visibility_condition(anchor, condition)
+                    self.facts
+                        .validate_conditions(&self.active, std::slice::from_ref(condition), context)
                         .is_ok()
                 }
             },

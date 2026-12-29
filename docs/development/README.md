@@ -1,6 +1,15 @@
 # Development
 
-Develop from the selected repository revision with its pinned toolchain and lockfiles. Begin with [local setup](../getting-started.md), then use this guide to identify the owner of your change and its verification scope.
+Start with the [workspace guide](../../CONTRIBUTING.md) for pinned versions,
+permissions and dependency installation. Use [integration boundaries](integration.md)
+to locate the affected caller and service. For a behavior change, outline
+the [proposal](proposals.md) and select [checks](testing.md) before editing.
+
+The user-facing frontend is in [apps/admin-web](../../apps/admin-web/).
+Use the root Compose service for the normal local route. Keep optional pilot
+configuration separate. Most developer commands expect a checkout at the
+repository root. Build outputs, credentials and operational evidence belong
+outside the source archive.
 
 ## Repository layout
 
@@ -26,33 +35,20 @@ Do not mix unrelated refactoring into a behavior change. Preserve applied migrat
 
 ## Package-level checks
 
-After installing locked dependencies, select the package you are changing:
+Follow [contributor setup](../../CONTRIBUTING.md) for the pinned tools and locked dependencies. From the repository root, check the console package with the following command.
 
 ```sh
-pnpm --filter @openpc/identity-service check
-pnpm --filter @openpc/identity-service test
-pnpm --filter @openpc/admin-web check
+pnpm --filter @openpc/admin-web run check
 ```
 
-Use the bounded runners on shared evaluation machines. For example:
+The console package checks TypeScript without emitting JavaScript. Its `format` script writes files. For a read-only Markdown formatting check, select the changed files explicitly.
 
 ```sh
-bash scripts/maintenance/run-bounded.sh --profile focused -- \
-  pnpm --filter @openpc/admin-web test --maxWorkers=2
+pnpm exec prettier --check README.md docs/README.md
+python3 scripts/docs/check-docs.py
 ```
 
-The example is suitable only when the default reservation covers the machine's other work. Account for retained containers with the runner's external-memory option rather than hiding their usage. See [testing](testing.md).
-
-Root commands provide broader validation:
-
-```sh
-pnpm format
-pnpm lint
-pnpm check
-pnpm test
-```
-
-These commands do not by themselves establish all runtime, browser, recovery or release scenarios. Select the additional checks required by the changed behavior.
+Inspect the selected package’s scripts before running a wider command. The [testing guide](testing.md) distinguishes portable checks, private inputs and application verification.
 
 ## Change an interface
 
@@ -63,63 +59,33 @@ These commands do not by themselves establish all runtime, browser, recovery or 
 5. Review generated changes and test existing consumers as well as new requests.
 6. Update the [interface reference](../reference/interfaces.md), examples and release notes.
 
-`pnpm contracts:check` includes linting, validation, dependency checks, generation, manifests and generated-output verification. Generation may write files; start from a known working-tree state and inspect the resulting diff. Do not hand-edit generated files as the sole fix.
+### Generate public contracts
 
-### Regenerate module contracts
+The [contract tools](../../scripts/contracts/) run from the repository root.
+Use `pnpm run generate` for the public API contracts and security kernel.
+It leaves the checked-in [module registry outputs](../../policies/modules/README.md)
+intact. Regenerating those outputs requires the authenticated C17 package.
 
-`pnpm run generate` explicitly selects the versioned public source profile for
-module contracts. For a module-only change, use the commands and source-integrity
-checks in the [public module source guide](../../policies/modules/source/README.md).
-The public profile reproduces the initial contracts from included inputs; it does
-not reverify the private historical source package or establish runtime acceptance.
-The module package’s historical `generate` and `generate:check` commands retain
-their original authenticated-package requirement and do not fall back to public
-source when that package is absent.
-
-### Install the contract toolchain
-
-The CI installer supports Linux x86_64. It downloads Buf 1.72.0 and protoc 35.1
-from their upstream release pages, verifies the pinned executable hashes and
-checks their versions. It needs `curl`, `unzip`, `sha256sum` and `install`.
-Run this from the repository root after installing the locked Node dependencies
-and the pinned Rust toolchain:
+On Linux x86-64, install the isolated AsyncAPI CLI and pinned Protobuf tools
+before checking contracts. Choose an absolute scratch directory outside
+both the checkout and `/tmp`. The generator checks the resolved path,
+including symlinks. The check regenerates files in the working tree.
 
 ```sh
-export OPENPC_CONTRACT_TOOLCHAIN_BIN="$PWD/.openpc-toolchain/bin"
-contract_tmp_parent="${XDG_CACHE_HOME:-$HOME/.cache}/tegaris"
-mkdir -p "$contract_tmp_parent"
-export OPENPC_PNC_TMP_ROOT="$(mktemp -d "$contract_tmp_parent/contracts.XXXXXX")"
-
-bash scripts/maintenance/run-bounded.sh --profile focused -- \
-  bash scripts/ci/install-contract-toolchain.sh "$OPENPC_CONTRACT_TOOLCHAIN_BIN"
-pnpm contracts:install
-pnpm contracts:check
+export OPENPC_PNC_TMP_ROOT="$HOME/.cache/openpc/contracts"
+export OPENPC_C17_TOOLCHAIN_BIN="$PWD/.openpc-toolchain/bin"
+pnpm run contracts:install
+bash scripts/maintenance/run-project.sh -- bash scripts/ci/install-contract-toolchain.sh "$OPENPC_C17_TOOLCHAIN_BIN"
+pnpm run contracts:check
 ```
 
-Set `OPENPC_CONTRACT_TOOLCHAIN_BIN` to the absolute directory containing the `buf`
-and `protoc` executables.
-`OPENPC_PNC_TMP_ROOT` must be writable, outside the checkout and outside `/tmp`.
-The example creates a separate directory under your user cache. It holds staged
-outputs and the AsyncAPI analytics configuration. Keep both directories local and
-out of commits. The resource profile must include the machine's retained workloads;
-see [testing](testing.md).
-
-`contracts:install` installs the separate AsyncAPI CLI dependencies from their
-lockfile with lifecycle scripts disabled and strict peer checks. The root workspace
-install alone does not install this independent tool directory. A missing tool,
-hash mismatch or dependency-install failure must be resolved before interpreting a
-contract check result.
-
-The supplied installer is not a macOS or Windows installer. On another platform,
-use the supported Linux development environment or install the same tool versions
-for that platform and supply their executable directory. Do not use a Linux binary
-on macOS or silently substitute a different compiler version.
+Check the resulting manifest and diff. A new generation of the HTTP contracts cannot stand in for rebuilding a signed module release. The [module guide](../operations/modules.md) explains how the deployed package differs from a generated schema.
 
 ## Change persistence
 
-Identify the schema and migration owner. Generate a new migration through that owner's process; do not edit already-applied SQL to make a test pass.
+Identify the schema and migration owner. Generate a new migration through that owner's process. Do not edit already-applied SQL to make a test pass.
 
-Verify both clean initialization and a populated upgrade. Include failure/restart cases if the migration spans multiple steps or depends on external material. A successful empty-database migration is insufficient evidence for a retained deployment.
+Verify clean initialization. Before proposing an upgrade path, also verify a populated upgrade against a representative copy. See the [current upgrade limits](../releases/compatibility.md). Include failure/restart cases if the migration spans multiple steps or depends on external material. A successful empty-database migration is insufficient evidence for a retained deployment.
 
 Keep original operation identity and durable outcomes intact. Recovery code should reconcile incomplete effects rather than silently issue a new business intent.
 
@@ -133,14 +99,14 @@ Use task-oriented wording. Explain what the user can do next without exposing pr
 
 ### Adapt reusable components
 
-Treat a reused component as part of the console. Match the surrounding typography, spacing, borders, icons and interaction patterns before introducing it into a workflow. Use the color and surface tokens in [the console stylesheet](../../apps/admin-web/app/globals.css), including their light and dark variants. Avoid component-specific color palettes and hard-coded text colors that lose contrast when the theme changes.
+Treat a reused component as part of the console. Match the surrounding typography, spacing, borders, icons and interaction patterns before introducing it into a workflow. Use the color and surface tokens in [the console stylesheet](../../apps/admin-web/app/styles.css), checking the variants supported by the selected theme. Avoid component-specific color palettes and hard-coded text colors that lose contrast when the theme changes.
 
 Keep presentation separate from authority. A new menu, form section or navigation component must preserve the existing actor, organization, session and request ownership. Disable protected actions until their prerequisites are known. Switching context must clear stale results and prevent an earlier request from updating the new workspace.
 
 | Component           | Expected behavior                                                                                                                                                                                                                                         |
 | ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Form sections       | Group related inputs with visible labels and appropriate `fieldset`/`legend` semantics. Explain required values and place errors beside the affected fields.                                                                                              |
-| Accordions          | Keep the information needed for the next decision visible. Collapse optional detail only; use a shared disclosure pattern with a clear heading, expanded state, keyboard operation and visible focus. Preserve entered values when a section closes.      |
+| Accordions          | Keep the information needed for the next decision visible. Collapse optional detail only. Use a shared disclosure pattern with a clear heading, expanded state, keyboard operation and visible focus. Preserve entered values when a section closes.      |
 | Navigation          | Use links for destinations and buttons for actions. Make the current location clear in text or shape as well as color. Preserve the workspace shell during ordinary navigation while showing any required loading or verification state where it applies. |
 | Menus               | Support keyboard entry, movement and dismissal. Return focus to the trigger after dismissal, and keep the menu within the viewport at narrow widths.                                                                                                      |
 | Status and progress | Distinguish submission, a recorded operation and a confirmed effect. Derive status from authoritative readback. Do not invent progress percentages or success while a result is still uncertain.                                                          |
@@ -150,9 +116,9 @@ Keep presentation separate from authority. A new menu, form section or navigatio
 
 Inspect the component in its actual workflow with synthetic data. Include populated, empty, loading, invalid, denied and unavailable states, and any pending or uncertain outcome. Check both themes, long names and identifiers, a narrow phone viewport and a desktop layout. Content and controls must remain usable without horizontal page scrolling.
 
-Complete the workflow with the keyboard, including any opened menu or accordion. Check focus visibility and order, accessible names, error announcements and focus after a dialog closes. Preserve the user's input on recoverable errors; provide a clear next action without exposing private diagnostics.
+Complete the workflow with the keyboard, including any opened menu or accordion. Check focus visibility and order, accessible names, error announcements and focus after a dialog closes. Preserve the user's input on recoverable errors. Provide a clear next action without exposing private diagnostics.
 
-For review, include the affected rendered states, viewport sizes, keyboard checks and actual workflow results. Component tests and screenshots support this evidence; they do not replace authenticated browser checks for changed session or authorization behavior. State which checks remain unrun.
+For review, include the affected rendered states, viewport sizes, keyboard checks and actual workflow results. Component tests and screenshots support this evidence. They do not replace authenticated browser checks for changed session or authorization behavior. State which checks remain unrun.
 
 ## Contribute a reviewable change
 

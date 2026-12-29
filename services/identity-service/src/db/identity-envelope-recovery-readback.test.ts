@@ -219,7 +219,7 @@ function activatedFixture() {
     pinState: 'ACTIVE',
   });
   const verify = vi.fn(async () => ({ signerKeyDigest: Buffer.alloc(32, 1) }));
-  const read = (authorityEvaluation: 'CURRENT' | 'CUSTODY_ONLY' = 'CURRENT') =>
+  const read = () =>
     readIdentityEnvelopeRecoveryReceipt(
       f.client,
       f.actor,
@@ -227,7 +227,6 @@ function activatedFixture() {
       f.intent.recoveryId,
       true,
       { verifyCanonicalAssertion: verify } as never,
-      authorityEvaluation,
     );
   return { ...f, lease, verify, read };
 }
@@ -289,34 +288,3 @@ it.each(['forged-signature', 'changed-intent', 'foreign-actor', 'lost-session', 
     expect(f.query.mock.calls.some(([sql]) => /^(insert|update|delete)/iu.test(sql))).toBe(false);
   },
 );
-
-it('custody-only readback authenticates original evidence and current session without evaluating or granting current authority', async () => {
-  const f = activatedFixture();
-  const result = await f.read('CUSTODY_ONLY');
-  expect(result.receipt).toMatchObject({ authority: 'NONE', lease: f.lease });
-  expect(f.verify).toHaveBeenCalledOnce();
-  expect(session).toHaveBeenCalledOnce();
-  const sql = f.query.mock.calls[0]![0];
-  expect(sql).toContain('false as current');
-  expect(sql).not.toContain('identity_envelope_recovery_lease_current');
-  expect(f.query.mock.calls.some(([query]) => /^(insert|update|delete)/iu.test(query))).toBe(false);
-});
-it.each(['signature', 'binding', 'foreign-actor', 'lost-session'] as const)(
-  'custody-only readback denies %s without granting or refreshing authority',
-  async (failure) => {
-    const f = activatedFixture();
-    if (failure === 'signature') f.verify.mockResolvedValue(undefined as never);
-    if (failure === 'binding') f.row.operationId = id(999);
-    if (failure === 'foreign-actor') f.actor.principalId = id(999);
-    if (failure === 'lost-session') session.mockRejectedValue(Error('lost session'));
-    await expect(f.read('CUSTODY_ONLY')).rejects.toThrow();
-    expect(f.query.mock.calls.some(([query]) => /^(insert|update|delete)/iu.test(query))).toBe(
-      false,
-    );
-  },
-);
-it('rejects an unknown authority-evaluation mode before reading', async () => {
-  const f = activatedFixture();
-  await expect(f.read('UNKNOWN' as never)).rejects.toThrow();
-  expect(f.query).not.toHaveBeenCalled();
-});

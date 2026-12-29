@@ -1,3 +1,4 @@
+import { migrationSourceUrl } from '../../fixtures/installation/migration-sources.js';
 import { Pool } from 'pg';
 import { readFile, readdir } from 'node:fs/promises';
 import { expect, it } from 'vitest';
@@ -59,7 +60,7 @@ integration(
 integration(
   'reapplies the generated notification security tail without duplicate policies or triggers',
   async () => {
-    const directory = new URL('../../../migrations/postgres/control-api/', import.meta.url);
+    const directory = migrationSourceUrl('control-api/');
     const latest = (await readdir(directory))
       .filter((name) => /^[0-9]{4}_.*\.sql$/u.test(name))
       .sort()

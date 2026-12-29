@@ -1,7 +1,11 @@
 import { createHash } from 'node:crypto';
 import { NextResponse, type NextRequest } from 'next/server';
 import { z } from 'zod';
-export { participantAction } from '../../../../lib/participant-action';
+import type { SafeProblem } from '@openpc/ui-shell';
+import {
+  onboardingActionDigests,
+  onboardingActions,
+} from '../../../../../../packages/security-kernel/src/onboarding-identifiers';
 import {
   hasJsonContentType,
   responseIds,
@@ -14,21 +18,25 @@ import {
 export const participantId = '018f0000-0000-7000-8000-000000000101';
 export const privacyDomainId = '018f0000-0000-7000-8000-000000000201';
 export const checkerPrincipalId = '018f0000-0000-7000-8000-000000000112';
+export const participantAction = {
+  id: onboardingActions.updateParticipant,
+  digest: onboardingActionDigests.updateParticipant,
+} as const;
 export const principalCreateAction = {
-  id: 'ACT-PARTICIPANT_CREATE_MEMBER-V1',
-  digest: 'sha256:831ef2e7e3b05e92f8a950cfc4e8bdacb5463889654759aa1fd88c59da50513f',
+  id: onboardingActions.createMember,
+  digest: onboardingActionDigests.createMember,
 } as const;
 export const approvalCreateAction = {
-  id: 'ACT-APPROVAL_REQUESTS_CREATE_RESOURCE-V1',
-  digest: 'sha256:c86183ee9e432405de0d145e007846fc9511a43bec274a055ad43b1ccbc207f9',
+  id: onboardingActions.createApproval,
+  digest: onboardingActionDigests.createApproval,
 } as const;
 export const approvalDecisionAction = {
-  id: 'ACT-POLICY_APPROVE_REQUEST-V1',
-  digest: 'sha256:460403d23ce1c8fb48362b045fb558200fb3ea7ab73469546730b067c1d63cd8',
+  id: onboardingActions.approveRequest,
+  digest: onboardingActionDigests.approveRequest,
 } as const;
 export const approvalUpdateAction = {
-  id: 'ACT-APPROVAL_REQUESTS_UPDATE_RESOURCE-V1',
-  digest: 'sha256:dd2b80258905498007f0de87338d5044e8d7bb9b5d12d8336f28a67cdd9c2be9',
+  id: onboardingActions.updateApproval,
+  digest: onboardingActionDigests.updateApproval,
 } as const;
 
 export const digestSchema = z.string().regex(/^sha256:[0-9a-f]{64}$/u);
@@ -149,6 +157,49 @@ export function ownerFailure(response: Response | undefined, request: NextReques
   return safeProblem('PC-INTEGRATION-5001', request);
 }
 
+export async function participantReadVerification(
+  response: Response | undefined,
+  session: IdentitySession,
+  target: string,
+) {
+  if (response?.status !== 403 || session.contextMode !== 'PARTICIPANT') return undefined;
+  const parsed = z
+    .object({
+      error: z.object({ code: z.literal('PC-AUTH-0005') }),
+      requiresStepUp: z.literal(true),
+    })
+    .safeParse(
+      await response
+        .clone()
+        .json()
+        .catch(() => undefined),
+    );
+  if (!parsed.success) return undefined;
+  return NextResponse.json(
+    {
+      actor: {
+        sessionId: session.sessionId,
+        principalId: session.principalId,
+        participantId: session.participantId,
+        privacyDomainId: session.privacyDomainId,
+        contextEpoch: session.contextEpoch,
+      },
+      target,
+      requiresStepUp: {
+        actionIntentId: onboardingActions.readParticipant,
+        actionIntentDigest: onboardingActionDigests.readParticipant,
+        resourceId: session.participantId,
+        resourceDigest: digest({
+          purpose: 'participant-exact-read',
+          sessionId: session.sessionId,
+          target,
+        }),
+      },
+    },
+    { status: 403, headers: { 'Cache-Control': 'no-store' } },
+  );
+}
+
 export async function logOwnerFailure(stage: string, response: Response | undefined) {
   const body = response
     ? z
@@ -174,12 +225,7 @@ type HandoffReadStage =
   | 'platform-handoff-approval'
   | 'platform-handoff-preparation'
   | 'platform-handoff-readiness'
-  | 'platform-handoff-envelope'
-  | 'transaction-approval'
-  | 'transaction-candidate'
-  | 'transaction-resource'
-  | 'transaction-operation'
-  | 'transaction-approvals';
+  | 'platform-handoff-envelope';
 
 function handoffReadFailure(
   stage: HandoffReadStage | undefined,
@@ -189,9 +235,7 @@ function handoffReadFailure(
   if (stage)
     process.stderr.write(
       JSON.stringify({
-        event: stage.startsWith('transaction-')
-          ? 'openpc.transaction.owner-read-failed'
-          : 'openpc.platform-administrator.owner-read-failed',
+        event: 'openpc.platform-administrator.owner-read-failed',
         stage,
         reason,
         status: response?.status ?? null,
@@ -204,9 +248,37 @@ export async function ownerJson<T>(
   schema: z.ZodType<T>,
   request: NextRequest,
   diagnosticStage?: HandoffReadStage,
-) {
+): Promise<T | NextResponse<SafeProblem>> {
   if (!response?.ok || !hasJsonContentType(response.headers.get('content-type'))) {
     handoffReadFailure(diagnosticStage, response, response ? 'response' : 'transport');
+    if (
+      response?.status === 409 &&
+      ['application/json', 'application/problem+json'].includes(
+        response.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase() ?? '',
+      )
+    ) {
+      const problem = await response
+        .clone()
+        .json()
+        .catch(() => undefined);
+      if (
+        problem?.type === 'https://errors.openpc.local/conflict' &&
+        problem.title === 'Selected CIGL profiles are incompatible with the proposed policy' &&
+        problem.code === 'PC-DATA-6001' &&
+        problem.truthState === 'CONFLICTING' &&
+        problem.retryable === false
+      ) {
+        const safe = ownerFailure(response, request);
+        const safeBody: SafeProblem = await safe.json();
+        return NextResponse.json<SafeProblem>(
+          {
+            ...safeBody,
+            title: 'Selected CIGL profiles are incompatible with the proposed policy',
+          },
+          { status: 409, headers: safe.headers },
+        );
+      }
+    }
     return ownerFailure(response, request);
   }
   const parsed = schema.safeParse(await response.json().catch(() => undefined));
@@ -234,7 +306,11 @@ export async function approval(
       signal: request.signal,
     },
   ).catch(() => undefined);
-  return ownerJson(response, approvalSchema, request, diagnosticStage);
+  const selected = await ownerJson(response, approvalSchema, request, diagnosticStage);
+  if (isResponse(selected)) return selected;
+  return selected.approvalRequestId === urn
+    ? selected
+    : safeProblem('PC-INTEGRATION-5001', request);
 }
 
 export async function approveGovernanceRequest(
@@ -242,13 +318,15 @@ export async function approveGovernanceRequest(
   session: IdentitySession,
   approvalRequestId: string,
   request: NextRequest,
+  options: { readonly allowUnassignedChecker?: boolean } = {},
 ) {
   const noStoreHeaders = { 'Cache-Control': 'no-store' };
   const current = await approval(runtime, session, approvalRequestId, request);
   if (isResponse(current)) return current;
   if (
-    current.checkerSubjectRef !== `urn:openpc:resource:${session.principalId}` ||
-    current.makerSubjectRef === current.checkerSubjectRef
+    (current.checkerSubjectRef !== `urn:openpc:resource:${session.principalId}` &&
+      !(options.allowUnassignedChecker && current.checkerSubjectRef === null)) ||
+    current.makerSubjectRef === `urn:openpc:resource:${session.principalId}`
   )
     return safeProblem('PC-AUTH-0005', request);
   if (current.state === 'APPROVED')

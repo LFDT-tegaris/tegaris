@@ -8,8 +8,7 @@ import {
   identityActorKeyDigest,
   identityMutationAudienceDigest,
 } from '../domain/identity-runtime-authorization.js';
-import { sql } from 'drizzle-orm';
-import { getTableConfig, pgPolicy, PgDialect } from 'drizzle-orm/pg-core';
+import { getTableConfig, PgDialect } from 'drizzle-orm/pg-core';
 import {
   idempotencyRecords,
   mutationEvidence,
@@ -18,12 +17,7 @@ import {
   approvalRequests,
 } from './schema/workflow.js';
 import { mfaChallenges } from './schema/participants.js';
-import { authorityEnvelopes, assignments } from './schema/authority.js';
-import { identityEnvelopeProposals } from './schema/identity-envelope-proposal.js';
-import {
-  approvalHistoryOwnerLeafPolicy,
-  platformRecoveryApprovalOwnerReadDefinitions,
-} from './schema/platform-recovery-source.js';
+import { platformRecoveryApprovalOwnerReadDefinitions } from './schema/platform-recovery-source.js';
 import { controlOwnerRole } from './schema/common.js';
 import type { PlatformRecoveryApprovalContinuation } from '../contracts/platform-recovery.js';
 import { beforeEach, expect, it, vi } from 'vitest';
@@ -283,10 +277,7 @@ it.each([mutationCandidates, approvalRequests])(
     );
     expect(policy?.for).toBe('select');
     expect(policy?.to).toEqual([controlOwnerRole]);
-    const definition = platformRecoveryApprovalOwnerReadDefinitions(table).find((d) =>
-      d.functionName.endsWith('_case_read'),
-    );
-    const statement = new PgDialect().sqlToQuery(definition?.predicate ?? policy!.using!).sql;
+    const statement = new PgDialect().sqlToQuery(policy!.using!).sql;
     expect(statement).toContain('historical.lease_bindings');
     expect(statement).not.toContain('original.predecessor_candidate_id is null');
     expect(statement).not.toContain('"mutation_candidate"."predecessor_candidate_id" is null');
@@ -365,113 +356,18 @@ it('does not inspect Root outbox rows through the Platform-case history branch',
   expect(sql).toMatch(/else false end$/iu);
 });
 
-it.each([
-  ['root_expiry_admin_outbox_source_read', 'platform_history_outbox_event_root_source_read'],
-  [
-    'root_expiry_admin_installation_receipt_read',
-    'platform_history_outbox_event_root_installation_read',
-  ],
-])(
-  'isolates the actual Root outbox policy %s with its complete receipt binding',
-  (name, functionName) => {
-    const policy = getTableConfig(outboxEvents).policies.find((p) => p.name === name)!;
-    const predicate = new PgDialect().sqlToQuery(policy.using!).sql;
-    expect(predicate).toContain(functionName);
-    expect(predicate.slice(0, predicate.indexOf('then'))).toContain("'local-root-expiry-recovery'");
-    expect(policy.to).toEqual([controlOwnerRole]);
-    const definition = platformRecoveryApprovalOwnerReadDefinitions(outboxEvents).find(
-      (d) => d.functionName === functionName,
-    )!;
-    expect(definition.body).toContain('receipt.evidence_cbor');
-    expect(definition.body).toContain('receipt.evidence_digest');
-    expect(definition.body).toContain('receipt.evidence_cose');
-    expect(definition.body).toContain("'openpc.identity.local-root-expiry-recovery.completed.v1'");
-  },
-);
-
-it.each([
-  [
-    'root_expiry_pending_effect_source_read',
-    'platform_history_approval_request_pending_effect_read',
-  ],
-  [
-    'platform_prepare_approval_continuation_history_read',
-    'platform_history_approval_request_case_read',
-  ],
-])('isolates approval policy %s without weakening its row predicate', (name, functionName) => {
-  const policy = getTableConfig(approvalRequests).policies.find((p) => p.name === name)!;
-  const definition = platformRecoveryApprovalOwnerReadDefinitions(approvalRequests).find(
-    (d) => d.functionName === functionName,
-  )!;
-  const dialect = new PgDialect();
-  expect(policy.for).toBe('select');
-  expect(policy.to).toEqual([controlOwnerRole]);
-  expect(policy.withCheck).toBeUndefined();
-  expect(dialect.sqlToQuery(policy.using!).sql).toBe(
-    'openpc.' + functionName + '(to_jsonb("approval_request"))',
+it('keeps all five native owner preambles fail closed and binds their exact row types', () => {
+  const definitions = [mfaChallenges, idempotencyRecords, mutationEvidence, outboxEvents].flatMap(
+    platformRecoveryApprovalOwnerReadDefinitions,
   );
-  const original = dialect.sqlToQuery(definition.predicate);
-  expect(original.params).toEqual([]);
-  expect(original.sql).toContain('control.mutation_candidate');
-  expect(original.sql).toContain('openpc.matches_participant(');
-  expect(original.sql).toContain('openpc.matches_privacy(');
-  const bound = original.sql
-    .replaceAll('"control"."approval_request".', 'r.')
-    .replaceAll('"approval_request".', 'r.');
-  expect(definition.body).toContain('RETURN coalesce((' + bound + '),false);');
-  expect(definition.body).not.toContain('TO openpc_control_runtime');
-});
-
-it.each(['unsupported', 'constructor', 'toString'])(
-  'rejects unsupported approval policy %s',
-  (name) => {
-    expect(() =>
-      approvalHistoryOwnerLeafPolicy(
-        pgPolicy(name, { for: 'select', to: [controlOwnerRole], using: sql`true` }),
-      ),
-    ).toThrow('Invalid approval history leaf');
-  },
-);
-
-it('rejects approval wrappers that change command, role or policy combination', () => {
-  const name = 'root_expiry_pending_effect_source_read';
-  for (const policy of [
-    pgPolicy(name, { for: 'all', to: [controlOwnerRole], using: sql`true` }),
-    pgPolicy(name, { for: 'select', to: ['public'], using: sql`true` }),
-    pgPolicy(name, { for: 'select', to: [controlOwnerRole], using: sql`true`, as: 'restrictive' }),
-    pgPolicy(name, {
-      for: 'select',
-      to: [controlOwnerRole],
-      using: sql`true`,
-      withCheck: sql`true`,
-    }),
-    pgPolicy(name, { for: 'select', to: [controlOwnerRole] }),
-  ])
-    expect(() => approvalHistoryOwnerLeafPolicy(policy)).toThrow('Invalid approval history leaf');
-});
-
-it('keeps native owner preambles fail closed and binds their exact row types', () => {
-  const definitions = [
-    approvalRequests,
-    mfaChallenges,
-    idempotencyRecords,
-    mutationEvidence,
-    outboxEvents,
-    authorityEnvelopes,
-    assignments,
-    identityEnvelopeProposals,
-    mutationCandidates,
-  ].flatMap(platformRecoveryApprovalOwnerReadDefinitions);
-  expect(definitions).toHaveLength(15);
-  expect(new Set(definitions.map((d) => d.functionName)).size).toBe(15);
+  expect(definitions).toHaveLength(5);
+  expect(new Set(definitions.map((d) => d.functionName)).size).toBe(5);
   for (const d of definitions) {
     expect(d.preamble).toContain('BEGIN RETURN false; END');
     expect(d.body).toContain('jsonb_populate_record(NULL::control.' + d.tableName + ',p_row)');
     expect(d.body).toContain('SET search_path=pg_catalog,control SET row_security=on');
     expect(d.body).toContain('TO openpc_control_owner;');
-    expect(d.body).toContain(
-      (d.tableName === 'approval_request' ? 'STABLE' : 'VOLATILE') + ' SECURITY INVOKER',
-    );
+    expect(d.body).toContain('VOLATILE SECURITY INVOKER');
     expect(d.body).toContain('to_jsonb(r) IS DISTINCT FROM p_row');
     expect(d.body.indexOf("IF p_row IS NULL OR jsonb_typeof(p_row)<>'object'")).toBeLessThan(
       d.body.indexOf('r:=jsonb_populate_record('),
@@ -479,57 +375,4 @@ it('keeps native owner preambles fail closed and binds their exact row types', (
     expect(d.body).not.toContain('SECURITY DEFINER');
     expect(d.body).not.toContain('set_config(');
   }
-});
-
-it('isolates unused-handoff attempt history from surrounding RLS query plans', () => {
-  const policy = getTableConfig(idempotencyRecords).policies.find(
-    (p) => p.name === 'platform_recovery_uneffected_effect_read',
-  )!;
-  const predicate = new PgDialect().sqlToQuery(policy.using!).sql;
-  expect(predicate.trim()).toMatch(/^case when/iu);
-  expect(predicate).not.toContain('control.mutation_candidate');
-  expect(predicate).not.toContain('control.platform_recovery_enrollment');
-  const definition = platformRecoveryApprovalOwnerReadDefinitions(idempotencyRecords).find(
-    (d) => d.functionName === 'platform_history_idempotency_record_uneffected_read',
-  )!;
-  expect(definition.body).toContain('control.mutation_candidate attempted');
-  expect(definition.body).toContain('attempted.catalog_operation_id=r."catalog_operation_id"');
-  expect(definition.body).toContain('attempted.idempotency_key=r."idempotency_key"');
-  expect(definition.body).not.toContain('terminal_state');
-});
-
-it('rejects unrelated pending approvals before their full provenance predicate', () => {
-  const definitions = platformRecoveryApprovalOwnerReadDefinitions(approvalRequests);
-  const pending = definitions.find(
-    (d) => d.functionName === 'platform_history_approval_request_pending_effect_read',
-  )!;
-  const other = definitions.find(
-    (d) => d.functionName === 'platform_history_approval_request_case_read',
-  )!;
-  expect(pending.body).toContain("candidate_resource::text=administrator->>'envelopeId'");
-  expect(pending.body).toContain('c.mutation_candidate_id=r.subject_id');
-  expect(pending.body).toContain(
-    "pending.state='WITHDRAWING' AND pending.row_version=1 AND pending.superseded_by IS NULL",
-  );
-  expect(pending.body.indexOf('to_jsonb(r) IS DISTINCT FROM p_row')).toBeLessThan(
-    pending.body.indexOf('<<candidate_binding>>'),
-  );
-  expect(pending.body.indexOf('IF NOT binding_found THEN RETURN false; END IF;')).toBeLessThan(
-    pending.body.indexOf('RETURN coalesce(('),
-  );
-  expect(other.body).not.toContain('binding_found');
-});
-
-it('defers activation receipt lookup while retaining the original creation receipt arm', () => {
-  const policy = getTableConfig(idempotencyRecords).policies.find(
-    (p) => p.name === 'platform_recovery_pending_expiry_effect_read',
-  )!;
-  const text = new PgDialect().sqlToQuery(policy.using!).sql;
-  expect(text).toContain("partial_effect#>>'{effect,createOperationId}'");
-  expect(text).toContain(
-    'case when "control"."idempotency_record"."catalog_operation_id"=\'ID-OP-ENVELOPE-ACTIVATE\'',
-  );
-  expect(text).toContain('openpc.platform_recovery_pending_activation_receipt_current(');
-  expect(text).toContain("partial_effect->>'envelopeId'");
-  expect(text).not.toContain('control.mutation_candidate activation');
 });

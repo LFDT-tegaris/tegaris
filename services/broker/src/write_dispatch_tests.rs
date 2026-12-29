@@ -123,6 +123,7 @@ fn admitted_request(
         risk_class: Some("LOW".into()),
         preflight_witness_digest: None,
         cigl_post_mine: None,
+        constructor_cigl: None,
         chain: None,
         workload_peer_binding_digest: Some(pc_runtime_types::Digest::of("verified original peer")),
         wallet_binding_id: "wallet-1".into(),

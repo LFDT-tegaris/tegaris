@@ -1,6 +1,7 @@
 /** Immutable installation custody is not a recovery lease. Cryptographic input
  * verification belongs to the host enrollment owner and every live case read. */
-export const identityEnvelopeRecoveryGuardsSql = `
+import { identityEnvelopeRecoveryPendingSql } from './identity-envelope-recovery-pending.mjs';
+export const identityEnvelopeRecoveryGuardsSql = `${identityEnvelopeRecoveryPendingSql}
 -- Fact-only live source validation. The actual fixed actor, signature, issuer,
 -- credential, ceremony and effect authority remain mandatory application fences.
 CREATE OR REPLACE FUNCTION openpc.identity_envelope_recovery_source_current(p_enrollment uuid)
@@ -13,6 +14,8 @@ BEGIN
    AND t.participant_id=e.participant_id AND t.privacy_domain_id=e.privacy_domain_id
    AND t.platform_context_id=e.platform_context_id AND t.document_digest=e.custody_trust_digest
    AND t.state='ACTIVE' AND t.row_version=1 AND t.valid_from<=e.valid_from AND t.valid_until>=e.valid_until
+   AND t.document->>'schemaVersion'=e.document->>'schemaVersion' AND t.document->>'purpose'=e.document->>'purpose'
+   AND (e.document->>'schemaVersion'<>'2' OR t.document->'pendingReplacement'=e.document->'pendingReplacement')
   JOIN control.platform_context p ON p.platform_context_id=e.platform_context_id
    AND p.owner_participant_id=e.participant_id AND p.state='ACTIVE'
    AND p.authority_epoch::text=e.document->>'rootEpoch' AND p.row_version::text=e.document->>'rootRevision'
@@ -26,7 +29,8 @@ BEGIN
    AND i.installation_bytes=convert_to(openpc.signing_canonical_json(i.installation),'UTF8')
    AND i.installation_digest='sha256:'||encode(sha256(i.installation_bytes),'hex')
    AND openpc.operations_source_authentication_valid(i.installation)
-   AND NOT EXISTS(SELECT 1 FROM control.platform_scope_replacement r WHERE r.platform_context_id=p.platform_context_id AND r.state='WITHDRAWING'));
+   AND openpc.identity_envelope_recovery_pending_source_current(e.participant_id,e.privacy_domain_id,e.platform_context_id,
+    CASE WHEN e.document->>'schemaVersion'='2' THEN e.document->'pendingReplacement' ELSE NULL END));
 END $$;
 REVOKE ALL ON FUNCTION openpc.identity_envelope_recovery_source_current(uuid) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION openpc.identity_envelope_recovery_source_current(uuid) TO openpc_control_runtime,openpc_control_platform_runtime;
@@ -67,12 +71,17 @@ GRANT EXECUTE ON FUNCTION openpc.lock_identity_envelope_recovery_enrollment(uuid
 
 -- INVOKER and a separate statement retain FORCE RLS without recursively
 -- expanding the Root's envelope policy inside identity row-lock policies.
--- This is installation read eligibility, never business or lease authority.
+-- This is exact installation/native source read eligibility, never trust installation, business or lease authority.
 CREATE OR REPLACE FUNCTION openpc.identity_envelope_recovery_installation_source_current(p_enrollment uuid)
 RETURNS boolean LANGUAGE plpgsql STABLE SECURITY INVOKER SET search_path=pg_catalog,control SET row_security=on AS $$
 BEGIN
  RETURN current_user='openpc_control_owner'
- AND pg_has_role(session_user,'openpc_control_owner','MEMBER')
+ -- These are exact source reads/row locks only, with WITH CHECK false in
+ -- the owning policies. Native service calls retain their actual login and
+ -- never inherit installation authority or ordinary business permissions.
+ AND (pg_has_role(session_user,'openpc_control_owner','MEMBER')
+   OR pg_has_role(session_user,'openpc_control_runtime','MEMBER')
+   OR pg_has_role(session_user,'openpc_control_platform_runtime','MEMBER'))
  AND EXISTS(SELECT 1 FROM pg_roles WHERE rolname=session_user AND rolcanlogin AND NOT rolsuper AND NOT rolbypassrls)
  AND openpc.current_action_intent_id() IN ('ACT-PARTICIPANTS_READ_RESOURCE-V1','ACT-PARTICIPANTS_UPDATE_RESOURCE-V1')
  AND EXISTS(SELECT 1 FROM control.identity_envelope_recovery_enrollment enrollment
@@ -103,7 +112,10 @@ BEGIN
   WHERE enrollment.enrollment_id=p_enrollment AND openpc.matches_participant(enrollment.participant_id)
    AND openpc.matches_privacy(enrollment.privacy_domain_id) AND enrollment.state='ACTIVE' AND enrollment.row_version=1
    AND enrollment.document->>'schema'='pc.identity.identity-envelope-recovery-enrollment'
-   AND enrollment.document->>'purpose'='pc.installation.identity-envelope-repair-custody.v1'
+   AND ((enrollment.document->>'schemaVersion'='1' AND enrollment.document->>'purpose'='pc.installation.identity-envelope-repair-custody.v1')
+    OR (enrollment.document->>'schemaVersion'='2' AND enrollment.document->>'purpose'='pc.installation.identity-envelope-issuer-replacement-custody.v2'
+     AND enrollment.document->>'issuerTransition'='INDEPENDENT_REPLACEMENT'
+     AND enrollment.document->'pendingReplacement'=trust.document->'pendingReplacement'))
    AND trust.document->>'purpose'=enrollment.document->>'purpose'
    AND trust.document->>'installationEnvironmentId'=scope.environment_id
    AND trust.document->>'installationDigest'=scope.installation_digest
@@ -114,8 +126,8 @@ BEGIN
    AND installation.installation_digest='sha256:'||encode(sha256(installation.installation_bytes),'hex')
    AND openpc.operations_source_authentication_valid(installation.installation)
    AND enrollment.valid_from<=clock_timestamp() AND enrollment.valid_until>clock_timestamp()
-   AND NOT EXISTS(SELECT 1 FROM control.platform_scope_replacement replacement
-    WHERE replacement.platform_context_id=root.platform_context_id AND replacement.state='WITHDRAWING'));
+   AND openpc.identity_envelope_recovery_pending_source_current(enrollment.participant_id,enrollment.privacy_domain_id,enrollment.platform_context_id,
+    CASE WHEN enrollment.document->>'schemaVersion'='2' THEN enrollment.document->'pendingReplacement' ELSE NULL END));
 END $$;
 REVOKE ALL ON FUNCTION openpc.identity_envelope_recovery_installation_source_current(uuid) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION openpc.identity_envelope_recovery_installation_source_current(uuid) TO openpc_control_owner;
@@ -145,8 +157,12 @@ BEGIN
   WHEN 'identity_envelope_recovery_custody_trust' THEN to_jsonb(NEW)->>'custody_trust_id'
   ELSE to_jsonb(NEW)->>'enrollment_id' END;
  IF expected_schema IS NULL OR NEW.document->>'schema' IS DISTINCT FROM expected_schema
-  OR NEW.document->>'schemaVersion' IS DISTINCT FROM '1'
-  OR NEW.document->>'purpose' IS DISTINCT FROM 'pc.installation.identity-envelope-repair-custody.v1'
+  OR NOT coalesce(((NEW.document->>'schemaVersion'='1'
+     AND NEW.document->>'purpose'='pc.installation.identity-envelope-repair-custody.v1'
+     AND NOT NEW.document ? 'pendingReplacement')
+    OR (NEW.document->>'schemaVersion'='2'
+     AND NEW.document->>'purpose'='pc.installation.identity-envelope-issuer-replacement-custody.v2'
+     AND openpc.identity_envelope_recovery_pending_source_current(NEW.participant_id,NEW.privacy_domain_id,NEW.platform_context_id,NEW.document->'pendingReplacement'))),false)
   OR NEW.state<>'ACTIVE' OR NEW.row_version<>1
   OR NEW.document_digest<>sha256(convert_to(openpc.signing_canonical_json(NEW.document),'UTF8'))
   OR NOT openpc.matches_participant(NEW.participant_id) OR NOT openpc.matches_privacy(NEW.privacy_domain_id)
@@ -160,7 +176,8 @@ BEGIN
     THEN NEW.document->>'custodyTrustId' ELSE NEW.document->>'enrollmentId' END) IS DISTINCT FROM record_id
   THEN RAISE EXCEPTION 'PC-AUTH-0005-SIGNER-RECOVERY-INSTALLATION'; END IF;
  IF TG_TABLE_NAME='identity_envelope_recovery_enrollment' THEN
-  IF NEW.document->>'custodyTrustId' IS DISTINCT FROM NEW.custody_trust_id::text
+  IF (NEW.document->>'schemaVersion'='2' AND NEW.document->>'issuerTransition' IS DISTINCT FROM 'INDEPENDENT_REPLACEMENT')
+   OR NEW.document->>'custodyTrustId' IS DISTINCT FROM NEW.custody_trust_id::text
    OR NEW.document->>'custodyTrustDigest' IS DISTINCT FROM 'sha256:'||encode(NEW.custody_trust_digest,'hex')
    OR NOT EXISTS(SELECT 1 FROM control.identity_envelope_recovery_custody_trust trust
     WHERE trust.custody_trust_id=NEW.custody_trust_id AND trust.participant_id=NEW.participant_id

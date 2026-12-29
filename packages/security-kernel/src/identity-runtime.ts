@@ -549,8 +549,115 @@ export function verifyIdentityRuntimeProfile(
   }
 }
 
-/** pc.identity.runtime-actor-projection@2 binds authority digests;
- * it is not an authentication assertion and cannot mint a capability. */
+/** ES256 authority framing. Historical Ed25519 helpers above remain available
+ * for reading old evidence, but are not selected by the active runtime. */
+function p256PublicKey(spki: Buffer): KeyObject {
+  const key = createPublicKey({ key: spki, format: 'der', type: 'spki' });
+  if (
+    key.asymmetricKeyType !== 'ec' ||
+    key.asymmetricKeyDetails?.namedCurve !== 'prime256v1' ||
+    !key.export({ format: 'der', type: 'spki' }).equals(spki)
+  )
+    throw new Error('identity runtime public key must be canonical P-256 SPKI');
+  return key;
+}
+
+function es256ProtectedHeader(spki: Buffer, schemaId: 3002 | 3003 | 3004 | 3010): Buffer {
+  p256PublicKey(spki);
+  const keyId = Buffer.from(`sha256:${createHash('sha256').update(spki).digest('hex')}`);
+  return Buffer.concat([
+    Buffer.from([0xa8, 0x01, 0x26, 0x02, 0x84]),
+    encodeUnsigned(100),
+    encodeUnsigned(101),
+    encodeUnsigned(102),
+    encodeUnsigned(103),
+    Buffer.from([0x03]),
+    encodeText(identityAuthContextAssertionCoseContext.contentType),
+    Buffer.from([0x04]),
+    encodeBytes(keyId),
+    encodeUnsigned(100),
+    encodeUnsigned(schemaId),
+    encodeUnsigned(101),
+    encodeUnsigned(identityAuthContextAssertionCoseContext.schemaVersion),
+    encodeUnsigned(102),
+    encodeText(identityAuthContextAssertionCoseContext.purpose),
+    encodeUnsigned(103),
+    encodeUnsigned(identityAuthContextAssertionCoseContext.signatureProfileVersion),
+  ]);
+}
+
+export function signIdentityRuntimeProfileEs256(
+  schemaId: 3002 | 3003 | 3004 | 3010,
+  privateKeyPkcs8Der: Buffer,
+  publicKeySpkiDer: Buffer,
+  payload: Buffer,
+): Buffer {
+  const publicKey = p256PublicKey(publicKeySpkiDer);
+  const privateKey = createPrivateKey({ key: privateKeyPkcs8Der, format: 'der', type: 'pkcs8' });
+  if (
+    privateKey.asymmetricKeyType !== 'ec' ||
+    privateKey.asymmetricKeyDetails?.namedCurve !== 'prime256v1' ||
+    !createPublicKey(privateKey).export({ format: 'der', type: 'spki' }).equals(publicKeySpkiDer)
+  )
+    throw new Error('identity runtime signing key pair mismatch');
+  const header = es256ProtectedHeader(publicKeySpkiDer, schemaId);
+  const canonical = canonicalEnvelope(schemaId, payload);
+  const signature = sign('sha256', signatureStructure(header, canonical), {
+    key: privateKey,
+    dsaEncoding: 'ieee-p1363',
+  });
+  if (
+    signature.length !== 64 ||
+    !verify(
+      'sha256',
+      signatureStructure(header, canonical),
+      { key: publicKey, dsaEncoding: 'ieee-p1363' },
+      signature,
+    )
+  )
+    throw new Error('identity runtime signature failed verification');
+  return Buffer.concat([
+    Buffer.from([0xd2, 0x84]),
+    encodeBytes(header),
+    Buffer.from([0xa0]),
+    encodeBytes(canonical),
+    encodeBytes(signature),
+  ]);
+}
+
+export function verifyIdentityRuntimeProfileEs256(
+  schemaId: 3002 | 3003 | 3004 | 3010,
+  publicKeySpkiDer: Buffer,
+  payload: Buffer,
+  coseSign1: Buffer,
+): boolean {
+  try {
+    const publicKey = p256PublicKey(publicKeySpkiDer);
+    let offset = coseSign1[0] === 0xd2 ? 1 : 0;
+    if (coseSign1[offset++] !== 0x84) return false;
+    const header = readBytes(coseSign1, offset);
+    offset = header.next;
+    if (!header.bytes.equals(es256ProtectedHeader(publicKeySpkiDer, schemaId))) return false;
+    if (coseSign1[offset++] !== 0xa0) return false;
+    const signedPayload = readBytes(coseSign1, offset);
+    offset = signedPayload.next;
+    const canonical = canonicalEnvelope(schemaId, payload);
+    if (!signedPayload.bytes.equals(canonical)) return false;
+    const signature = readBytes(coseSign1, offset);
+    if (signature.next !== coseSign1.length || signature.bytes.length !== 64) return false;
+    return verify(
+      'sha256',
+      signatureStructure(header.bytes, canonical),
+      { key: publicKey, dsaEncoding: 'ieee-p1363' },
+      signature.bytes,
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** C17 pc.identity.runtime-actor-projection@2: a projection binds authority
+ * digests; it is not an authentication assertion and cannot mint a capability. */
 export interface IdentityRuntimeActorProjection {
   readonly actorKeyDigest: Buffer;
   readonly actorKind: 0 | 1;
@@ -636,4 +743,48 @@ export function verifyIdentityRuntimeActorProjectionCoseSign1Ed25519(
     return false;
   }
   return verifyIdentityRuntimeProfile(3003, publicKeySpkiDer, payload, coseSign1);
+}
+
+export function signIdentityAuthContextAssertionCoseSign1Es256(
+  privateKey: Buffer,
+  publicKey: Buffer,
+  payload: Buffer,
+): Buffer {
+  decodeIdentityAuthContextAssertionPayload(payload);
+  return signIdentityRuntimeProfileEs256(3002, privateKey, publicKey, payload);
+}
+
+export function verifyIdentityAuthContextAssertionCoseSign1Es256(
+  publicKey: Buffer,
+  payload: Buffer,
+  coseSign1: Buffer,
+): boolean {
+  try {
+    decodeIdentityAuthContextAssertionPayload(payload);
+    return verifyIdentityRuntimeProfileEs256(3002, publicKey, payload, coseSign1);
+  } catch {
+    return false;
+  }
+}
+
+export function signIdentityRuntimeActorProjectionCoseSign1Es256(
+  privateKey: Buffer,
+  publicKey: Buffer,
+  payload: Buffer,
+): Buffer {
+  decodeIdentityRuntimeActorProjection(payload);
+  return signIdentityRuntimeProfileEs256(3003, privateKey, publicKey, payload);
+}
+
+export function verifyIdentityRuntimeActorProjectionCoseSign1Es256(
+  publicKey: Buffer,
+  payload: Buffer,
+  coseSign1: Buffer,
+): boolean {
+  try {
+    decodeIdentityRuntimeActorProjection(payload);
+    return verifyIdentityRuntimeProfileEs256(3003, publicKey, payload, coseSign1);
+  } catch {
+    return false;
+  }
 }

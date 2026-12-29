@@ -19,7 +19,7 @@ const integration = adminUrl && runtimeUrl ? it : it.skip;
 const action = 'ACT-DEPLOYMENT_POLICIES_CREATE_RESOURCE-V1';
 const zero = `0x${'00'.repeat(32)}`;
 
-// DEPLOY-PROFILE-CONTRACT-003: deployment-policy publication.
+// C17 DEPLOY-PROFILE-CONTRACT-003 and deployment-policy family publication.
 // Initial trust includes a pre-existing ABI registry/factory installation. All
 // deployment publication, approval and WebAuthn transitions below are real HTTP.
 // This does not establish runtime profile activation, a deployment intent or send.

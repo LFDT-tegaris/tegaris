@@ -13,10 +13,18 @@ import { fenceInitialEnvelopeActivation } from './identity-envelope-activation-a
 import { reserveInitialEnvelopeActivation } from './identity-envelope-activation-store.js';
 import { readEnvelopeCreation } from './identity-envelope-readback.js';
 import { captureEnvelopeActorEvidence } from './identity-envelope-step-up.js';
-import { fenceIdentityEnvelopeSigningTrust } from './identity-envelope-signing-store.js';
+import {
+  envelopeSigningScope,
+  inEnvelopeSigningScope,
+  readEnvelopeSigningWorkloads,
+  fenceTargetEnvelopeSigning,
+} from './identity-envelope-target-signing.js';
 import { consumeLiveStepUpRecord } from './live-step-up.js';
 import { fenceMutationIntent, currentMutationCandidateSql } from './mutation-candidate-fence.js';
-import type { EnvelopeGovernanceScope } from './identity-envelope-proposal.js';
+import {
+  fenceEnvelopeProposalParticipants,
+  type EnvelopeGovernanceScope,
+} from './identity-envelope-proposal.js';
 import { verifyStoredStepUpEvidence } from './verified-step-up-evidence.js';
 
 interface ActivationApproval {
@@ -55,6 +63,7 @@ export async function prepareInitialEnvelopeActivation(
   if (scope.actionIntentId !== 'ACT-PARTICIPANT_ACTIVATE_CONTEXT-V1')
     throw new AuthorityFenceError();
   const creation = await readEnvelopeCreation(client, scope, input.envelopeId);
+  await fenceEnvelopeProposalParticipants(client, scope, creation.stored.targetParticipantId);
   const dependencies = await approvalAuthorityDependencies(
     client,
     scope,
@@ -101,32 +110,20 @@ export async function prepareInitialEnvelopeActivation(
     resourceId: input.envelopeId,
     catalogOperationId: undefined,
   };
-  const workloads = await client.query<{ credentialId: string; principalId: string }>(
-    `select credential.credential_id::text as "credentialId",credential.principal_id::text as "principalId"
-     from control.credential credential join control.principal principal
-       on principal.participant_id=credential.participant_id and principal.principal_id=credential.principal_id
-     where credential.participant_id=$1 and credential.kind='WORKLOAD_MTLS' and credential.state='ACTIVE'
-       and credential.valid_from<=clock_timestamp() and credential.valid_until>clock_timestamp()
-       and principal.kind='WORKLOAD' and principal.state='ACTIVE'
-       and (credential.credential_id=$4 or credential.credential_id in (
-         select key.workload_credential_id from control.identity_envelope_signing_selection selection
-         join control.business_signing_key key on key.participant_id=selection.participant_id
-           and key.privacy_domain_id=selection.privacy_domain_id and key.signer_id=selection.signer_id
-         where selection.participant_id=$1 and selection.privacy_domain_id=$2 and selection.environment_id=$3))`,
-    [
-      scope.participantId,
-      scope.privacyDomainId,
-      input.environmentId,
+  const signingScope = envelopeSigningScope(scope, creation.stored);
+  const targetWorkloads = await inEnvelopeSigningScope(client, scope, signingScope, () =>
+    readEnvelopeSigningWorkloads(
+      client,
+      { ...signingScope, environmentId: input.environmentId },
       input.callerWorkloadCredentialId,
-    ],
+    ),
   );
-  if (!workloads.rows.some((row) => row.credentialId === input.callerWorkloadCredentialId))
-    throw new AuthorityFenceError();
+  const workloads = signingScope.participantId === scope.participantId ? targetWorkloads : [];
   const completeDependencies = {
     authorities: dependencies.authorities,
     rows: {
       ...dependencies.rows,
-      principal: workloads.rows.map((row) => ({ id: row.principalId })),
+      principal: workloads.map((row) => ({ id: row.principalId })),
       credential: [
         ...(dependencies.rows.credential ?? []),
         ...((
@@ -140,7 +137,7 @@ export async function prepareInitialEnvelopeActivation(
             ),
           )
         ).credential ?? []),
-        ...workloads.rows.map((row) => ({ id: row.credentialId })),
+        ...workloads.map((row) => ({ id: row.credentialId })),
       ],
     },
   };
@@ -244,10 +241,13 @@ export async function prepareInitialEnvelopeActivation(
     signerCredentialId: approval.checkerCredentialId,
     signerCredentialEpoch: approval.checkerCredentialEpoch,
   };
-  const signing = await fenceIdentityEnvelopeSigningTrust(client, {
-    ...scope,
-    environmentId: input.environmentId,
-  });
+  const signing = await fenceTargetEnvelopeSigning(
+    client,
+    scope,
+    current.stored,
+    input.environmentId,
+    input.callerWorkloadCredentialId,
+  );
   await fenceMutationIntent(client, {
     ...scope,
     principalId: input.principalId,

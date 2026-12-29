@@ -64,8 +64,18 @@ fn validate(bytes: &[u8], participant: &str, privacy: &str) -> Result<Value, Str
     let digest = Digest::of(bytes);
     let configuration = decode_active_invocation_configuration(bytes, &digest)
         .map_err(|_| "runtime input configuration rejected")?;
-    active_invocation_workload(bytes, &digest, participant, privacy)
-        .map_err(|_| "runtime input scope rejected")?;
+    if pc_policy_core::invocation::active_invocation_participant_scope(
+        bytes,
+        &digest,
+        participant,
+        privacy,
+    )
+    .map_err(|_| "runtime input scope rejected")?
+    .is_none()
+    {
+        active_invocation_workload(bytes, &digest, participant, privacy)
+            .map_err(|_| "runtime input scope rejected")?;
+    }
     if configuration.resource_artifacts.is_empty()
         || configuration.resource_artifacts.len() > 1024
         || !configuration.deployment_policies.is_empty()
@@ -73,6 +83,16 @@ fn validate(bytes: &[u8], participant: &str, privacy: &str) -> Result<Value, Str
         return Err("runtime input resource boundary rejected".into());
     }
     let mut bindings = Vec::new();
+    let fact_only = openpc_multi_rpc::cigl::configuration_transition::fact_only_reader(&configuration)
+        .map_err(|_| "PTV observation binding rejected")?;
+    // Legacy single-profile metadata keeps its original bytes. A new split
+    // read/write selection records the class derived from each admitted artifact.
+    let split_providers = configuration
+        .resource_artifacts
+        .iter()
+        .filter(|artifact| artifact.artifact_kind == ConfigurationArtifactKind::ProviderProfile)
+        .count()
+        > 1;
     for artifact in &configuration.resource_artifacts {
         let expected = format!("sha256:{}", artifact.artifact_digest.as_str());
         let mut binding =
@@ -82,7 +102,15 @@ fn validate(bytes: &[u8], participant: &str, privacy: &str) -> Result<Value, Str
                 let profile =
                     openpc_multi_rpc::qualify_provider_profile(&artifact.payload_cbor, &expected)
                         .map_err(|_| "runtime provider input rejected")?;
+                // Its ID and artifact digest are already governed by the resolved
+                // PtvFactAdmissionProfile binding. Only request owners are routes.
+                if fact_only == Some(artifact.artifact_id.as_str()) {
+                    continue;
+                }
                 binding["chainId"] = json!(profile.chain_id);
+                if split_providers {
+                    binding["idempotencyClass"] = json!(profile.idempotency);
+                }
             }
             ConfigurationArtifactKind::ClientIndexerProfile => {
                 let profile = openpc_indexer_adapter::admit_scoped_client_indexer_profile(
@@ -153,6 +181,20 @@ fn validate(bytes: &[u8], participant: &str, privacy: &str) -> Result<Value, Str
             }
             ConfigurationArtifactKind::CiglProfile => {
                 return Err("runtime input cannot publish CIGL profiles".into());
+            }
+            ConfigurationArtifactKind::PtvFactAdmissionProfile => {
+                let profile = pc_policy_core::ptv::PtvFactAdmissionProfile::resolve(
+                    &configuration,
+                    &artifact.artifact_id,
+                )
+                .map_err(|_| "runtime PTV profile input rejected")?;
+                if profile.participant_id != participant || profile.privacy_domain_id != privacy {
+                    return Err("runtime PTV profile scope rejected".into());
+                }
+                // The public method's approved profile is the source authority;
+                // a deployment artifact cannot authorize its own interpretation.
+                binding["profile"] = serde_json::to_value(profile)
+                    .map_err(|_| "runtime PTV profile projection rejected")?;
             }
             ConfigurationArtifactKind::FactAdmissionProfile => {
                 let profile = pc_policy_core::fact_profile::StateFactProfile::resolve(

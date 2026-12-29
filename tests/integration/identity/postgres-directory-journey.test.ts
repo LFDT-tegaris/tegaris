@@ -16,7 +16,7 @@ import {
 } from '../../../services/module-registry/src/policy-http.js';
 import { localOperationId as id } from '../../../services/identity-service/src/domain/local-operation-id.js';
 import { DirectoryProfileRegistry } from '../../../services/identity-service/src/domain/directory-profiles.js';
-import { directoryPrepared } from '../../../apps/admin-web/lib/directory-workflow.js';
+import { directoryPrepared } from '../../../apps/admin-web/lib/workbench-shared/lib/directory-workflow.js';
 import { directoryGroupObservationSchema } from '../../../services/identity-service/src/contracts/directory-group-observation.js';
 import { directoryGroupCandidateSchema } from '../../../services/participant-service/src/contracts/directory-group-operations.js';
 import { authorizeLocalPolicyAction } from '../../../services/identity-service/src/domain/policy-authorization.js';
@@ -50,7 +50,7 @@ const action = 'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1',
   approveAction = 'ACT-POLICY_APPROVE_REQUEST-V1',
   createApproval = 'ACT-APPROVAL_REQUESTS_CREATE_RESOURCE-V1';
 
-// User joiner/leaver journey through the Identity services.
+// C17 UC020 / PQ000103: the user joiner/leaver segment through real Identity owners.
 // TARCH-COM-021: registered mTLS observations; TARCH-FAIL-029: source failure cannot infer deletion.
 // Includes approved direct group projection; explicit deletion and access review remain open.
 // Registered settings remain security-approved. Connector presence never creates local authority.

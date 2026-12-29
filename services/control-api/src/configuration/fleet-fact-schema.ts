@@ -64,7 +64,7 @@ export const fleetFactAdmissionInbox = control
       }).onDelete('restrict'),
       check(
         'fleet_fact_inbox_type_ck',
-        sql`${t.factType} in ('CONTRACT_STATE_CALL','RELATIONSHIP','EXTERNAL_DECISION')`,
+        sql`${t.factType} in ('CONTRACT_STATE_CALL','RELATIONSHIP','EXTERNAL_DECISION','TRANSACTION_VISIBILITY')`,
       ),
       check('fleet_fact_inbox_sequence_ck', sql`${t.sequence} between 1 and 9223372036854775807`),
       check(
@@ -89,7 +89,7 @@ export const fleetFactAdmissionCursor = control
       primaryKey({ columns: [t.participantId, t.privacyDomainId, t.factType] }),
       check(
         'fleet_fact_cursor_type_ck',
-        sql`${t.factType} in ('CONTRACT_STATE_CALL','RELATIONSHIP','EXTERNAL_DECISION')`,
+        sql`${t.factType} in ('CONTRACT_STATE_CALL','RELATIONSHIP','EXTERNAL_DECISION','TRANSACTION_VISIBILITY')`,
       ),
       check('fleet_fact_cursor_sequence_ck', sql`${t.sequence} between 0 and 9223372036854775807`),
       ...scoped(t),

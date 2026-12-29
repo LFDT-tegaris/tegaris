@@ -24,12 +24,12 @@ const action = {
   reason: 'Reviewable local notification.',
 };
 describe('registered notification mutation inputs', () => {
-  it('installs the action semantics required by the metadata HTTP journey', () => {
+  it('installs the C17 action semantics needed by the real metadata HTTP journey', () => {
     const installer = readFileSync(
-      new URL('../../../../deploy/compose/local/migrate.sh', import.meta.url),
+      new URL('../../../../tests/fixtures/installation/migrate.sh', import.meta.url),
       'utf8',
     );
-    // Catalogue presence is not a grant. Check the exact disclosure and
+    // Catalogue presence is not a grant. Check the exact C17 disclosure and
     // authority requirements before the journey allocates PostgreSQL.
     for (const row of [
       "('ACT-NOTIFICATIONS_CREATE_RESOURCE-V1','notifications','CREATE','STANDARD',false,false,true,'AUTHORIZED_TYPE_ONLY','AUTHORIZED_MINIMAL','CREATE_NOTIFICATIONS')",

@@ -138,6 +138,37 @@ fn vector(value: &Value, profiles: &[RuntimeAuthorityProfile]) -> RuntimeResult<
     Ok(pc_cbor_1_semantic_digest(3001, 2, value))
 }
 impl IdentityAssertionVerifier {
+    /// Resolve the two supported forms under the installed workload profile and
+    /// Identity signing key. Legacy single-profile manifests keep their digest.
+    pub fn verify_r1_runtime_profiles(
+        &self,
+        evidence: &[IdentityAssertionEvidence],
+        workload_digest: &[u8; 32],
+        signer: &str,
+    ) -> RuntimeResult<(Vec<RuntimeAuthorityProfile>, [u8; 32])> {
+        use pc_policy_core::identity_profiles::{r1_profile_digest, r1_profile_registry_digest};
+        if evidence.is_empty() || evidence.len() > 2 {
+            return Err(RuntimeError::InvalidInput);
+        }
+        let human_digest = r1_profile_digest(true, signer);
+        let mut profiles = Vec::new();
+        let mut digests = BTreeSet::new();
+        for item in evidence {
+            let value = decode_bounded(&item.payload_cbor, 32768)?;
+            let digest = pc_cbor_1_semantic_digest(3010, 2, &value);
+            if (digest != *workload_digest && digest != human_digest) || !digests.insert(digest) {
+                return Err(RuntimeError::InvalidAuthorization);
+            }
+            profiles.push(self.verify_runtime_authority_profile(item, &digest, signer)?);
+        }
+        if !digests.contains(workload_digest) {
+            return Err(RuntimeError::InvalidAuthorization);
+        }
+        Ok((
+            profiles,
+            r1_profile_registry_digest(&digests.into_iter().collect::<Vec<_>>())?,
+        ))
+    }
     /// The active signed registry supplies the expected digest and signer. No
     /// request chooses applicability, and no public constructor accepts booleans.
     pub fn verify_runtime_authority_profile(

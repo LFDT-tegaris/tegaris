@@ -46,6 +46,54 @@ fn publication() -> AdmittedDeploymentPolicy {
 }
 
 #[test]
+fn deployment_eligibility_distinguishes_explicit_rpc_deny_from_missing_authority() {
+    use crate::rpc_policy::{RpcEffect, RpcRule, RpcSurfacePolicy};
+    let mut publication = publication();
+    publication.definition.approval_requirement = "NONE".into();
+    publication.definition.webauthn_required = false;
+    let roles = vec!["role:deployer".into()];
+    let mut rpc = vec![RpcSurfacePolicy {
+        event_scope: None,
+        schema_version: "1.0.0".into(),
+        participant_id: publication.participant_id.clone(),
+        privacy_domain_id: publication.privacy_domain_id.clone(),
+        rules: vec![RpcRule {
+            method: "eth_sendRawTransaction".into(),
+            effect: RpcEffect::Allow,
+            required_roles: roles.clone(),
+        }],
+    }];
+    assert_eq!(
+        deployment_eligibility(&publication, &rpc, &roles),
+        DeploymentEligibility::Eligible
+    );
+    rpc[0].rules[0].effect = RpcEffect::Deny;
+    assert_eq!(
+        deployment_eligibility(&publication, &rpc, &roles),
+        DeploymentEligibility::ExplicitRpcDeny
+    );
+    assert_eq!(
+        deployment_eligibility(&publication, &rpc, &[]),
+        DeploymentEligibility::Ineligible
+    );
+    rpc[0].rules[0].required_roles.push("role:missing".into());
+    assert_eq!(
+        deployment_eligibility(&publication, &rpc, &roles),
+        DeploymentEligibility::Ineligible
+    );
+    rpc[0].rules[0].required_roles = roles.clone();
+    rpc[0].privacy_domain_id = "foreign".into();
+    assert_eq!(
+        deployment_eligibility(&publication, &rpc, &roles),
+        DeploymentEligibility::Ineligible
+    );
+    assert_eq!(
+        deployment_eligibility(&publication, &[], &roles),
+        DeploymentEligibility::Ineligible
+    );
+}
+
+#[test]
 fn curated_create3_requires_the_exact_helper_and_complete_evidence_profile() {
     let mut definition = publication().definition;
     definition.route = DeploymentRouteDefinition::Create3 {

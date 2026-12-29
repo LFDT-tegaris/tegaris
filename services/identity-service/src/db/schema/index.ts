@@ -12,6 +12,10 @@ export * from './identity-subjects.js';
 export * from './identity-oidc-bindings.js';
 export * from './invitations.js';
 export * from './participant-bootstrap.js';
+export * from './participant-bootstrap-invitees.js';
+export * from './participant-administration-root.js';
+export * from './participant-role-grant.js';
+export * from './participant-role-assignment-authority.js';
 export * from './directory.js';
 export * from './directory-groups.js';
 export * from './workflow.js';
@@ -19,6 +23,7 @@ export * from './business-evidence.js';
 export * from './business-signing.js';
 export * from './identity-envelope-signing.js';
 export * from './platform-envelope-scope.js';
+export * from './runtime-ceilings.js';
 export * from './platform-scope-replacement.js';
 export * from './identity-envelope-proposal.js';
 export * from './identity-envelope-activation.js';
@@ -42,6 +47,7 @@ export * from './runtime-snapshots.js';
 
 export * from './participant-lifecycle.js';
 export * from './wallet-bindings.js';
+export * from './wallet-rpc.js';
 export * from './authentication-occurrences.js';
 
 export * from './secret-recipients.js';
@@ -50,8 +56,9 @@ export * from './notification-completion-admission.js';
 export * from './root-expiry-recovery.js';
 export * from './workload-renewal.js';
 export * from './workload-renewal-signing.js';
+export * from './platform-initial-installation.js';
+export * from './foundation-policy.js';
+export * from './participant-creation-continuation.js';
 
-export * from './workload-signing-handover.js';
-export * from './workload-signing-handover-execution.js';
-
-export * from './governed-initial-enrollment.js';
+export * from './explorer-login.js';
+export * from './explorer-wallet.js';

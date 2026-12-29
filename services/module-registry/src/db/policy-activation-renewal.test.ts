@@ -80,8 +80,6 @@ function fixture(
   mode:
     | 'current'
     | 'initial-prepared'
-    | 'initial-reconnect'
-    | 'active-revision-drift'
     | 'prior-effect'
     | 'stale-root'
     | 'missing-root'
@@ -89,17 +87,13 @@ function fixture(
     | 'dispatch-failure' = 'current',
 ) {
   const statements: { sql: string; args: readonly unknown[] }[] = [];
-  const reconnected = mode === 'initial-reconnect';
-  const initialCohort = hash([
-    { runtimeTargetId: `urn:openpc:resource:${id(301)}`, expectedPredecessorDigest: null },
-  ]);
   const occurrence = {
     activationOccurrenceId: id(501),
     releaseBundleId: id(601),
     policyGenerationId: id(801),
     createdByPrincipalId: id(111),
     targetGenerationDigest: b('1'),
-    exactCohortDigest: reconnected ? initialCohort : cohort,
+    exactCohortDigest: cohort,
     state: 'REQUESTED',
     totalTargetCount: '1',
     matchedTargetCount: '1',
@@ -118,9 +112,9 @@ function fixture(
     simulationId: id(901),
     simulationInputDigest: b('5'),
     simulationResultDigest: b('6'),
+    factGenerationDigest: b('7'),
     simulationTruthState: 'SUCCESS',
     simulationAuthorityLabel: 'SIMULATION_ONLY',
-    factGenerationDigest: b('7'),
     simulationCompletedAt: '2026-10-01T15:00:00.000Z',
     artifactPayloadDigest: b('2'),
     checkerPrincipalId: id(112),
@@ -134,17 +128,6 @@ function fixture(
     desiredGenerationDigest: d('9'),
     policyGenerationDigest: d('1'),
     configurationDigest: b('a'),
-    ...(reconnected
-      ? {
-          state: 'DISCOVERED',
-          revision: '44',
-          activeGenerationDigest: null,
-          desiredGenerationDigest: null,
-          policyGenerationDigest: null,
-        }
-      : mode === 'active-revision-drift'
-        ? { revision: '44' }
-        : {}),
   };
   const query = vi.fn(async (sql: string, args: readonly unknown[] = []) => {
     statements.push({ sql, args: [...args] });
@@ -158,19 +141,11 @@ function fixture(
     if (sql.includes('as "initialPrepared" from control.policy_generation'))
       return mode === 'prior-effect'
         ? { rowCount: 0, rows: [] }
-        : {
-            rowCount: 1,
-            rows: [{ initialPrepared: mode === 'initial-prepared' || reconnected }],
-          };
+        : { rowCount: 1, rows: [{ initialPrepared: mode === 'initial-prepared' }] };
     if (sql.includes('select 1 from control.runtime_target where'))
       return { rowCount: 0, rows: [] };
     if (sql.includes('target.runtime_target_id::text as "targetId",target.state'))
       return { rowCount: 1, rows: [target] };
-    if (sql.includes('expected_target_revision::text as "expectedRevision"'))
-      return {
-        rowCount: 1,
-        rows: [{ targetId: id(301), expectedRevision: '42', requiresAuthenticatedDiscovery: true }],
-      };
     if (
       sql.includes('from control.provider_profile provider join control.provider_probe_observation')
     )
@@ -209,6 +184,8 @@ function fixture(
           },
         ],
       };
+    if (sql.includes('select generation.state,generation.active'))
+      return { rowCount: 1, rows: [{ state: 'PREPARED', active: false }] };
     if (sql.includes('select generation_digest as prior')) return { rowCount: 0, rows: [] };
     if (sql.includes('target.revision::text as "targetRevision"')) {
       if (mode === 'dispatch-failure') return { rowCount: 0, rows: [] };
@@ -219,8 +196,8 @@ function fixture(
             configurationDigest: d('a'),
             providerProfileId: id(302),
             projectionPlanId: id(303),
-            targetRevision: target.revision,
-            activeGenerationDigest: target.activeGenerationDigest,
+            targetRevision: '42',
+            activeGenerationDigest: d('9'),
           },
         ],
       };
@@ -236,36 +213,6 @@ function fixture(
   return { client: { query } as unknown as PoolClient, statements };
 }
 describe('governed renewal transaction writer', () => {
-  it('dispatches the freshly approved initial revision while preserving the original cohort snapshot', async () => {
-    const f = fixture('initial-reconnect');
-    const fresh = {
-      ...input,
-      exactCohortDigest: `sha256:${hash([
-        { runtimeTargetId: `urn:openpc:resource:${id(301)}`, expectedPredecessorDigest: null },
-      ]).toString('hex')}`,
-      targets: [{ ...input.targets[0]!, expectedRevision: '44', expectedPredecessorDigest: null }],
-    };
-    await expect(
-      renewPolicyActivationInTransaction(f.client, context, id(919), fresh),
-    ).resolves.toMatchObject({ state: 'STAGING', revision: '2' });
-    const targetUpdate = f.statements.find(({ sql }) =>
-      sql.includes('set desired_generation_digest=$5'),
-    );
-    expect(targetUpdate?.args[3]).toBe('44');
-    expect(f.statements.some(({ sql }) => /set\s+expected_target_revision/iu.test(sql))).toBe(
-      false,
-    );
-    expect(
-      f.statements.find(({ sql }) => sql.includes('expected_target_revision::text'))?.sql,
-    ).toContain('for share');
-  });
-  it('rejects active-target revision drift before approval, activation or work dispatch', async () => {
-    const f = fixture('active-revision-drift');
-    await expect(
-      renewPolicyActivationInTransaction(f.client, context, id(919), input),
-    ).rejects.toThrow('PC-POLICY-2003');
-    expect(f.statements.some(({ sql }) => /insert into control\./u.test(sql))).toBe(false);
-  });
   it('records fresh approval on a new activation and leaves historical release/generation authority intact', async () => {
     const f = fixture();
     await expect(

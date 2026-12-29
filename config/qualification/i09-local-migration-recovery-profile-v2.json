@@ -1,0 +1,127 @@
+{
+  "schemaVersion": "1.0",
+  "profileId": "OPENPC-I09-LOCAL-MIGRATION-RECOVERY-V2",
+  "environmentClass": "ISOLATED_LOCAL_NON_PRODUCTION",
+  "dataClassification": "SYNTHETIC_FIXTURES_ONLY",
+  "authority": {
+    "stage": "I09",
+    "c17ArchiveSha256": "36242402f8ace4b1cff124385b0be45e8e2a2c1fed9ceb980be2644052309ed5",
+    "sourceClauses": [
+      "REQ-SR01-B0-REQ-OPS-004",
+      "REQ-SR01-B0-REQ-SEC-006",
+      "REQ-SR01-B0-LEDGER-UC-070"
+    ],
+    "claimCeiling": "LOCAL_TECHNICAL_MIGRATION_AND_RECOVERY_PROOF_ONLY"
+  },
+  "migrationProfiles": {
+    "admitted": ["MIG-GREENFIELD-V1", "MIG-PREDECESSOR-V1"],
+    "default": "MIG-GREENFIELD-V1",
+    "unknownProfileBehavior": "REJECT_BEFORE_DATABASE_OR_RESTORE_SIDE_EFFECT"
+  },
+  "localSubstrate": {
+    "compose": "deploy/compose/local/compose.yaml",
+    "postgres": {
+      "version": "18.6",
+      "imageDigest": "sha256:7341002d2b8c7c5bdd7542a671a95b36196c0b5b888daf454ae4fc33ba5346d7"
+    },
+    "isolation": "FRESH_DISPOSABLE_TARGETS_WITHOUT_PRODUCTION_OR_EXTERNAL_PROVIDER_ACCESS"
+  },
+  "stores": [
+    {
+      "id": "control",
+      "database": "openpc_control",
+      "migrationOwner": "DRIZZLE_SCHEMA_AND_GENERATED_SQL_METADATA_ONLY",
+      "ownerSources": [
+        "services/identity-service/src/db/schema",
+        "services/module-registry/src/db/schema"
+      ],
+      "forbidden": ["HAND_AUTHORED_CONTROL_STORE_SQL", "LIVE_MIGRATION"]
+    },
+    {
+      "id": "facts",
+      "database": "openpc_facts",
+      "migrationOwner": "SQLX_SQL_FIRST",
+      "migrationFiles": [
+        {
+          "path": "migrations/postgres/common-primitives.sql",
+          "sha256": "9624e42dd0a301888be621146015b277921efa556fdd403fdeafbbc121e8f67e"
+        },
+        {
+          "path": "migrations/postgres/facts/0001_fact_bridge_integrity.sql",
+          "sha256": "2f2a45191da5a4d47be4d411fddf2c03f86720ae0a92013df182ca5bf296ff94"
+        }
+      ]
+    },
+    {
+      "id": "candidate-index",
+      "database": "openpc_candidate_index",
+      "migrationOwner": "SQLX_SQL_FIRST",
+      "migrationFiles": [
+        {
+          "path": "migrations/postgres/common-primitives.sql",
+          "sha256": "9624e42dd0a301888be621146015b277921efa556fdd403fdeafbbc121e8f67e"
+        },
+        {
+          "path": "migrations/postgres/candidate-index/0001_initial.sql",
+          "sha256": "f25f3f390ab9519dac0b502ecb363dfc4176700ded103a3a0b32a6706b833f8f"
+        },
+        {
+          "path": "migrations/postgres/candidate-index/0002_forward_contract.sql",
+          "sha256": "42c7cd943ea8b02ea10a003fe223b5eb78e55ffc7a99d7db20e51196de52f005"
+        },
+        {
+          "path": "migrations/postgres/candidate-index/0003_gate3_candidate_contract.sql",
+          "sha256": "4836b44ad46c53c06ec9d43279864ca737716a22a69f9a0f8bf8f9f842b97f0a"
+        }
+      ]
+    },
+    {
+      "id": "oci",
+      "storeClass": "STORE-OCI",
+      "mechanism": "SYNTHETIC_CONTENT_ADDRESSED_OBJECT_SET_WITH_ES256_SIGNATURE",
+      "authority": "IMMUTABLE_DIGEST_AND_ELIGIBLE_SIGNER_ONLY"
+    },
+    {
+      "id": "local-artifact",
+      "storeClass": "STORE-LOCAL-ARTIFACT",
+      "mechanism": "RECONSTRUCT_FROM_VERIFIED_OCI",
+      "authority": "RECOVERY_ACCELERATION_ONLY"
+    },
+    {
+      "id": "local-evidence",
+      "storeClass": "STORE-LOCAL-EVIDENCE",
+      "mechanism": "SIGNED_APPEND_ONLY_SEQUENCE_AND_ACK_CURSOR",
+      "authority": "UNEXPORTED_DURABLE_OBLIGATION_ONLY"
+    },
+    {
+      "id": "evidence-vault",
+      "storeClass": "STORE-EVIDENCE-VAULT",
+      "mechanism": "SYNTHETIC_IMMUTABLE_CHAIN_AND_WITNESSED_CHECKPOINT",
+      "authority": "EVIDENCE_ONLY_NEVER_PRODUCT_AUTHORITY"
+    },
+    {
+      "id": "valkey-optional",
+      "storeClass": "STORE-VALKEY-OPTIONAL",
+      "mechanism": "RECREATE_EMPTY_WITH_AUTH_ALLKEYS_LFU_AND_NO_PERSISTENCE",
+      "authority": "NON_AUTHORITATIVE_DISABLED_BY_DEFAULT"
+    }
+  ],
+  "restoreInvariants": [
+    "RESTORE_EACH_LOGICAL_DATABASE_SEPARATELY",
+    "VERIFY_MIGRATION_AND_FILE_CHECKSUMS",
+    "VERIFY_OWNER_ROLES_PUBLIC_PRIVILEGES_AND_FORCE_RLS",
+    "VERIFY_CONSTRAINTS_INDEXES_AND_SIGNED_CURSOR_CONTINUITY",
+    "CANDIDATE_INDEX_REBUILDS_FROM_AUTHORITATIVE_PROFILES_AND_CHECKPOINTS",
+    "VALKEY_STARTS_EMPTY_AND_NEVER_BECOMES_AUTHORITY"
+  ],
+  "formalExternalQualification": "NOT_PROVEN_OPEN",
+  "prohibited": [
+    "PRODUCTION_DEPLOYMENT",
+    "LIVE_MIGRATION",
+    "ACTIVATION",
+    "PROMOTION",
+    "EXTERNAL_ACCEPTANCE",
+    "REAL_SECRETS",
+    "CUSTOMER_DATA"
+  ]
+}

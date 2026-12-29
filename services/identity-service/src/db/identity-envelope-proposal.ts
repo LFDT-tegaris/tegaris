@@ -1,4 +1,9 @@
 import { hasPlatformRecoveryProposalHistory } from './platform-recovery-continuation.js';
+import { runtimeCeilingRootForTarget } from './runtime-ceiling-source.js';
+import {
+  hasRuntimeScope,
+  usesRuntimeCeiling,
+} from '../../../../packages/security-kernel/src/identity-envelope/scope-facets.js';
 import {
   pendingPlatformAdministrator,
   platformScopeForEnvelopeProposal,
@@ -22,6 +27,7 @@ import {
   type DurableAuthority,
 } from './authority-fence.js';
 import { captureFencedEnvelopeAuthority } from './identity-envelope-authority.js';
+import { fenceParticipantEnvelopeProposal } from './identity-envelope-participant-continuation.js';
 import { fenceEnvelopePlatformScope } from './platform-envelope-scope.js';
 import { assertPlatformBootstrapActor } from '../domain/bootstrap-authority.js';
 import type { TypedEnvelopeCreateCandidate } from '../../../participant-service/src/contracts/envelope.js';
@@ -108,6 +114,8 @@ export async function fenceInitialEnvelopeProposal(
   makerMustMatch: boolean,
 ) {
   const proposal = decodeEnvelopeProposal(stored.bytes);
+  if (proposal.issuance === 'PARTICIPANT_ROOT')
+    return fenceParticipantEnvelopeProposal(client, scope, stored, actor, makerMustMatch);
   if (
     proposal.issuance !== 'PLATFORM_ROOT' ||
     actor.privacyDomainId !== scope.privacyDomainId ||
@@ -307,6 +315,13 @@ export async function captureInitialRootEnvelopeProposal(
   )
     throw new AuthorityFenceError();
   let issuanceRoot = root;
+  if (
+    input.participantId !== root.ownerParticipantId &&
+    (usesRuntimeCeiling(input.usable) || usesRuntimeCeiling(input.grantable))
+  ) {
+    if (input.platformScopeReplacementId !== undefined) throw new AuthorityFenceError();
+    issuanceRoot = await runtimeCeilingRootForTarget(client, root, input.participantId, input);
+  }
   if (input.platformScopeReplacementId !== undefined) {
     const pending = await pendingPlatformAdministrator(
       client,
@@ -393,11 +408,11 @@ export function projectUsableEnvelopePermission(proposal: EnvelopeProposal) {
   const admin = proposal.usable.administration;
   const runtime = proposal.usable.runtime;
   const hasAdmin = admin.actionIntentIds.length > 0;
-  const hasRuntime = runtime.capabilityIds.length > 0;
+  const hasRuntime = hasRuntimeScope(proposal.usable);
   if (
     hasAdmin === hasRuntime ||
     (hasAdmin && !emptyDimensions(runtime)) ||
-    (hasRuntime && !emptyDimensions(admin))
+    (hasRuntime && (!emptyDimensions(admin) || admin.actionIntentIds.length !== 0))
   )
     throw new AuthorityFenceError();
   const selected = hasAdmin ? admin : runtime;
@@ -414,8 +429,6 @@ export function projectUsableEnvelopePermission(proposal: EnvelopeProposal) {
     actionIntentIds: admin.actionIntentIds,
     runtimeCapabilityIds: runtime.capabilityIds,
     resourceIds: selected.resourceIds,
-    dataClasses: selected.dataClasses,
-    targetProfileIds: selected.targetProfileIds,
     riskClasses: selected.riskClasses,
   };
 }

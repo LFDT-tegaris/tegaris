@@ -1,3 +1,9 @@
+import { visibilitySimulationRequestSchema } from './event-simulation-contract.js';
+import {
+  eventPolicyAuthoringSchema,
+  eventPolicyWithdrawalSchema,
+} from './event-policy-contract.js';
+import { PolicyDocumentRejection } from './domain/errors.js';
 import { localQaExecutionTimeoutMs } from '../../../packages/security-kernel/src/local-qa-duration-profile.js';
 import Fastify, { LogController, type FastifyInstance, type FastifyReply } from 'fastify';
 import { createHash } from 'node:crypto';
@@ -29,11 +35,16 @@ import {
   scope as publicScope,
 } from './public-approval-http.js';
 import { createPublicPolicyVersion } from './db/policy-version-command.js';
+import { registerPolicyVersionList } from './policy-version-list-http.js';
 import { registerPublicReleaseRoutes } from './public-release-http.js';
 import { registerPublicModuleRoutes, type ModuleReleaseCatalog } from './public-module-http.js';
 import { registerPublicModuleListRoute } from './public-module-list-http.js';
-import { registerPublicPolicyVersionReadRoutes } from './public-policy-version-read-http.js';
 import { readPolicyAuthoringContext, readRpcAccessPreview } from './db/rpc-access-read-store.js';
+import { humanContractSimulationRequest } from './human-simulation-contract.js';
+import { registerHumanSimulationRoutes } from './human-simulation-http.js';
+import { registerEventAuthoringContextRoutes } from './event-authoring-context-http.js';
+import { registerEventPolicyReadRoutes } from './event-policy-read-http.js';
+import { registerEventSummaryRoute } from './event-summary-http.js';
 
 const digest = z.string().regex(/^sha256:[0-9a-f]{64}$/u);
 
@@ -68,12 +79,17 @@ const createVersionFields = {
   reason: z.string().min(1).max(1024),
 };
 const createVersionSchema = z.union([
+  z.strictObject({ ...createVersionFields, eventAuthoring: eventPolicyAuthoringSchema }),
+  z.strictObject({ ...createVersionFields, eventWithdrawal: eventPolicyWithdrawalSchema }),
   z.strictObject({
     ...createVersionFields,
     normalizedPolicyDigest: digest,
     dependencyClosureDigest: digest,
   }),
-  z.strictObject({ ...createVersionFields, semanticDocument: z.record(z.string(), z.unknown()) }),
+  z.strictObject({
+    ...createVersionFields,
+    semanticDocument: z.record(z.string(), z.unknown()),
+  }),
 ]);
 const artifactSchema = z.strictObject({
   sessionToken: z.string().min(1),
@@ -90,15 +106,7 @@ const internalSimulationSchema = z.strictObject({
   sessionToken: z.string().min(1),
   policyVersionId: uuid,
   request: z.union([
-    z.strictObject({
-      visibilityPolicyId: z.string().regex(uuidV7Pattern),
-      purpose: z.string().min(1).max(256),
-      dimensions: z
-        .array(z.enum(['EXISTENCE', 'METADATA', 'PAYLOAD', 'EVIDENCE', 'EXPORT']))
-        .min(1)
-        .max(5),
-      fields: z.array(z.string().min(1).max(256)).max(64),
-    }),
+    visibilitySimulationRequestSchema,
     z.strictObject({
       indexerProfileId: z.string().regex(uuidV7Pattern),
       projectionPlanId: z.string().regex(uuidV7Pattern),
@@ -118,6 +126,7 @@ const internalSimulationSchema = z.strictObject({
         .min(1)
         .max(16 * 1024 * 1024),
     }),
+    humanContractSimulationRequest,
     z.strictObject({
       contractMethodPolicyId: z.string().regex(uuidV7Pattern),
       method: z.enum(['eth_call', 'eth_sendRawTransaction']),
@@ -132,14 +141,23 @@ const internalSimulationSchema = z.strictObject({
         .regex(/^0x[0-9a-f]{8}(?:[0-9a-f]{2})*$/u)
         .max(262_146),
     }),
-    z.strictObject({
-      deploymentPolicyId: z.string().regex(uuidV7Pattern),
-      method: z.literal('eth_sendRawTransaction'),
-      signedTransaction: z
-        .string()
-        .regex(/^0x(?:[0-9a-f]{2})+$/u)
-        .max(262_146),
-    }),
+    z
+      .strictObject({
+        deploymentPolicyId: z.string().regex(uuidV7Pattern),
+        workloadId: urn('workload').optional(),
+        runtimeTargetId: urn('resource').optional(),
+        method: z.literal('eth_sendRawTransaction'),
+        signedTransaction: z
+          .string()
+          .regex(/^0x(?:[0-9a-f]{2})+$/u)
+          .max(262_146),
+      })
+      .refine(
+        (request) => (request.workloadId === undefined) === (request.runtimeTargetId === undefined),
+        {
+          message: 'Deployment simulation requires both workload and target references.',
+        },
+      ),
   ]),
 });
 const approvalRequestSchema = z.strictObject({
@@ -207,6 +225,7 @@ const activationSchema = z.strictObject({
 });
 
 export interface PolicyAuthorizationInput {
+  readonly recordActivity?: boolean;
   readonly sessionToken: string;
   readonly privacyDomainId: string;
   readonly actionIntentId: string;
@@ -214,7 +233,10 @@ export interface PolicyAuthorizationInput {
   readonly resourceId: string;
   readonly stepUpRequired: boolean;
   readonly approvalCandidateDigest?: string;
-  readonly proposedMutation?: { readonly candidate: unknown; readonly expectedRevision: string };
+  readonly proposedMutation?: {
+    readonly candidate: unknown;
+    readonly expectedRevision: string;
+  };
   readonly approvalResume?: import('../../identity-service/src/contracts/discovery-certificate-recovery.js').DiscoveryApprovalResumePurpose;
   readonly csrfToken?: string;
   readonly origin?: string;
@@ -234,6 +256,8 @@ export interface AuthorizedPolicyActor {
   readonly authorityEnvelopeId: string;
   readonly authorityEpoch: string;
   readonly delegationEpoch: string;
+  readonly foundationPolicyDigest?: string;
+  readonly foundationFacts?: 'NOT_REQUIRED';
 }
 
 export interface PolicyIdentityGateway {
@@ -253,6 +277,8 @@ const policyActorSchema = z.strictObject({
   authorityEnvelopeId: uuid,
   authorityEpoch: uint64,
   delegationEpoch: uint64,
+  foundationPolicyDigest: digest.optional(),
+  foundationFacts: z.literal('NOT_REQUIRED').optional(),
 });
 
 export class HttpPolicyIdentityGateway implements PolicyIdentityGateway {
@@ -303,7 +329,17 @@ export class HttpPolicyIdentityGateway implements PolicyIdentityGateway {
     if (response.status >= 500) throw new PolicyIdentityUnavailable();
     if (!response.ok) throw new ContractError('PC-POLICY-2005', 'identity authorization denied');
     const actor = policyActorSchema.safeParse(await response.json().catch(transport));
-    if (!actor.success) throw new ContractError('PC-POLICY-2005', 'identity response rejected');
+    if (!actor.success) {
+      process.stderr.write(
+        `${JSON.stringify({
+          boundary: 'policy_identity_authorization',
+          stage: 'response_schema',
+          fields: actor.error.issues.map((issue) => issue.path.join('.')),
+          disposition: 'DENIED',
+        })}\n`,
+      );
+      throw new ContractError('PC-POLICY-2005', 'identity response rejected');
+    }
     return actor.data;
   }
 }
@@ -471,7 +507,12 @@ function sendProblem(reply: FastifyReply, error: unknown, traceId: string) {
     .code(status)
     .send({
       type: `https://errors.openpc.local/${code.toLowerCase()}`,
-      title: status === 403 ? 'Policy authorization denied' : 'Policy request rejected',
+      title:
+        error instanceof PolicyDocumentRejection && error.rollbackConfirmed
+          ? 'Policy document rejected before version creation'
+          : status === 403
+            ? 'Policy authorization denied'
+            : 'Policy request rejected',
       status,
       code,
       retryable: false,
@@ -487,6 +528,8 @@ export function buildPolicyService(options: PolicyServiceOptions): FastifyInstan
     trustProxy: false,
   });
 
+  // Request-scoped activity bookkeeping only; each authorization still reads live state.
+  const activityRecordedRequests = new WeakSet<object>();
   const authorize = async (
     headers: Record<string, string | string[] | undefined>,
     input: Omit<PolicyAuthorizationInput, 'sessionToken' | 'privacyDomainId'> & {
@@ -508,12 +551,14 @@ export function buildPolicyService(options: PolicyServiceOptions): FastifyInstan
     }
     const actor = await options.identityGateway.authorize({
       ...input,
+      recordActivity: !activityRecordedRequests.has(headers),
       sessionToken,
       privacyDomainId: idFromUrn(privacy),
     });
     if (`urn:openpc:participant:${actor.participantId}` !== participant) {
       throw new ContractError('PC-POLICY-2005');
     }
+    activityRecordedRequests.add(headers);
     return { actor, privacyDomainId: idFromUrn(privacy), sessionToken };
   };
 
@@ -575,7 +620,11 @@ export function buildPolicyService(options: PolicyServiceOptions): FastifyInstan
     try {
       const h = publicHeaders(request, false);
       const actionIntentId = 'ACT-MODULES_READ_COLLECTION-V1';
-      const input = { actionIntentId, resourceId: h.participantId, stepUpRequired: false };
+      const input = {
+        actionIntentId,
+        resourceId: h.participantId,
+        stepUpRequired: false,
+      };
       const authorized = await authorize(request.headers, input);
       const readScope = publicScope(
         authorized.actor,
@@ -658,9 +707,22 @@ export function buildPolicyService(options: PolicyServiceOptions): FastifyInstan
     authorize,
     identityRuntimeVerifier: options.identityRuntimeVerifier,
   });
-  registerAdministrationResourceReservationRoutes(app, { pool: options.pool, authorize });
+  registerAdministrationResourceReservationRoutes(app, {
+    pool: options.pool,
+    authorize,
+  });
+  registerPolicyVersionList(app, { pool: options.pool, authorize });
   registerPublicReleaseRoutes(app, { pool: options.pool, authorize });
-  registerPublicPolicyVersionReadRoutes(app, { pool: options.pool, authorize });
+  registerHumanSimulationRoutes(app, { pool: options.pool, authorize });
+  registerEventAuthoringContextRoutes(app, { pool: options.pool, authorize });
+  registerEventPolicyReadRoutes(app, { pool: options.pool, authorize });
+  registerEventSummaryRoute(app, {
+    pool: options.pool,
+    authorize,
+    ...(options.moduleReleaseCatalog
+      ? { moduleVerifier: options.moduleReleaseCatalog.verifyRetained }
+      : {}),
+  });
   registerPublicActivationRoutes(app, { pool: options.pool, authorize });
 
   app.post('/internal/v1/policy-artifacts', async (request, reply) => {
@@ -964,12 +1026,16 @@ export function buildPolicyService(options: PolicyServiceOptions): FastifyInstan
       const input = {
         semanticVersion,
         reason,
-        ...('semanticDocument' in parsed.data
-          ? { semanticDocument: parsed.data.semanticDocument }
-          : {
-              normalizedPolicyDigest: parsed.data.normalizedPolicyDigest,
-              dependencyClosureDigest: parsed.data.dependencyClosureDigest,
-            }),
+        ...('eventAuthoring' in parsed.data
+          ? { eventAuthoring: parsed.data.eventAuthoring }
+          : 'eventWithdrawal' in parsed.data
+            ? { eventWithdrawal: parsed.data.eventWithdrawal }
+            : 'semanticDocument' in parsed.data
+              ? { semanticDocument: parsed.data.semanticDocument }
+              : {
+                  normalizedPolicyDigest: parsed.data.normalizedPolicyDigest,
+                  dependencyClosureDigest: parsed.data.dependencyClosureDigest,
+                }),
       };
       const operation = await createPublicPolicyVersion(
         options.pool,
@@ -978,8 +1044,69 @@ export function buildPolicyService(options: PolicyServiceOptions): FastifyInstan
         input,
         options.trustedArtifactSigners,
         options.artifactCompilerSigner,
+        options.moduleReleaseCatalog?.verifyRetained,
       );
       return reply.code(202).send(operation);
+    } catch (error) {
+      return sendProblem(reply, error, traceId);
+    }
+  });
+
+  app.get('/api/v1/policy-versions/:policyVersionId', async (request, reply) => {
+    const traceId = requestId(request.headers['x-request-id']);
+    const params = z
+      .strictObject({ policyVersionId: urn('policy-version') })
+      .safeParse(request.params);
+    if (!params.success) return sendProblem(reply, new ContractError('PC-POLICY-2000'), traceId);
+    try {
+      const versionId = idFromUrn(params.data.policyVersionId);
+      const { actor, privacyDomainId } = await authorize(request.headers, {
+        actionIntentId: 'ACT-POLICY_VERSIONS_READ_RESOURCE-V1',
+        resourceId: versionId,
+        stepUpRequired: false,
+      });
+      const client = await options.pool.connect();
+      try {
+        await client.query('begin');
+        await client.query('set local row_security=on');
+        await client.query('select openpc.set_request_context($1,$2,$3,$4,$5,true)', [
+          'PARTICIPANT',
+          actor.participantId,
+          privacyDomainId,
+          traceId,
+          'ACT-POLICY_VERSIONS_READ_RESOURCE-V1',
+        ]);
+        const result = await client.query(
+          `select version.*,artifact.dependency_closure_digest
+             from control.policy_version version join control.policy_artifact artifact
+               on (artifact.participant_id,artifact.privacy_domain_id,artifact.policy_id,
+                   artifact.semantic_version,artifact.semantic_digest)=
+                  (version.participant_id,version.privacy_domain_id,version.policy_id,
+                   version.version,version.semantic_digest)
+            where version.participant_id=$1 and version.privacy_domain_id=$2
+              and version.policy_version_id=$3`,
+          [actor.participantId, privacyDomainId, versionId],
+        );
+        await client.query('commit');
+        const row = result.rows[0] as Record<string, unknown> | undefined;
+        if (row === undefined) throw new ContractError('PC-POLICY-2001');
+        return {
+          policyVersionId: params.data.policyVersionId,
+          policySetId: `urn:openpc:policy-set:${String(row.policy_id)}`,
+          semanticVersion: String(row.version),
+          normalizedPolicyDigest: `sha256:${(row.semantic_digest as Buffer).toString('hex')}`,
+          dependencyClosureDigest: `sha256:${(row.dependency_closure_digest as Buffer).toString('hex')}`,
+          state: 'DRAFT',
+          revision: '1',
+          createdAt: micros(String(row.created_at)),
+          updatedAt: micros(String(row.created_at)),
+        };
+      } catch (error) {
+        await client.query('rollback').catch(() => undefined);
+        throw error;
+      } finally {
+        client.release();
+      }
     } catch (error) {
       return sendProblem(reply, error, traceId);
     }

@@ -234,6 +234,7 @@ pub(crate) fn attach_indexer_assets(
     } else {
         (
             ActiveInvocationConfigurationV1 {
+                participant_scope: None,
                 workload_scope: None,
                 visibility_resources: Vec::new(),
                 schema_version: "1.0".into(),

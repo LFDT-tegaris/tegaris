@@ -59,16 +59,11 @@ BEGIN
   AND t.runtime_target_id=target FOR SHARE NOWAIT;
  IF action='ConfirmActivation' THEN
   IF NOT coalesce(((original.state='COMPLETED' AND current_target.active_generation_digest='sha256:'||(proof->>'capsuleDigest'))
-   OR (original.state IN ('LEASED','RECONCILING') AND openpc.runtime_work_predecessor_matches(original.configuration_work_id)
+   OR (original.state IN ('LEASED','RECONCILING') AND current_target.active_generation_digest IS NOT DISTINCT FROM original.predecessor_digest
     AND current_target.desired_generation_digest=original.generation_digest)),false)
    OR head.binding->'cause' IS DISTINCT FROM jsonb_build_object('kind','Activation','work_id',original.configuration_work_id::text,
     'operation_id',original.operation_id::text,'execution_attempt_id',original.execution_attempt_id::text)
   THEN RAISE EXCEPTION 'TARGET-DISPOSITION-ACTIVATION-TARGET'; END IF;
- ELSIF action='Withdraw' AND (openpc.expired_denial_issuance_matches(target,wanted_revision,head.admission_digest,worker)
-  OR openpc.expired_handover_issuance_matches(target,wanted_revision,head.admission_digest,worker)
-  OR openpc.expired_credential_handover_issuance_matches(target,wanted_revision,head.admission_digest,worker)) THEN
-  -- The separate native proof admits this exact negative source only.
-  RETURN;
  ELSIF action='Withdraw' AND head.binding->'cause'->>'kind'='Dependency'
    AND head.binding->'cause'->>'owner'='Platform' THEN
   IF original.state<>'COMPLETED' OR original.work_kind<>'RUNTIME_ACTIVATION'
@@ -94,29 +89,42 @@ BEGIN
       AND w.runtime_target_id=target AND w.work_kind='RUNTIME_ACTIVATION' AND w.state IN('PENDING','LEASED','RECONCILING'))
   THEN RAISE EXCEPTION 'TARGET-DISPOSITION-CAUSE-UNAVAILABLE'; END IF;
  ELSE
-  IF head.binding->'cause'->>'kind'='UnsignedWithdrawalRecovery' AND (
+  IF head.binding->'cause'->>'kind' IN ('UnsignedWithdrawalRecovery','UndeliveredConfirmationRecovery') AND (
    action IS DISTINCT FROM 'Withdraw'
    OR head.revision IS DISTINCT FROM (head.binding->'cause'->>'abandoned_revision')::bigint+1
-   OR head.binding->'previous_revision' IS DISTINCT FROM to_jsonb(head.revision-2)
-   OR NOT openpc.runtime_unsigned_withdrawal_recoverable(target,(head.revision-1)::bigint,
-    'sha256:'||(head.binding->'cause'->>'abandoned_admission_digest')))
+   OR (CASE WHEN head.binding->'cause' ? 'undelivered_admissions' THEN
+      head.binding->'cause'->>'kind'<>'UndeliveredConfirmationRecovery'
+      OR head.binding->'cause'->'undelivered_admissions' IS DISTINCT FROM (
+       SELECT jsonb_agg(jsonb_build_object('revision',a.revision,'admission_digest',substring(a.admission_digest from 8))
+        ORDER BY a.revision) FROM control.runtime_target_disposition_admission a
+       WHERE a.participant_id=pid AND a.privacy_domain_id=privacy AND a.runtime_target_id=target
+        AND a.revision>(head.binding->>'previous_revision')::bigint AND a.revision<head.revision)
+     ELSE head.binding->'previous_revision' IS DISTINCT FROM to_jsonb(head.revision-2) END)
+   OR NOT (CASE head.binding->'cause'->>'kind'
+    WHEN 'UnsignedWithdrawalRecovery' THEN openpc.runtime_unsigned_withdrawal_recoverable(target,(head.revision-1)::bigint,
+     'sha256:'||(head.binding->'cause'->>'abandoned_admission_digest'))
+    ELSE openpc.runtime_undelivered_confirmation_recoverable(target,(head.revision-1)::bigint,
+     'sha256:'||(head.binding->'cause'->>'abandoned_admission_digest')) END))
   THEN RAISE EXCEPTION 'TARGET-DISPOSITION-RECOVERY-BINDING'; END IF;
   SELECT * INTO STRICT cause FROM control.configuration_work w WHERE w.participant_id=pid AND w.privacy_domain_id=privacy
    AND w.runtime_target_id=target AND w.configuration_work_id=(head.binding->'cause'->>'work_id')::uuid FOR SHARE NOWAIT;
   IF cause.work_kind<>'RUNTIME_ACTIVATION' OR cause.execution_started_at IS NOT NULL OR cause.execution_attempt_id IS NOT NULL
    OR cause.operation_id::text IS DISTINCT FROM head.binding->'cause'->>'operation_id'
-   OR (head.binding->'cause'->>'kind' IN ('Activation','UnsignedWithdrawalRecovery')) IS NOT TRUE
-   OR (CASE WHEN head.binding->'cause'->>'kind'='UnsignedWithdrawalRecovery'
+   OR (head.binding->'cause'->>'kind' IN ('Activation','UnsignedWithdrawalRecovery','UndeliveredConfirmationRecovery')) IS NOT TRUE
+   OR (CASE WHEN head.binding->'cause'->>'kind' IN ('UnsignedWithdrawalRecovery','UndeliveredConfirmationRecovery')
     THEN head.binding->'cause' ? 'execution_attempt_id'
     ELSE head.binding->'cause'->'execution_attempt_id' IS DISTINCT FROM 'null'::jsonb END)
-   OR (original.state<>'COMPLETED' AND NOT coalesce((action='Withdraw' AND cause.denied_predecessor_work_id=original.configuration_work_id
-    AND original.state='FAILED' AND original.result_receipt->>'outcome'='EXPIRED_OBSERVED_DENIED'
-    AND openpc.runtime_work_predecessor_matches(cause.configuration_work_id)),false)) OR original.work_kind<>'RUNTIME_ACTIVATION'
+   OR original.state<>'COMPLETED' OR original.work_kind<>'RUNTIME_ACTIVATION'
    OR original.operation_id::text IS DISTINCT FROM head.binding->'source'->>'original_operation_id'
    OR original.execution_attempt_id::text IS DISTINCT FROM head.binding->'source'->>'original_execution_attempt_id'
-   OR (current_target.active_generation_digest IS DISTINCT FROM 'sha256:'||(head.binding->'source'->>'capsule_digest') AND NOT coalesce((action='Withdraw' AND cause.denied_predecessor_work_id=original.configuration_work_id
-    AND original.state='FAILED' AND original.result_receipt->>'outcome'='EXPIRED_OBSERVED_DENIED'
-    AND openpc.runtime_work_predecessor_matches(cause.configuration_work_id)),false))
+   OR (current_target.active_generation_digest IS DISTINCT FROM 'sha256:'||(head.binding->'source'->>'capsule_digest')
+    AND NOT EXISTS(SELECT 1 FROM control.runtime_data_refresh_observation r
+     WHERE r.participant_id=pid AND r.privacy_domain_id=privacy AND r.runtime_target_id=target
+      AND r.original_work_id=original.configuration_work_id
+      AND r.capsule_digest=current_target.active_generation_digest
+      AND r.xds_version_digest=current_target.xds_version_digest
+      AND r.source_proof->'source'->>'original_work_id'=original.configuration_work_id::text
+      AND r.source_proof->'source'->>'capsule_digest'=head.binding->'source'->>'capsule_digest'))
    OR current_target.desired_generation_digest IS DISTINCT FROM cause.generation_digest
   THEN RAISE EXCEPTION 'TARGET-DISPOSITION-ISSUANCE-CAUSE'; END IF;
   IF action='Restore' THEN
@@ -125,7 +133,7 @@ BEGIN
      AND w.runtime_target_id=target AND w.work_kind='RUNTIME_ACTIVATION' AND w.state IN ('PENDING','LEASED','RECONCILING'))
    THEN RAISE EXCEPTION 'TARGET-DISPOSITION-RESTORE-CAUSE'; END IF;
   ELSIF cause.state<>'LEASED' OR cause.lease_owner IS DISTINCT FROM worker OR cause.lease_until<=clock_timestamp()
-   OR NOT openpc.runtime_work_predecessor_matches(cause.configuration_work_id) OR current_target.state<>'STAGING'
+   OR cause.predecessor_digest IS DISTINCT FROM current_target.active_generation_digest OR current_target.state<>'STAGING'
   THEN RAISE EXCEPTION 'TARGET-DISPOSITION-CAUSE-UNAVAILABLE'; END IF;
  END IF;
 EXCEPTION WHEN lock_not_available THEN RAISE EXCEPTION 'PC-DATA-6007';

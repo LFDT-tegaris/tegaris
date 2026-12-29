@@ -230,7 +230,7 @@ export function checkBindingCoverage(templates, table) {
   for (const token of table.keys()) if (!tokens.has(token)) invalid('BINDING_UNUSED');
 }
 
-// OpenTelemetry Collector 0.159 configuration template.
+// Verbatim C17 SPECIFICATIONS/OPERATIONS/otel-collector-0.159.template.yaml.
 // The separately packaged observability.yaml is the operational catalogue, not
 // a Collector configuration. Retaining this exact literal ships the executable
 // template within the reserved binding owner without an archive-path dependency.

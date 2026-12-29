@@ -1,5 +1,6 @@
 //! COM-017 reader custody. Reading candidate bytes is not provenance validation,
 //! current source authorization, finality admission, or permission to sign facts.
+use crate::workload_authority::PeerAuthenticationError;
 use sqlx::{PgPool, Postgres, Row, Transaction, postgres::PgPoolOptions};
 use uuid::Uuid;
 
@@ -17,6 +18,8 @@ pub enum CandidateFeedError {
     StoreIdentity,
     #[error("FACT-CANDIDATE-WORKLOAD-AUTHENTICATION")]
     Authentication,
+    #[error("FACT-CANDIDATE-WORKLOAD-UNAVAILABLE")]
+    AuthenticationUnavailable,
     #[error("FACT-CANDIDATE-SCOPE")]
     Scope,
     #[error("FACT-CANDIDATE-SEQUENCE-CONFLICT")]
@@ -93,11 +96,28 @@ impl CandidateFeedReader {
         if self.pool.is_closed() {
             return Err(sqlx::Error::PoolClosed.into());
         }
-        if authenticator.authenticate_peer(participant).await.is_err() {
-            self.close().await;
-            return Err(CandidateFeedError::Authentication);
+        self.finish_authentication(authenticator.authenticate_peer(participant).await)
+            .await
+    }
+
+    async fn finish_authentication(
+        &self,
+        result: Result<(), PeerAuthenticationError>,
+    ) -> Result<&Self, CandidateFeedError> {
+        match result {
+            Ok(()) if self.pool.is_closed() => Err(sqlx::Error::PoolClosed.into()),
+            Ok(()) => Ok(self),
+            Err(PeerAuthenticationError::Deadline | PeerAuthenticationError::Unavailable) => {
+                eprintln!(
+                    r#"{{"event":"fact_candidate_peer_unavailable","stage":"identity_authentication","reason":"TEMPORARILY_UNAVAILABLE"}}"#
+                );
+                Err(CandidateFeedError::AuthenticationUnavailable)
+            }
+            Err(PeerAuthenticationError::Rejected) => {
+                self.close().await;
+                Err(CandidateFeedError::Authentication)
+            }
         }
-        Ok(self)
     }
 
     pub(crate) async fn locate(

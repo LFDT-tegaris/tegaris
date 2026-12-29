@@ -1,8 +1,10 @@
+import { workloadRenewalPolicyOperations } from '@openpc/security-kernel';
 import { generateKeyPairSync } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
 import type { PoolClient } from 'pg';
 import {
   projectApprovalCandidate,
+  approvalCandidateResponseSchema,
   qualifyApprovalCandidateSuccessor,
 } from './approval-candidate-contract.js';
 import { resumeApprovalSchema } from './public-approval-http.js';
@@ -206,4 +208,126 @@ it('binds every public resume semantic and the actual old approval URI without b
       approvalId: id(14),
     }),
   ).toBeUndefined();
+});
+
+const renewalPolicyDefinition = {
+  version: 1 as const,
+  participantId: id(101),
+  privacyDomainId: id(102),
+  policyId: id(103),
+  principalId: id(104),
+  workloadId: `urn:openpc:workload:${id(104)}`,
+  issuerProfileDigest: `sha256:${'11'.repeat(32)}`,
+  providerQualificationDigest: `sha256:${'22'.repeat(32)}`,
+  attestationProfileDigest: `sha256:${'33'.repeat(32)}`,
+  managedAttestorScopeDigest: `sha256:${'44'.repeat(32)}`,
+  maximumInstances: 10,
+  maximumEnrollmentsPerMinute: 3,
+  certificateLifetimeSeconds: 3600,
+  recoveryReserveSeconds: 300,
+  maximumOverlapSeconds: 30,
+  validFrom: '2026-10-08T00:00:00.000Z',
+  validUntil: '2026-10-09T00:00:00.000Z',
+};
+function renewalPolicyCandidate(command: string) {
+  return {
+    requestId: id(105),
+    expectedRevision: command === 'CREATE' ? '0' : '2',
+    ...(command === 'CREATE' || command === 'REVISE'
+      ? { definition: renewalPolicyDefinition }
+      : {}),
+    reason: 'Use the original independently governed policy.',
+  };
+}
+it.each(workloadRenewalPolicyOperations)(
+  'projects the exact closed governed renewal policy candidate: $command',
+  (operation) => {
+    const document = renewalPolicyCandidate(operation.command);
+    expect(
+      projectApprovalCandidate({
+        ...operation,
+        document,
+        candidateDigest: canonicalAuthorizationDigest(document),
+      }),
+    ).toEqual({
+      candidate: document,
+      redactedFields: [],
+      catalogOperationId: operation.catalogOperationId,
+    });
+    expect(document).not.toHaveProperty('actionIntentId');
+    expect(document).not.toHaveProperty('runtimePermission');
+  },
+);
+it.each(workloadRenewalPolicyOperations)(
+  'denies foreign operation, tuple, revision, bytes and authority fields: $command',
+  (operation) => {
+    const document = renewalPolicyCandidate(operation.command);
+    const input = {
+      ...operation,
+      document,
+      candidateDigest: canonicalAuthorizationDigest(document),
+    };
+    for (const changed of [
+      { operationClass: 'CREATE' },
+      { resourceType: 'workload-credential-family' },
+      { actionIntentId: 'ACT-IDENTITY_RENEW_WORKLOAD_CREDENTIAL-V1' },
+      { catalogOperationId: 'ID-OP-WORKLOAD-RENEWAL-ADMIT' },
+      { candidateDigest: `sha256:${'00'.repeat(32)}` },
+      ...[
+        { ...document, actionIntentId: operation.actionIntentId },
+        { ...document, approved: true },
+        { ...document, runtimePermission: 'RENEW' },
+        { ...document, expectedRevision: operation.command === 'CREATE' ? '2' : '0' },
+        ...(operation.command === 'CREATE' || operation.command === 'REVISE'
+          ? [
+              {
+                ...document,
+                definition: {
+                  ...renewalPolicyDefinition,
+                  maximumOverlapSeconds: 300,
+                  recoveryReserveSeconds: 100,
+                },
+              },
+            ]
+          : [{ ...document, definition: renewalPolicyDefinition }]),
+      ].map((candidate) => ({
+        document: candidate,
+        candidateDigest: canonicalAuthorizationDigest(candidate),
+      })),
+    ])
+      expect(() => projectApprovalCandidate({ ...input, ...changed })).toThrow('PC-POLICY-2001');
+  },
+);
+
+it('distinguishes identical stop bodies with native operation metadata without changing signed bytes', () => {
+  const document = renewalPolicyCandidate('SUSPEND');
+  const candidateDigest = canonicalAuthorizationDigest(document);
+  const projections = workloadRenewalPolicyOperations
+    .filter((operation) => operation.command === 'SUSPEND' || operation.command === 'REVOKE')
+    .map((operation) => projectApprovalCandidate({ ...operation, document, candidateDigest }));
+  expect(projections.map((projection) => projection.catalogOperationId)).toEqual([
+    'ID-OP-WORKLOAD-RENEWAL-POLICY-SUSPEND',
+    'ID-OP-WORKLOAD-RENEWAL-POLICY-REVOKE',
+  ]);
+  for (const projection of projections) {
+    expect(projection.candidate).toEqual(document);
+    expect(canonicalAuthorizationDigest(projection.candidate)).toBe(candidateDigest);
+    expect(projection.candidate).not.toHaveProperty('catalogOperationId');
+  }
+  const nativeMetadata = approvalCandidateResponseSchema.shape.catalogOperationId;
+  for (const operation of workloadRenewalPolicyOperations)
+    expect(nativeMetadata.parse(operation.catalogOperationId)).toBe(operation.catalogOperationId);
+  expect(nativeMetadata.parse(undefined)).toBeUndefined();
+  for (const invalid of ['SUSPEND', 'ID-OP-WORKLOAD-RENEWAL-ADMIT', 'ID-OP-WORKLOAD-ROTATE', null])
+    expect(nativeMetadata.safeParse(invalid).success).toBe(false);
+  expect(
+    projectApprovalCandidate({
+      catalogOperationId: 'ID-OP-WORKLOAD-ROTATE',
+      actionIntentId: 'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1',
+      resourceType: 'participant',
+      operationClass: 'UPDATE',
+      document: candidate,
+      candidateDigest: digest,
+    }),
+  ).not.toHaveProperty('catalogOperationId');
 });

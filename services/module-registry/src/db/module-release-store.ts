@@ -1,10 +1,14 @@
+import { moduleInventoryLimit } from '../domain/module-release-limits.js';
+import type { ModuleReleaseCatalog } from '../public-module-http.js';
+import { retainModuleReleaseVersion } from './module-version-store.js';
+import { lockModuleReleaseAdmission } from './module-admission-lock.js';
 import {
   readModuleAdmissionState,
   bindModuleAdmissionTransition,
 } from './module-admission-state.js';
 import type { ConfigurationBusinessEvidence } from '../../../control-api/src/configuration/persistence/business-receipt-writer.js';
 import { AtomicConfigurationMutation } from '../../../control-api/src/configuration/persistence/atomic-mutation.js';
-import { sha256 } from '../../../control-api/src/configuration/digest.js';
+import { lockEvidenceLifecycle } from '../../../control-api/src/evidence/lifecycle-fence.js';
 import type { MutationContext } from '../../../control-api/src/configuration/persistence/types.js';
 import type { IdentityRuntimeVerifier } from '../../../identity-service/src/domain/identity-runtime-crypto.js';
 import type { Pool, PoolClient } from 'pg';
@@ -15,21 +19,24 @@ import {
   type ExactDependency,
 } from '../domain/dependency-resolver.js';
 import { ContractError } from '../domain/errors.js';
-import { uuidV7 } from '../domain/operation-id.js';
-import type { ModuleReleaseBundle, VerifiedModuleRelease } from '../domain/module-release.js';
+import type {
+  ModuleReleaseBundle,
+  VerifiedModuleRelease,
+  RetainedModuleRelease,
+  RetainedModuleReleaseVerifier,
+} from '../domain/module-release.js';
 import { assertActionIntent, inScope, type PublicApprovalScope } from './public-approval-store.js';
 
 export type ModuleReleaseVerifier = (
   bundle: ModuleReleaseBundle,
   nowMs: number,
 ) => VerifiedModuleRelease;
-const hash = (value: unknown) => Buffer.from(sha256(value).slice(7), 'hex');
 const hex = (value: Buffer) => `sha256:${value.toString('hex')}`;
 const urn = (value: string) => `urn:openpc:resource:${value}`;
-const releaseKey = (moduleId: string, version: string, manifestDigest: string) =>
+export const releaseKey = (moduleId: string, version: string, manifestDigest: string) =>
   `${moduleId}@${version}:${manifestDigest}`;
 
-export interface StoredRelease extends ModuleReleaseBundle {
+export interface StoredRelease extends RetainedModuleRelease {
   readonly moduleVersionId: string;
   readonly admissionDependencyDigest: Buffer | null;
   readonly moduleInstallationId: string;
@@ -46,7 +53,8 @@ export const selectRelease = `select version.module_version_id::text as "moduleV
  installation.lifecycle_operation_id::text as "lifecycleOperationId",
  installation.aggregate_version::text as revision,installation.created_at::text as "createdAt",
  installation.updated_at::text as "updatedAt",version.release_manifest_json as "manifestBytes",
- version.release_artifact as "artifactBytes",version.release_sbom as "sbomBytes",
+ version.release_artifact_digest as "artifactDigest",
+ version.release_artifact_length::integer as "artifactLength",version.release_sbom as "sbomBytes",
  version.release_provenance as "provenanceBytes",version.release_build_receipt as "buildReceiptBytes",
  version.release_configuration_json as "configurationBytes",version.release_payload_cbor as "payloadCbor",
  version.cose_sign1 as "coseSign1"
@@ -58,7 +66,7 @@ export async function dependencyClosure(
   client: PoolClient,
   scope: Pick<PublicApprovalScope, 'participantId' | 'privacyDomainId'>,
   root: VerifiedModuleRelease,
-  verify: ModuleReleaseVerifier,
+  verify: RetainedModuleReleaseVerifier,
   nowMs: number,
   retained: ReadonlyMap<string, VerifiedModuleRelease> = new Map(),
 ) {
@@ -73,7 +81,6 @@ export async function dependencyClosure(
   const queue = [root];
   const releases: VerifiedModuleRelease[] = [];
   while (queue.length) {
-    if (nodes.size > 33) throw new ContractError('PC-MODULE-7001');
     const release = queue.shift()!;
     const manifest = release.manifest;
     const prior = nodes.get(manifest.metadata.id);
@@ -82,6 +89,7 @@ export async function dependencyClosure(
         throw new ContractError('PC-MODULE-7003');
       continue;
     }
+    if (nodes.size >= moduleInventoryLimit) throw new ContractError('PC-MODULE-7001');
     nodes.set(manifest.metadata.id, {
       moduleId: manifest.metadata.id,
       semanticVersion: manifest.metadata.version,
@@ -149,185 +157,134 @@ export async function registerModuleRelease(
     readonly actionIntentDigest: string;
     readonly reason: string;
   },
-  bundle: ModuleReleaseBundle,
-  verify: ModuleReleaseVerifier,
+  catalog: Pick<ModuleReleaseCatalog, 'prepare' | 'verifyRetained'>,
   identityRuntimeVerifier?: IdentityRuntimeVerifier,
   businessEvidence?: ConfigurationBusinessEvidence,
 ) {
   if (businessEvidence === undefined || identityRuntimeVerifier === undefined)
     throw new ContractError('PC-MODULE-7008');
-  return new AtomicConfigurationMutation(pool, identityRuntimeVerifier, businessEvidence).execute(
-    context,
-    async (client, moduleId) => {
-      const scope = context.authorization;
-      const before = await readModuleAdmissionState(client, context);
-      const release = verify(bundle, Date.now());
-      const manifest = release.manifest;
-      if (
-        request.name !== manifest.metadata.id ||
-        request.semanticVersion !== manifest.metadata.version ||
-        request.manifestDigest !== hex(release.manifestDigest) ||
-        request.supportProfile !== 'R1'
-      ) {
-        throw new ContractError('PC-MODULE-7003');
-      }
-      await client.query('select pg_advisory_xact_lock(hashtextextended($1,0))', [
-        `module-admission:${scope.participantId}:${scope.privacyDomainId}`,
-      ]);
-      const installed = await client.query<StoredRelease>(
-        `${selectRelease}
+  // Prepare outside database locks, but do not let artifact unavailability
+  // mask a previously committed result. The atomic owner still authorizes
+  // replay; a new mutation must reject the preparation failure below.
+  let releases: ReadonlyMap<string, RetainedModuleRelease> | undefined;
+  let preparationError: unknown;
+  try {
+    releases = await catalog.prepare([request.manifestDigest]);
+  } catch (error) {
+    preparationError = error;
+  }
+  const verifyRetained = catalog.verifyRetained;
+  return new AtomicConfigurationMutation(
+    pool,
+    identityRuntimeVerifier,
+    businessEvidence,
+    async (client) => {
+      await lockEvidenceLifecycle(
+        client,
+        context.authorization.participantId,
+        context.authorization.privacyDomainId,
+      );
+    },
+  ).execute(context, async (client, moduleId) => {
+    if (!releases) throw preparationError;
+    const bundle = releases.get(request.manifestDigest);
+    if (!bundle) throw new ContractError('PC-MODULE-7008');
+    const scope = context.authorization;
+    const before = await readModuleAdmissionState(client, context);
+    const release = verifyRetained(bundle, Date.now());
+    const manifest = release.manifest;
+    if (
+      request.name !== manifest.metadata.id ||
+      request.semanticVersion !== manifest.metadata.version ||
+      request.manifestDigest !== hex(release.manifestDigest) ||
+      request.supportProfile !== 'R1'
+    ) {
+      throw new ContractError('PC-MODULE-7003');
+    }
+    await lockModuleReleaseAdmission(client, scope);
+    const installed = await client.query<StoredRelease>(
+      `${selectRelease}
         where installation.participant_id=$1 and installation.privacy_domain_id=$2
           and installation.state in ('ADMITTED','INSTALLED_DISABLED','ENABLED')`,
-        [scope.participantId, scope.privacyDomainId],
+      [scope.participantId, scope.privacyDomainId],
+    );
+    const nowMs = Date.now();
+    const retained = new Map<string, VerifiedModuleRelease>();
+    for (const row of installed.rows) {
+      const admitted = verifyRetained(row, nowMs);
+      const key = releaseKey(
+        admitted.manifest.metadata.id,
+        admitted.manifest.metadata.version,
+        hex(admitted.manifestDigest),
       );
-      const nowMs = Date.now();
-      const retained = new Map<string, VerifiedModuleRelease>();
-      for (const row of installed.rows) {
-        const admitted = verify(row, nowMs);
-        const key = releaseKey(
-          admitted.manifest.metadata.id,
-          admitted.manifest.metadata.version,
-          hex(admitted.manifestDigest),
-        );
-        if (retained.has(key)) throw new ContractError('PC-MODULE-7009');
-        retained.set(key, admitted);
-        if (
-          manifest.conflicts.moduleIds.includes(admitted.manifest.metadata.id) ||
-          admitted.manifest.conflicts.moduleIds.includes(manifest.metadata.id)
-        )
-          throw new ContractError('PC-MODULE-7004');
-      }
-      const closure = await dependencyClosure(client, scope, release, verify, nowMs, retained);
-      // One semantic version is immutable even when a second release uses another digest.
-      await client.query('select pg_advisory_xact_lock(hashtextextended($1,0))', [
-        `module-release:${request.name}`,
-      ]);
-      const prior = await client.query<{
-        moduleVersionId: string;
-        manifestDigest: Buffer;
-        payloadCbor: Buffer | null;
-      }>(
-        `select module_version_id::text as "moduleVersionId",manifest_digest as "manifestDigest",release_payload_cbor as "payloadCbor"
-       from control.module_version where module_id=$1 and semantic_version=$2`,
-        [request.name, request.semanticVersion],
-      );
+      if (retained.has(key)) throw new ContractError('PC-MODULE-7009');
+      retained.set(key, admitted);
       if (
-        prior.rowCount !== 0 &&
-        (prior.rowCount !== 1 ||
-          !prior.rows[0]!.manifestDigest.equals(release.manifestDigest) ||
-          !prior.rows[0]!.payloadCbor?.equals(release.payloadCbor))
-      ) {
-        throw new ContractError('PC-MODULE-7009');
-      }
-      let versionId = prior.rows[0]?.moduleVersionId;
-      if (versionId === undefined) {
-        await client.query(
-          `insert into control.module_registration(module_id,display_name,owner,state)
-        values($1,$2,'LS-MODULE-REGISTRY','ADMITTED') on conflict(module_id) do nothing`,
-          [request.name, manifest.metadata.displayName],
-        );
-        versionId = uuidV7();
-        await client.query(
-          `insert into control.module_version
-       (module_version_id,module_id,semantic_version,manifest_cbor,manifest_digest,cose_sign1,
-        sbom_digest,provenance_digest,build_receipt_digest,release_manifest_json,release_artifact,
-        release_sbom,release_provenance,release_build_receipt,release_configuration_json,
-        release_payload_cbor,release_signer_key_digest)
-       values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`,
-          [
-            versionId,
-            request.name,
-            request.semanticVersion,
-            release.manifestCbor,
-            release.manifestDigest,
-            release.coseSign1,
-            release.sbomDigest,
-            release.provenanceDigest,
-            release.buildReceiptDigest,
-            bundle.manifestBytes,
-            bundle.artifactBytes,
-            bundle.sbomBytes,
-            bundle.provenanceBytes,
-            bundle.buildReceiptBytes,
-            bundle.configurationBytes,
-            release.payloadCbor,
-            release.signerKeyDigest,
-          ],
-        );
-        for (const capability of manifest.capabilities.provided) {
-          await client.query(
-            `insert into control.module_capability(module_version_id,capability_id,contract_digest)
-          values($1,$2,$3)`,
-            [versionId, capability.capabilityId, hash(capability)],
-          );
-        }
-        for (const dependency of manifest.dependencies) {
-          await client.query(
-            `insert into control.module_dependency(consumer_module_version_id,edge_id,
-          provider_module_id,capability_id,semantic_version,provider_manifest_digest) values($1,$2,$3,$4,$5,$6)`,
-            [
-              versionId,
-              dependency.edgeId,
-              dependency.providerModuleId,
-              dependency.capabilityId,
-              dependency.version,
-              Buffer.from(dependency.manifestDigest.slice(7), 'hex'),
-            ],
-          );
-        }
-      }
-      const installation = await client.query(
-        `insert into control.module_installation
+        manifest.conflicts.moduleIds.includes(admitted.manifest.metadata.id) ||
+        admitted.manifest.conflicts.moduleIds.includes(manifest.metadata.id)
+      )
+        throw new ContractError('PC-MODULE-7004');
+    }
+    const closure = await dependencyClosure(
+      client,
+      scope,
+      release,
+      verifyRetained,
+      nowMs,
+      retained,
+    );
+    const versionId = await retainModuleReleaseVersion(client, release, bundle);
+    const installation = await client.query(
+      `insert into control.module_installation
       (module_installation_id,participant_id,privacy_domain_id,module_version_id,state,authority_epoch,
        delegation_epoch,desired_manifest_digest,idempotency_key,admission_dependency_digest)
       values($1,$2,$3,$4,'ADMITTED',$5,$6,$7,$8,$9) on conflict do nothing returning module_installation_id`,
-        [
-          moduleId,
-          scope.participantId,
-          scope.privacyDomainId,
-          versionId,
-          scope.authorityEpoch,
-          scope.delegationEpoch,
-          release.manifestDigest,
-          context.idempotencyKey,
-          Buffer.from(closure.closureDigest, 'hex'),
-        ],
-      );
-      if (installation.rowCount !== 1) throw new ContractError('PC-MODULE-7009');
-      await client.query(
-        `insert into control.module_configuration_generation
+      [
+        moduleId,
+        scope.participantId,
+        scope.privacyDomainId,
+        versionId,
+        scope.authorityEpoch,
+        scope.delegationEpoch,
+        release.manifestDigest,
+        context.idempotencyKey,
+        Buffer.from(closure.closureDigest, 'hex'),
+      ],
+    );
+    if (installation.rowCount !== 1) throw new ContractError('PC-MODULE-7009');
+    await client.query(
+      `insert into control.module_configuration_generation
       (participant_id,privacy_domain_id,module_installation_id,generation,configuration_cbor,configuration_digest,active)
       values($1,$2,$3,1,$4,$5,false)`,
-        [
-          scope.participantId,
-          scope.privacyDomainId,
-          moduleId,
-          release.configurationCbor,
-          release.configurationDigest,
-        ],
-      );
-      const after = await readModuleAdmissionState(client, context);
-      return {
-        businessState: bindModuleAdmissionTransition(context, before, after, {
-          moduleId: request.name,
-          semanticVersion: request.semanticVersion,
-          manifestDigest: release.manifestDigest,
-          dependencyDigest: Buffer.from(closure.closureDigest, 'hex'),
-          configurationDigest: release.configurationDigest,
-        }),
-        result: undefined,
-        revision: '1',
-        outboxEventType: 'io.openpc.control.command.committed.v1',
-      };
-    },
-  );
+      [
+        scope.participantId,
+        scope.privacyDomainId,
+        moduleId,
+        release.configurationCbor,
+        release.configurationDigest,
+      ],
+    );
+    const after = await readModuleAdmissionState(client, context);
+    return {
+      businessState: bindModuleAdmissionTransition(context, before, after, {
+        moduleId: request.name,
+        semanticVersion: request.semanticVersion,
+        manifestDigest: release.manifestDigest,
+        dependencyDigest: Buffer.from(closure.closureDigest, 'hex'),
+        configurationDigest: release.configurationDigest,
+      }),
+      result: undefined,
+      revision: '1',
+      outboxEventType: 'io.openpc.control.command.committed.v1',
+    };
+  });
 }
 
 export async function readModuleRelease(
   pool: Pool,
   scope: PublicApprovalScope,
   moduleId: string,
-  verify: ModuleReleaseVerifier,
+  verify: RetainedModuleReleaseVerifier,
 ) {
   return inScope(pool, scope, async (client) => {
     await assertActionIntent(client, scope, 'READ', ['modules']);
@@ -391,3 +348,5 @@ async function publicState(client: PoolClient, scope: PublicApprovalScope, row: 
       throw new ContractError('PC-MODULE-7000');
   }
 }
+
+export type { RetainedModuleReleaseVerifier } from '../domain/module-release.js';

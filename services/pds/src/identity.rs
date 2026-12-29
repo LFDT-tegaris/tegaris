@@ -5,7 +5,9 @@ use std::io::Cursor;
 
 use ciborium::value::Value;
 use pc_policy_core::pc_cbor_1;
-use pc_policy_core::runtime_wire::{Profile, Verifier};
+use pc_policy_core::{
+    identity_runtime_cose::IdentityRuntimeVerifier as Verifier, runtime_wire::Profile,
+};
 use pc_runtime_types::{RuntimeError, RuntimeResult};
 use serde::Serialize;
 use unicode_normalization::UnicodeNormalization;
@@ -250,9 +252,11 @@ impl VerifiedActorProjection {
 pub struct VerifiedIdentityAssertion {
     assertion_id: String,
     expires_at_ms: u64,
+    expires_at_ns: u64,
 }
 
 impl VerifiedIdentityAssertion {
+    pub fn expires_at_ns(&self) -> u64 { self.expires_at_ns }
     pub fn assertion_id(&self) -> &str {
         &self.assertion_id
     }
@@ -264,6 +268,7 @@ impl VerifiedIdentityAssertion {
 
 pub struct IdentityAssertionVerifier {
     keys: Vec<Verifier>,
+    pub(crate) wallet_keys: Vec<pc_policy_core::wallet_rpc::WalletRpcLeaseVerifier>,
     maximum_lifetime_ns: u64,
 }
 
@@ -334,6 +339,7 @@ impl IdentityAssertionVerifier {
             .filter(|value| *value > 0)
             .ok_or(RuntimeError::InvalidInput)?;
         let mut keys = Vec::new();
+        let mut wallet_keys = Vec::new();
         for der in public_keys_spki_der {
             let key = Verifier::from_spki_der(der)?;
             if keys
@@ -343,9 +349,12 @@ impl IdentityAssertionVerifier {
                 return Err(RuntimeError::InvalidInput);
             }
             keys.push(key);
+            wallet_keys
+                .push(pc_policy_core::wallet_rpc::WalletRpcLeaseVerifier::from_spki_der(der)?);
         }
         Ok(Self {
             keys,
+            wallet_keys,
             maximum_lifetime_ns,
         })
     }
@@ -489,6 +498,7 @@ impl IdentityAssertionVerifier {
         Ok(VerifiedIdentityAssertion {
             assertion_id: assertion_id.clone(),
             expires_at_ms: expires / 1_000_000,
+            expires_at_ns: expires,
         })
     }
 }

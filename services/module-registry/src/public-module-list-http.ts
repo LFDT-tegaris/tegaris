@@ -1,4 +1,5 @@
 import type { FastifyInstance } from 'fastify';
+import { participantAdministrativeReadActions } from '@openpc/security-kernel';
 
 import { configurationProblem } from '../../control-api/src/configuration/problem.js';
 import { ConfigurationRepositoryError } from '../../control-api/src/configuration/persistence/types.js';
@@ -29,7 +30,7 @@ export function registerPublicModuleListRoute(
     reply.header('Cache-Control', 'no-store');
     try {
       const h = headers(request, false);
-      const actionIntentId = 'ACT-MODULES_READ_COLLECTION-V1';
+      const actionIntentId = participantAdministrativeReadActions.modules;
       const input = { actionIntentId, resourceId: h.participantId, stepUpRequired: false };
       const authorized = await options.authorize(request.headers, input);
       const readScope = scope(
@@ -49,7 +50,7 @@ export function registerPublicModuleListRoute(
       const current = await readCurrentPublicModules(
         options.pool,
         readScope,
-        options.catalog.verify,
+        options.catalog.verifyRetained,
       );
       // Identity may have changed after the store fence was released. Do not
       // send the earlier projection under a replacement/currently denied context.

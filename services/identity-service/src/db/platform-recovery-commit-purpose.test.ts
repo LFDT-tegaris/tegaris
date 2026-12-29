@@ -279,7 +279,7 @@ it.each([
   await expect(assertPlatformRecoveryCommitPurpose(f.client, f.input)).rejects.toMatchObject({
     code: 'PC-AUTH-0005',
   });
-  expect(f.query).toHaveBeenCalledOnce();
+  expect(f.query).toHaveBeenCalledTimes(failure === 'missing continuation' ? 2 : 1);
 });
 
 it.each([
@@ -1145,6 +1145,113 @@ it.each([
       ...f.input,
       candidate: { ...f.candidate, resourceId: '018f0000-0000-7000-8000-000000000999' },
     };
+  await expect(assertPlatformRecoveryCommitPurpose(f.client, f.input)).rejects.toMatchObject({
+    code: 'PC-AUTH-0005',
+  });
+});
+
+function initialHandoffReadFixture(administratorIndex = 0, checkerActor = false) {
+  const f = verificationFixture(
+    'ACT-PARTICIPANTS_READ_RESOURCE-V1',
+    undefined,
+    undefined,
+    false,
+    checkerActor,
+  );
+  const approvalId = '018f0000-0000-7000-8000-000000000821';
+  const purpose = canonicalAuthorizationDigest({
+    purpose: 'platform-administrator-handoff-read',
+    preparationApprovalId: approvalId,
+    principalId: f.f.intent.preparation.administrators[administratorIndex]!.principalId,
+    preparation: f.f.intent.preparation,
+  });
+  const next = verificationFixture(
+    'ACT-PARTICIPANTS_READ_RESOURCE-V1',
+    f.f.intent.preparation.replacementId,
+    purpose,
+    false,
+    checkerActor,
+  );
+  const original = {
+    representation: 'RECOVERY_V1',
+    recoveryIntent: next.f.intent,
+    current: true,
+    recoveryId: next.f.intent.recoveryId,
+  };
+  next.query
+    .mockReset()
+    .mockResolvedValueOnce({ rowCount: 1, rows: [original] })
+    .mockResolvedValue({ rowCount: 1, rows: [{ preparationApprovalId: approvalId }] });
+  return { ...next, approvalId, original };
+}
+it.each([
+  [0, false],
+  [1, false],
+  [0, true],
+  [1, true],
+] as const)(
+  'admits initial handoff read for declared administrator %s by checker %s only after native consumption',
+  async (administratorIndex, checkerActor) => {
+    const f = initialHandoffReadFixture(administratorIndex, checkerActor);
+    await expect(assertPlatformRecoveryCommitPurpose(f.client, f.input)).resolves.toBeUndefined();
+    expect(f.query).toHaveBeenCalledTimes(2);
+    expect(f.query.mock.calls[1]?.[1]).toEqual([
+      f.input.participantId,
+      f.input.privacyDomainId,
+      f.f.intent.preparation.replacementId,
+      f.f.intent.preparation,
+      f.f.intent.recoveryId,
+      f.f.intent.preparation.administrators[0]!.principalId,
+      f.f.intent.preparation.administrators[1]!.principalId,
+      f.f.intent.preparation.platformContextId,
+    ]);
+  },
+);
+it.each([
+  'missing consumed preparation',
+  'multiple originals',
+  'wrong approval',
+  'missing approval pin',
+  'different purpose',
+  'unbranded assertion',
+])('denies initial handoff read with %s', async (failure) => {
+  const f = initialHandoffReadFixture();
+  if (failure === 'missing consumed preparation')
+    f.query
+      .mockReset()
+      .mockResolvedValueOnce({ rowCount: 1, rows: [f.original] })
+      .mockResolvedValue({ rowCount: 0, rows: [] });
+  if (failure === 'multiple originals')
+    f.query
+      .mockReset()
+      .mockResolvedValueOnce({ rowCount: 1, rows: [f.original] })
+      .mockResolvedValue({
+        rowCount: 2,
+        rows: [{ preparationApprovalId: f.approvalId }, { preparationApprovalId: f.approvalId }],
+      });
+  if (failure === 'wrong approval')
+    f.query
+      .mockReset()
+      .mockResolvedValueOnce({ rowCount: 1, rows: [f.original] })
+      .mockResolvedValue({
+        rowCount: 1,
+        rows: [{ preparationApprovalId: '018f0000-0000-7000-8000-000000000822' }],
+      });
+  if (failure === 'missing approval pin')
+    f.query
+      .mockReset()
+      .mockResolvedValueOnce({ rowCount: 1, rows: [f.original] })
+      .mockResolvedValue({ rowCount: 1, rows: [{}] });
+  if (failure === 'different purpose')
+    f.input = {
+      ...f.input,
+      candidate: {
+        ...f.candidate,
+        resourceDigest: canonicalAuthorizationDigest({ purpose: 'unrelated-read' }),
+      },
+    };
+  if (failure === 'unbranded assertion')
+    f.input = { ...f.input, verifiedStepUp: { ...f.assertion } };
   await expect(assertPlatformRecoveryCommitPurpose(f.client, f.input)).rejects.toMatchObject({
     code: 'PC-AUTH-0005',
   });

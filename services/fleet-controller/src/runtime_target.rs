@@ -21,6 +21,7 @@ use openpc_runtime_agent::{
     invocation_custody::InvocationArtifactAdmission,
     invocation_profile_custody::{InvocationProfileAdmission, InvocationProfileTrust},
     mrpc_custody::{MrpcProfileAdmission, MrpcProfileTrust},
+    ptv_custody::PtvArtifactAdmission,
     routing_custody::RoutingArtifactAdmission,
 };
 use pc_policy_core::invocation_profile::InvocationProfileMaterial;
@@ -52,6 +53,82 @@ pub struct TargetEmergencyDelivery {
     pub deny_keys: Vec<u8>,
 }
 
+/// Replace only the allocation owner's complete deny namespace, after its
+/// caller has resolved current approved Control sources. An empty set withdraws
+/// the previous allocation ceiling. Emergency restrictions have separate custody.
+pub fn replace_allocation_restrictions(
+    manifest: &TargetBootstrapManifest,
+    key: [u8; 32],
+    desired: &BTreeSet<String>,
+    now: u64,
+    until: u64,
+) -> RuntimeResult<Option<TargetEmergencyDelivery>> {
+    use openpc_runtime_agent::{EmergencyDenyOverlay, encode_emergency_deny_keys};
+    use pc_runtime_types::allocation::SCOPE_PREFIX;
+    if desired.iter().any(|k| !k.starts_with(SCOPE_PREFIX)) {
+        return Err(RuntimeError::InvalidInput);
+    }
+    let signer = openpc_runtime_agent::RuntimeWireSigner::from_secret_bytes(key)?;
+    if signer.verifier().public_key_bytes() != manifest.fleet_runtime_public_key {
+        return Err(RuntimeError::TargetIdentity);
+    }
+    let Some(generation) = allocation_refresh_generation(manifest, desired, now)? else {
+        return Ok(None);
+    };
+    if until <= now {
+        return Err(RuntimeError::ExpiredAuthorization);
+    }
+    let keys = desired;
+    let bytes = encode_emergency_deny_keys(&keys)?;
+    let overlay = EmergencyDenyOverlay {
+        overlay_id: format!("allocation-ceiling:{}", manifest.target_runtime_id),
+        fleet_id: manifest.fleet_id.clone(),
+        generation,
+        issued_at_ns: now,
+        hard_expiry_ns: until,
+        deny_key_set_digest: Digest::of(&bytes),
+        signer_id: manifest.fleet_signer_id.clone(),
+    };
+    Ok(Some(TargetEmergencyDelivery {
+        signed_overlay: signer.sign_emergency_overlay(&overlay)?,
+        deny_keys: bytes,
+    }))
+}
+
+/// Return a successor sequence only when the authenticated allocation set
+/// changes or its own lease needs renewal.
+pub fn allocation_refresh_generation(
+    manifest: &TargetBootstrapManifest,
+    desired: &BTreeSet<String>,
+    now: u64,
+) -> RuntimeResult<Option<u64>> {
+    use pc_runtime_types::allocation::SCOPE_PREFIX;
+    let Some(previous) = &manifest.allocation_delivery else {
+        return Ok((!desired.is_empty()).then_some(1));
+    };
+    let (overlay, keys) = openpc_runtime_agent::RuntimeWireVerifier::from_public_key_bytes(
+        &manifest.fleet_runtime_public_key,
+    )?
+    .verify_emergency_overlay_keys(&previous.signed_overlay, &previous.deny_keys)?;
+    if overlay.fleet_id != manifest.fleet_id
+        || overlay.signer_id != manifest.fleet_signer_id
+        || overlay.overlay_id != format!("allocation-ceiling:{}", manifest.target_runtime_id)
+        || overlay.issued_at_ns > now
+        || keys.iter().any(|key| !key.starts_with(SCOPE_PREFIX))
+    {
+        return Err(RuntimeError::TargetIdentity);
+    }
+    if *desired == keys && overlay.hard_expiry_ns > now.saturating_add(60_000_000_000) {
+        return Ok(None);
+    }
+    Ok(Some(
+        overlay
+            .generation
+            .checked_add(1)
+            .ok_or(RuntimeError::BudgetExhausted)?,
+    ))
+}
+
 impl TargetEmergencyDelivery {
     pub fn install(
         &self,
@@ -72,6 +149,95 @@ impl TargetEmergencyDelivery {
             result => result,
         }
     }
+}
+
+/// Reconstructing a bootstrap must preserve both committed deny custody and a
+/// signed delivery which the old target may not have consumed. Both manifests
+/// come from authenticated owners; selecting bytes never renews their expiry.
+pub fn preserve_reconstructed_target_restrictions(
+    reconstructed: &mut TargetBootstrapManifest,
+    previous: &TargetBootstrapManifest,
+) -> RuntimeResult<()> {
+    if reconstructed.participant_id != previous.participant_id
+        || reconstructed.privacy_domain_id != previous.privacy_domain_id
+        || reconstructed.target_runtime_id != previous.target_runtime_id
+        || reconstructed.fleet_id != previous.fleet_id
+        || reconstructed.fleet_signer_id != previous.fleet_signer_id
+        || reconstructed.authority_signer_id != previous.authority_signer_id
+        || reconstructed.fleet_runtime_public_key != previous.fleet_runtime_public_key
+    {
+        return Err(RuntimeError::TargetIdentity);
+    }
+    let verifier = openpc_runtime_agent::RuntimeWireVerifier::from_public_key_bytes(
+        &reconstructed.fleet_runtime_public_key,
+    )?;
+    let verify = |delivery: &TargetEmergencyDelivery| {
+        let (overlay, keys) = verifier
+            .verify_emergency_overlay_keys(&delivery.signed_overlay, &delivery.deny_keys)?;
+        if overlay.fleet_id != reconstructed.fleet_id
+            || overlay.signer_id != reconstructed.fleet_signer_id
+        {
+            return Err(RuntimeError::TargetIdentity);
+        }
+        Ok((overlay, keys))
+    };
+    let mut emergency = reconstructed.emergency_delivery.clone();
+    let mut allocation = reconstructed.allocation_delivery.clone();
+    for (retained_slot, pending, is_allocation) in [
+        (&mut emergency, &previous.emergency_delivery, false),
+        (&mut allocation, &previous.allocation_delivery, true),
+    ] {
+        let retained = retained_slot.clone();
+        let retained = retained.as_ref();
+        let pending = pending.as_ref();
+        let committed = retained.map(verify).transpose()?;
+        let delivered = pending.map(verify).transpose()?;
+        if is_allocation {
+            for (overlay, keys) in committed.iter().chain(delivered.iter()) {
+                if overlay.overlay_id
+                    != format!("allocation-ceiling:{}", reconstructed.target_runtime_id)
+                    || keys
+                        .iter()
+                        .any(|key| !key.starts_with(pc_runtime_types::allocation::SCOPE_PREFIX))
+                {
+                    return Err(RuntimeError::TargetIdentity);
+                }
+            }
+        }
+        if !is_allocation
+            && committed
+                .iter()
+                .chain(delivered.iter())
+                .any(|(overlay, _)| overlay.overlay_id.starts_with("allocation-ceiling:"))
+        {
+            return Err(RuntimeError::TargetIdentity);
+        }
+        let use_pending = match (committed, delivered) {
+            (_, None) => false,
+            (None, Some(_)) => true,
+            (Some((old, old_keys)), Some((new, new_keys))) => {
+                if new.generation > old.generation && new.issued_at_ns >= old.issued_at_ns {
+                    true
+                } else if pending == retained
+                    || (new.generation < old.generation
+                        && new.issued_at_ns <= old.issued_at_ns
+                        && (is_allocation || new_keys.is_subset(&old_keys)))
+                {
+                    false
+                } else {
+                    // A conflicting delivery must stay fenced, never silently lose
+                    // its extra restrictions or roll back the committed journal.
+                    return Err(RuntimeError::GenerationMismatch);
+                }
+            }
+        };
+        if use_pending {
+            *retained_slot = pending.cloned();
+        }
+    }
+    reconstructed.emergency_delivery = emergency;
+    reconstructed.allocation_delivery = allocation;
+    Ok(())
 }
 
 /// Renew restrictions during approved activation without losing either the
@@ -150,18 +316,36 @@ pub fn restrict_target_generation(
     now_ns: u64,
     expires_at_ns: u64,
 ) -> RuntimeResult<Option<TargetEmergencyDelivery>> {
-    use openpc_runtime_agent::{
-        EmergencyDenyOverlay, RuntimeWireSigner, encode_emergency_deny_keys,
-    };
     let id = uuid::Uuid::parse_str(&manifest.capsule_id).map_err(|_| RuntimeError::InvalidInput)?;
     if id.to_string() != manifest.capsule_id {
         return Err(RuntimeError::InvalidInput);
     }
+    restrict_target_scopes(
+        manifest,
+        fleet_key,
+        &BTreeSet::from([format!("urn:openpc:resource:{}", manifest.capsule_id)]),
+        now_ns,
+        expires_at_ns,
+    )
+}
+
+pub fn restrict_target_scopes(
+    manifest: &TargetBootstrapManifest,
+    fleet_key: [u8; 32],
+    scopes: &BTreeSet<String>,
+    now_ns: u64,
+    expires_at_ns: u64,
+) -> RuntimeResult<Option<TargetEmergencyDelivery>> {
+    use openpc_runtime_agent::{
+        EmergencyDenyOverlay, RuntimeWireSigner, encode_emergency_deny_keys,
+    };
     let signer = RuntimeWireSigner::from_secret_bytes(fleet_key)?;
     if signer.verifier().public_key_bytes() != manifest.fleet_runtime_public_key {
         return Err(RuntimeError::TargetIdentity);
     }
-    let (generation, mut keys) = if let Some(previous) = &manifest.emergency_delivery {
+    let (generation, prior_expiry, mut keys, managed) = if let Some(previous) =
+        &manifest.emergency_delivery
+    {
         let (overlay, keys) = signer
             .verifier()
             .verify_emergency_overlay_keys(&previous.signed_overlay, &previous.deny_keys)?;
@@ -171,11 +355,21 @@ pub fn restrict_target_generation(
         if overlay.issued_at_ns > now_ns {
             return Err(RuntimeError::ExpiredAuthorization);
         }
-        (overlay.generation, keys)
+        let managed = overlay.overlay_id.starts_with("cigl-source-invalidation:")
+            || overlay.overlay_id.starts_with("activation-restrictions:");
+        (overlay.generation, overlay.hard_expiry_ns, keys, managed)
     } else {
-        (0, BTreeSet::new())
+        (0, 0, BTreeSet::new(), false)
     };
-    if !keys.insert(format!("urn:openpc:resource:{}", manifest.capsule_id)) {
+    let previous_count = keys.len();
+    keys.extend(scopes.iter().cloned());
+    // Renew the complete Fleet-owned set under the current source fence.
+    // Data-only descendants retain it even after an approved successor makes
+    // the old generation-specific keys irrelevant to request authorization.
+    if keys.is_empty()
+        || (keys.len() == previous_count
+            && (!managed || prior_expiry > now_ns.saturating_add(30_000_000_000)))
+    {
         return Ok(None);
     }
     let deny_keys = encode_emergency_deny_keys(&keys)?;
@@ -186,7 +380,7 @@ pub fn restrict_target_generation(
             .checked_add(1)
             .ok_or(RuntimeError::BudgetExhausted)?,
         issued_at_ns: now_ns,
-        hard_expiry_ns: expires_at_ns,
+        hard_expiry_ns: expires_at_ns.max(prior_expiry),
         deny_key_set_digest: Digest::of(&deny_keys),
         signer_id: manifest.fleet_signer_id.clone(),
     };
@@ -199,6 +393,14 @@ pub fn restrict_target_generation(
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct TargetBootstrapManifest {
+    /// Bound to the exact target and capsule by the Fleet bootstrap signature.
+    /// Legacy manifests predate this field and retain their original encoding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_capacity_bytes: Option<u64>,
+    /// Same-policy data descendants retain the original approved disposition
+    /// source. These historical bytes never grant current serving authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_refresh: Option<openpc_runtime_agent::data_refresh::DataRefreshLineage>,
     pub version: u32,
     pub participant_id: String,
     pub privacy_domain_id: String,
@@ -223,12 +425,15 @@ pub struct TargetBootstrapManifest {
     pub routing_source: Vec<u8>,
     pub certification_source: Vec<u8>,
     pub protected_class_set_digest: Digest,
-    /// The active capsule carries only dedicated indexer restrictions and
-    /// admits no invocation route or Fact publication.
+    /// The active capsule carries non-invocation restrictions or explicit closed
+    /// Participant custody, with no invocation route or Fact publication.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub source_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emergency_delivery: Option<TargetEmergencyDelivery>,
+    /// Independently signed, current allocation ceiling; never emergency authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allocation_delivery: Option<TargetEmergencyDelivery>,
     /// Signed local process handoff. This only stops serving; the existing
     /// one-use activation token remains necessary to change journal custody.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -241,6 +446,7 @@ pub struct TargetBootstrapManifest {
 impl TargetBootstrapManifest {
     fn validate(&self) -> Result<(), String> {
         if self.version != 1
+            || self.artifact_capacity_bytes == Some(0)
             || self.capsule_generation == 0
             || (self.source_only
                 && (!self.mrpc_runtime_profile.is_empty()
@@ -311,6 +517,16 @@ pub struct GovernedOrBootstrapAdmission {
 }
 
 impl ArtifactAdmission for GovernedOrBootstrapAdmission {
+    fn validate_data_refresh_bundle(
+        &self,
+        base: &openpc_runtime_agent::RuntimeCapsule,
+        current: &openpc_runtime_agent::RuntimeCapsule,
+        artifacts: &BTreeMap<Digest, Vec<u8>>,
+    ) -> pc_runtime_types::RuntimeResult<BTreeSet<Digest>> {
+        self.governed
+            .validate_data_refresh_bundle(base, current, artifacts)
+    }
+
     fn validate(&self, component: &ArtifactComponent, bytes: &[u8]) -> RuntimeResult<()> {
         BootstrapArtifactAdmission.validate(component, bytes)
     }
@@ -355,14 +571,15 @@ pub fn write_target_bootstrap(
     manifest: TargetBootstrapManifest,
     fleet_key: [u8; 32],
 ) -> Result<(), String> {
+    let bytes = encode_target_bootstrap(manifest, fleet_key)?;
+    persist_target_bootstrap(directory, &bytes)
+}
+
+pub fn encode_target_bootstrap(
+    manifest: TargetBootstrapManifest,
+    fleet_key: [u8; 32],
+) -> Result<Vec<u8>, String> {
     manifest.validate()?;
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(directory)
-        .map_err(|_| "target bootstrap directory unavailable")?;
-    fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
-        .map_err(|_| "target bootstrap directory permissions unavailable")?;
     let signed = PurposeSigner::from_secret_bytes(TARGET_BOOTSTRAP_PURPOSE, fleet_key)
         .map_err(|_| "target bootstrap signer unavailable")?
         .sign(manifest)
@@ -371,15 +588,49 @@ pub fn write_target_bootstrap(
     if bytes.len() > MAXIMUM_BOOTSTRAP_BYTES {
         return Err("target bootstrap size rejected".into());
     }
-    let temporary = directory.join("bootstrap.json.next");
-    let current = directory.join("bootstrap.json");
+    Ok(bytes)
+}
+
+pub fn write_verified_target_bootstrap(
+    directory: &Path,
+    bytes: &[u8],
+    fleet_public_key: &[u8],
+) -> Result<(), String> {
+    verify_target_bootstrap_wire(bytes, fleet_public_key)?;
+    persist_target_bootstrap(directory, bytes)
+}
+
+/// Retain the authenticated handoff before any native effect. This grants no serving.
+pub fn stage_target_refresh_bootstrap(
+    directory: &Path,
+    bytes: &[u8],
+    public: &[u8],
+) -> Result<(), String> {
+    verify_target_bootstrap_wire(bytes, public)?;
+    persist_bootstrap_file(directory, bytes, "refresh-bootstrap.pending")
+}
+
+fn persist_target_bootstrap(directory: &Path, bytes: &[u8]) -> Result<(), String> {
+    persist_bootstrap_file(directory, bytes, "bootstrap.json")
+}
+
+fn persist_bootstrap_file(directory: &Path, bytes: &[u8], name: &str) -> Result<(), String> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(directory)
+        .map_err(|_| "target bootstrap directory unavailable")?;
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
+        .map_err(|_| "target bootstrap directory permissions unavailable")?;
+    let temporary = directory.join(format!("{name}.next"));
+    let current = directory.join(name);
     let mut options = fs::OpenOptions::new();
     options.write(true).create(true).truncate(true).mode(0o600);
     use std::io::Write;
     let mut file = options
         .open(&temporary)
         .map_err(|_| "target bootstrap staging unavailable")?;
-    file.write_all(&bytes)
+    file.write_all(bytes)
         .and_then(|_| file.sync_all())
         .map_err(|_| "target bootstrap staging failed")?;
     fs::rename(&temporary, &current).map_err(|_| "target bootstrap cutover failed")?;
@@ -418,17 +669,25 @@ pub fn read_target_bootstrap_with_custody(
         .take((MAXIMUM_BOOTSTRAP_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
         .map_err(|_| "target bootstrap unavailable")?;
+    let manifest = verify_target_bootstrap_wire(&bytes, fleet_public_key)?;
+    Ok((manifest, bytes))
+}
+
+pub fn verify_target_bootstrap_wire(
+    bytes: &[u8],
+    fleet_public_key: &[u8],
+) -> Result<TargetBootstrapManifest, String> {
     if bytes.is_empty() || bytes.len() > MAXIMUM_BOOTSTRAP_BYTES {
         return Err("target bootstrap size rejected".into());
     }
     let signed: SignedEnvelope<TargetBootstrapManifest> =
-        serde_json::from_slice(&bytes).map_err(|_| "target bootstrap encoding rejected")?;
+        serde_json::from_slice(bytes).map_err(|_| "target bootstrap encoding rejected")?;
     PurposeVerifier::from_sec1_bytes(TARGET_BOOTSTRAP_PURPOSE, fleet_public_key)
         .map_err(|_| "target bootstrap trust rejected")?
         .verify(&signed)
         .map_err(|_| "target bootstrap signature rejected")?;
     signed.claims.validate()?;
-    Ok((signed.claims, bytes))
+    Ok(signed.claims)
 }
 
 /// Poll the signed control delivery without opening another process's journal.
@@ -448,7 +707,11 @@ pub fn refresh_target_restrictions(
         delivered.require_serving()?;
         expected.require_serving()?;
         let emergency = delivered.emergency_delivery.take();
-        if expected.emergency_delivery.is_some() || delivered != *expected {
+        let allocation = delivered.allocation_delivery.take();
+        if expected.emergency_delivery.is_some()
+            || expected.allocation_delivery.is_some()
+            || delivered != *expected
+        {
             return Err(RuntimeError::GenerationMismatch);
         }
         let active = agent
@@ -459,6 +722,13 @@ pub fn refresh_target_restrictions(
         }
         if let Some(emergency) = emergency {
             emergency.install(agent, now_ns)?;
+        }
+        if let Some(allocation) = allocation {
+            agent.install_allocation_overlay(
+                &allocation.signed_overlay,
+                &allocation.deny_keys,
+                now_ns,
+            )?;
         }
         Ok(())
     })();
@@ -483,6 +753,7 @@ pub struct GovernedOwnerTrust<'a> {
 }
 
 pub struct GovernedRuntimeOwners {
+    pub ptv: Arc<PtvArtifactAdmission>,
     pub identity: Arc<IdentityArtifactAdmission>,
     pub identity_assertions: Arc<IdentityAssertionVerifier>,
     pub invocation: Arc<InvocationArtifactAdmission>,
@@ -576,30 +847,21 @@ fn indexer_admission(
     ))
 }
 
-pub(crate) fn source_policy_workload(
-    verifier: openpc_runtime_agent::RuntimeWireVerifier,
-    participant: &str,
-    privacy: &str,
-    signer: &str,
-    capsule: &openpc_runtime_agent::RuntimeCapsule,
-    artifacts: &BTreeMap<Digest, Vec<u8>>,
-) -> Result<String, String> {
-    let owner = indexer_admission(
-        verifier,
-        participant,
-        privacy,
-        signer,
-        Arc::new(RejectUnknownArtifact),
-    )?;
-    let (policies, _) = owner
-        .admit_policies(capsule, artifacts)
-        .map_err(|_| "source policy custody rejected")?;
-    Ok(policies.workload_id().into())
-}
+pub(crate) mod invocation_profile;
+use invocation_profile::for_mrpc as invocation_profile_for_mrpc;
 
 pub fn build_governed_runtime_owners(
     trust: GovernedOwnerTrust<'_>,
     fact_bound: bool,
+    observe: impl Fn(&'static str, Arc<dyn ArtifactAdmission>) -> Arc<dyn ArtifactAdmission>,
+) -> Result<GovernedRuntimeOwners, String> {
+    build_governed_runtime_owners_with_lineage(trust, fact_bound, None, observe)
+}
+
+pub fn build_governed_runtime_owners_with_lineage(
+    trust: GovernedOwnerTrust<'_>,
+    fact_bound: bool,
+    policy_lineage: Option<openpc_runtime_agent::data_refresh::DataRefreshLineage>,
     observe: impl Fn(&'static str, Arc<dyn ArtifactAdmission>) -> Arc<dyn ArtifactAdmission>,
 ) -> Result<GovernedRuntimeOwners, String> {
     let authority_verifier = openpc_runtime_agent::RuntimeWireVerifier::from_public_key_bytes(
@@ -634,7 +896,7 @@ pub fn build_governed_runtime_owners(
     let facts = Arc::new(
         FactArtifactAdmission::new(
             authority_verifier.clone(),
-            fact_verifier,
+            fact_verifier.clone(),
             trust.participant_id.into(),
             trust.privacy_domain_id.into(),
             source_binding(
@@ -646,11 +908,19 @@ pub fn build_governed_runtime_owners(
         )
         .map_err(|_| "fact custody construction rejected")?,
     );
-    let routing_tail = if fact_bound {
+    let fact_tail = if fact_bound {
         observe("fact", facts.clone())
     } else {
         observe("invocation", invocation.clone())
     };
+    let ptv = Arc::new(PtvArtifactAdmission::new(
+        trust.participant_id.into(),
+        trust.privacy_domain_id.into(),
+        trust.target_runtime_id.into(),
+        fact_verifier,
+        fact_tail,
+    ));
+    let routing_tail = observe("ptv-facts", ptv.clone());
     let routing = Arc::new(
         RoutingArtifactAdmission::new(
             authority_verifier,
@@ -668,7 +938,8 @@ pub fn build_governed_runtime_owners(
             trust.privacy_domain_id.into(),
             routing_tail,
         )
-        .map_err(|_| "routing custody construction rejected")?,
+        .map_err(|_| "routing custody construction rejected")?
+        .with_data_refresh_lineage(policy_lineage),
     );
     let mrpc_profile = openpc_multi_rpc::runtime_profile::MrpcRuntimeProfile::verify(
         &profile_verifier,
@@ -689,53 +960,7 @@ pub fn build_governed_runtime_owners(
         )
         .map_err(|_| "mRPC custody construction rejected")?,
     );
-    let deployment = mrpc_profile.profile_id == "openpc-r1-single-exact-deployment";
-    let registry = mrpc_profile.capability_registry_digest;
-    let mut invocation_profile_material = InvocationProfileMaterial {
-        profile_id: "openpc-r1-contract-read".into(),
-        release: "openpc-r1".into(),
-        capability_registry_id: "pc.rpc.invocation-capabilities@2".into(),
-        capability_registry_digest: registry,
-        request_form_registry_id: "pc.rpc.invocation-request-forms@2".into(),
-        request_form_registry_digest: Digest::of(b"openpc.rpc.request-forms.v2"),
-        error_registry_id: "pc.rpc.errors@2".into(),
-        error_registry_digest: Digest::of(b"openpc.rpc.errors.v2"),
-        required_capabilities: vec!["CALL_RESULT_DISCLOSURE".into()],
-        optional_capabilities: vec!["GAS_ESTIMATE_DISCLOSURE".into()],
-        deferred_capabilities: vec!["MULTI_CALL_SIMULATION_DISCLOSURE".into()],
-        unsupported_capabilities: vec!["SIGNED_TRANSACTION_SUBMISSION".into()],
-        disclosure_policy_digest:
-            openpc_runtime_agent::provider_response::call_result_disclosure_policy_digest(),
-        transaction_policy_digest: Digest::of(b"openpc.rpc.read-only-transactions.v1"),
-        composition_rule_digest: Digest::of(b"openpc.rpc.single-call-composition.v1"),
-        state_anchor_policy_digest: Digest::of(b"openpc.rpc.hash-pinned-anchor.v1"),
-        fault_precedence_digest: Digest::of(b"openpc.rpc.fail-closed-faults.v1"),
-        supported_request_forms: vec!["R1B_SINGLE_CONTRACT_CALL_V2".into()],
-        resource_limits_digest: Digest::of(b"openpc.rpc.local-bounds.v1"),
-        capability_ceiling: "contract-read".into(),
-    };
-    if deployment {
-        invocation_profile_material.profile_id = "openpc-r1-managed-deployment".into();
-        invocation_profile_material.required_capabilities =
-            vec!["SIGNED_TRANSACTION_SUBMISSION".into()];
-        invocation_profile_material.optional_capabilities =
-            vec!["OPERATION_STATUS_DISCLOSURE".into()];
-        invocation_profile_material.unsupported_capabilities = vec![
-            "CALL_RESULT_DISCLOSURE".into(),
-            "GAS_ESTIMATE_DISCLOSURE".into(),
-            "ACCESS_LIST_DISCLOSURE".into(),
-            "UNSIGNED_TRANSACTION_PREPARATION".into(),
-        ];
-        invocation_profile_material.supported_request_forms = vec![
-            "R1B_SIGNED_CONTRACT_TRANSACTION_V2".into(),
-            "R1B_OWNED_OPERATION_STATUS_V2".into(),
-        ];
-        invocation_profile_material.transaction_policy_digest =
-            Digest::of(b"openpc.rpc.deployment-transaction-policy.v1");
-        invocation_profile_material.composition_rule_digest =
-            Digest::of(b"openpc.rpc.managed-single-deployment.v1");
-        invocation_profile_material.capability_ceiling = "managed-deployment".into();
-    }
+    let invocation_profile_material = invocation_profile_for_mrpc(&mrpc_profile);
     let invocation_profile = Arc::new(
         InvocationProfileAdmission::new(
             profile_verifier,
@@ -753,8 +978,11 @@ pub fn build_governed_runtime_owners(
         .map_err(|_| "invocation profile custody construction rejected")?,
     );
     let identity_assertions = Arc::new(
-        IdentityAssertionVerifier::new(&[trust.identity_runtime_public_key.to_vec()], 60_000)
-            .map_err(|_| "identity runtime verification trust rejected")?,
+        IdentityAssertionVerifier::new(
+            &[trust.identity_runtime_public_key.to_vec()],
+            pc_runtime_types::workload_assertion_lifetime::milliseconds()?,
+        )
+        .map_err(|_| "identity runtime verification trust rejected")?,
     );
     let identity = Arc::new(
         IdentityArtifactAdmission::new(
@@ -776,6 +1004,7 @@ pub fn build_governed_runtime_owners(
         .map_err(|_| "identity custody construction rejected")?,
     );
     Ok(GovernedRuntimeOwners {
+        ptv,
         identity,
         identity_assertions,
         invocation,
@@ -817,9 +1046,11 @@ mod tests {
 
     #[test]
     fn target_bootstrap_is_atomic_and_bound_to_fleet_trust() {
-        let root = std::env::var_os("OPENPC_TEST_TMP_ROOT")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("Agents/tmp")
             .join(format!("target-bootstrap-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let signer = PurposeSigner::from_secret_bytes(TARGET_BOOTSTRAP_PURPOSE, [31; 32]).unwrap();
@@ -850,6 +1081,7 @@ mod tests {
             protected_class_set_digest: Digest::of(b"classes"),
             source_only: false,
             emergency_delivery: None,
+            allocation_delivery: None,
             suspended_for_work: None,
             target_disposition: None,
         };
@@ -871,9 +1103,11 @@ mod tests {
 
     #[test]
     fn target_bootstrap_retirement_is_durable_and_idempotent() {
-        let root = std::env::var_os("OPENPC_TEST_TMP_ROOT")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("Agents/tmp")
             .join(format!(
                 "target-bootstrap-retirement-{}",
                 std::process::id()
@@ -906,6 +1140,7 @@ mod tests {
             protected_class_set_digest: Digest::of(b"classes"),
             source_only: false,
             emergency_delivery: None,
+            allocation_delivery: None,
             suspended_for_work: None,
             target_disposition: None,
         };
@@ -917,7 +1152,126 @@ mod tests {
 
         fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn mixed_invocation_profile_enables_only_registered_read_and_submission_forms() {
+        use openpc_multi_rpc::runtime_profile::MrpcRuntimeProfile;
+        use pc_policy_core::invocation_capability::InvocationCapability;
+        let profile = MrpcRuntimeProfile {
+            profile_id: crate::routing_publication::MIXED_RUNTIME_PROFILE_ID.into(),
+            capability_registry_digest:
+                openpc_runtime_agent::provider_response::call_result_disclosure_policy_digest(),
+            endpoint_role_rules_digest: Digest::of(b"roles"),
+            coherence_rules_digest: Digest::of(b"coherence"),
+            signer_id: "publisher".into(),
+        };
+        let mixed = invocation_profile_for_mrpc(&profile);
+        assert_eq!(
+            mixed.capability_for_method("eth_call"),
+            Ok(InvocationCapability::CallResultDisclosure)
+        );
+        assert_eq!(
+            mixed.capability_for_method("eth_sendRawTransaction"),
+            Ok(InvocationCapability::SignedTransactionSubmission)
+        );
+        assert_eq!(
+            mixed.capability_for_method("pc_getOperationStatus"),
+            Ok(InvocationCapability::OperationStatusDisclosure)
+        );
+        for method in [
+            "eth_estimateGas",
+            "eth_createAccessList",
+            "pc_prepareTransaction",
+            "eth_simulateV1",
+            "unknown",
+        ] {
+            assert!(mixed.capability_for_method(method).is_err(), "{method}");
+        }
+        let signer = pc_policy_core::runtime_wire::Signer::from_secret_bytes([21; 32]).unwrap();
+        assert_eq!(
+            InvocationProfileMaterial::verify(&signer.verifier(), &mixed.sign(&signer).unwrap())
+                .unwrap(),
+            mixed
+        );
+        let mut write = profile.clone();
+        write.profile_id = "openpc-r1-single-exact-deployment".into();
+        let write = invocation_profile_for_mrpc(&write);
+        // Independent vector: actual signature-verified historical capsule37
+        // primary3121 payload, captured before this owning construction change.
+        assert_eq!(
+            Digest::of(write.encode().unwrap()).as_str(),
+            "252a83fa3b8a2b58ea1b333d1621d08bded27cbfaf6510fdded42a652ffa0fe6"
+        );
+        assert!(write.capability_for_method("eth_call").is_err());
+        assert_eq!(
+            write.capability_for_method("eth_sendRawTransaction"),
+            Ok(InvocationCapability::SignedTransactionSubmission)
+        );
+        let mut read = profile;
+        read.profile_id = "openpc-r1-single-exact-state-call".into();
+        let read = invocation_profile_for_mrpc(&read);
+        // Frozen primary3121 field vector for the pre-change read factory.
+        assert_eq!(
+            Digest::of(read.encode().unwrap()).as_str(),
+            "c56dd4bd1770180203597d88003adc2acf112fd7564aaf3e2a203cadfaf0776e"
+        );
+        assert_eq!(
+            read.capability_for_method("eth_call"),
+            Ok(InvocationCapability::CallResultDisclosure)
+        );
+        assert!(
+            read.capability_for_method("eth_sendRawTransaction")
+                .is_err()
+        );
+    }
 }
 
 mod journal;
 pub use journal::GovernedJournalAdmission;
+
+/// Complete only the exact committed handoff. Expired custody remains historical;
+/// ordinary startup and disposition/freshness checks still decide serving.
+pub fn recover_staged_refresh_bootstrap(
+    directory: &Path,
+    public: &[u8],
+    previous: &TargetBootstrapManifest,
+    agent: &openpc_runtime_agent::RuntimeAgent,
+) -> Result<bool, String> {
+    let path = directory.join("refresh-bootstrap.pending");
+    let metadata = match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        value => value.map_err(|_| "refresh handoff metadata unavailable")?,
+    };
+    if !metadata.is_file() || metadata.len() > 512 * 1024 {
+        return Err("refresh handoff file rejected".into());
+    }
+    let wire = fs::read(&path).map_err(|_| "refresh handoff unavailable")?;
+    let proposed = verify_target_bootstrap_wire(&wire, public)?;
+    let capsule = agent
+        .with_active_capsule(|capsule, _| Ok(capsule.clone()))
+        .map_err(|_| "refresh handoff capsule rejected")?;
+    let active = agent
+        .active_canonical_generation()
+        .map_err(|_| "refresh handoff receipt rejected")?
+        .ok_or("refresh handoff receipt missing")?;
+    let lineage = agent
+        .data_refresh_lineage()
+        .map_err(|_| "refresh handoff lineage rejected")?
+        .ok_or("refresh handoff lineage missing")?;
+    let mut expected = previous.clone();
+    // Upgrade a legacy bootstrap only to the capacity actually enforced here.
+    if expected.artifact_capacity_bytes.is_none() && proposed.artifact_capacity_bytes.is_some() {
+        expected.artifact_capacity_bytes = Some(agent.artifact_capacity_bytes());
+    }
+    expected.capsule_id = capsule.capsule_id.clone();
+    expected.capsule_digest = active.0.clone();
+    expected.capsule_generation = capsule.generation;
+    expected.data_refresh = Some(lineage);
+    if capsule.previous_capsule_digest.as_ref() != Some(&previous.capsule_digest)
+        || previous.capsule_generation.checked_add(1) != Some(capsule.generation)
+        || expected != proposed
+    {
+        return Err("refresh handoff binding rejected".into());
+    }
+    write_verified_target_bootstrap(directory, &wire, public)?;
+    Ok(true)
+}

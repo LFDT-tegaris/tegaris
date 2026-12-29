@@ -1,4 +1,4 @@
-//! ActivationTokenV1 (schema 21703) for the canonical target boundary.
+//! C17 ActivationTokenV1 (schema 21703) for the canonical target boundary.
 
 use crate::{
     RuntimeWireSigner, RuntimeWireVerifier,

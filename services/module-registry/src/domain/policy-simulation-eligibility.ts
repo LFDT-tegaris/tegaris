@@ -1,11 +1,13 @@
+import { eventWithdrawalSimulationDenial } from './event-withdrawal-simulation.js';
 import { createHash } from 'node:crypto';
 import { pcCbor1 } from './digest.js';
 
 const identity = 'PC-POLICY-EVALUATOR-1/PC-CBOR-1';
-const denial = 'TYPED_RPC_POLICY_DENY';
+const denials = ['TYPED_RPC_POLICY_DENY', eventWithdrawalSimulationDenial] as const;
+const restrictiveCode = (value: unknown) => denials.some((code) => code === value);
 
 /** A completed restrictive prediction is still DENIED. Only evaluator-owned
- * explicit RPC denial with complete remaining contributions can support release. */
+ * explicit RPC or withdrawal denial with complete remaining contributions can support release. */
 export function isReleaseSimulation(input: {
   truthState: unknown;
   authorityLabel: unknown;
@@ -32,7 +34,7 @@ export function isReleaseSimulation(input: {
     ) ||
     !Array.isArray(row.explanationCodes) ||
     row.explanationCodes.length !== 1 ||
-    row.explanationCodes[0] !== denial ||
+    !restrictiveCode(row.explanationCodes[0]) ||
     !Buffer.isBuffer(input.inputDigest) ||
     !Buffer.isBuffer(input.resultDigest) ||
     row.inputDigest !== input.inputDigest.toString('hex') ||
@@ -67,6 +69,7 @@ export function isReleaseSimulation(input: {
 /** Selection is followed by canonical-byte verification at the lifecycle owner.
  * Digest, authority and dependency joins are retained by every caller. */
 export function releaseSimulationSql(alias: string): string {
+  const explanations = denials.map((code) => `'${JSON.stringify([code])}'::jsonb`).join(',');
   if (!/^[a-z][a-z0-9_]*$/.test(alias)) throw new Error('Invalid simulation SQL owner');
   return `(${alias}.truth_state='SUCCESS' OR (${alias}.truth_state='DENIED'
     AND ${alias}.result_document->>'evaluatorIdentity'='${identity}'
@@ -74,7 +77,7 @@ export function releaseSimulationSql(alias: string): string {
     AND ${alias}.result_document->'permissions'='[]'::jsonb
     AND ${alias}.result_document->'obligations'='[]'::jsonb
     AND ${alias}.result_document->'conflicts'='[]'::jsonb
-    AND ${alias}.result_document->'explanationCodes'='["${denial}"]'::jsonb
+    AND ${alias}.result_document->'explanationCodes' IN (${explanations})
     AND ${alias}.result_document->>'inputDigest'=encode(${alias}.input_digest,'hex')
     AND ${alias}.result_document->>'resultDigest'=encode(${alias}.result_digest,'hex')))`;
 }

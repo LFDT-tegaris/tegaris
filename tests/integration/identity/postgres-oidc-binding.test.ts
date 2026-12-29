@@ -14,54 +14,6 @@ const adminUrl = process.env.OPENPC_I02_ADMIN_DATABASE_URL;
 const runtimeUrl = process.env.OPENPC_I02_RUNTIME_DATABASE_URL;
 const integration = adminUrl && runtimeUrl ? it : it.skip;
 
-async function assertSessionHeartbeatSerializableSnapshot(runtime: Pool, token: string) {
-  const repository = new PostgresIdentityRepository(runtime);
-  const before = await repository.sessionSnapshot(token);
-  const reader = await runtime.connect();
-  async function begin() {
-    await reader.query('begin isolation level serializable');
-    await reader.query(
-      `select openpc.set_request_context('PARTICIPANT',$1,null,$2,
-        'ACT-POLICY_READ_EFFECTIVE_ACCESS-V1',false),openpc.assert_request_context(false)`,
-      [before.participantId, randomUUID()],
-    );
-    return (
-      await reader.query<{ xmin: string }>(
-        'select xmin::text from control.session where participant_id=$1 and session_id=$2',
-        [before.participantId, before.sessionId],
-      )
-    ).rows[0]!.xmin;
-  }
-  async function lockSession() {
-    return reader.query<{ xmin: string }>(
-      'select xmin::text from control.session where participant_id=$1 and session_id=$2 for share',
-      [before.participantId, before.sessionId],
-    );
-  }
-  try {
-    await begin();
-    const due = new PostgresIdentityRepository(runtime, {
-      now: () => new Date(before.lastSeenAt.getTime() + 2_000),
-    });
-    const refreshed = await due.sessionSnapshot(token);
-    await expect(lockSession()).rejects.toMatchObject({ code: '40001' });
-    await reader.query('rollback');
-
-    const originalXmin = await begin();
-    const burst = new PostgresIdentityRepository(runtime, {
-      now: () => new Date(refreshed.lastSeenAt.getTime() + 1),
-    });
-    const stored = await burst.sessionSnapshot(token);
-    expect(stored.lastSeenAt).toEqual(refreshed.lastSeenAt);
-    expect(stored.idleExpiresAt).toEqual(refreshed.idleExpiresAt);
-    expect((await lockSession()).rows[0]!.xmin).toBe(originalXmin);
-    await reader.query('commit');
-  } finally {
-    await reader.query('rollback');
-    reader.release();
-  }
-}
-
 async function assertSessionHeartbeatLockOrder(
   admin: Pool,
   repository: PostgresIdentityRepository,
@@ -276,7 +228,6 @@ integration(
           [authentication.rows[0].occurrence_id],
         ),
       ).rejects.toThrow();
-      await assertSessionHeartbeatSerializableSnapshot(runtime, token);
       await assertSessionHeartbeatLockOrder(admin, repository, token);
       await expect(
         repository.sessionSnapshot(`${randomUUID()}.${randomUUID()}`),

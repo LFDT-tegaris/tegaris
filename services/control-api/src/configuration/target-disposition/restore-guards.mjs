@@ -24,13 +24,18 @@ BEGIN
  FOR i IN 0..31 LOOP different:=different | (get_byte(expected,i) # get_byte(mac,i)); END LOOP;
  IF different<>0 THEN RAISE EXCEPTION 'PC-AUTH-0005'; END IF;
  proof:=convert_from(proof_wire,'UTF8')::jsonb;
- IF proof IS DISTINCT FROM (jsonb_build_object('version',1,'transactionId',pg_current_xact_id()::text,
+ IF proof IS DISTINCT FROM (jsonb_build_object('version',proof->'version','transactionId',pg_current_xact_id()::text,
   'targetId',proof->'targetId','withdrawalDigest',proof->'withdrawalDigest',
   'capsuleDigest',proof->'capsuleDigest','capsuleValidUntilNs',proof->'capsuleValidUntilNs',
   'policyGenerationDigest',proof->'policyGenerationDigest','workloadId',proof->'workloadId',
   'identityManifestDigest',proof->'identityManifestDigest','sourceMode',proof->'sourceMode',
   'originalReceiptDigest',proof->'originalReceiptDigest','originalTokenDigest',proof->'originalTokenDigest') || CASE WHEN proof->>'sourceMode'='FACT_BOUND'
-   THEN jsonb_build_object('factCustody',proof->'factCustody') ELSE '{}'::jsonb END)
+   THEN jsonb_build_object('factCustody',proof->'factCustody') ELSE '{}'::jsonb END
+   || CASE WHEN proof->'version'='2'::jsonb THEN jsonb_build_object('policyBaseDigest',proof->'policyBaseDigest') ELSE '{}'::jsonb END)
+  OR proof->'version' IS NULL OR proof->'version' NOT IN ('1'::jsonb,'2'::jsonb)
+  OR (proof->'version'='2'::jsonb AND (jsonb_typeof(proof->'policyBaseDigest') IS DISTINCT FROM 'string'
+    OR coalesce(proof->>'policyBaseDigest','') !~ '^[0-9a-f]{64}$'
+    OR proof->'policyBaseDigest'=proof->'capsuleDigest'))
   OR jsonb_typeof(proof->'targetId') IS DISTINCT FROM 'string'
   OR jsonb_typeof(proof->'workloadId') IS DISTINCT FROM 'string'
   OR coalesce(proof->>'workloadId','') !~ '^urn:openpc:workload:[A-Za-z0-9:._-]{1,140}$'
@@ -49,7 +54,8 @@ BEGIN
  SELECT * INTO STRICT head FROM control.runtime_target_disposition_admission a
   WHERE a.participant_id=pid AND a.privacy_domain_id=privacy AND a.runtime_target_id=target ORDER BY a.revision DESC LIMIT 1;
  IF head.binding->>'action'<>'Withdraw' OR head.binding->'cause'->>'kind'<>'Activation'
-  OR head.binding->'source'->>'capsule_digest' IS DISTINCT FROM proof->>'capsuleDigest'
+  OR head.binding->'source'->>'capsule_digest' IS DISTINCT FROM
+    (CASE WHEN proof->'version'='2'::jsonb THEN proof->>'policyBaseDigest' ELSE proof->>'capsuleDigest' END)
  THEN RAISE EXCEPTION 'TARGET-DISPOSITION-RESTORE-HEAD'; END IF;
  SELECT * INTO STRICT delivery FROM control.runtime_target_disposition_delivery d
   WHERE d.participant_id=pid AND d.privacy_domain_id=privacy AND d.runtime_target_id=target
@@ -85,6 +91,22 @@ BEGIN
   OR EXISTS(SELECT 1 FROM control.configuration_work w WHERE w.participant_id=pid AND w.privacy_domain_id=privacy
    AND w.runtime_target_id=target AND w.work_kind='RUNTIME_ACTIVATION' AND w.state IN ('PENDING','LEASED','RECONCILING'))
  THEN RAISE EXCEPTION 'TARGET-DISPOSITION-RESTORE-CAUSE'; END IF;
+ -- A data descendant is admitted only through its recorded native effect,
+ -- exact historical policy source and current active predecessor. This does
+ -- not reactivate the failed desired generation or renew expired authority.
+ IF proof->'version'='2'::jsonb THEN
+  PERFORM 1 FROM control.runtime_data_refresh_observation r
+   WHERE r.participant_id=pid AND r.privacy_domain_id=privacy AND r.runtime_target_id=target
+    AND r.capsule_digest=current_target.active_generation_digest
+    AND r.xds_version_digest=current_target.xds_version_digest
+    AND r.source_proof->'source'=head.binding->'source'
+    AND r.original_work_id=original.configuration_work_id
+    AND r.identity_manifest_digest=decode(proof->>'identityManifestDigest','hex')
+    AND r.capsule_valid_until_ns=(proof->>'capsuleValidUntilNs')::numeric
+    AND r.capsule_valid_until_ns>extract(epoch from clock_timestamp())*1000000000
+   FOR SHARE OF r NOWAIT;
+  IF NOT FOUND THEN RAISE EXCEPTION 'TARGET-DISPOSITION-RESTORE-DATA-LINEAGE'; END IF;
+ END IF;
  PERFORM openpc.lock_runtime_target_restore_sources(target,head.binding->'source',proof);
  material:=head.binding||jsonb_build_object('action','Restore','revision',head.revision+1,
   'previous_revision',head.revision,'previous_delivery_digest',substring(delivery.delivery_digest from 8));

@@ -1,26 +1,26 @@
-//! Policy-controlled release for the M20/M21 `eth_call` success schema.
+//! Policy-controlled release for the C17 M20/M21 `eth_call` success schema.
 //! Provider errors require a separate safe error projection and are withheld;
 //! raw provider bytes never become a successful Broker response.
 use pc_runtime_types::{Digest, RequestClass, RuntimeError, RuntimeRequest, RuntimeResult};
 use serde::Serialize;
 use serde_json::Value;
 
-const JSONRPC_RESPONSE_SCHEMA_SHA256: &str =
+const C17_JSONRPC_SCHEMA_SHA256: &str =
     "20aaa63d00ada53380a4a64ac15bae6ee849148d6d7a7386a4f2fb6cff43c3c1";
-const METHOD_PROFILE_REGISTRY_SHA256: &str =
+const C17_METHOD_PROFILE_REGISTRY_SHA256: &str =
     "619eba3715fdd2bfec698c78a2e823747a18257652ae5ceecec67ace22d8e2e5";
 
 pub fn call_result_disclosure_policy_digest() -> Digest {
-    Digest::parse(METHOD_PROFILE_REGISTRY_SHA256)
-        .expect("method-profile registry digest is static and valid")
+    Digest::parse(C17_METHOD_PROFILE_REGISTRY_SHA256)
+        .expect("C17 method-profile registry digest is static and valid")
 }
 
 pub fn call_result_response_schema_digest() -> String {
-    format!("sha256:{JSONRPC_RESPONSE_SCHEMA_SHA256}")
+    format!("sha256:{C17_JSONRPC_SCHEMA_SHA256}")
 }
 
 pub fn call_result_normalization_rule_digest() -> String {
-    format!("sha256:{METHOD_PROFILE_REGISTRY_SHA256}")
+    format!("sha256:{C17_METHOD_PROFILE_REGISTRY_SHA256}")
 }
 
 #[derive(Serialize)]
@@ -30,12 +30,31 @@ struct ReleasedCallResult<'a> {
     result: &'a str,
 }
 
+#[cfg(test)]
 pub(crate) fn filter_call_success(
     request: &RuntimeRequest,
     body: &[u8],
     disclosure_policy_digest: &Digest,
     response_schema_digest: &str,
     normalization_rule_digest: &str,
+) -> RuntimeResult<Vec<u8>> {
+    checked_call_success(
+        request,
+        body,
+        disclosure_policy_digest,
+        response_schema_digest,
+        normalization_rule_digest,
+        None,
+    )
+}
+
+pub(crate) fn checked_call_success(
+    request: &RuntimeRequest,
+    body: &[u8],
+    disclosure_policy_digest: &Digest,
+    response_schema_digest: &str,
+    normalization_rule_digest: &str,
+    observation: Option<&openpc_multi_rpc::cigl::read_observer::ObservedReadCiglTrace>,
 ) -> RuntimeResult<Vec<u8>> {
     let reject = || RuntimeError::ResponseWithheld;
     if request.method != "eth_call"
@@ -61,6 +80,9 @@ pub(crate) fn filter_call_success(
     if crate::request_decode::request_id(&object["id"]).map_err(|_| reject())? != request.request_id
     {
         return Err(reject());
+    }
+    if let Some(observation) = observation {
+        observation.require_result(&object["result"])?;
     }
     let result = object["result"].as_str().ok_or_else(reject)?;
     let digits = result.strip_prefix("0x").ok_or_else(reject)?;

@@ -1,4 +1,4 @@
-use super::{generated, scalar::*};
+use super::{generated, participant_generated, scalar::*};
 use crate::{
     pc_cbor_1,
     runtime_wire::{
@@ -16,6 +16,26 @@ pub trait Wire: Sized {
     fn encode_value(&self) -> RuntimeResult<Value>;
     fn decode_value(value: &Value) -> RuntimeResult<Self>;
 }
+// Select by the typed issuance, never a caller-supplied profile or mutable global.
+macro_rules! root_definition {
+    (Proposal, $value:expr) => {
+        if $value.issuance == Issuance::ParticipantRoot {
+            participant_generated::DEFINITION_DIGEST
+        } else {
+            generated::DEFINITION_DIGEST
+        }
+    };
+    (Envelope, $value:expr) => {
+        if Proposal::decode(&$value.proposal_bytes.0)?.issuance == Issuance::ParticipantRoot {
+            participant_generated::DEFINITION_DIGEST
+        } else {
+            generated::DEFINITION_DIGEST
+        }
+    };
+    ($other:ident, $value:expr) => {
+        generated::DEFINITION_DIGEST
+    };
+}
 macro_rules! record {
     ($name:ident, $root:expr, $($field:ident : $ty:ty => $key:literal),+ $(,)?) => {
         #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -25,7 +45,7 @@ macro_rules! record {
             fn encode_value(&self)->RuntimeResult<Value> {
                 self.validate()?;
                 let mut values=Vec::new();
-                if $root {values.push((0,Hash32(generated::DEFINITION_DIGEST.to_owned()).encode_value()?));}
+                if $root {values.push((0,Hash32(root_definition!($name, self).to_owned()).encode_value()?));}
                 $(values.push(($key,self.$field.encode_value()?));)+
                 Ok(map(values))
             }
@@ -33,9 +53,10 @@ macro_rules! record {
                 let mut allowed=vec![$($key),+]; if $root {allowed.insert(0,0);}
                 let f=fields(value,&allowed)?;
                 if f.len()!=allowed.len() {return invalid();}
-                if $root && Hash32::decode_value(field(&f,0)?)?.0!=generated::DEFINITION_DIGEST {return invalid();}
                 let out=Self {$($field: <$ty>::decode_value(field(&f,$key)?)?),+};
-                out.validate()?; Ok(out)
+                out.validate()?;
+                if $root && Hash32::decode_value(field(&f,0)?)?.0!=root_definition!($name, out) {return invalid();}
+                Ok(out)
             }
         }
     };
@@ -182,6 +203,11 @@ impl Proposal {
             (Issuance::PlatformRoot, None)
                 if self.issuer.kind == IssuerKind::Platform
                     && self.semantic_revision.value()? == 1 => {}
+            (Issuance::ParticipantRoot, None)
+                if self.issuer.kind == IssuerKind::Participant
+                    && self.semantic_revision.value()? == 1
+                    && self.issuer.authority.participant_id == self.participant_id
+                    && self.issuer.authority.participant_epoch == self.participant_epoch => {}
             (Issuance::Child | Issuance::Rotation, Some(parent)) => {
                 if parent.envelope_id != self.issuer.authority.authority_envelope_id
                     || parent.authority_epoch != self.issuer.authority.authority_epoch
@@ -281,14 +307,30 @@ impl Envelope {
             .as_array()
             .filter(|v| v.len() == 4)
             .ok_or(RuntimeError::InvalidInput)?;
+        let participant_root =
+            Proposal::decode(&envelope.proposal_bytes.0)?.issuance == Issuance::ParticipantRoot;
         let header = pc_cbor_1(&map(vec![
             (1, Value::Integer((-7).into())),
             (2, Value::Array([100, 101, 102, 103].map(uint).to_vec())),
             (3, Value::Text("application/pc+cbor".to_owned())),
             (4, Value::Bytes(digest(spki).0.into_bytes())),
-            (100, uint(generated::SCHEMA_ID)),
+            (
+                100,
+                uint(if participant_root {
+                    participant_generated::SCHEMA_ID
+                } else {
+                    generated::SCHEMA_ID
+                }),
+            ),
             (101, uint(1)),
-            (102, uint(generated::PURPOSE_CODE)),
+            (
+                102,
+                uint(if participant_root {
+                    participant_generated::PURPOSE_CODE
+                } else {
+                    generated::PURPOSE_CODE
+                }),
+            ),
             (103, uint(2)),
         ]));
         if parts[0].as_bytes() != Some(&header)

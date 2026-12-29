@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { uiProblemCodes } from './problem-codes';
 
 import { actionIntents, truthStates, type ActionIntent, type TruthState } from './registry';
 
@@ -91,7 +92,7 @@ export const safeProblemRelations = {
     retryable: false,
     problemType: 'https://errors.openpc.local/hidden-or-not-found',
   },
-  'PC-AUTH-0005': {
+  [uiProblemCodes.hiddenOrNotFound]: {
     status: 404,
     truthState: 'DENIED',
     retryable: false,
@@ -109,13 +110,13 @@ export const safeProblemRelations = {
     retryable: false,
     problemType: 'https://errors.openpc.local/conflict',
   },
-  'PC-INTEGRATION-5001': {
+  [uiProblemCodes.unavailable]: {
     status: 503,
     truthState: 'UNAVAILABLE',
     retryable: true,
     problemType: 'https://errors.openpc.local/unavailable',
   },
-  'PC-DATA-6004': {
+  [uiProblemCodes.invalidRequest]: {
     status: 400,
     truthState: 'FAILED',
     retryable: false,
@@ -161,7 +162,7 @@ export interface UiEvent {
   readonly extensionId?: string;
 }
 
-/** Evidence-only UiProcessAcceptanceReceiptV1 projection; excludes protected payload. */
+/** Evidence-only projection of C17 UiProcessAcceptanceReceiptV1; protected payload is forbidden. */
 export interface UiProcessAcceptanceReceipt {
   readonly receiptId: string;
   readonly validationId: string;
@@ -191,9 +192,8 @@ export interface UiProcessAcceptanceReceipt {
 }
 
 /**
- * Evidence-only V2 aggregate receipt. V1 retains its immutable historical
- * identity; V2 holds the closed per-environment assertion topology required
- * by I08's factorized execution correction.
+ * V2 is an evidence-only receipt with separate assertions for each environment.
+ * Existing V1 receipts retain their original identity.
  */
 export interface UiProcessAcceptanceReceiptV2 {
   readonly type: 'UiProcessAcceptanceReceiptV2';

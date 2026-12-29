@@ -71,7 +71,7 @@ export async function installIdentityEnvelopeRecoveryReceivingTrust(
   { localQaEnabled = false } = {},
 ) {
   const trust = identityEnvelopeRecoveryReceivingTrust.parse(input);
-  return withInstallationRecoveryOwner(pool, trust, (client) =>
+  return withIdentityEnvelopeRecoveryInstallation(pool, trust, localQaEnabled, (client) =>
     installEnvelopeReceivingTrust(client, trust, { localQaEnabled }),
   );
 }
@@ -82,7 +82,7 @@ export async function installIdentityEnvelopeRecoveryEnrollment(
   { localQaEnabled = false, identityRuntimeVerifier } = {},
 ) {
   const signed = signedIdentityEnvelopeRecoveryEnrollment.parse(input);
-  return withInstallationRecoveryOwner(pool, signed.document, (client) =>
+  return withIdentityEnvelopeRecoveryInstallation(pool, signed.document, localQaEnabled, (client) =>
     enrollIdentityEnvelopeRecovery(client, signed, {
       localQaEnabled,
       ...(identityRuntimeVerifier === undefined ? {} : { identityRuntimeVerifier }),
@@ -116,6 +116,17 @@ async function installRecoveryEnrollment(
       localQaEnabled,
       ...(enrollment.schemaVersion !== 1 ? { verifier: identityRuntimeVerifier } : {}),
     });
+  });
+}
+
+/** Bind explicit local-QA admission to the native transaction as well as
+ * signature verification. Production custody never acquires this setting. */
+async function withIdentityEnvelopeRecoveryInstallation(pool, source, localQaEnabled, admit) {
+  if (source.profile === 'LOCAL_QA' && !localQaEnabled) unavailable();
+  return withInstallationRecoveryOwner(pool, source, async (client) => {
+    if (source.profile === 'LOCAL_QA')
+      await client.query("select set_config('openpc.local_qa_runtime','1',true)");
+    return admit(client);
   });
 }
 

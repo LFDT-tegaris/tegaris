@@ -8,7 +8,7 @@ const adminUrl = process.env.OPENPC_I02_ADMIN_DATABASE_URL;
 const integration = adminUrl ? it : it.skip;
 const action = 'ACT-POLICY_SETS_CREATE_RESOURCE-V1';
 
-// Only initial identity trust is provisioned; draft effects use HTTP.
+// C17 REQ-SR01-U00-UD-013: initial identity trust only; draft effects use HTTP.
 integration(
   'creates scoped policy drafts atomically with current authority and restart-safe exact replay',
   async () => {

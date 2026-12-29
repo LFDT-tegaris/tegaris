@@ -50,7 +50,7 @@ pub struct SubmissionStatus {
     pub updated_at: String,
 }
 
-/// The canonical JSON-RPC OperationStatus schema. Keep the richer internal
+/// The canonical C17 JSON-RPC OperationStatus schema. Keep the richer internal
 /// observation/execution axes out of this closed public compatibility object.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

@@ -1,0 +1,56 @@
+node:
+  id: 019a0000-0000-7000-8000-000000000301
+  cluster: openpc-local
+
+admin:
+  address:
+    socket_address: { address: 0.0.0.0, port_value: 9901 }
+
+dynamic_resources:
+  lds_config: { ads: {}, resource_api_version: V3 }
+  cds_config: { ads: {}, resource_api_version: V3 }
+  ads_config:
+    api_type: GRPC
+    transport_api_version: V3
+    grpc_services:
+      - envoy_grpc: { cluster_name: control_ads }
+
+static_resources:
+  clusters:
+    - name: control_ads
+      type: STRICT_DNS
+      connect_timeout: 5s
+      typed_extension_protocol_options:
+        envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+          '@type': type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+          common_http_protocol_options:
+            max_requests_per_connection: 1
+          explicit_http_config:
+            http2_protocol_options: {}
+      load_assignment:
+        cluster_name: control_ads
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address: { address: control-worker, port_value: 18000 }
+      transport_socket:
+        name: envoy.transport_sockets.tls
+        typed_config:
+          '@type': type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+          sni: control-worker
+          common_tls_context:
+            tls_params:
+              tls_minimum_protocol_version: TLSv1_3
+              tls_maximum_protocol_version: TLSv1_3
+            alpn_protocols: [h2]
+            tls_certificate_sds_secret_configs:
+              - name: runtime_ads_client
+                sds_config:
+                  path_config_source:
+                    path: /etc/envoy/runtime-ads-client-secret.yaml
+            validation_context:
+              trusted_ca: { filename: /runtime/tls/ads-ca.pem }
+              match_typed_subject_alt_names:
+                - san_type: DNS
+                  matcher: { exact: control-worker }

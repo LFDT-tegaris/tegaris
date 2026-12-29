@@ -7,7 +7,8 @@ node_modules
 **/node_modules
 **/.next
 **/*.tsbuildinfo
-**/AGENTS.md
+**/*.md
+!**/README.md
 **/Dockerfile
 **/*.test.ts
 **/*.test.tsx
@@ -21,15 +22,15 @@ containers
 deploy
 docs
 envoy
-governance
 migrations
 ops
 policies
-programme-control
 scripts
 tests
-deploy/compose/local/secrets
-deploy/compose/local/volumes
 tests/results
 test-results
 playwright-report
+Agents/
+
+# Local Docker bind-mounted data and generated credentials.
+volumes/

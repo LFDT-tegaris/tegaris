@@ -6,7 +6,7 @@ import {
   notificationQuery,
   notificationView,
   type NotificationView,
-} from '../../../../lib/notification-workflow';
+} from '../../../../lib/workbench-shared/lib/notification-workflow';
 import {
   acknowledgeNotificationSchema,
   createNotificationSchema,
@@ -29,7 +29,7 @@ import {
 import { csrf, digest, isResponse, ownerJson, publicHeaders } from './local-governance-api';
 
 const noStore = { 'Cache-Control': 'no-store' };
-// Exact registered semantics from deploy/compose/local/migrate.sh at 5801ae6c.
+// The digest must match the registered action’s field order and NUL separators.
 const action = (
   id: string,
   resource: string,
@@ -136,7 +136,11 @@ export async function readNotificationWorkbench(request: NextRequest) {
   if (new Set(entries.map(([key]) => key)).size !== entries.length || !query.success)
     return safeProblem('PC-DATA-6004', request);
   const input = query.data;
-  if ('actorKey' in input && input.actorKey !== authorized.binding.actorKey)
+  if (
+    'actorKey' in input &&
+    input.actorKey !== undefined &&
+    input.actorKey !== authorized.binding.actorKey
+  )
     return safeProblem('PC-AUTH-0005', request);
   if (input.view === 'LIST') {
     const parameters = new URLSearchParams({ limit: input.limit, sort: input.sort });

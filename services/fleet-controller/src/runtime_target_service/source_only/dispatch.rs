@@ -51,45 +51,7 @@ pub(super) async fn control_reader() -> TargetResult<Option<PgPool>> {
     Ok(Some(pool))
 }
 
-fn report_unavailable(error: &RuntimeError, stage: &'static str, trace: &RequestTraceId) {
-    if matches!(error, RuntimeError::RuntimeUnavailable) {
-        eprintln!(
-            "{}",
-            serde_json::json!({
-                "boundary": "source-read-unavailable",
-                "stage": stage,
-                "traceId": trace.as_str(),
-            })
-        );
-    }
-}
-
 pub(super) struct SourceRequest {
-    owner: SourceTransportOwner,
-    peer: WorkloadPeer,
-    generation: EnvoyGeneration,
-    trace: RequestTraceId,
-    id: Option<String>,
-}
-
-impl SourceRequest {
-    pub(super) fn new(
-        owner: SourceTransportOwner,
-        peer: &WorkloadPeer,
-        generation: &EnvoyGeneration,
-        trace: &RequestTraceId,
-    ) -> Self {
-        Self {
-            owner,
-            peer: peer.clone(),
-            generation: generation.clone(),
-            trace: trace.clone(),
-            id: None,
-        }
-    }
-}
-
-struct AdmittedSourceRequest {
     owner: SourceTransportOwner,
     peer: WorkloadPeer,
     generation: EnvoyGeneration,
@@ -98,29 +60,20 @@ struct AdmittedSourceRequest {
     target: String,
     id: Option<String>,
 }
-
-struct PreparedSourceRead {
-    response: Vec<u8>,
-    facts: Option<FactLease>,
-    valid_until: u64,
-}
-
-impl AdmittedSourceRequest {
-    fn capture(
+impl SourceRequest {
+    pub(super) fn capture(
         owner: SourceTransportOwner,
         peer: &WorkloadPeer,
         generation: &EnvoyGeneration,
         trace: &RequestTraceId,
     ) -> RuntimeResult<Self> {
         let (capsule_digest, target) = {
-            let active = owner
-                .agent
-                .acquire_observed_capsule(&owner.classes, generation, wall_clock_ns()?)
-                .inspect_err(|error| report_unavailable(error, "capture-current-custody", trace))?;
-            let (policies, _facts) = owner
-                .policies
-                .acquire(&active, peer)
-                .inspect_err(|error| report_unavailable(error, "capture-policy-custody", trace))?;
+            let active = owner.agent.acquire_observed_capsule(
+                &owner.classes,
+                generation,
+                wall_clock_ns()?,
+            )?;
+            let (policies, _facts) = owner.policies.acquire(&active, peer)?;
             policies.restrictions_for(peer, &owner.privacy, active.capsule())?;
             (
                 active.capsule().digest()?,
@@ -138,94 +91,50 @@ impl AdmittedSourceRequest {
         })
     }
     fn active(&self) -> RuntimeResult<ActiveCapsuleLease<'_>> {
-        let active = self
-            .owner
-            .agent
-            .acquire_observed_capsule(&self.owner.classes, &self.generation, wall_clock_ns()?)
-            .inspect_err(|error| report_unavailable(error, "current-custody", &self.trace))?;
+        let active = self.owner.agent.acquire_observed_capsule(
+            &self.owner.classes,
+            &self.generation,
+            wall_clock_ns()?,
+        )?;
         if active.capsule().digest()? != self.capsule_digest {
             return Err(RuntimeError::GenerationMismatch);
         }
         Ok(active)
     }
 
-    fn unavailable(&self, stage: &'static str) -> RuntimeError {
-        // Report only an internal stage and correlation ID, never source bytes,
-        // endpoint details, credentials or raw database/provider errors.
-        report_unavailable(&RuntimeError::RuntimeUnavailable, stage, &self.trace);
-        RuntimeError::RuntimeUnavailable
-    }
-
-    async fn execute(
-        &mut self,
-        body: &[u8],
-        permit: &mut openpc_runtime_agent::target_disposition::SourceReadPermit<'_>,
-    ) -> RuntimeResult<Vec<u8>> {
+    async fn execute(&mut self, body: &[u8]) -> RuntimeResult<Vec<u8>> {
         let pool = self
             .owner
             .control
             .as_ref()
-            .ok_or_else(|| self.unavailable("control-reader"))?;
-        permit.begin_io();
-        let admission = super::dispatch_read::begin(
-            pool,
-            self.peer.participant_id(),
-            &self.owner.privacy,
-            &self.target,
-            &format!("sha256:{}", self.capsule_digest.as_str()),
-        )
-        .await
-        .inspect_err(|error| {
-            if matches!(error, RuntimeError::RuntimeUnavailable) {
-                self.unavailable("source-lock-admission");
-            }
-        })?;
-        let Some((mut tx, plan_id)) = admission else {
-            permit.complete_io();
-            return Err(self.unavailable("source-lock-admission"));
-        };
-        let prepared = match self.prepare(&mut tx, &plan_id, body).await {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                tx.rollback()
-                    .await
-                    .map_err(|_| self.unavailable("source-read-rollback"))?;
-                permit.complete_io();
-                return Err(error);
-            }
-        };
-        tx.commit()
+            .ok_or(RuntimeError::RuntimeUnavailable)?;
+        let mut tx = pool
+            .begin()
             .await
-            .map_err(|_| self.unavailable("source-read-commit"))?;
-        permit.complete_io();
-        if let Some(lease) = &prepared.facts {
-            lease
-                .revalidate()
-                .map_err(|_| RuntimeError::ResponseWithheld)?;
-        }
-        // The source/provider deadline may be shorter than capsule currentness.
-        if wall_clock_ns()? >= prepared.valid_until {
-            return Err(RuntimeError::ExpiredAuthorization);
-        }
-        self.active().map_err(|_| RuntimeError::ResponseWithheld)?;
-        Ok(prepared.response)
-    }
-
-    async fn prepare(
-        &mut self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-        plan_id: &str,
-        body: &[u8],
-    ) -> RuntimeResult<PreparedSourceRead> {
+            .map_err(|_| RuntimeError::RuntimeUnavailable)?;
+        sqlx::query("set local statement_timeout='4s'")
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| RuntimeError::RuntimeUnavailable)?;
+        sqlx::query("select openpc.set_request_context('PARTICIPANT',$1::text::uuid,$2::text::uuid,uuidv7(),'ACT-RUNTIME_READ_RPC-V1',false)")
+            .bind(self.peer.participant_id()).bind(&self.owner.privacy).execute(&mut *tx).await.map_err(|_| RuntimeError::InvalidAuthorization)?;
+        let plan_id: String = sqlx::query_scalar(
+            "select openpc.lock_indexer_dispatch_source($1::text::uuid,$2)::text",
+        )
+        .bind(&self.target)
+        .bind(format!("sha256:{}", self.capsule_digest.as_str()))
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|_| RuntimeError::GenerationMismatch)?;
         let rows = source_current::load(
-            tx,
+            &mut tx,
             self.peer.participant_id(),
             &self.owner.privacy,
-            Some(plan_id),
+            Some(&plan_id),
             false,
         )
         .await
-        .map_err(|_| self.unavailable("source-materialization"))?;
+        .map_err(|_| RuntimeError::RuntimeUnavailable)?;
         if rows.len() != 1 {
             return Err(RuntimeError::GenerationMismatch);
         }
@@ -298,7 +207,7 @@ impl AdmittedSourceRequest {
         let policy_request = IndexerPolicyRequest {
             indexer_profile_id: &source_id,
             profile_artifact_digest: &source_digest,
-            projection_plan_id: plan_id,
+            projection_plan_id: &plan_id,
             plan_artifact_digest: &plan_digest,
             acquisition_configuration_digest: &profile.configuration_digest,
             data_class: IndexerDataClass::for_profile_method(&decoded.method_class().method)
@@ -310,7 +219,7 @@ impl AdmittedSourceRequest {
         // The selected primary provider is the one in the exact locked active
         // generation. A client cannot supply an endpoint, provider or credential.
         let (provider_id, endpoint_ref, input_digest): (String, String, String) = sqlx::query_as("select g.provider_profile_id::text,p.endpoint_secret_ref,w.configuration_digest from control.runtime_activation_observation o join control.runtime_configuration_generation g on g.runtime_configuration_generation_id=o.runtime_configuration_generation_id join control.provider_profile p on p.provider_profile_id=g.provider_profile_id join control.configuration_work w on w.configuration_work_id=o.configuration_work_id where o.runtime_target_id=$1::text::uuid and o.capsule_digest=$2 and g.state='ACTIVE'")
-            .bind(&self.target).bind(format!("sha256:{}",self.capsule_digest.as_str())).fetch_one(&mut **tx).await.map_err(|_| RuntimeError::GenerationMismatch)?;
+            .bind(&self.target).bind(format!("sha256:{}",self.capsule_digest.as_str())).fetch_one(&mut *tx).await.map_err(|_| RuntimeError::GenerationMismatch)?;
         // Activation fences its original governed input. The capsule contains
         // the compiler's narrowed configuration, whose digest is different;
         // source authorization below separately verifies its exact typed tuple.
@@ -345,12 +254,12 @@ impl AdmittedSourceRequest {
             return Err(RuntimeError::InvalidAuthorization);
         }
         let provider_until = indexer_publication::provider_qualification_deadline(
-            tx,
+            &mut tx,
             &provider_id,
             &provider_digest,
         )
         .await
-        .map_err(|_| self.unavailable("provider-qualification"))?
+        .map_err(|_| RuntimeError::RuntimeUnavailable)?
         .ok_or(RuntimeError::ExpiredAuthorization)?;
         let prepared = provider_probe_source::prepare(
             &self.owner.providers,
@@ -360,7 +269,7 @@ impl AdmittedSourceRequest {
             &self.owner.privacy,
             self.generation.generation(),
         )
-        .map_err(|_| self.unavailable("provider-preparation"))?;
+        .map_err(|_| RuntimeError::RuntimeUnavailable)?;
         // Each class needs its own live corpus. A historical state-only receipt
         // cannot authorize headers, even if the profile declares that class.
         let live_state = (matches!(
@@ -424,15 +333,13 @@ impl AdmittedSourceRequest {
         ))?);
         let authorize = |active: &ActiveCapsuleLease<'_>| {
             let (policies, facts) = self.owner.policies.acquire(active, &self.peer)?;
-            let mut authorization = policies
-                .authorize_source_policy(
-                    &self.owner.identity,
-                    active,
-                    &self.peer,
-                    &policy_request,
-                    wall_clock_ns()?,
-                )
-                .inspect_err(|error| report_unavailable(error, "source-authority", &self.trace))?;
+            let mut authorization = policies.authorize_source_policy(
+                &self.owner.identity,
+                active,
+                &self.peer,
+                &policy_request,
+                wall_clock_ns()?,
+            )?;
             if live_state {
                 let header_policy = IndexerPolicyRequest {
                     data_class: IndexerDataClass::BlockHeader,
@@ -470,25 +377,19 @@ impl AdmittedSourceRequest {
                 &request_digest,
                 authorization.authorization.facts(),
             ))?);
-            let id = self
-                .owner
-                .decisions
-                .start_source_read(
-                    &active,
-                    &self.trace,
-                    &SourceReadEvidenceInput {
-                        request_digest,
-                        source_scope_digest: source_scope.clone(),
-                        authority_binding_digest: binding.clone(),
-                        valid_until_ns: valid_until,
-                        rate_window_ms: rate.window_ms,
-                        maximum_requests: rate.maximum_requests,
-                    },
-                    now,
-                )
-                .inspect_err(|error| {
-                    report_unavailable(error, "source-evidence-start", &self.trace)
-                })?;
+            let id = self.owner.decisions.start_source_read(
+                &active,
+                &self.trace,
+                &SourceReadEvidenceInput {
+                    request_digest,
+                    source_scope_digest: source_scope.clone(),
+                    authority_binding_digest: binding.clone(),
+                    valid_until_ns: valid_until,
+                    rate_window_ms: rate.window_ms,
+                    maximum_requests: rate.maximum_requests,
+                },
+                now,
+            )?;
             (
                 id,
                 binding,
@@ -522,7 +423,7 @@ impl AdmittedSourceRequest {
                     maximum_bytes as usize,
                 )
                 .await
-                .map_err(|_| self.unavailable("provider-header-read"))?;
+                .map_err(|_| RuntimeError::RuntimeUnavailable)?;
             let bytes = request
                 .validate_response(&bytes, maximum_bytes as usize, maximum_depth as usize)
                 .map_err(|_| RuntimeError::InvalidInput)?;
@@ -563,7 +464,7 @@ impl AdmittedSourceRequest {
                 .map_err(|_| RuntimeError::InvalidInput)?;
             let fact_profile = pc_policy_core::fact_profile::StateFactProfile::resolve(
                 &source.configuration,
-                plan_id,
+                &plan_id,
             )?;
             if request.provider_id != provider_id
                 || request.provider_version != provider.profile_version
@@ -624,7 +525,7 @@ impl AdmittedSourceRequest {
                     maximum_bytes as usize,
                 )
                 .await
-                .map_err(|_| self.unavailable("provider-data-read"))?
+                .map_err(|_| RuntimeError::RuntimeUnavailable)?
         };
         let response = decoded
             .validate_response(&response, maximum_bytes as usize, maximum_depth as usize)
@@ -649,19 +550,24 @@ impl AdmittedSourceRequest {
             if now >= valid_until {
                 return Err(RuntimeError::ExpiredAuthorization);
             }
-            self.owner
-                .decisions
-                .release_source_read(&active, &evidence_id, &binding, &response, now)
-                .inspect_err(|error| {
-                    report_unavailable(error, "source-evidence-release", &self.trace)
-                })?;
+            self.owner.decisions.release_source_read(
+                &active,
+                &evidence_id,
+                &binding,
+                &response,
+                now,
+            )?;
             facts
         };
-        Ok(PreparedSourceRead {
-            response,
-            facts: release_facts,
-            valid_until,
-        })
+        tx.commit()
+            .await
+            .map_err(|_| RuntimeError::RuntimeUnavailable)?;
+        if let Some(lease) = &release_facts {
+            lease
+                .revalidate()
+                .map_err(|_| RuntimeError::ResponseWithheld)?;
+        }
+        Ok(response)
     }
 }
 
@@ -687,26 +593,10 @@ impl ProtectedRequest for SourceRequest {
         body: &'a [u8],
     ) -> openpc_runtime_agent::ext_proc::LocalResponseFuture<'a> {
         Box::pin(async move {
-            let mut admitted = None;
-            let result = tokio::time::timeout(Duration::from_secs(5), async {
-                let agent = self.owner.agent.clone();
-                let mut permit = agent.coordinate_source_read().await?;
-                admitted = Some(AdmittedSourceRequest::capture(
-                    self.owner.clone(),
-                    &self.peer,
-                    &self.generation,
-                    &self.trace,
-                )?);
-                admitted
-                    .as_mut()
-                    .ok_or(RuntimeError::RuntimeUnavailable)?
-                    .execute(body, &mut permit)
-                    .await
-            })
-            .await
-            .unwrap_or(Err(RuntimeError::BudgetExhausted));
-            self.id = admitted.and_then(|request| request.id);
-            result.map(Some)
+            tokio::time::timeout(Duration::from_secs(5), self.execute(body))
+                .await
+                .map_err(|_| RuntimeError::BudgetExhausted)?
+                .map(Some)
         })
     }
     fn authorize(&mut self, _: &RuntimeDecision) -> RuntimeResult<String> {

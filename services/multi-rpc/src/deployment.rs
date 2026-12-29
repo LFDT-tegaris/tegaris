@@ -1,6 +1,6 @@
 //! Deployment identity under owner-resolved intent/profile data. Matching these
 //! constraints is not approval, provider qualification or permission to send.
-//! The deployment profile requires complete creation evidence as well as
+//! C17 DEPLOY-PROFILE-CONTRACT-003 requires complete creation evidence as well as
 //! this signed-byte binding; neither a selector nor an address formula is proof
 //! that a factory actually performs the expected creation.
 use crate::signed_transaction::{SignedTransaction, UnsignedTransaction, create2_address};
@@ -17,13 +17,15 @@ mod mined;
 pub(crate) use mined::MinedCreationEvidence;
 mod dispatch;
 pub use dispatch::DeploymentDispatchBinding;
+pub mod no_start;
 mod observer;
 pub mod occurrence;
 pub mod projection;
 pub mod rejection;
-pub use observer::{DeploymentPreflight, observe_preflight};
+pub use observer::{DeploymentPreflight, observe_preflight, observe_preflight_with_constructor};
 mod publication;
 pub use publication::bind_publication;
+pub mod constructor_cigl;
 pub mod custody;
 pub mod intent;
 pub mod simulation;
@@ -75,7 +77,7 @@ pub struct FactoryDeployment {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub enum FactoryMechanism {
-    /// The mined occurrence supplies the actual factory nonce by default.
+    /// C17's default: the mined occurrence supplies the actual factory nonce.
     /// No exact pre-mine CREATE address or serialization claim is inferred.
     Create,
     Create2 {

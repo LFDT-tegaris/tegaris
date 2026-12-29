@@ -23,6 +23,11 @@ import {
   type BrowserRuntime,
 } from './browser-session.js';
 
+import {
+  deploymentCustodyKey,
+  interactionOriginalKey,
+} from '../../admin-web/lib/transaction-custody-keys.js';
+
 const endpoint = '/api/v1/ui/transaction-workbench';
 const draftSchema = z.strictObject({
   version: z.literal(1),
@@ -178,42 +183,97 @@ export function requireDraftActor(draft: Draft, actor: View['actor'], origin: st
     throw new CliError('CONTEXT');
 }
 
-async function prepareUi(page: Page, view: View, id: string, reviewToken?: string): Promise<void> {
-  const mode = view.kind.startsWith('cigl-') ? 'cigl' : 'deployment';
-  await page.goto(
-    new URL(mode === 'cigl' ? '/operate/rpc-transactions' : '/develop/deployments', page.url())
-      .href,
-  );
-  if (reviewToken) {
-    await page.evaluate(
-      ({ actor, key, value }) => localStorage.setItem(key, JSON.stringify({ actor, value })),
-      {
-        actor: view.actor,
-        key: `openpc:transaction-workbench:v1:${mode}`,
-        value: { kind: view.kind, approvalId: id, reviewToken },
+const deploymentRoutes: Record<string, string> = {
+  'deployment-policy': '/deployments/policy',
+  'deployment-intent': '/deployments/intent',
+  'deployment-submission': '/deployments/submission',
+  'native-value': '/deployments/native-value',
+};
+
+async function prepareUi(page: Page, view: View, id: string, draft?: Draft): Promise<string> {
+  const interaction = view.kind.startsWith('cigl-');
+  const route = interaction ? '/interactions/manage' : deploymentRoutes[view.kind];
+  if (!route) throw new CliError('INPUT');
+  const origin = new URL(page.url()).origin;
+  if (draft) {
+    const reviewToken = await preview(page, draft);
+    const key = interaction ? interactionOriginalKey : deploymentCustodyKey;
+    const original = {
+      actor: view.actor,
+      kind: view.kind,
+      phase: 'APPROVAL',
+      requestKey: draft.requestKey,
+      reviewToken,
+      candidateDigest: draft.candidateDigest,
+      reason: draft.reason,
+      redactedFields: view.candidate.redactedFields,
+      checkerId: draft.checkerId,
+      approvalId: id,
+      ...(interaction
+        ? { candidate: view.candidate.candidate }
+        : {
+            summary: Object.fromEntries(
+              Object.entries(draft.fields).filter(
+                ([name, value]) =>
+                  name !== 'signingPayload' &&
+                  name !== 'signedTransaction' &&
+                  typeof value === 'string',
+              ),
+            ),
+            ...(view.kind === 'deployment-policy'
+              ? { policyDefinition: view.candidate.candidate.definition }
+              : {}),
+          }),
+    };
+    // An interrupted command must keep its original browser custody.
+    const retained = await page.evaluate(
+      ({ origin, key, original }) => {
+        if (location.origin !== origin) return false;
+        const prior = localStorage.getItem(key);
+        if (prior !== null) {
+          const saved = JSON.parse(prior);
+          return (
+            saved.phase === 'APPROVAL' &&
+            saved.approvalId === original.approvalId &&
+            saved.requestKey === original.requestKey &&
+            saved.candidateDigest === original.candidateDigest &&
+            saved.actor.sessionId === original.actor.sessionId
+          );
+        }
+        localStorage.setItem(key, JSON.stringify(original));
+        return true;
       },
+      { origin, key, original },
     );
-    await page.reload();
+    if (!retained) throw new CliError('CONTEXT');
   }
-  await page.getByLabel('Approval ID', { exact: true }).fill(id);
+  const destination = draft
+    ? route
+    : `/${interaction ? 'interactions' : 'deployments'}/reviews/${id}`;
   const [response] = await Promise.all([
-    page.waitForResponse(
-      (response) =>
+    page.waitForResponse((response) => {
+      const url = new URL(response.url());
+      return (
         response.request().method() === 'GET' &&
-        new URL(response.url()).pathname === endpoint &&
-        new URL(response.url()).searchParams.get('approvalId') === id,
-    ),
-    page.getByRole('button', { name: 'Read approval and result', exact: true }).click(),
+        url.origin === origin &&
+        url.pathname === endpoint &&
+        url.searchParams.get('approvalId') === id
+      );
+    }),
+    (async () => {
+      await page.goto(new URL(destination, origin).href);
+      if (draft && interaction)
+        await page.getByRole('button', { name: 'Check original', exact: true }).click();
+    })(),
   ]);
   if (response.status() !== 200) throw new CliError('DENIED');
+  if (draft) return interaction ? 'Verify and execute' : 'Authenticate and execute';
+  return interaction ? 'Authenticate and approve' : 'Approve request';
 }
 
 /** The existing UI performs the fresh, resource-bound WebAuthn ceremony. */
-async function act(page: Page, command: 'APPROVE' | 'EXECUTE'): Promise<void> {
-  const button = page.getByRole('button', {
-    name: command === 'APPROVE' ? 'Approve with security key' : 'Execute approved request',
-    exact: true,
-  });
+async function act(page: Page, command: 'APPROVE' | 'EXECUTE', name: string): Promise<void> {
+  const button = page.getByRole('button', { name, exact: true });
   await button.waitFor({ state: 'visible' });
   const readyDeadline = Date.now() + 5000;
   while (!(await button.isEnabled()) && Date.now() < readyDeadline) await delay(50);
@@ -302,14 +362,15 @@ export async function runBrowser(
         return 0;
       }
       if ((command === 'refresh' || command === 'logout') && args.length === 1) {
+        await page.getByRole('button', { name: 'Account', exact: true }).click();
         await completeSessionTransition(
           page,
           '/api/v1/ui/local-session',
           command === 'refresh' ? 'PATCH' : 'DELETE',
           () =>
             page
-              .getByRole('button', {
-                name: command === 'refresh' ? 'Rotate local session' : 'Revoke local session',
+              .getByRole('menuitem', {
+                name: command === 'refresh' ? 'Refresh session' : 'Sign out',
                 exact: true,
               })
               .click(),
@@ -429,8 +490,7 @@ export async function runBrowser(
           )
             throw new CliError('DENIED');
           if (view.approval.state !== 'APPROVED') {
-            await prepareUi(page, view, id);
-            await act(page, 'APPROVE');
+            await act(page, 'APPROVE', await prepareUi(page, view, id));
             view = await readApproval(page, config, id);
           }
         }
@@ -459,9 +519,7 @@ export async function runBrowser(
           throw new CliError('INPUT');
         if (view.candidate.state !== 'CONSUMED') {
           if (view.candidate.state !== 'APPROVED') throw new CliError('DENIED');
-          const reviewToken = await preview(page, draft);
-          await prepareUi(page, view, draft.approvalId, reviewToken);
-          await act(page, 'EXECUTE');
+          await act(page, 'EXECUTE', await prepareUi(page, view, draft.approvalId, draft));
           view = await readApproval(page, config, draft.approvalId);
         }
         write({ requestKey: draft.requestKey, ...display(view) });

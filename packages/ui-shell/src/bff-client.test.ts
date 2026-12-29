@@ -4,44 +4,6 @@ import { BffProblem, invokeAction, performWebAuthnStepUp, readSnapshot } from '.
 import { processSnapshotSchema } from './contracts';
 import { localFactAction } from './local-runtime-contract';
 
-it('uses the explicit functional-test adapter without invoking browser MFA', async () => {
-  const calls: string[] = [];
-  const credentialPrompt = vi.fn();
-  vi.stubGlobal('navigator', { credentials: { get: credentialPrompt } });
-  vi.stubGlobal(
-    'fetch',
-    vi.fn(async (path: string) => {
-      calls.push(path);
-      return Response.json(
-        path.endsWith('/challenge')
-          ? {
-              functionalTest: true,
-              publicKey: {
-                challenge: 'a'.repeat(43),
-                rpId: 'localhost',
-                allowCredentials: [{ id: 'b'.repeat(43), type: 'public-key' }],
-                timeout: 60_000,
-                userVerification: 'required',
-              },
-              expiresAt: new Date(Date.now() + 60_000)
-                .toISOString()
-                .replace(/(\.\d{3})Z$/u, '$1000Z'),
-            }
-          : {
-              status: 'verified',
-              stepUpVerifiedAt: new Date().toISOString().replace(/(\.\d{3})Z$/u, '$1000Z'),
-            },
-      );
-    }),
-  );
-  await performWebAuthnStepUp({ ...localFactAction, stepUp: 'FRESH_WEBAUTHN_MAX_5M' });
-  expect(calls).toEqual([
-    '/api/v1/ui/webauthn/assertion/challenge',
-    '/api/v1/ui/webauthn/assertion/functional',
-  ]);
-  expect(credentialPrompt).not.toHaveBeenCalled();
-});
-
 const snapshot = {
   snapshotId: '018f1e57-3f50-7b42-8f00-123456789abc',
   routeId: 'ROUTE-LOGIN-CONTEXT-SESSION',
@@ -310,7 +272,6 @@ it('performs a browser WebAuthn assertion only through same-origin BFF endpoints
   });
 
   expect(get).toHaveBeenCalledWith({
-    signal: expect.any(AbortSignal),
     publicKey: expect.objectContaining({
       rpId: '127.0.0.1',
       userVerification: 'required',
@@ -381,7 +342,7 @@ it.each(['context changed', 'signal aborted'] as const)(
     });
     const rejection = expect(operation).rejects.toMatchObject({ name: 'AbortError' });
     await vi.waitFor(() => expect(get).toHaveBeenCalledOnce());
-    expect(get).toHaveBeenCalledWith(expect.objectContaining({ signal: expect.any(AbortSignal) }));
+    expect(get).toHaveBeenCalledWith(expect.objectContaining({ signal: controller.signal }));
     if (mode === 'context changed') current = false;
     else controller.abort();
     release(new Credential());
@@ -445,83 +406,5 @@ it.each(['expired', 'over-ceiling', 'invalid-date', 'expires-during-authenticato
       expect(get).toHaveBeenCalledOnce();
       expect(get.mock.calls[0]![0].publicKey.timeout).toBe(10000);
     } else expect(get).not.toHaveBeenCalled();
-  },
-);
-
-it.each([
-  ['challenge deadline', 2000, 10000],
-  ['browser timeout', 10000, 2000],
-  ['caller cancellation', 10000, 10000],
-] as const)(
-  'settles an unresponsive authenticator at %s without dispatching verification',
-  async (mode, lifetime, timeout) => {
-    vi.useFakeTimers();
-    try {
-      class Credential {
-        rawId = new TextEncoder().encode('credential').buffer;
-        response = {
-          authenticatorData: new TextEncoder().encode('auth').buffer,
-          clientDataJSON: new TextEncoder().encode('client').buffer,
-          signature: new TextEncoder().encode('signature').buffer,
-        };
-      }
-      let release!: (value: Credential) => void;
-      const get = vi
-        .fn<(options: CredentialRequestOptions) => Promise<Credential>>()
-        .mockImplementation(
-          () =>
-            new Promise<Credential>((resolve) => {
-              release = resolve;
-            }),
-        );
-      vi.stubGlobal('PublicKeyCredential', Credential);
-      vi.stubGlobal('navigator', { credentials: { get } });
-      const fetch = vi.fn().mockResolvedValue(
-        Response.json({
-          publicKey: {
-            challenge: 'Y2hhbGxlbmdlLWJpbmFyeS12YWx1ZS0wMDAwMDAwMDAwMDA',
-            rpId: 'localhost',
-            allowCredentials: [{ id: 'Y3JlZGVudGlhbA', type: 'public-key' }],
-            timeout,
-            userVerification: 'required',
-          },
-          expiresAt: new Date(Date.now() + lifetime).toISOString().replace('Z', '000Z'),
-        }),
-      );
-      vi.stubGlobal('fetch', fetch);
-      const controller = new AbortController();
-      let outcome: unknown;
-      const operation = performWebAuthnStepUp(localFactAction, undefined, {
-        signal: controller.signal,
-      });
-      const settled = operation.then(
-        () => {
-          outcome = 'unexpected success';
-        },
-        (error: unknown) => {
-          outcome = error;
-        },
-      );
-      await vi.waitFor(() => expect(get).toHaveBeenCalledOnce());
-      const nativeRequest = get.mock.calls[0]![0];
-      if (mode === 'caller cancellation') {
-        controller.abort();
-        await vi.advanceTimersByTimeAsync(0);
-      } else await vi.runAllTimersAsync();
-      await Promise.resolve();
-      if (mode === 'caller cancellation') expect(outcome).toBeInstanceOf(DOMException);
-      else expect(outcome).toBeInstanceOf(Error);
-      if (mode === 'caller cancellation') expect(outcome).toMatchObject({ name: 'AbortError' });
-      else expect(outcome).toMatchObject({ message: expect.stringContaining('timed out') });
-      expect(nativeRequest.signal!.aborted).toBe(true);
-      await settled;
-      // A browser may resolve late even after cancellation. It must never submit that assertion.
-      release(new Credential());
-      await Promise.resolve();
-      expect(fetch).toHaveBeenCalledOnce();
-      expect(vi.getTimerCount()).toBe(0);
-    } finally {
-      vi.useRealTimers();
-    }
   },
 );

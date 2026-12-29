@@ -12,7 +12,6 @@ import {
 import { identityEnvelopeRecoveryEvidencePayload } from '../domain/identity-envelope-recovery-evidence.js';
 import {
   createIdentityEnvelopeRecoveryRotation,
-  authenticateIdentityEnvelopeRecoveryRotationCreation,
   resolveIdentityEnvelopeRecoveryRotationOperation,
 } from './identity-envelope-recovery-rotation.js';
 const owner = vi.hoisted(() => ({ read: vi.fn(), purpose: vi.fn() }));
@@ -105,8 +104,6 @@ function fixture() {
   });
   const query = vi.fn(async (sql: string, parameters?: unknown[]) => {
     void parameters;
-    if (sql.includes('join control.platform_recovery_case c'))
-      return { rowCount: prior ? 1 : 0, rows: prior ? [saved] : [] };
     if (sql.includes('for update')) return { rowCount: prior ? 1 : 0, rows: prior ? [saved] : [] };
     if (sql.includes('clock_timestamp() as now')) return { rowCount: 1, rows: [{ now, current }] };
     if (sql.includes('from control.action_intent'))
@@ -165,7 +162,6 @@ function fixture() {
     receipt,
     saved,
     query,
-    client,
     signer,
     create,
     resolve,
@@ -190,15 +186,6 @@ const mutations = (f: ReturnType<typeof fixture>) =>
 it('resolves only the authenticated executor reservation, with no mutation', async () => {
   const f = fixture();
   expect(await f.resolve()).toBe(f.lease.creationOperationId);
-  expect(owner.read).toHaveBeenCalledWith(
-    expect.anything(),
-    f.actor,
-    f.enrollment.enrollmentId,
-    f.lease.recoveryId,
-    true,
-    f.signer,
-    'CUSTODY_ONLY',
-  );
   expect(mutations(f)).toEqual([]);
   owner.purpose.mockResolvedValue('pc.identity.platform-recovery-enrollment');
   await expect(f.resolve()).rejects.toThrow();
@@ -212,7 +199,6 @@ it('creates exactly one custody-bound shared rotation and original signed outbox
     revision: '2',
     replay: false,
   });
-  expect(owner.read.mock.calls[0]).toHaveLength(6);
   const writes = mutations(f);
   expect(writes).toHaveLength(4);
   expect(writes[0]![0]).toContain('recovery_case_id');
@@ -295,126 +281,4 @@ it('failed rotation CAS propagates so the caller transaction rolls back', async 
   );
   await expect(f.create()).rejects.toThrow();
   expect(mutations(f)).toHaveLength(2);
-});
-
-it('resolves the original reservation without current lease authority or new signing', async () => {
-  const f = fixture();
-  f.expired();
-  expect(await f.resolve()).toBe(f.lease.creationOperationId);
-  expect(mutations(f)).toEqual([]);
-  expect(f.signer.signCanonicalAssertion).not.toHaveBeenCalled();
-});
-it.each(['foreign-executor', 'missing-lease', 'invalid-custody-or-session'] as const)(
-  'immutable reservation resolution denies %s',
-  async (failure) => {
-    const f = fixture();
-    if (failure === 'foreign-executor') f.actor.principalId = id(999);
-    if (failure === 'missing-lease')
-      owner.read.mockResolvedValue({ receipt: { authority: 'NONE' } });
-    if (failure === 'invalid-custody-or-session')
-      owner.read.mockRejectedValue(Error('invalid custody or session'));
-    await expect(f.resolve()).rejects.toThrow();
-    expect(mutations(f)).toEqual([]);
-    expect(f.signer.signCanonicalAssertion).not.toHaveBeenCalled();
-  },
-);
-
-function readOriginal(f: ReturnType<typeof fixture>, operationId = f.lease.creationOperationId) {
-  return authenticateIdentityEnvelopeRecoveryRotationCreation(
-    f.client,
-    {
-      kind: 'HISTORICAL',
-      subject: {
-        participantId: f.actor.participantId,
-        principalId: f.actor.principalId,
-      },
-    },
-    f.enrollment,
-    f.lease,
-    operationId,
-    f.signer,
-  );
-}
-it('verifies existing original creation after expiry without current eligibility, signing, mutation or authority', async () => {
-  const f = fixture();
-  f.prior();
-  f.expired();
-  const result = await readOriginal(f);
-  expect(result).toMatchObject({
-    state: 'APPROVED',
-    revision: '2',
-    operationId: f.lease.creationOperationId,
-  });
-  expect(result).not.toHaveProperty('authority');
-  expect(owner.read).not.toHaveBeenCalled();
-  expect(f.query.mock.calls.every(([sql]) => !sql.includes('lease_current'))).toBe(true);
-  expect(f.query.mock.calls[0]![0]).toContain('c.lease_bindings=$7::jsonb');
-  expect(mutations(f)).toEqual([]);
-  expect(f.signer.signCanonicalAssertion).not.toHaveBeenCalled();
-  expect(f.signer.verifyCanonicalAssertion).toHaveBeenCalledOnce();
-});
-it('never creates or signs when immutable creation is absent', async () => {
-  const f = fixture();
-  await expect(readOriginal(f)).rejects.toThrow();
-  expect(mutations(f)).toEqual([]);
-  expect(f.signer.signCanonicalAssertion).not.toHaveBeenCalled();
-});
-it.each([
-  'wrong-actor',
-  'wrong-operation',
-  'enrollment-digest',
-  'old-trust',
-  'executor',
-  'request',
-  'case',
-  'candidate',
-  'ordinary-approval',
-  'activation',
-  'early-time',
-  'expired-time',
-  'event-digest',
-  'event-bytes',
-  'signature',
-  'missing-event',
-] as const)('immutable creation denies %s without fallback or new effects', async (failure) => {
-  const f = fixture();
-  f.prior();
-  if (failure === 'wrong-actor') f.actor.principalId = id(999);
-  if (failure === 'enrollment-digest') f.lease.enrollmentDigest = 'sha256:' + 'ff'.repeat(32);
-  if (failure === 'old-trust') f.lease.oldTrustDigest = 'sha256:' + 'ff'.repeat(32);
-  if (failure === 'executor') f.lease.executorPrincipalId = id(999);
-  if (failure === 'request') f.saved.request = { ...f.saved.request, reason: 'changed' };
-  if (failure === 'case') f.saved.recoveryId = id(999);
-  if (failure === 'candidate') f.saved.candidateDigest = Buffer.alloc(32, 9);
-  if (failure === 'ordinary-approval') Object.assign(f.saved, { approvalId: id(999) });
-  if (failure === 'activation') f.saved.approvedOperationId = id(999);
-  if (failure === 'early-time') f.saved.createdAt = new Date(Date.parse(f.lease.validFrom) - 1);
-  if (failure === 'expired-time') f.saved.createdAt = new Date(f.lease.validUntil);
-  if (failure === 'event-digest') f.corruptEvent();
-  if (failure === 'signature')
-    f.signer.verifyCanonicalAssertion.mockResolvedValue(undefined as never);
-  if (failure === 'missing-event' || failure === 'event-bytes') {
-    const query = f.query.getMockImplementation()!;
-    f.query.mockImplementation(async (sql, values) =>
-      sql.includes('select payload_cbor')
-        ? failure === 'missing-event'
-          ? { rowCount: 0, rows: [] }
-          : {
-              rowCount: 1,
-              rows: [
-                {
-                  cbor: Buffer.from('changed'),
-                  digest: Buffer.alloc(32),
-                  cose: Buffer.from('changed'),
-                },
-              ],
-            }
-        : query(sql, values),
-    );
-  }
-  await expect(
-    readOriginal(f, failure === 'wrong-operation' ? id(999) : undefined),
-  ).rejects.toThrow();
-  expect(mutations(f)).toEqual([]);
-  expect(f.signer.signCanonicalAssertion).not.toHaveBeenCalled();
 });

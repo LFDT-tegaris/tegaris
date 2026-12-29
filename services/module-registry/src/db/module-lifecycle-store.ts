@@ -1,3 +1,6 @@
+import { insertModuleLifecycleEvaluation } from './module-lifecycle-writes.js';
+import { ParticipantModuleState } from '../domain/module-lifecycle.js';
+import { moduleEvaluationProjection } from '../domain/module-evaluation-projection.js';
 import { controlMutationForAction } from '@openpc/security-kernel';
 import {
   moduleDisableReplacementDigest,
@@ -9,6 +12,7 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import type { Pool, PoolClient } from 'pg';
 import { AtomicConfigurationMutation } from '../../../control-api/src/configuration/persistence/atomic-mutation.js';
+import { lockEvidenceLifecycle } from '../../../control-api/src/evidence/lifecycle-fence.js';
 import type { ConfigurationBusinessEvidence } from '../../../control-api/src/configuration/persistence/business-receipt-writer.js';
 import {
   ConfigurationRepositoryError,
@@ -19,11 +23,144 @@ import type { IdentityRuntimeVerifier } from '../../../identity-service/src/doma
 import { ContractError } from '../domain/errors.js';
 import { readModuleAdmissionState } from './module-admission-state.js';
 import { bindModuleLifecycleTransition } from './module-lifecycle-state.js';
-import { dependencyClosure, type ModuleReleaseVerifier } from './module-release-store.js';
+import {
+  dependencyClosure,
+  releaseKey,
+  type RetainedModuleReleaseVerifier,
+} from './module-release-store.js';
 
 const hex = (value: Buffer) => `sha256:${value.toString('hex')}`;
 export { readVerifiedModuleLifecycleSnapshot } from './module-lifecycle-snapshot.js';
 import { readVerifiedModuleLifecycleSnapshot } from './module-lifecycle-snapshot.js';
+
+/** Hold the lifecycle fence while a Participant feature reads or commits. */
+export async function requireParticipantModule(
+  client: PoolClient,
+  participantId: string,
+  privacyDomainId: string,
+  moduleId: string,
+  verify: RetainedModuleReleaseVerifier | undefined,
+  lockRows = false,
+): Promise<void> {
+  await readRequiredParticipantModuleClosure(
+    client,
+    participantId,
+    privacyDomainId,
+    moduleId,
+    verify,
+    lockRows,
+  );
+}
+
+export async function lockParticipantModuleRead(
+  client: Pick<PoolClient, 'query'>,
+  participantId: string,
+  privacyDomainId: string,
+): Promise<void> {
+  await client.query('select pg_advisory_xact_lock_shared(hashtextextended($1,0))', [
+    `module-admission:${participantId}:${privacyDomainId}`,
+  ]);
+}
+
+type VerifiedModuleInstallation = Awaited<
+  ReturnType<typeof readVerifiedModuleLifecycleSnapshot>
+>[number];
+
+function requireEnabledModule(snapshot: readonly VerifiedModuleInstallation[], moduleId: string) {
+  const rows = snapshot.filter((row) => row.release.manifest.metadata.id === moduleId);
+  const row = rows[0];
+  if (
+    rows.length !== 1 ||
+    !row ||
+    row.stored.state !== ParticipantModuleState.Enabled ||
+    !row.configuration.active ||
+    !row.configuration.activeManifest?.equals(row.release.manifestDigest) ||
+    !row.configuration.operationId ||
+    !row.configuration.evaluationDigest
+  )
+    throw new ContractError('PC-MODULE-7003');
+  return row;
+}
+
+/** Return only the verified current root and its enabled dependencies. */
+export async function readRequiredParticipantModuleClosure(
+  client: PoolClient,
+  participantId: string,
+  privacyDomainId: string,
+  moduleId: string,
+  verify: RetainedModuleReleaseVerifier | undefined,
+  lockRows = false,
+  scopeToRequiredModules = false,
+) {
+  if (!verify) throw new ConfigurationRepositoryError('PC-AUTH-0005');
+  await lockParticipantModuleRead(client, participantId, privacyDomainId);
+  try {
+    let snapshot = await readVerifiedModuleLifecycleSnapshot(
+      client,
+      participantId,
+      privacyDomainId,
+      verify,
+      lockRows,
+      scopeToRequiredModules ? moduleId : undefined,
+    );
+    const matches = snapshot.filter((row) => row.release.manifest.metadata.id === moduleId);
+    if (matches.length !== 1) throw new ContractError('PC-MODULE-7003');
+    const root = matches[0]!;
+    const closure = await dependencyClosure(
+      client,
+      { participantId, privacyDomainId },
+      root.release,
+      verify,
+      Date.now(),
+      new Map(
+        snapshot.map(({ release }) => [
+          releaseKey(
+            release.manifest.metadata.id,
+            release.manifest.metadata.version,
+            hex(release.manifestDigest),
+          ),
+          release,
+        ]),
+      ),
+    );
+    if (root.stored.admissionDependencyDigest?.toString('hex') !== closure.closureDigest)
+      throw new ContractError('PC-MODULE-7003');
+    if (scopeToRequiredModules) {
+      snapshot = await readVerifiedModuleLifecycleSnapshot(
+        client,
+        participantId,
+        privacyDomainId,
+        verify,
+        lockRows,
+        closure.order,
+      );
+    }
+    const required = closure.order.map((dependencyId) =>
+      requireEnabledModule(snapshot, dependencyId),
+    );
+    if (scopeToRequiredModules) {
+      const current = new Map(
+        required.map((item) => [item.release.manifest.metadata.id, item.release]),
+      );
+      for (const node of current.values()) {
+        for (const dependency of node.manifest.dependencies) {
+          const provider = current.get(dependency.providerModuleId);
+          if (
+            !provider ||
+            provider.manifest.metadata.version !== dependency.version ||
+            hex(provider.manifestDigest) !== dependency.manifestDigest
+          ) {
+            throw new ContractError('PC-MODULE-7003');
+          }
+        }
+      }
+    }
+    return required;
+  } catch (error) {
+    if (error instanceof ContractError) throw new ConfigurationRepositoryError('PC-AUTH-0005');
+    throw error;
+  }
+}
 
 export { moduleLifecycleInputDigest } from '../module-command-contract.js';
 
@@ -32,7 +169,7 @@ export async function requireDeploymentModules(
   client: PoolClient,
   participant: string,
   privacy: string,
-  verify: ModuleReleaseVerifier | undefined,
+  verify: RetainedModuleReleaseVerifier | undefined,
 ) {
   if (!verify) throw new ConfigurationRepositoryError('PC-AUTH-0005');
   await client.query('select pg_advisory_xact_lock_shared(hashtextextended($1,0))', [
@@ -58,7 +195,7 @@ export async function mutateModuleLifecycle(
   pool: Pool,
   context: MutationContext,
   input: { inputDigest: string; targetRef: string } | { replacementDigest: string },
-  verify: ModuleReleaseVerifier,
+  verify: RetainedModuleReleaseVerifier,
   identity: IdentityRuntimeVerifier | undefined,
   evidence: ConfigurationBusinessEvidence | undefined,
 ) {
@@ -87,7 +224,16 @@ export async function mutateModuleLifecycle(
       throw new ContractError('PC-MODULE-7008');
   } else if (!('inputDigest' in input)) throw new ContractError('PC-MODULE-7000');
   let disableFence: ModuleDisableFence | undefined;
-  return new AtomicConfigurationMutation(pool, identity, evidence).execute(
+  return new AtomicConfigurationMutation(pool, identity, evidence, async (client) => {
+    // Runtime source producers and disposition take this before module fences.
+    // Acquire it before authority/reference rows, rather than making the SQL
+    // write guard discover reverse-order contention after evaluation.
+    await lockEvidenceLifecycle(
+      client,
+      context.authorization.participantId,
+      context.authorization.privacyDomainId,
+    );
+  }).execute(
     context,
     async (client, id, operationId) => {
       const { participantId, privacyDomainId } = context.authorization;
@@ -124,6 +270,7 @@ export async function mutateModuleLifecycle(
         participantId,
         privacyDomainId,
         verify,
+        true,
       );
       const root = rows.find((row) => row.stored.moduleInstallationId === id);
       if (!root) throw new ContractError('PC-MODULE-7003');
@@ -157,29 +304,7 @@ export async function mutateModuleLifecycle(
         dependencyDigest: hex(before.dependencyDigest),
         referenceDigest: disableFence?.observation.observationDigest ?? sha256(references?.rows[0]),
         ...(disableFence ? { disableObservation: disableFence.observation } : {}),
-        modules: rows.map(({ release, stored, configuration }) => ({
-          moduleId: release.manifest.metadata.id,
-          version: release.manifest.metadata.version,
-          manifestDigest: hex(release.manifestDigest),
-          configurationDigest: hex(release.configurationDigest),
-          stackLockDigest: release.manifest.compatibility.stackLockDigest,
-          state: stored.state,
-          generation: configuration.generation,
-          active: configuration.active,
-          activeManifestDigest: configuration.activeManifest
-            ? hex(configuration.activeManifest)
-            : null,
-          capabilities: release.manifest.capabilities.provided.map(
-            (capability) => capability.capabilityId,
-          ),
-          dependencies: release.manifest.dependencies.map((dependency) => ({
-            moduleId: dependency.providerModuleId,
-            version: dependency.version,
-            manifestDigest: dependency.manifestDigest,
-            capabilityId: dependency.capabilityId,
-          })),
-          conflicts: release.manifest.conflicts.moduleIds,
-        })),
+        modules: moduleEvaluationProjection(rows),
       };
       const executable =
         process.env.OPENPC_POLICY_CORE_BIN ??
@@ -218,21 +343,16 @@ export async function mutateModuleLifecycle(
       )
         throw new ContractError('PC-MODULE-7003');
       const revision = (BigInt(before.revision) + 1n).toString();
-      await client.query(
-        `insert into control.module_lifecycle_evaluation
-      (operation_id,participant_id,privacy_domain_id,module_installation_id,revision,input_cbor,result_cbor,result_digest)
-      values($1,$2,$3,$4,$5,$6,$7,$8)`,
-        [
-          operationId,
-          participantId,
-          privacyDomainId,
-          id,
-          revision,
-          Buffer.from(evaluated.inputBytes, 'hex'),
-          resultCbor,
-          resultDigest,
-        ],
-      );
+      await insertModuleLifecycleEvaluation(client, {
+        operationId,
+        participantId,
+        privacyDomainId,
+        moduleInstallationId: id,
+        revision,
+        inputCbor: Buffer.from(evaluated.inputBytes, 'hex'),
+        resultCbor,
+        resultDigest,
+      });
       await client.query(
         `update control.module_installation set state=$4,aggregate_version=$5,
       active_manifest_digest=$6,lifecycle_evaluation_digest=$7,lifecycle_operation_id=$8,

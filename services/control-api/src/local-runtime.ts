@@ -1,4 +1,8 @@
 import { loadProtectedProofKeys } from './evidence/protected-crypto.js';
+import {
+  runtimeTestTtlPolicy,
+  testTtlPostgresOptions,
+} from '../../../packages/security-kernel/src/test-ttl-policy.js';
 import { loadStoreRetirementAdmissionAuthorities } from './evidence/store-retirement-admission.js';
 import { FactArtifactsClient } from './configuration/fact-artifacts.js';
 import { loadModuleReleaseCatalog } from '../../module-registry/src/module-release-catalog.js';
@@ -21,6 +25,7 @@ import { handleDatabaseIdleErrors } from '../../identity-service/src/db/pool-idl
 import { createLocalIdentityRuntimeVerifier } from '../../identity-service/src/domain/identity-runtime-crypto.js';
 import { createProviderBusinessReceiptSigner } from '../../identity-service/src/domain/provider-business-receipt-signer.js';
 import { createHttpBusinessSigningProvider } from '../../identity-service/src/domain/http-business-signing-provider.js';
+import { participantModuleSigning } from './participant-module-signing.js';
 
 import { registerConfigurationRoutes } from './configuration/http.js';
 import { NotificationEndpointVerificationState } from './notifications/endpoint-verification-state.js';
@@ -78,6 +83,11 @@ async function secret(path: string): Promise<string> {
 
 async function main() {
   const config = configSchema.parse(process.env);
+  const testTtlPolicy = runtimeTestTtlPolicy();
+  if (testTtlPolicy)
+    process.stdout.write(
+      `${JSON.stringify({ boundary: 'test_ttl_configuration', ...testTtlPolicy })}\n`,
+    );
   const database = {
     host: config.CONTROL_API_DATABASE_HOST,
     port: config.CONTROL_API_DATABASE_PORT,
@@ -87,7 +97,7 @@ async function main() {
   };
   const pool = new Pool({
     ...database,
-    options: `-c openpc.local_qa_runtime=${config.OPENPC_LOCAL_RUNTIME_QA_FIXTURE}`,
+    options: `-c openpc.local_qa_runtime=${config.OPENPC_LOCAL_RUNTIME_QA_FIXTURE} ${testTtlPostgresOptions(testTtlPolicy)}`,
     max: 8,
   });
   handleDatabaseIdleErrors(pool);
@@ -156,12 +166,21 @@ async function main() {
       lifecycleWorkloadCredentialId: config.CONTROL_API_SIGNING_LIFECYCLE_CREDENTIAL_ID,
       environmentId: config.CONTROL_API_EVIDENCE_ENVIRONMENT_ID,
     });
-    const businessEvidence = {
-      environmentId: config.CONTROL_API_EVIDENCE_ENVIRONMENT_ID,
-      signer: createProviderBusinessReceiptSigner(
+    const participantSigning = await participantModuleSigning({
+      origin: config.CONTROL_API_SIGNING_PROVIDER_URL,
+      trustCa: await readFile(config.CONTROL_API_SIGNING_PROVIDER_CA_FILE),
+      fallback: createProviderBusinessReceiptSigner(
         signingProvider,
         config.CONTROL_API_SIGNING_WORKLOAD_CREDENTIAL_ID,
       ),
+    });
+    closeSigningProvider = () => {
+      participantSigning.close();
+      signingProvider.close();
+    };
+    const businessEvidence = {
+      environmentId: config.CONTROL_API_EVIDENCE_ENVIRONMENT_ID,
+      signer: participantSigning.signer,
     };
     notificationRuntime = await loadPackagedNotificationVerificationRuntime(
       config.CONTROL_API_NOTIFICATION_VERIFICATION_FILE,
@@ -234,7 +253,7 @@ async function main() {
             ),
           }
         : {}),
-      moduleReleaseVerifier: moduleCatalog.verify,
+      moduleReleaseVerifier: moduleCatalog.verifyRetained,
       pool,
       businessEvidence,
       identityRuntimeVerifier,

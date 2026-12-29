@@ -75,6 +75,14 @@ export function isRuntimeSourceProducerContention(error: unknown): boolean {
   );
 }
 
+export const configurationErrorCodes = Object.freeze({
+  invalidContract: 'PC-FACT-4001',
+  invalidContext: 'PC-AUTH-0005',
+  invalidInput: 'PC-DATA-6004',
+  unavailableData: 'PC-DATA-6001',
+  conflict: 'PC-DATA-6007',
+  unavailableService: 'PC-INTEGRATION-5001',
+} as const);
 export class ConfigurationRepositoryError extends Error {
   constructor(
     readonly code:

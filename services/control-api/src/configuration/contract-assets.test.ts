@@ -7,6 +7,7 @@ import {
   createAbiArtifactSchema,
   createArgumentRuleVersionSchema,
   createContractMethodPolicySchema,
+  createLogicalContractSchema,
   createRuntimeBindingSchema,
   selectorFor,
 } from './contract-assets.js';
@@ -268,4 +269,44 @@ describe('canonical ABI and contract-method admission', () => {
         .success,
     ).toBe(false);
   });
+});
+
+it('supports optional planned ABI and asset IDs without changing legacy inputs or accepting non-v7 IDs', () => {
+  const source = Buffer.from(JSON.stringify(transferAbi));
+  const cases = [
+    [
+      createAbiArtifactSchema,
+      {
+        ...action,
+        abi: transferAbi,
+        sourceDocument: source.toString('base64'),
+        abiDigest: sha256(canonicalAbiBytes(transferAbi)),
+        provenance: {
+          source: 'LOCAL_FIXTURE',
+          locator: 'fixture:planned-abi',
+          retrievedAt: '2026-10-17T00:00:00.000Z',
+          sourceDigest: sha256(source),
+        },
+      },
+    ],
+    [
+      createLogicalContractSchema,
+      {
+        ...action,
+        actionIntentId: 'ACT-LOGICAL_CONTRACT_ASSETS_CREATE_RESOURCE-V1',
+        logicalName: 'planned-contract',
+        displayName: 'Planned contract',
+      },
+    ],
+  ] as const;
+  for (const [schema, input] of cases) {
+    const legacy = schema.parse(input);
+    expect(legacy).not.toHaveProperty('resourceId');
+    const planned = schema.parse({ ...input, resourceId: '018f0000-0000-7000-8000-000000000303' });
+    expect(planned).toEqual({ ...legacy, resourceId: '018f0000-0000-7000-8000-000000000303' });
+    expect(
+      schema.safeParse({ ...input, resourceId: '018f0000-0000-4000-8000-000000000303' }).success,
+    ).toBe(false);
+    expect(schema.safeParse({ ...input, resourceId: 'bad-id' }).success).toBe(false);
+  }
 });

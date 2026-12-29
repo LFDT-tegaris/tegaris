@@ -1,3 +1,4 @@
+import { factTypes } from '@openpc/security-kernel';
 import { factAdmissionDelivery } from './fact-delivery-contract.js';
 import { z } from 'zod';
 import { resourceUrnSchema } from '../configuration/resource-contracts.js';
@@ -9,7 +10,7 @@ export const FACT_EVIDENCE_FORMAT = 'OPENPC_CANONICAL_FACT_V1';
 export const factLineage = z.strictObject({
   factId,
   factDigest: digest,
-  factType: z.enum(['CONTRACT_STATE_CALL', 'RELATIONSHIP', 'EXTERNAL_DECISION']),
+  factType: z.enum(factTypes),
   factProfileId: resourceUrnSchema.regex(/^urn:openpc:fact-profile:/u),
   factKeyDigest: digest,
   canonicalGeneration: positive,

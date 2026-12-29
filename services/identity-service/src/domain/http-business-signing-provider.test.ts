@@ -21,7 +21,7 @@ import { businessTransitionProfiles } from '../../../../packages/security-kernel
 import {
   createFixtureSigningProvider,
   type FixtureSigningClient,
-} from '../../../../tests/integration/local-runtime/signing-provider-fixture.js';
+} from '../../../../deploy/local/providers/signing-provider-fixture.js';
 import { createHttpBusinessSigningProvider } from './http-business-signing-provider.js';
 import {
   businessSigningPurpose,

@@ -15,9 +15,14 @@ import {
   type EnvelopePlatformContext,
 } from '../db/platform-context.js';
 import { isDeepStrictEqual } from 'node:util';
+import { verifyCurrentInitialPlatformGrant } from './platform-initial-grant-verifier.js';
+import {
+  participantAdministrationModel,
+  participantSuperAdminAuthority,
+} from '../../../../packages/security-kernel/src/administrative-authority-classes.js';
 
 export interface BootstrapIssuanceAuthority {
-  readonly version: 1;
+  readonly version: 1 | 2;
   readonly participantId: string;
   readonly privacyDomainId: string;
   readonly operationId: string;
@@ -25,6 +30,10 @@ export interface BootstrapIssuanceAuthority {
   readonly candidateDigest: string;
   readonly authorities: readonly DurableAuthority[];
   readonly platformContext?: EnvelopePlatformContext;
+  readonly provisioningPolicyDigest?: string;
+  readonly provisioningPolicyValidUntilMs?: number;
+  readonly administratorClass?: typeof participantSuperAdminAuthority;
+  readonly administrationModel?: typeof participantAdministrationModel;
   readonly signers: readonly {
     readonly principalId: string;
     readonly credentialId: string;
@@ -59,6 +68,7 @@ export async function captureBootstrapAuthority(
   client: PoolClient,
   participantId: string,
   input: MutationAuthorityContext & {
+    readonly durableApprovalAuthorities?: readonly DurableAuthority[];
     readonly operationId: string;
     readonly approvalRequestId: string;
     readonly candidateDigest: string;
@@ -76,7 +86,45 @@ export async function captureBootstrapAuthority(
   )
     throw deny();
   await assertPlatformBootstrapActor(client, participantId, maker.principalId, maker.sessionId);
-  await assertPlatformBootstrapActor(client, participantId, checker.principalId, checker.sessionId);
+  if (!input.durableApprovalAuthorities)
+    await assertPlatformBootstrapActor(
+      client,
+      participantId,
+      checker.principalId,
+      checker.sessionId,
+    );
+  else {
+    const principal = await client.query(
+      `select 1 from control.principal where participant_id=$1 and principal_id=$2 and kind='PLATFORM_OPERATOR' and state='ACTIVE'`,
+      [participantId, checker.principalId],
+    );
+    if (principal.rowCount !== 1) throw deny();
+  }
+  const trustKeyFile =
+    process.env.PARTICIPANT_INITIAL_PLATFORM_TRUST_KEY_FILE ??
+    process.env.IDENTITY_PLATFORM_INITIAL_TRUST_KEY_FILE;
+  const initial = await Promise.all(
+    [maker, checker].map((actor) =>
+      verifyCurrentInitialPlatformGrant(client, {
+        participantId,
+        principalId: actor.principalId,
+        envelopeId: actor.authorityEnvelopeId,
+        assignmentId: actor.assignmentId,
+        scopedRead: true,
+        ...(trustKeyFile ? { trustKeyFile } : {}),
+      }),
+    ),
+  );
+  const initialPolicy = initial[0] && initial[1] ? initial[0] : undefined;
+  if (initial.some(Boolean) && (!initialPolicy || !initialPolicy.policy || !initial[1]?.policy))
+    throw deny();
+  if (
+    initialPolicy &&
+    (!initialPolicy.policy ||
+      initial[1]!.policyDigest !== initialPolicy.policyDigest ||
+      input.adminActions.some((action) => !initialPolicy.policy!.actionIntentIds.includes(action)))
+  )
+    throw deny();
   // The first administrative grant is bounded by both custodians' actual capability envelopes.
   // These are direct paths: bootstrap custody cannot be obtained by delegation.
   const authorities: BoundAuthority[] = [maker, ...input.approvalAuthorities];
@@ -86,15 +134,20 @@ export async function captureBootstrapAuthority(
       [participantId, actor.assignmentId, actor.principalId],
     );
     if (direct.rowCount !== 1) throw deny();
-    for (const actionIntentId of input.adminActions)
-      authorities.push({
-        ...actor,
-        catalogOperationId: undefined,
-        actionIntentId,
-        resourceId: maker.resourceId,
-      });
+    if (!initialPolicy)
+      for (const actionIntentId of input.adminActions)
+        authorities.push({
+          ...actor,
+          catalogOperationId: undefined,
+          actionIntentId,
+          resourceId: maker.resourceId,
+        });
   }
-  await fenceBoundAuthorities(client, participantId, authorities);
+  if (input.durableApprovalAuthorities)
+    await fenceDurableAuthorities(client, participantId, input.durableApprovalAuthorities, {}, [
+      maker,
+    ]);
+  else await fenceBoundAuthorities(client, participantId, authorities);
   const makerPlatform = await fenceEnvelopePlatformContext(
     client,
     participantId,
@@ -126,13 +179,26 @@ export async function captureBootstrapAuthority(
     });
   }
   return {
-    version: 1,
+    version: initialPolicy ? 2 : 1,
     participantId,
     privacyDomainId: maker.privacyDomainId,
     operationId: input.operationId,
     approvalRequestId: input.approvalRequestId,
     candidateDigest: input.candidateDigest,
-    authorities: await captureDurableAuthorities(client, participantId, authorities),
+    authorities: input.durableApprovalAuthorities
+      ? [
+          ...(await captureDurableAuthorities(client, participantId, [maker])),
+          ...input.durableApprovalAuthorities,
+        ]
+      : await captureDurableAuthorities(client, participantId, authorities),
+    ...(initialPolicy
+      ? {
+          provisioningPolicyDigest: initialPolicy.policyDigest,
+          provisioningPolicyValidUntilMs: initialPolicy.policy!.authorityValidUntilMs,
+          administratorClass: initialPolicy.policy!.administratorClass,
+          administrationModel: initialPolicy.policy!.administrationModel,
+        }
+      : {}),
     ...(makerPlatform === null ? {} : { platformContext: makerPlatform }),
     signers,
   };
@@ -146,8 +212,8 @@ export async function fenceBootstrapAuthority(
   candidate: FirstAdministratorProposal,
 ) {
   if (
-    value.version !== 1 ||
-    value.authorities.length < 5 ||
+    ![1, 2].includes(value.version) ||
+    value.authorities.length < (value.version === 2 ? 3 : 5) ||
     value.signers.length !== 2 ||
     value.signers[0]!.principalId === value.signers[1]!.principalId ||
     value.authorities.some((entry) => entry.grant.privacyDomainId !== value.privacyDomainId)
@@ -157,6 +223,42 @@ export async function fenceBootstrapAuthority(
     participant: [{ id: value.participantId }],
     credential: value.signers.map((entry) => ({ id: entry.credentialId })),
   });
+  if (value.version === 2) {
+    const trustKeyFile =
+      process.env.PARTICIPANT_INITIAL_PLATFORM_TRUST_KEY_FILE ??
+      process.env.IDENTITY_PLATFORM_INITIAL_TRUST_KEY_FILE;
+    const policies = await Promise.all(
+      value.signers.map(async (signer) => {
+        const authority = value.authorities.find(
+          (entry) => entry.grant.principalId === signer.principalId,
+        );
+        if (!authority) throw deny();
+        return verifyCurrentInitialPlatformGrant(client, {
+          participantId: value.participantId,
+          principalId: signer.principalId,
+          envelopeId: authority.grant.authorityEnvelopeId,
+          assignmentId: authority.grant.assignmentId,
+          scopedRead: true,
+          ...(trustKeyFile ? { trustKeyFile } : {}),
+        });
+      }),
+    );
+    if (
+      policies.some(
+        (policy) =>
+          !policy ||
+          policy.policyDigest !== value.provisioningPolicyDigest ||
+          !policy.policy ||
+          policy.policy.authorityValidUntilMs !== value.provisioningPolicyValidUntilMs ||
+          policy.policy.administratorClass !== value.administratorClass ||
+          policy.policy.administrationModel !== value.administrationModel ||
+          candidate.actionIntentIds.some(
+            (action) => !policy.policy!.actionIntentIds.includes(action),
+          ),
+      )
+    )
+      throw deny();
+  }
   for (const envelopeId of new Set(
     value.authorities.map((entry) => entry.grant.authorityEnvelopeId),
   )) {

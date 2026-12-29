@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubmissionOwner {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_subject: Option<pc_runtime_types::ActorSubject>,
     pub participant_id: String,
     pub privacy_domain_id: String,
     pub actor_principal_id: String,
@@ -97,6 +99,8 @@ impl From<&SignedTransaction> for DeploymentTransactionIdentity {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubmissionAdmission {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ptv: Option<crate::submission_ptv::PtvAdmission>,
     pub owner: SubmissionOwner,
     pub target_runtime_id: String,
     pub runtime_binding_id: String,
@@ -112,6 +116,8 @@ pub struct SubmissionAdmission {
     pub preflight_witness_digest: Option<Digest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cigl_post_mine: Option<crate::cigl::reconciliation::PostMineExpectation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub constructor_cigl: Option<crate::deployment::constructor_cigl::ConstructorCiglExpectationV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain: Option<SubmissionChain>,
     pub wallet_binding_id: String,
@@ -193,6 +199,31 @@ impl SubmissionAdmission {
     }
 
     pub(crate) fn validate(&self, command: &GovernedCommand) -> Result<(), JournalError> {
+        self.owner.validate()?;
+        if let Some(ptv) = &self.ptv {
+            ptv.validate(self, command)?;
+        }
+        if let Some(expected) = &self.constructor_cigl {
+            let deployment = self
+                .deployment
+                .as_ref()
+                .ok_or(JournalError::IdentityMismatch)?;
+            if self.cigl_post_mine.is_some() {
+                return Err(JournalError::IdentityMismatch);
+            }
+            expected
+                .validate_admission(
+                    &deployment.constraints,
+                    deployment
+                        .transaction
+                        .as_ref()
+                        .ok_or(JournalError::IdentityMismatch)?,
+                    &command.request_or_transaction_hash,
+                    &command.immutable_request_digest,
+                    self.preflight_witness_digest.as_ref(),
+                )
+                .map_err(|_| JournalError::IdentityMismatch)?;
+        }
         if let Some(expected) = &self.cigl_post_mine {
             expected
                 .validate()
@@ -302,7 +333,6 @@ impl SubmissionAdmission {
             &self.owner.participant_id,
             &self.owner.privacy_domain_id,
             &self.owner.actor_principal_id,
-            &self.owner.workload_id,
             &self.target_runtime_id,
             &self.runtime_binding_id,
             &self.wallet_binding_id,
@@ -352,6 +382,9 @@ impl SubmissionAdmission {
         &self,
         transaction: &SignedTransaction,
     ) -> Result<(), JournalError> {
+        if let Some(ptv) = &self.ptv {
+            ptv.validate_transaction(transaction)?;
+        }
         if let Some(expected) = &self.cigl_post_mine {
             expected
                 .validate_transaction(transaction)
@@ -408,5 +441,33 @@ impl SubmissionAdmission {
             }
             crate::governed_write::validate_runtime_submission(request, transaction)
         }
+    }
+}
+
+impl SubmissionOwner {
+    pub fn validate(&self) -> Result<(), JournalError> {
+        match &self.actor_subject {
+            Some(subject) => {
+                subject
+                    .validate()
+                    .map_err(|_| JournalError::IdentityMismatch)?;
+                match subject {
+                    pc_runtime_types::ActorSubject::Human { .. } if self.workload_id.is_empty() => {
+                    }
+                    pc_runtime_types::ActorSubject::Workload { workload_id }
+                        if workload_id == &self.workload_id => {}
+                    _ => return Err(JournalError::IdentityMismatch),
+                }
+            }
+            None => {
+                if self.workload_id.is_empty()
+                    || self.workload_id.len() > 256
+                    || self.workload_id.chars().any(char::is_control)
+                {
+                    return Err(JournalError::IdentityMismatch);
+                }
+            }
+        }
+        Ok(())
     }
 }

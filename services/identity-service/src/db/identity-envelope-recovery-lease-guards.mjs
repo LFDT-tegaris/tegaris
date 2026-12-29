@@ -19,7 +19,12 @@ RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,
    AND key.environment_id=selection.environment_id AND (
     (key.workload_credential_id::text=e.document#>>'{request,workloadCredentialId}'
      AND key.workload_credential_epoch::text=e.document->>'issuerCredentialEpoch')
-    OR ${workloadCredentialSuccessorSql({ participantId: 'e.participant_id', privacyDomainId: 'e.privacy_domain_id', predecessorId: 'key.workload_credential_id', predecessorEpoch: 'key.workload_credential_epoch', successorId: "(e.document#>>'{request,workloadCredentialId}')::uuid", successorEpoch: "(e.document->>'issuerCredentialEpoch')::numeric" })})
+    OR ${workloadCredentialSuccessorSql({ participantId: 'e.participant_id', privacyDomainId: 'e.privacy_domain_id', predecessorId: 'key.workload_credential_id', predecessorEpoch: 'key.workload_credential_epoch', successorId: "(e.document#>>'{request,workloadCredentialId}')::uuid", successorEpoch: "(e.document->>'issuerCredentialEpoch')::numeric" })}
+    OR (e.document->>'schemaVersion'='2'
+      AND e.document->>'purpose'='pc.installation.identity-envelope-issuer-replacement-custody.v2'
+      AND e.document->>'issuerTransition'='INDEPENDENT_REPLACEMENT'
+      AND key.workload_credential_id::text<>e.document#>>'{request,workloadCredentialId}'
+      AND openpc.identity_envelope_recovery_source_current(e.enrollment_id)))
    AND 'sha256:'||encode(key.trust_digest,'hex')=e.document->>'oldTrustDigest'
   JOIN control.business_signing_key_state lifecycle ON lifecycle.participant_id=key.participant_id
    AND lifecycle.privacy_domain_id=key.privacy_domain_id AND lifecycle.signer_id=key.signer_id AND lifecycle.state='ACTIVE'
@@ -28,6 +33,7 @@ RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,
     AND receipt.privacy_domain_id=key.privacy_domain_id AND receipt.signer_id=key.signer_id));
 $$;
 REVOKE ALL ON FUNCTION openpc.identity_envelope_recovery_old_selection_current(uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION openpc.identity_envelope_recovery_old_selection_current(uuid) TO openpc_control_runtime,openpc_control_platform_runtime;
 CREATE OR REPLACE FUNCTION openpc.identity_envelope_recovery_proofs_current(p_case control.platform_recovery_case,p_activation uuid)
 RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,control SET row_security=on AS $$
  SELECT p_case.signer_repair_enrollment_id IS NOT NULL
@@ -73,8 +79,11 @@ $$;
 REVOKE ALL ON FUNCTION openpc.identity_envelope_recovery_proofs_current(control.platform_recovery_case,uuid) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION openpc.identity_envelope_recovery_proofs_current(control.platform_recovery_case,uuid) TO openpc_control_runtime,openpc_control_platform_runtime;
 
+-- The actual native caller owns ordinary scoped identity writes. The
+-- separately definer-owned source locks expose facts only (WITH CHECK false).
+-- All four proofs, exact source and one-time epoch guards remain below.
 CREATE OR REPLACE FUNCTION openpc.fence_identity_envelope_recovery_issuer(p_recovery uuid,p_activation uuid)
-RETURNS numeric LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog,control SET row_security=on AS $$
+RETURNS numeric LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog,control SET row_security=on AS $$
 DECLARE recovery control.platform_recovery_case; enrollment control.identity_envelope_recovery_enrollment; epoch numeric;
 BEGIN
  PERFORM openpc.assert_request_context(true);

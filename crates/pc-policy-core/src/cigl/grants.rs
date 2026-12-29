@@ -115,6 +115,132 @@ pub struct GrantScope<'a> {
     pub surface: InteractionSurface,
 }
 
+pub const READ_RESTRICTION_SCOPE_PREFIX: &str = "urn:openpc:cigl:read-restriction:";
+
+/// Deny-only keys in the existing signed emergency overlay. The base
+/// activation remains the same across verified data-only descendants.
+pub fn read_restriction_key(
+    base: &Digest,
+    binding: &str,
+    selector: [u8; 4],
+    revoked_allow: Option<&str>,
+) -> RuntimeResult<String> {
+    if !identifier(binding) || revoked_allow.is_some_and(|id| !identifier(id)) {
+        return Err(RuntimeError::InvalidInput);
+    }
+    let digest = Digest::of(pc_runtime_types::canonical_bytes(&(
+        "openpc.cigl.read-restriction.v1",
+        base,
+        binding,
+        selector,
+        InteractionSurface::EthCall,
+        revoked_allow,
+    ))?);
+    Ok(format!(
+        "{READ_RESTRICTION_SCOPE_PREFIX}{}",
+        digest.as_str()
+    ))
+}
+
+pub const WRITE_RESTRICTION_SCOPE_PREFIX: &str = "urn:openpc:cigl:write-restriction:";
+
+fn write_restriction_key(base: &Digest, grant: &InteractionGrant) -> RuntimeResult<String> {
+    grant.validate()?;
+    let digest = Digest::of(pc_runtime_types::canonical_bytes(&(
+        "openpc.cigl.raw-submission-restriction.v1",
+        base,
+        &grant.runtime_binding_id,
+        grant.selector,
+        InteractionSurface::RawSubmission,
+        &grant.grant_id,
+    ))?);
+    Ok(format!("{WRITE_RESTRICTION_SCOPE_PREFIX}{}", digest.as_str()))
+}
+
+#[derive(Clone, Copy)]
+pub struct GrantRestrictions<'a> {
+    pub base_activation: &'a Digest,
+    pub deny_keys: &'a BTreeSet<String>,
+}
+
+/// Compute only the restrictions needed to keep evaluating the old signed
+/// grant set safely. That set continues to supply all positive authority.
+pub fn restrict_stale_grants(
+    base: &Digest,
+    installed: &[InteractionGrant],
+    current: &[InteractionGrant],
+    scoped_writes: bool,
+) -> RuntimeResult<Option<BTreeSet<String>>> {
+    let active = |grant: &&InteractionGrant| grant.status == GrantStatus::Active;
+    let old: BTreeMap<_, _> = installed
+        .iter()
+        .filter(active)
+        .map(|grant| (grant.grant_id.as_str(), grant))
+        .collect();
+    let new: BTreeMap<_, _> = current
+        .iter()
+        .filter(active)
+        .map(|grant| (grant.grant_id.as_str(), grant))
+        .collect();
+    let mut keys = BTreeSet::new();
+    for (&id, &grant) in &old {
+        if new.get(id) == Some(&grant) {
+            continue;
+        }
+        if scoped_writes && grant.surface == InteractionSurface::RawSubmission {
+            // Removed permissions take effect immediately. An installed DENY
+            // remains in force until the approved replacement is activated.
+            if grant.effect == GrantEffect::Allow {
+                keys.insert(write_restriction_key(base, grant)?);
+            }
+            continue;
+        }
+        if grant.surface != InteractionSurface::EthCall {
+            return Ok(None);
+        }
+        if grant.effect == GrantEffect::Allow {
+            keys.insert(read_restriction_key(
+                base,
+                &grant.runtime_binding_id,
+                grant.selector,
+                Some(id),
+            )?);
+        }
+    }
+    for (&id, &grant) in &new {
+        if old.get(id) == Some(&grant) {
+            continue;
+        }
+        if scoped_writes && grant.surface == InteractionSurface::RawSubmission {
+            grant.validate()?;
+            // A caller can hold multiple roles. Suppress every installed path
+            // to this downstream method until the signed DENY is installed.
+            if grant.effect == GrantEffect::Deny {
+                for allowed in old.values().filter(|prior| {
+                    prior.surface == grant.surface && prior.effect == GrantEffect::Allow
+                        && prior.runtime_binding_id == grant.runtime_binding_id
+                        && prior.selector == grant.selector
+                }) {
+                    keys.insert(write_restriction_key(base, allowed)?);
+                }
+            }
+            continue;
+        }
+        if grant.surface != InteractionSurface::EthCall {
+            return Ok(None);
+        }
+        if grant.effect == GrantEffect::Deny {
+            keys.insert(read_restriction_key(
+                base,
+                &grant.runtime_binding_id,
+                grant.selector,
+                None,
+            )?);
+        }
+    }
+    Ok(Some(keys))
+}
+
 /// Produced by matching a trusted frame to a reviewed profile and installed
 /// method registration. The interaction ID labels evidence, not grant authority.
 pub struct RequiredMethodInteraction<'a> {
@@ -185,6 +311,52 @@ impl InteractionGrantSet {
         subjects: &impl CurrentInteractionSubjects,
         now_ns: u64,
     ) -> RuntimeResult<Vec<MatchedInteraction>> {
+        self.match_restricted_interactions(
+            required_interactions,
+            scope,
+            subjects,
+            now_ns,
+            None,
+            None,
+        )
+    }
+
+    pub fn match_read_role(
+        &self,
+        required: RequiredMethodInteraction<'_>,
+        scope: &GrantScope<'_>,
+        subjects: &impl CurrentInteractionSubjects,
+        now_ns: u64,
+        common_roles: &mut BTreeSet<String>,
+    ) -> RuntimeResult<Vec<MatchedInteraction>> {
+        if scope.surface != InteractionSurface::EthCall {
+            return Err(RuntimeError::InvalidAuthorization);
+        }
+        self.match_restricted_interactions(
+            &[required],
+            scope,
+            subjects,
+            now_ns,
+            Some(common_roles),
+            None,
+        )
+    }
+
+    pub fn match_restricted_interactions(
+        &self,
+        required_interactions: &[RequiredMethodInteraction<'_>],
+        scope: &GrantScope<'_>,
+        subjects: &impl CurrentInteractionSubjects,
+        now_ns: u64,
+        mut common_roles: Option<&mut BTreeSet<String>>,
+        restrictions: Option<&GrantRestrictions<'_>>,
+    ) -> RuntimeResult<Vec<MatchedInteraction>> {
+        if (common_roles.is_some() && scope.surface != InteractionSurface::EthCall)
+            || (restrictions.is_some()
+                && !matches!(scope.surface, InteractionSurface::EthCall | InteractionSurface::RawSubmission))
+        {
+            return Err(RuntimeError::InvalidAuthorization);
+        }
         self.validate()?;
         subjects.require_current(now_ns)?;
         if self.status != GrantStatus::Active
@@ -216,21 +388,70 @@ impl InteractionGrantSet {
         }
         let mut matches = Vec::with_capacity(required_interactions.len());
         for required in required_interactions {
+            if scope.surface == InteractionSurface::EthCall
+                && let Some(restrictions) = restrictions
+                && restrictions.deny_keys.contains(&read_restriction_key(
+                    restrictions.base_activation,
+                    required.runtime_binding_id,
+                    required.selector,
+                    None,
+                )?)
+            {
+                return Err(RuntimeError::Denied);
+            }
             let mut allowed = BTreeSet::new();
+            let mut granted_roles = BTreeSet::new();
             for grant in by_interaction
                 .get(&(required.runtime_binding_id, required.selector))
                 .into_iter()
                 .flatten()
             {
-                if subjects.matches(&grant.subject)? {
+                let applicable = match (&common_roles, &grant.subject) {
+                    (Some(_), GrantSubject::User { id }) => {
+                        subjects
+                            .invocation_authorization()?
+                            .facts()
+                            .actor_principal_id
+                            == *id
+                    }
+                    _ => subjects.matches(&grant.subject)?,
+                };
+                if applicable {
                     if grant.effect == GrantEffect::Deny {
                         return Err(RuntimeError::Denied);
+                    }
+                    if let Some(restrictions) = restrictions {
+                        let key = match scope.surface {
+                            InteractionSurface::EthCall => read_restriction_key(
+                                restrictions.base_activation, &grant.runtime_binding_id,
+                                grant.selector, Some(&grant.grant_id),
+                            )?,
+                            InteractionSurface::RawSubmission => write_restriction_key(
+                                restrictions.base_activation, grant,
+                            )?,
+                            _ => return Err(RuntimeError::InvalidAuthorization),
+                        };
+                        if restrictions.deny_keys.contains(&key) {
+                            continue;
+                        }
+                    }
+                    if let Some(roles) = common_roles.as_ref() {
+                        let GrantSubject::Role { id } = &grant.subject else {
+                            continue;
+                        };
+                        if !roles.contains(id) {
+                            continue;
+                        }
+                        granted_roles.insert(id.clone());
                     }
                     allowed.insert(grant.grant_id.clone());
                 }
             }
             if allowed.is_empty() {
                 return Err(RuntimeError::Denied);
+            }
+            if let Some(roles) = common_roles.as_deref_mut() {
+                roles.retain(|role| granted_roles.contains(role));
             }
             matches.push(MatchedInteraction {
                 interaction_id: required.interaction_id.into(),

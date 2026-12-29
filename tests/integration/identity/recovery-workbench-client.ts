@@ -15,7 +15,7 @@ import {
   mutateRecoveryWorkbench,
   readRecoveryWorkbench,
 } from '../../../apps/admin-web/app/api/v1/ui/local-recovery-workbench.js';
-import { recoverySavedReview } from '../../../apps/admin-web/lib/recovery-workflow.js';
+import { recoverySavedReview } from '../../../apps/admin-web/lib/workbench-shared/lib/recovery-workflow.js';
 import {
   digest,
   type GovernanceActor,

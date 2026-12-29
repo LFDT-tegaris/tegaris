@@ -50,8 +50,24 @@ BEGIN
     AND invitation.bootstrap_mandate_id=NEW.mandate_id AND invitation.bootstrap_platform_participant_id=NEW.platform_participant_id
     AND invitation.privacy_domain_id=(NEW.candidate->>'privacyDomainId')::uuid
     AND invitation.recipient_issuer=NEW.candidate->>'recipientIssuer'
-    AND invitation.recipient_subject=NEW.candidate->>'recipientSubject'
     AND invitation.recipient_audience=NEW.candidate->>'recipientAudience'
+    AND ((invitation.recipient_subject=NEW.candidate->>'recipientSubject' AND NEW.candidate->'secondAdministrator' IS NULL)
+      OR (invitation.recipient_email=NEW.candidate->>'recipientEmail' AND EXISTS (
+        SELECT 1 FROM control.participant_bootstrap_invitee first_invitee
+        JOIN control.participant_bootstrap_invitee second_invitee ON second_invitee.participant_id=first_invitee.participant_id
+          AND second_invitee.mandate_id=first_invitee.mandate_id AND second_invitee.position=2
+        JOIN control.participant_invitation second_invitation ON second_invitation.participant_id=second_invitee.participant_id
+          AND second_invitation.privacy_domain_id=second_invitee.privacy_domain_id AND second_invitation.invitation_id=second_invitee.invitation_id
+        WHERE first_invitee.participant_id=NEW.participant_id AND first_invitee.mandate_id=NEW.mandate_id
+          AND first_invitee.position=1 AND first_invitee.invitation_id=NEW.invitation_id
+          AND first_invitee.privacy_domain_id=invitation.privacy_domain_id AND first_invitee.state<>'CANCELLED'
+          AND second_invitee.state<>'CANCELLED' AND second_invitee.privacy_domain_id=invitation.privacy_domain_id
+          AND second_invitee.invitation_id::text=NEW.candidate#>>'{secondAdministrator,invitationId}'
+          AND second_invitation.recipient_email=NEW.candidate#>>'{secondAdministrator,recipientEmail}'
+          AND second_invitation.recipient_email<>invitation.recipient_email
+          AND second_invitation.recipient_issuer=invitation.recipient_issuer AND second_invitation.recipient_audience=invitation.recipient_audience
+          AND second_invitation.intended_role_id=invitation.intended_role_id AND second_invitation.bootstrap_mandate_id=NEW.mandate_id
+          AND second_invitation.bootstrap_platform_participant_id=NEW.platform_participant_id)))
  ) INTO valid_target;
  PERFORM openpc.set_request_context(original_mode,original_participant,original_privacy,original_operation,original_action,original_privacy IS NOT NULL);
  IF NOT coalesce(valid_source AND valid_target,false) THEN RAISE EXCEPTION 'PC-AUTH-0002-BOOTSTRAP-PROVENANCE'; END IF;
@@ -78,6 +94,14 @@ BEGIN
     OR NOT ((OLD.state='ACTIVE' AND NEW.state='CLAIM_PENDING' AND NEW.custody_generation=OLD.custody_generation AND NEW.candidate_membership_id IS NOT NULL AND NEW.expires_at>clock_timestamp())
       OR (OLD.state='CLAIM_PENDING' AND NEW.state='ACCEPTED' AND NEW.custody_generation=OLD.custody_generation AND NEW.candidate_membership_id=OLD.candidate_membership_id
         AND NEW.candidate_session_id=OLD.candidate_session_id AND NEW.accepted_membership_id=OLD.candidate_membership_id AND NEW.expires_at>clock_timestamp())
+      OR (OLD.state='ACTIVE' AND NEW.state='ACCEPTED' AND OLD.candidate->'secondAdministrator' IS NOT NULL
+        AND NEW.custody_generation=OLD.custody_generation AND NEW.expires_at>clock_timestamp()
+        AND NEW.candidate_membership_id IS NULL AND NEW.candidate_session_id IS NULL
+        AND (SELECT count(*) FROM control.participant_bootstrap_invitee invitee
+          WHERE invitee.participant_id=OLD.participant_id AND invitee.mandate_id=OLD.mandate_id AND invitee.state='READY')=2
+        AND EXISTS (SELECT 1 FROM control.participant_bootstrap_invitee invitee
+          WHERE invitee.participant_id=OLD.participant_id AND invitee.mandate_id=OLD.mandate_id
+            AND invitee.state='READY' AND invitee.membership_id=NEW.accepted_membership_id))
       OR (NEW.state='ACTIVE' AND NEW.custody_generation=OLD.custody_generation+1 AND NEW.candidate_membership_id IS NULL AND NEW.candidate_session_id IS NULL AND NEW.expires_at>clock_timestamp())
       OR (NEW.state IN ('CANCELLED','RECOVERY_REQUIRED') AND NEW.custody_generation=OLD.custody_generation AND NEW.candidate_membership_id IS NOT DISTINCT FROM OLD.candidate_membership_id AND NEW.candidate_session_id IS NOT DISTINCT FROM OLD.candidate_session_id)) THEN RAISE EXCEPTION 'PC-AUTH-0002'; END IF;
  END IF;

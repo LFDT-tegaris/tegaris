@@ -27,9 +27,16 @@ pub struct WritePreflight {
     completed_at_ms: u64,
     valid_until_ms: u64,
     exchanges: Vec<(Digest, Digest)>,
+    #[serde(skip)]
+    root_code: ([u8; 20], Digest, usize),
 }
 
 impl WritePreflight {
+    pub(crate) fn root_code(&self, maximum_response_bytes: usize) -> Option<([u8; 20], &Digest)> {
+        let (address, digest, response_bytes) = &self.root_code;
+        (*response_bytes <= maximum_response_bytes).then_some((*address, digest))
+    }
+
     pub fn digest(&self) -> RuntimeResult<Digest> {
         canonical_bytes(&("openpc:write-preflight:v1", self)).map(Digest::of)
     }
@@ -43,18 +50,49 @@ impl WritePreflight {
         route_witness_set_digest: &Digest,
         now_ms: u64,
     ) -> RuntimeResult<()> {
+        if self.exchanges.len() != MAX_CALLS {
+            return Err(RuntimeError::GenerationMismatch);
+        }
+        self.validate_binding(connection, request, transaction, anchor, route_witness_set_digest, now_ms)
+    }
+
+    pub(crate) fn validate_binding(
+        &self,
+        connection: &ConnectionRecord,
+        request: &RuntimeRequest,
+        transaction: &SignedTransaction,
+        anchor: &VerifiedChainAnchor,
+        route_witness_set_digest: &Digest,
+        now_ms: u64,
+    ) -> RuntimeResult<()> {
         if &self.connection != connection
             || self.request_digest != request.request_digest
             || &self.transaction_hash != transaction.hash()
             || self.anchor_digest != anchor.anchor().semantic_digest()?
             || &self.route_witness_set_digest != route_witness_set_digest
-            || self.exchanges.len() != MAX_CALLS
             || now_ms < self.completed_at_ms
             || now_ms >= self.valid_until_ms
         {
             return Err(RuntimeError::GenerationMismatch);
         }
         Ok(())
+    }
+
+    /// Only the signed CIGL observer can supply this validated closing exchange.
+    pub(crate) fn close_with_cigl(
+        mut self,
+        exchange: (Digest, Digest),
+        completed_at_ms: u64,
+    ) -> RuntimeResult<Self> {
+        if self.exchanges.len() != MAX_CALLS - 1
+            || completed_at_ms < self.completed_at_ms
+            || completed_at_ms >= self.valid_until_ms
+        {
+            return Err(RuntimeError::GenerationMismatch);
+        }
+        self.exchanges.push(exchange);
+        self.completed_at_ms = completed_at_ms;
+        Ok(self)
     }
 
     pub fn valid_until_ms(&self) -> u64 {
@@ -104,6 +142,7 @@ impl PreflightAnchor {
         transaction: &SignedTransaction,
         anchor: &VerifiedChainAnchor,
         route_witness_set_digest: &Digest,
+        close_in_cigl: bool,
         deadline: Instant,
         revalidate: &(dyn Fn() -> RuntimeResult<()> + Sync),
     ) -> RuntimeResult<WritePreflight> {
@@ -145,35 +184,29 @@ impl PreflightAnchor {
         };
         let selector =
             json!({"blockHash":rpc_hash(&anchor.anchor().block_hash),"requireCanonical":true});
-        let code = observer
-            .rpc(
-                "eth_getCode",
-                json!([hex(&invocation.contract_address), selector]),
+        let sender = hex(transaction.signer());
+        let [(code, code_response_bytes), (signer_code, _), (nonce, _), (balance, _)] = observer
+            .rpc_group_limited(
+                [
+                    ("eth_getCode", json!([hex(&invocation.contract_address), selector])),
+                    ("eth_getCode", json!([sender, selector])),
+                    ("eth_getTransactionCount", json!([sender, selector])),
+                    ("eth_getBalance", json!([sender, selector])),
+                ],
+                usize::MAX,
             )
             .await?;
         let code = data(&code, MAX_CODE_BYTES)?;
-        if code.is_empty() || Digest::of(&code) != invocation.code_digest {
+        let code_digest = Digest::of(&code);
+        if code.is_empty() || code_digest != invocation.code_digest {
             return Err(RuntimeError::GenerationMismatch);
         }
-        let sender = hex(transaction.signer());
-        let signer_code = observer
-            .rpc("eth_getCode", json!([sender, selector]))
-            .await?;
         if !data(&signer_code, MAX_CODE_BYTES)?.is_empty() {
             return Err(RuntimeError::Denied);
         }
-        let nonce = observer
-            .rpc("eth_getTransactionCount", json!([sender, selector]))
-            .await?;
-        // A higher nonce can queue behind an earlier pending transaction. Only a
-        // nonce already consumed in this canonical state is definitely stale here;
-        // the durable sender/nonce claim separately prevents local conflicts.
         if quantity_u64(&nonce)? > transaction.nonce() {
             return Err(RuntimeError::Denied);
         }
-        let balance = observer
-            .rpc("eth_getBalance", json!([sender, selector]))
-            .await?;
         let minimum_balance = maximum_cost(
             transaction.value(),
             transaction.maximum_fee(),
@@ -184,10 +217,12 @@ impl PreflightAnchor {
         }
         // Detect a changed head or canonical mapping across the observations. A
         // fresh timestamp on an old certification block cannot satisfy this check.
-        let final_header = observer
-            .rpc("eth_getBlockByNumber", json!(["latest", false]))
-            .await?;
-        validate_header(&final_header, anchor.anchor(), transaction)?;
+        if !close_in_cigl {
+            let final_header = observer
+                .rpc("eth_getBlockByNumber", json!(["latest", false]))
+                .await?;
+            validate_header(&final_header, anchor.anchor(), transaction)?;
+        }
         revalidate()?;
         let completed_at_ms =
             crate::provider_connection::now_ms().map_err(|_| RuntimeError::RuntimeUnavailable)?;
@@ -201,8 +236,9 @@ impl PreflightAnchor {
             completed_at_ms,
             valid_until_ms,
             exchanges: observer.exchanges,
+            root_code: (invocation.contract_address, code_digest, code_response_bytes),
         };
-        proof.validate(
+        proof.validate_binding(
             connection
                 .record()
                 .map_err(|_| RuntimeError::GenerationMismatch)?,
@@ -289,20 +325,31 @@ async fn select_signed_anchor(
         maximum_depth: 8,
         purpose: "preflight",
     };
-    if quantity_u64(&observer.rpc("eth_chainId", json!([])).await?)? != transaction.chain_id() {
-        return Err(RuntimeError::GenerationMismatch);
-    }
-    let genesis = observer
-        .rpc("eth_getBlockByNumber", json!(["0x0", false]))
-        .await?;
-    if genesis.get("hash") != Some(&json!(rpc_hash(genesis_digest)))
+    let [chain_id, genesis, header] = if request.deployment.is_none() {
+        observer
+            .rpc_group([
+                ("eth_chainId", json!([])),
+                ("eth_getBlockByNumber", json!(["0x0", false])),
+                ("eth_getBlockByNumber", json!(["latest", false])),
+            ])
+            .await?
+    } else {
+        [
+            observer.rpc("eth_chainId", json!([])).await?,
+            observer
+                .rpc("eth_getBlockByNumber", json!(["0x0", false]))
+                .await?,
+            observer
+                .rpc("eth_getBlockByNumber", json!(["latest", false]))
+                .await?,
+        ]
+    };
+    if quantity_u64(&chain_id)? != transaction.chain_id()
+        || genesis.get("hash") != Some(&json!(rpc_hash(genesis_digest)))
         || genesis.get("number") != Some(&json!("0x0"))
     {
         return Err(RuntimeError::GenerationMismatch);
     }
-    let header = observer
-        .rpc("eth_getBlockByNumber", json!(["latest", false]))
-        .await?;
     let proof = PreflightAnchor {
         connection: record,
         request_digest: request.request_digest.clone(),
@@ -340,7 +387,7 @@ fn validate_submission(
     }
     Ok(())
 }
-fn header_digest(value: &Value) -> RuntimeResult<Digest> {
+pub(crate) fn header_digest(value: &Value) -> RuntimeResult<Digest> {
     if data(value, 32)?.len() != 32 {
         return Err(RuntimeError::ResponseWithheld);
     }

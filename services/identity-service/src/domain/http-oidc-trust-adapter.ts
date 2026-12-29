@@ -37,28 +37,31 @@ const membershipHintsSchema = z.object({
   openpc_participant_id: z.uuid(),
 });
 
+const verifiedEmailSchema = z.object({
+  email: z.email().max(254),
+  email_verified: z.literal(true),
+});
+
 export interface HttpOidcTrustOptions {
   readonly allowInsecureHttp?: boolean;
+  readonly clientSecret?: string;
 }
 
 function permitted(url: URL, allowInsecureHttp: boolean): boolean {
   return url.protocol === 'https:' || (allowInsecureHttp && url.protocol === 'http:');
 }
 
-/** Shared cryptographic boundary. It never infers an OpenPC principal from a provider label. */
+/** Shared cryptographic boundary. It never infers a Tegaris principal from a provider label. */
 async function exchangeCode(input: OidcCodeExchange, options: HttpOidcTrustOptions) {
   try {
     const issuer = new URL(input.issuer);
     if (!permitted(issuer, options.allowInsecureHttp === true)) return undefined;
-    const allowInsecureEndpoints =
-      issuer.protocol === 'http:' && options.allowInsecureHttp === true;
     const discoveryUrl = new URL(issuer);
     discoveryUrl.pathname = `${issuer.pathname.replace(/\/+$/u, '')}/.well-known/openid-configuration`;
     discoveryUrl.search = '';
     discoveryUrl.hash = '';
     const discoveryResponse = await fetch(discoveryUrl, {
       headers: { accept: 'application/json' },
-      redirect: 'error',
       signal: AbortSignal.timeout(localQaExecutionTimeoutMs(5_000)),
     });
     if (!discoveryResponse.ok) return undefined;
@@ -67,17 +70,25 @@ async function exchangeCode(input: OidcCodeExchange, options: HttpOidcTrustOptio
     const jwksUri = new URL(discovery.jwks_uri);
     if (
       discovery.issuer !== input.issuer ||
-      !permitted(tokenEndpoint, allowInsecureEndpoints) ||
-      !permitted(jwksUri, allowInsecureEndpoints)
+      !permitted(tokenEndpoint, options.allowInsecureHttp === true) ||
+      !permitted(jwksUri, options.allowInsecureHttp === true) ||
+      (options.clientSecret !== undefined &&
+        (tokenEndpoint.origin !== issuer.origin ||
+          !!tokenEndpoint.username ||
+          !!tokenEndpoint.password))
     ) {
       return undefined;
     }
     const tokenResponse = await fetch(tokenEndpoint, {
       method: 'POST',
-      redirect: 'error',
       headers: {
         'accept': 'application/json',
         'content-type': 'application/x-www-form-urlencoded',
+        ...(options.clientSecret === undefined
+          ? {}
+          : {
+              authorization: `Basic ${Buffer.from(`${encodeURIComponent(input.clientId)}:${encodeURIComponent(options.clientSecret)}`).toString('base64')}`,
+            }),
       },
       body: new URLSearchParams({
         grant_type: 'authorization_code',
@@ -104,10 +115,12 @@ async function exchangeCode(input: OidcCodeExchange, options: HttpOidcTrustOptio
       (claims.auth_time !== undefined && claims.auth_time > claims.iat)
     )
       return undefined;
+    const verifiedEmail = verifiedEmailSchema.safeParse(verified.payload);
     const identity: VerifiedOidcIdentity = {
       nonce: claims.nonce,
       issuer: input.issuer,
       subject: claims.sub,
+      ...(verifiedEmail.success ? { verifiedEmail: verifiedEmail.data.email } : {}),
       audience: input.clientId,
       authorizedParty: claims.azp,
       issuedAt: new Date(claims.iat * 1_000),
@@ -140,7 +153,11 @@ export function createHttpOidcTrustAdapter(
       const verified = await exchangeCode(input, options);
       if (!verified) return undefined;
       const hints = membershipHintsSchema.safeParse(verified.payload);
-      if (!hints.success) return undefined;
+      if (!hints.success) {
+        // Record only the failed boundary, never provider claims or tokens.
+        process.stderr.write('OPENPC_OIDC_LOGIN_REJECT|stage=missing_context_hints\n');
+        return undefined;
+      }
       return {
         ...verified.identity,
         principalId: hints.data.openpc_principal_id,
@@ -150,7 +167,7 @@ export function createHttpOidcTrustAdapter(
   };
 }
 
-/** Onboarding proof uses standard signed identity claims, with no pre-existing OpenPC membership. */
+/** Onboarding proof uses standard signed identity claims, with no pre-existing Tegaris membership. */
 export function createHttpOidcIdentityProofAdapter(
   options: HttpOidcTrustOptions = {},
 ): OidcIdentityProofAdapter {

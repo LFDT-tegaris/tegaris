@@ -1,3 +1,4 @@
+import { participantEnvelopeSigningProfileDigest } from '../../../../packages/security-kernel/src/identity-envelope/participant-generated.ts';
 import { identityEnvelopeSigningProfileDigest } from '../../../../packages/security-kernel/src/identity-envelope/generated.ts';
 /** Immutable original admission plus a single versioned custody cutover. No
  * arbitrary selector update, predecessor resurrection or retirement follows. */
@@ -12,6 +13,8 @@ BEGIN
     AND NOT pg_has_role(current_user,'openpc_control_owner','MEMBER')) THEN
    RAISE EXCEPTION 'DATA-6021-ENVELOPE-SIGNING-INSTALLATION-AUTHORITY'; END IF;
  ELSE
+  IF NEW.profile_digest=decode('${participantEnvelopeSigningProfileDigest.slice(7)}','hex') THEN
+   RAISE EXCEPTION 'DATA-6020-ENVELOPE-SIGNING-SELECTION'; END IF;
   PERFORM openpc.assert_request_context(true);
   IF openpc.current_action_intent_id()<>'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1'
    OR NOT openpc.matches_participant(NEW.participant_id) OR NOT openpc.matches_privacy(NEW.privacy_domain_id)
@@ -37,13 +40,13 @@ BEGIN
       AND (proof.request->>'challengeExpiresAtNs')::numeric<=floor(extract(epoch from clock_timestamp())*1000000)*1000)
    THEN RAISE EXCEPTION 'PC-AUTH-0005-ENVELOPE-SIGNING-CUTOVER-PROVENANCE'; END IF;
  END IF;
- IF NEW.profile_digest<>decode('${identityEnvelopeSigningProfileDigest.slice(7)}','hex') OR NOT EXISTS(
+ IF NEW.profile_digest NOT IN (decode('${identityEnvelopeSigningProfileDigest.slice(7)}','hex'),decode('${participantEnvelopeSigningProfileDigest.slice(7)}','hex')) OR NOT EXISTS(
   SELECT 1 FROM control.business_signing_key k JOIN control.business_signing_key_state life USING(participant_id,privacy_domain_id,signer_id)
    JOIN control.credential credential ON credential.participant_id=k.participant_id AND credential.credential_id=k.workload_credential_id
    JOIN control.principal principal ON principal.participant_id=credential.participant_id AND principal.principal_id=credential.principal_id
    JOIN control.participant participant ON participant.participant_id=k.participant_id
    WHERE k.participant_id=NEW.participant_id AND k.privacy_domain_id=NEW.privacy_domain_id AND k.signer_id=NEW.signer_id
-    AND k.environment_id=NEW.environment_id AND k.signing_purpose_code=371 AND life.state='ACTIVE'
+    AND k.environment_id=NEW.environment_id AND k.signing_purpose_code=CASE NEW.profile_digest WHEN decode('${participantEnvelopeSigningProfileDigest.slice(7)}','hex') THEN 377 ELSE 371 END AND life.state='ACTIVE'
     AND k.valid_from_ns<=floor(extract(epoch from clock_timestamp())*1000000)*1000 AND k.valid_until_ns>floor(extract(epoch from clock_timestamp())*1000000)*1000
     AND credential.state='ACTIVE' AND credential.kind IN('WORKLOAD_OIDC','WORKLOAD_MTLS') AND credential.credential_epoch=k.workload_credential_epoch
     AND credential.valid_from<=clock_timestamp() AND (credential.valid_until IS NULL OR credential.valid_until>clock_timestamp())

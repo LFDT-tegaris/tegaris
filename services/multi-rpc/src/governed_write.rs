@@ -162,6 +162,19 @@ pub async fn submit(
             .map_err(|_| RuntimeError::RuntimeUnavailable)?;
         (started, body, transport)
     };
+    // Log at this signed-send boundary after STARTED is durable, immediately
+    // before the sole provider transport call. Payload bytes remain private.
+    eprintln!(
+        "{}",
+        serde_json::json!({"event":"provider_dispatch_started",
+        "boundary":"signed_send", "method":"eth_sendRawTransaction",
+        "command_id":started.command().command_id, "attempt_id":started.command().attempt_id,
+        "transaction_hash":started.command().request_or_transaction_hash,
+        "request_digest":started.command().immutable_request_digest,
+        "provider_instance_id":started.command().provider_instance_id,
+        "provider_profile_digest":started.command().provider_profile_digest,
+        "correlation_id":started.command().correlation_id})
+    );
     let response = transport.post_json(body, deadline).await;
     let acknowledgement = response.as_ref().ok().is_some_and(|bytes| {
         let Ok(Value::Object(value)) = crate::parse_strict_json(bytes, 4) else {

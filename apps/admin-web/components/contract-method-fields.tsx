@@ -1,320 +1,305 @@
 'use client';
+import { Box, Button, Checkbox, Flex, Heading, Text } from '@chakra-ui/react';
+import { useState } from 'react';
+import { initialPtvFactProfile } from '../lib/workbench-shared/lib/ptv-fact-profile-draft';
+import type { SimulationActor } from '../lib/event-simulation';
+import type { useMethodOptions } from '../lib/use-method-options';
+import { FloatingChakraSelect } from './chakra-select';
+import { FloatingInput } from './floating-field';
+import { SearchCombobox } from './search-combobox';
+import { RuntimeRolePicker } from './runtime-role-picker';
+import { initialPtvRecipientPolicy, PtvMethodFields } from './ptv-method-fields';
 
-import { useCallback, useEffect, useId, useRef, useState } from 'react';
-import { z } from 'zod';
-import {
-  contractMethodChoicesSchema,
-  type ContractMethodChoice,
-} from '../lib/contract-method-choices';
-import { inspectionActorKey, methodPolicyReference } from '../lib/contract-method-inspection';
-import type { PolicyWorkflowActorBinding } from './policy-workflow-storage';
-import { roleCataloguePage } from './role-catalogue';
-import { isSessionTransitionPending, observeSessionTransitions } from './session-transition';
-
-const field =
-  'mt-1 min-w-0 w-full rounded border border-[color:var(--border)] bg-[color:var(--surface)] p-2';
-const button = 'rounded border border-[color:var(--border)] px-3 py-2 text-sm disabled:opacity-50';
-type Bound = { actor: PolicyWorkflowActorBinding };
-
-function useCurrentRead<T extends Bound>(
-  actor: PolicyWorkflowActorBinding | undefined,
-  url: string | undefined,
-  schema: z.ZodType<T>,
-) {
-  const [revision, setRevision] = useState(0);
-  const [paused, setPaused] = useState(isSessionTransitionPending);
-  const [read, setRead] = useState<{
-    key: string;
-    data?: T;
-    status: 'loading' | 'loaded' | 'unavailable';
-  }>();
-  const controller = useRef<AbortController | undefined>(undefined);
-  const actorKey = actor ? inspectionActorKey(actor) : '';
-  const key = JSON.stringify([actorKey, url, revision, paused]);
-  const active = useRef(key);
-  active.current = key;
-  const changing = paused || isSessionTransitionPending();
-  const refresh = useCallback(() => {
-    controller.current?.abort();
-    setRead(undefined);
-    setRevision((value) => value + 1);
-  }, []);
-  useEffect(
-    () =>
-      observeSessionTransitions(
-        () => {
-          setPaused(true);
-          refresh();
-        },
-        (pending) => {
-          setPaused(pending);
-          refresh();
-        },
-      ),
-    [refresh],
-  );
-  useEffect(() => {
-    controller.current?.abort();
-    setRead(undefined);
-    if (!actorKey || !url || changing) return;
-    const pending = new AbortController();
-    controller.current = pending;
-    const current = () => !pending.signal.aborted && active.current === key;
-    setRead({ key, status: 'loading' });
-    void (async () => {
-      try {
-        const response = await fetch(url, {
-          credentials: 'same-origin',
-          cache: 'no-store',
-          signal: AbortSignal.any([pending.signal, AbortSignal.timeout(20_000)]),
-        });
-        if (!response.ok) throw new Error('Read unavailable');
-        const result = schema.parse(await response.json());
-        if (inspectionActorKey(result.actor) !== actorKey) throw new Error('Context changed');
-        if (current()) setRead({ key, data: result, status: 'loaded' });
-      } catch {
-        if (current()) setRead({ key, status: 'unavailable' });
-      }
-    })();
-    return () => pending.abort();
-  }, [key, actorKey, url, schema, changing]);
-  return { read: read?.key === key && !changing ? read : undefined, refresh, changing };
-}
-
-export function ContractMethodSelect({
+type Options = ReturnType<typeof useMethodOptions>;
+export function ContractMethodFields({
   actor,
-  bindingId,
-  abiArtifactId,
-  abiDigest,
-  value,
+  values,
+  options,
   disabled,
-  onSelect,
-}: {
-  actor?: PolicyWorkflowActorBinding;
-  bindingId?: string;
-  abiArtifactId?: string;
-  abiDigest?: string;
-  value: string;
-  disabled: boolean;
-  onSelect(method: ContractMethodChoice): void;
-}) {
-  const id = useId();
-  const reference = bindingId ? methodPolicyReference(bindingId) : undefined;
-  const url = reference
-    ? `/api/v1/ui/contract-method-choices?${new URLSearchParams({ bindingId: reference })}`
-    : undefined;
-  const { read, refresh, changing } = useCurrentRead(actor, url, contractMethodChoicesSchema);
-  const data = read?.data;
-  const confirmed =
-    data &&
-    data.runtimeBindingId === reference &&
-    data.abiArtifactId === abiArtifactId &&
-    data.abiDigest === abiDigest
-      ? data
-      : undefined;
-  if (changing || !actor) return null;
-  return (
-    <div>
-      <label className="block" htmlFor={id}>
-        Contract method
-      </label>
-      <select
-        id={id}
-        className={field}
-        value={confirmed?.methods.some((method) => method.signature === value) ? value : ''}
-        disabled={disabled || !confirmed?.methods.length}
-        onChange={(event) => {
-          const method = confirmed?.methods.find((item) => item.signature === event.target.value);
-          if (method && !disabled && !isSessionTransitionPending()) onSelect(method);
-        }}
-      >
-        <option value="">Select a method</option>
-        {confirmed?.methods.map((method) => (
-          <option key={method.signature} value={method.signature}>
-            {method.signature} · {method.effect === 'READ' ? 'Read data' : 'Change state'}
-          </option>
-        ))}
-      </select>
-      <p className="mt-1 text-sm text-[color:var(--muted)]" role="status">
-        {!reference
-          ? 'Choose a deployed contract from the library to see its methods.'
-          : read?.status === 'loading'
-            ? 'Reading the bound ABI…'
-            : confirmed
-              ? confirmed.methods.length
-                ? 'Methods from the ABI attached to this deployed contract.'
-                : 'The bound ABI contains no functions.'
-              : 'The bound ABI could not be confirmed. Refresh or inspect the method reference below.'}
-      </p>
-      {reference && !confirmed && read?.status !== 'loading' ? (
-        <button type="button" className={button} disabled={disabled} onClick={refresh}>
-          Refresh method choices
-        </button>
-      ) : null}
-    </div>
-  );
-}
-
-export function ContractRoleSelect({
-  actor,
-  selected,
-  disabled,
+  suggestedMethod,
   onChange,
 }: {
-  actor?: PolicyWorkflowActorBinding;
-  selected: string[];
+  actor: SimulationActor;
+  values: Record<string, string>;
+  options: Options;
   disabled: boolean;
-  onChange(roles: string[]): void;
+  suggestedMethod: string;
+  onChange: (changes: Record<string, string>) => void;
 }) {
-  const id = useId();
-  const actorKey = actor ? inspectionActorKey(actor) : '';
-  const [draft, setDraft] = useState({ actorKey, search: '' });
-  const [storedQuery, setStoredQuery] = useState<{
-    actorKey: string;
-    search: string;
-    after?: string;
-  }>({ actorKey, search: '' });
-  const search = draft.actorKey === actorKey ? draft.search : '';
-  const query: { search: string; after?: string } =
-    storedQuery.actorKey === actorKey ? storedQuery : { search: '' };
-  const setQuery = (value: { search: string; after?: string }) =>
-    setStoredQuery({ actorKey, ...value });
-  useEffect(() => {
-    const clear = () => {
-      setDraft({ actorKey: '', search: '' });
-      setStoredQuery({ actorKey: '', search: '' });
-    };
-    return observeSessionTransitions(clear, (pending) => {
-      if (pending) clear();
+  const [methodSearch, setMethodSearch] = useState('');
+  const selected = options.binding;
+  const suggestion = options.suggestion;
+  const choose = (binding: NonNullable<typeof selected>) => {
+    setMethodSearch('');
+    onChange({
+      runtimeBindingId: binding.runtimeBindingId,
+      abiArtifactId: binding.abiArtifactId,
+      abiDigest: binding.abiDigest,
+      canonicalSignature: '',
+      effect: '',
     });
-  }, []);
-  const url = `/api/v1/ui/role-catalogue?${new URLSearchParams({ state: 'ACTIVE', limit: '25', search: query.search, ...(query.after ? { after: query.after } : {}) })}`;
-  const { read, refresh, changing } = useCurrentRead(actor, url, roleCataloguePage);
-  const page = read?.data;
-  const valid =
-    page &&
-    page.items.every(
-      ({ effect }, index) =>
-        effect.participantId === actor?.participantId &&
-        effect.state === 'ACTIVE' &&
-        effect.roleId === `urn:openpc:role:${effect.id}` &&
-        effect.displayName.toLowerCase().includes(query.search.toLowerCase()) &&
-        effect.id > (page.items[index - 1]?.effect.id ?? query.after ?? ''),
-    );
-  const roles = valid ? page.items.map((item) => item.effect) : [];
-  if (changing || !actor) return null;
+  };
+  const records = (options.bindings.data?.items ?? []).flatMap((item) =>
+    item.category === 'bindings' && item.record.state === 'BOUND' ? [item.record] : [],
+  );
+  if (selected && !records.some((entry) => entry.runtimeBindingId === selected.runtimeBindingId))
+    records.push(selected);
+  const methods = options.abi.data ?? [];
+  const methodItems = methods
+    .filter((method) => method.signature.toLowerCase().includes(methodSearch.trim().toLowerCase()))
+    .slice(0, 10)
+    .map((method) => ({
+      value: method.signature,
+      label: `${method.signature} · ${method.effect}`,
+    }));
+  const current = methods.find((method) => method.signature === values.canonicalSignature);
+  if (current && !methodItems.some((item) => item.value === current.signature))
+    methodItems.push({
+      value: current.signature,
+      label: `${current.signature} · ${current.effect}`,
+    });
+  let environments: string[] = [];
+  try {
+    const parsed: unknown = JSON.parse(values.environments || '[]');
+    if (Array.isArray(parsed) && parsed.every((entry) => typeof entry === 'string'))
+      environments = parsed;
+  } catch {}
+  const requiredRoles = values.requiredRoles ? values.requiredRoles.split('\n') : [];
   return (
-    <div className="space-y-2">
-      <label className="block" htmlFor={id}>
-        Add required role
-      </label>
-      <select
-        id={id}
-        className={field}
-        value=""
-        disabled={disabled || !roles.length}
-        onChange={(event) => {
-          const role = roles.find((item) => item.roleId === event.target.value);
-          if (role && !disabled && !selected.includes(role.roleId) && !isSessionTransitionPending())
-            onChange([...selected, role.roleId]);
-        }}
-      >
-        <option value="">Select an active role</option>
-        {roles.map((role) => (
-          <option key={role.id} value={role.roleId} disabled={selected.includes(role.roleId)}>
-            {role.displayName}
-          </option>
-        ))}
-      </select>
-      <div className="grid min-w-0 gap-2 sm:grid-cols-[minmax(0,1fr)_auto]">
-        <label className="grid gap-1 text-sm">
-          Find a role
-          <input
-            className={field}
-            maxLength={160}
-            value={search}
-            onChange={(event) => setDraft({ actorKey, search: event.target.value })}
-          />
-        </label>
-        <button
-          type="button"
-          className={button}
-          disabled={disabled || read?.status === 'loading'}
-          onClick={() => setQuery({ search: search.trim() })}
-        >
-          Search roles
-        </button>
-      </div>
-      <p className="text-sm text-[color:var(--muted)]" role="status">
-        {read?.status === 'loading'
-          ? 'Reading authorized roles…'
-          : valid
-            ? page.authorizedEmpty
-              ? 'No authorized active roles match this search.'
-              : 'Only active roles authorized in this workspace are listed.'
-            : 'Role choices could not be confirmed. Check your account, security key verification and workspace access, then refresh.'}
-      </p>
-      <div className="flex flex-wrap gap-2">
-        {read?.status === 'unavailable' ? (
-          <a className={button} href="/home/session">
-            Check account & security
-          </a>
-        ) : null}
-        <button
-          type="button"
-          className={button}
-          disabled={disabled || read?.status === 'loading'}
-          onClick={refresh}
-        >
-          Refresh roles
-        </button>
-        <button
-          type="button"
-          className={button}
-          disabled={disabled || !query.after || read?.status === 'loading'}
-          onClick={() => setQuery({ search: query.search })}
-        >
-          First role page
-        </button>
-        <button
-          type="button"
-          className={button}
-          disabled={disabled || !valid || !page.nextCursor || read?.status === 'loading'}
-          onClick={() => setQuery({ search: query.search, after: page!.nextCursor! })}
-        >
-          Next role page
-        </button>
-      </div>
-      <p className="text-sm font-medium">
-        {selected.length} required {selected.length === 1 ? 'role' : 'roles'} selected
-      </p>
-      {selected.length ? (
-        <ul className="space-y-2">
-          {selected.map((value, index) => (
-            <li
-              key={`${index}:${value}`}
-              className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded border border-[color:var(--border)] p-2"
+    <Box>
+      {suggestion &&
+        suggestion.state === 'BOUND' &&
+        suggestion.runtimeBindingId !== values.runtimeBindingId && (
+          <Box className="mt-4 border-l-2 border-[var(--ui-link)] pl-4 text-sm">
+            <Text>
+              Continue from {suggestion.displayName ?? suggestion.contractAddress}. Existing draft
+              values stay unchanged until selected.
+            </Text>
+            <Button
+              variant="outline"
+              size="sm"
+              className="mt-2"
+              disabled={disabled}
+              onClick={() => choose(suggestion)}
             >
-              <span className="min-w-0 break-words">
-                {roles.find((role) => role.roleId === value)?.displayName ??
-                  'Existing role reference'}
-              </span>
-              <button
-                type="button"
-                className={button}
-                disabled={disabled}
-                aria-label={`Remove required role ${index + 1}`}
-                onClick={() => {
-                  if (!isSessionTransitionPending())
-                    onChange(selected.filter((_, position) => position !== index));
-                }}
-              >
-                Remove
-              </button>
-            </li>
-          ))}
-        </ul>
-      ) : null}
-    </div>
+              Use linked deployment
+            </Button>
+          </Box>
+        )}
+      {options.suggestedUnavailable && (
+        <Text role="alert" className="mt-3 text-sm text-[var(--ui-warning)]">
+          The linked deployment could not be read. Search for it or retry this page.
+        </Text>
+      )}
+      <SearchCombobox
+        label="Deployed contract"
+        placeholder="Search exact contract address"
+        value={values.runtimeBindingId ?? ''}
+        disabled={disabled}
+        loading={
+          options.bindings.isFetching ||
+          options.input.trim() !== options.search ||
+          options.selected.isFetching
+        }
+        items={records.map((binding) => ({
+          value: binding.runtimeBindingId,
+          label: `${binding.displayName ?? 'Contract'} · ${binding.contractAddress}`,
+        }))}
+        onSearch={options.setInput}
+        onSelect={(id) => {
+          const found = records.find((binding) => binding.runtimeBindingId === id);
+          if (found) choose(found);
+        }}
+      />
+      {options.invalidAddress && (
+        <Text className="text-sm text-[var(--ui-muted)]">
+          Enter a complete contract address to search the owner.
+        </Text>
+      )}
+      {(options.bindings.isError || options.selectedUnavailable) && (
+        <Text role="alert" className="text-sm text-[var(--ui-warning)]">
+          Deployments could not be read in this workspace.
+        </Text>
+      )}
+      {selected && selected.state !== 'BOUND' && (
+        <Text role="alert" className="text-sm text-[var(--ui-warning)]">
+          This deployment is not bound. Choose a bound deployment.
+        </Text>
+      )}
+      <SearchCombobox
+        key={values.runtimeBindingId || 'no-binding'}
+        label="Contract method"
+        placeholder="Search methods in this ABI"
+        value={values.canonicalSignature ?? ''}
+        disabled={
+          disabled ||
+          !selected ||
+          selected.state !== 'BOUND' ||
+          options.abi.isFetching ||
+          options.abi.isError
+        }
+        loading={options.abi.isFetching}
+        items={methodItems}
+        onSearch={setMethodSearch}
+        onSelect={(signature) => {
+          const method = methods.find((entry) => entry.signature === signature);
+          if (method) onChange({ canonicalSignature: method.signature, effect: method.effect });
+        }}
+      />
+      {options.abi.isError && (
+        <Text role="alert" className="text-sm text-[var(--ui-warning)]">
+          The exact ABI could not be verified for this deployment.
+        </Text>
+      )}
+      {selected && (
+        <Text className="text-sm text-[var(--ui-muted)]">
+          Changing the deployment does not change other draft settings. Review them for this
+          deployment.
+        </Text>
+      )}
+      {suggestedMethod &&
+        options.abi.data &&
+        !methods.some((method) => method.signature === suggestedMethod) && (
+          <Text role="alert" className="text-sm text-[var(--ui-warning)]">
+            The linked method is not present in the verified ABI. Select an available method.
+          </Text>
+        )}
+      {suggestedMethod &&
+        current?.signature !== suggestedMethod &&
+        methods.some((method) => method.signature === suggestedMethod) && (
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={disabled}
+            onClick={() => {
+              const method = methods.find((entry) => entry.signature === suggestedMethod);
+              if (method) onChange({ canonicalSignature: method.signature, effect: method.effect });
+            }}
+          >
+            Use linked method {suggestedMethod}
+          </Button>
+        )}
+      {current && (
+        <Text className="text-sm text-[var(--ui-muted)]">
+          Method effect: {current.effect}. This comes from the exact ABI and does not itself grant
+          access.
+        </Text>
+      )}
+      <RuntimeRolePicker
+        actor={actor}
+        label="Required runtime role"
+        roles={requiredRoles}
+        disabled={disabled}
+        onChange={(roles) => onChange({ requiredRoles: roles.join('\n') })}
+      />
+      <div className="grid grid-cols-1 gap-x-4 lg:grid-cols-2">
+        {(
+          [
+            ['approvalRequirement', 'Execution approval', ['NONE', 'SINGLE', 'MAKER_CHECKER']],
+            ['mfaRequirement', 'Execution authentication', ['NONE', 'WEBAUTHN']],
+          ] as const
+        ).map(([name, label, choices]) => (
+          <Box key={name} className="my-4">
+            <FloatingChakraSelect
+              label={label}
+              placeholder="Select an option"
+              required
+              disabled={disabled}
+              value={values[name] ?? ''}
+              options={choices.map((choice) => ({
+                value: choice,
+                label: choice.replaceAll('_', ' '),
+              }))}
+              onChange={(value) => onChange({ [name]: value })}
+            />
+          </Box>
+        ))}
+      </div>
+      <Heading as="h2" className="mt-4 text-sm font-medium">
+        Allowed environments *
+      </Heading>
+      <Flex className="mt-3 flex-wrap gap-x-6 gap-y-3">
+        {['LOCAL', 'DEVELOPMENT', 'TEST', 'PRODUCTION'].map((environment) => (
+          <Checkbox.Root
+            key={environment}
+            colorPalette="blue"
+            checked={environments.includes(environment)}
+            disabled={disabled}
+            onCheckedChange={({ checked }) =>
+              onChange({
+                environments: JSON.stringify(
+                  checked === true
+                    ? [...environments, environment]
+                    : environments.filter((entry) => entry !== environment),
+                ),
+              })
+            }
+          >
+            <Checkbox.HiddenInput />
+            <Checkbox.Control>
+              <Checkbox.Indicator />
+            </Checkbox.Control>
+            <Checkbox.Label className="ml-2 cursor-pointer text-sm">{environment}</Checkbox.Label>
+          </Checkbox.Root>
+        ))}
+      </Flex>
+      <div className="mt-2 grid grid-cols-1 gap-x-4 lg:grid-cols-2">
+        {(
+          [
+            ['argumentRuleVersionId', 'Existing argument rule version reference', false],
+            ['rpcMethodPolicyDigest', 'RPC method policy digest', true],
+            ['nestedCallSetDigest', 'Nested call set digest', true],
+          ] as const
+        ).map(([name, label, required]) => (
+          <FloatingInput
+            key={name}
+            label={label}
+            required={required}
+            disabled={disabled}
+            value={values[name] ?? ''}
+            onChange={(event) => onChange({ [name]: event.target.value })}
+          />
+        ))}
+      </div>
+      {(values.effect === 'WRITE' || values.ptvRecipientPolicy) && (
+        <Checkbox.Root
+          colorPalette="blue"
+          checked={!!values.ptvRecipientPolicy}
+          disabled={disabled}
+          onCheckedChange={({ checked }) =>
+            onChange({
+              ptvRecipientPolicy: checked === true ? initialPtvRecipientPolicy : '',
+              ptvFactAdmissionProfile:
+                checked === true
+                  ? initialPtvFactProfile(actor.participantId, actor.privacyDomainId)
+                  : '',
+            })
+          }
+        >
+          <Checkbox.HiddenInput />
+          <Checkbox.Control>
+            <Checkbox.Indicator />
+          </Checkbox.Control>
+          <Checkbox.Label className="ml-2 cursor-pointer text-sm">
+            Enable private transaction visibility
+          </Checkbox.Label>
+        </Checkbox.Root>
+      )}
+      {values.ptvRecipientPolicy && values.effect !== 'WRITE' && (
+        <Text role="alert" className="mt-3 text-sm text-[var(--ui-warning)]">
+          Private transaction visibility requires a write method. Choose a write method or turn it
+          off before review.
+        </Text>
+      )}
+      {values.ptvRecipientPolicy && (
+        <PtvMethodFields
+          actor={actor}
+          recipient={values.ptvRecipientPolicy}
+          fact={values.ptvFactAdmissionProfile ?? ''}
+          disabled={disabled}
+          onChange={onChange}
+        />
+      )}
+    </Box>
   );
 }

@@ -1,40 +1,28 @@
-# Changelog
+# Change log
 
-## v0.9.0 (in preparation)
+## v0.10.0 (proposed source prerelease)
 
-The source and documentation are published in this repository; the v0.9.0 tag has not yet been published. See the [release notes](docs/releases/v0.9.0.md) for the getting-started checks, validation limits and known issues.
+### Administration and access
 
-### Included source
+- Admin Web supports Participant onboarding, contract and ABI registration, method allocation and scoped role assignments.
+- READ and WRITE policies control access to individual contract methods. Contract interaction grants govern nested calls.
+- Private transaction visibility controls access to transaction details and receipts. Event policies cover historical logs and live subscriptions.
+- The optional Privacy Explorer module profile requires separate listener configuration.
 
-- Application privacy and policy administration services, public configuration sources and machine-readable interfaces.
-- An administration console for identity, contract, policy, approval, runtime and evidence workflows.
-- A Linux development workspace using synthetic identities and isolated data.
-- Contributor guidance, governance, security contacts, architecture and integration documentation.
+### Installation and compatibility
 
-### Console
+- Use fresh storage for the [compact PostgreSQL installer](migrations/postgres/compact-v1/README.md). Existing database upgrades are unsupported. See the [migration differences](docs/releases/compatibility.md).
+- The installer and database verify the distributed configuration schema and five named profiles against pinned digests.
+- The module toolchain lock no longer contains workstation paths. Keep the original lock with any earlier installation.
 
-- Avoid repeated “Checking your session…” screens when navigating within a verified workspace.
-- Preserve the organization selected by an invitation when opening its sign-in page.
-- Show loading while approvals and release details are being read, then display the workflow or the reported error.
+### Distribution
 
-### Runtime and interactive demo
+- The [source checks](docs/development/testing.md#check-the-source-tree) cover documentation, migrations, generated files and Compose configuration.
+- Historical scanner evidence and private trace datasets are excluded. The recovery and capacity profiles retain their signatures.
+- Package metadata and bundled notices follow the [project licensing model](LICENSING.md). The transaction parsing example uses synthetic data.
 
-- Match RPC read permissions to the operation and data classes requested by the application.
-- Preserve runtime preparation during discovery reconnection and coordinate request validation with authority refresh.
-- Add an account-free hosted demo with three permitted contract reads and three access-boundary examples.
+See the [release notes](docs/releases/v0.10.0.md) for installation instructions and limits.
 
-### Documentation
+## v0.9.0 (untagged baseline)
 
-- Expanded setup, architecture, integration, interface, security and console guidance.
-- Added testing, configuration, operations, glossary and structured validation guides.
-- Documented HTTPS development sign-in and its separate internal certificate requirements.
-- Prepared code/documentation license declarations and contribution guidance.
-- Replaced customer-specific console examples with neutral synthetic examples.
-
-### Known limitations
-
-- The separate synthetic balance-read workflow remains unqualified: its intended permitted request returned an authorization denial. The six hosted demo examples have their own verified scope.
-- Persistent hosted operation, credential continuity, performance and production deployment require further validation.
-- No supported upgrade path from unpublished development builds is provided.
-
-These entries describe the source available for v0.9.0. Included source and passing component tests do not establish that every documented workflow is qualified.
+The [original change log](https://github.com/LFDT-tegaris/tegaris/blob/582b232d470f044d69440f2b99c722c736d08bc8/CHANGELOG.md) and [preparation notes](docs/releases/v0.9.0.md) describe the earlier console, runtime and hosted demo.

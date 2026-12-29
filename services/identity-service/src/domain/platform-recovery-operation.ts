@@ -43,12 +43,6 @@ export function assertPlatformRecoveryOperation(
     // The existing commit owner derives and verifies the pending successor, readiness and all effects.
     return;
   }
-  if (
-    intent.completionSourceDigest &&
-    ['ID-OP-ENVELOPE-CREATE', 'ID-OP-ENVELOPE-ACTIVATE'].includes(catalogOperationId) &&
-    resourceId === plan.administrators[0]?.envelopeId
-  )
-    return fail();
   if (catalogOperationId === 'ID-OP-ENVELOPE-CREATE') {
     const value = typedEnvelopeCreateCandidate.parse(candidate);
     const administrator = plan.administrators.find((v) => v.envelopeId === resourceId);

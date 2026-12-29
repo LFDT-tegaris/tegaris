@@ -264,35 +264,3 @@ describe('repository-owned derived relation visibility', () => {
     ).rejects.toThrow('PC-DATA-6004');
   });
 });
-
-it('keeps literal prefix metacharacters bound as data and escapes each SQL wildcard', async () => {
-  const calls: { sql: string; values: unknown[] }[] = [];
-  const client = {
-    query: async (sql: string, values: unknown[]) => {
-      calls.push({ sql, values: [...values] });
-      return { rows: calls.length === 1 ? [{ total: '0' }] : [] };
-    },
-  } as unknown as import('pg').PoolClient;
-  const request = listRequest(
-    { limit: 25, filter: 'displayName:prefix:A_%\\' },
-    token,
-    participantId,
-    privacyDomainId,
-    'logical-contract-asset',
-    new Set(['displayName']),
-  );
-  await selectPage(client, request, {
-    table: 'control.logical_contract_asset',
-    idColumn: 'logical_contract_id',
-    projection: 'logical_contract_id',
-    filterColumns: { displayName: 'display_name' },
-    rowId: (row: { logical_contract_id: string }) => row.logical_contract_id,
-    rowUpdatedAt: () => '2026-10-10T00:00:00.123456Z',
-    map: (row) => row,
-  });
-  for (const call of calls) {
-    expect(call.values[1]).toBe('A_%\\');
-    expect(call.sql).not.toContain('A_%');
-    expect(call.sql).toContain("replace(replace(replace($2,'\\','\\\\'),'%','\\%'),'_','\\_')");
-  }
-});

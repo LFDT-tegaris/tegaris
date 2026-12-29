@@ -14,6 +14,11 @@ use pc_facts_core::{
 use thiserror::Error;
 
 mod local;
+mod ptv;
+pub use ptv::{
+    CurrentPtvLookup, PtvAdmissionReceipt, PtvShardArtifact, VerifiedPtvAdmissionReceipt,
+    VerifiedPtvIndex,
+};
 mod relationship;
 pub(crate) mod shard;
 pub use local::{LocalFactContext, VerifiedLocalFacts};
@@ -293,7 +298,9 @@ impl FactSignatureVerifier {
         validate_pc_cbor(payload)?;
         if matches!(
             schema_id,
-            pc_facts_core::FACT_RECORD_SCHEMA_ID | pc_facts_core::RELATIONSHIP_FACT_SCHEMA_ID
+            pc_facts_core::FACT_RECORD_SCHEMA_ID
+                | pc_facts_core::RELATIONSHIP_FACT_SCHEMA_ID
+                | pc_facts_core::PTV_FACT_SCHEMA_ID
         ) {
             check_record_key(payload, &self.key_id)?;
             let value = decode_value(payload)?;

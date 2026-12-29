@@ -1,8 +1,8 @@
 {
   "name": "@openpc/identity-service",
   "version": "2.0.0-r1",
-  "license": "Apache-2.0",
   "private": true,
+  "license": "Apache-2.0",
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
@@ -14,11 +14,13 @@
     "build:local-signing-provider": "bash ../../scripts/maintenance/run-project.sh -- pnpm exec esbuild ../../scripts/operations/local-signing-provider-runtime.ts --bundle --platform=node --format=esm --banner:js=\"import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);\"",
     "build:qualification-observer": "bash ../../scripts/maintenance/run-project.sh -- pnpm exec esbuild ../../scripts/operations/installation-qualification-runtime.mjs --bundle --platform=node --format=esm --banner:js=\"import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);\"",
     "test": "vitest run --config vitest.config.ts",
-    "db:generate": "pnpm run pending-delivery:generate && node scripts/generate-control-migration.mjs",
+    "db:generate": "node ../../scripts/migrations/require-generation-sources.mjs && pnpm run pending-delivery:generate && node scripts/generate-control-migration.mjs",
     "pending-delivery:generate": "node scripts/generate-pending-delivery-projection.mjs",
     "pending-delivery:verify": "node scripts/generate-pending-delivery-projection.mjs --check"
   },
   "dependencies": {
+    "@grpc/grpc-js": "1.14.4",
+    "@grpc/proto-loader": "0.8.1",
     "@openpc/security-kernel": "workspace:*",
     "@simplewebauthn/server": "13.3.3",
     "drizzle-orm": "0.45.2",

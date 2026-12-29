@@ -1,13 +1,14 @@
 import { createHash } from 'node:crypto';
 import { decodeCbor, encodeCbor, MAX_UINT64, type CborValue } from '../canonical-cbor.js';
 import { identityEnvelopeContext as context } from './generated.js';
+import { participantEnvelopeContext } from './participant-generated.js';
+import { envelopeContextForBytes, type EnvelopeContext } from './contexts.js';
 import type { EnvelopeProposal, EnvelopeScope, IdentityAuthorityEnvelope } from './types.js';
 
 const reject = (): never => {
   throw new Error('Invalid typed authority envelope');
 };
-const types: Readonly<Record<string, readonly { key: number; name: string; type: string }[]>> =
-  context.types;
+type WireTypes = Readonly<Record<string, readonly { key: number; name: string; type: string }[]>>;
 const enums: Readonly<Record<string, Readonly<Record<string, number>>>> = {
   issuerKind: { PLATFORM: 1, PARTICIPANT: 2 },
   issuance: { PLATFORM_ROOT: 1, CHILD: 2, ROTATION: 3 },
@@ -47,8 +48,8 @@ function uint(value: unknown, positive = false): bigint {
   if (result > MAX_UINT64 || (positive && result === 0n)) return reject();
   return result;
 }
-function wire(type: string, value: unknown): CborValue {
-  const fields = types[type];
+function wire(type: string, value: unknown, selected: EnvelopeContext = context): CborValue {
+  const fields = (selected.types as WireTypes)[type];
   if (fields) {
     if (
       value === null ||
@@ -63,16 +64,19 @@ function wire(type: string, value: unknown): CborValue {
     const result = new Map<number, CborValue>();
     for (const field of fields) {
       if (field.type === 'definitionDigest') {
-        result.set(field.key, h32(context.definitionDigest));
+        result.set(field.key, h32(selected.definitionDigest));
         continue;
       }
       const descriptor = Object.getOwnPropertyDescriptor(value, field.name);
       if (!descriptor || !('value' in descriptor)) return reject();
-      result.set(field.key, wire(field.type, descriptor.value));
+      result.set(field.key, wire(field.type, descriptor.value, selected));
     }
     return result;
   }
-  const choices = enums[type];
+  const choices =
+    type === 'issuance' && selected === participantEnvelopeContext
+      ? { PARTICIPANT_ROOT: 4 }
+      : enums[type];
   if (choices) {
     if (typeof value !== 'string' || !Object.hasOwn(choices, value)) return reject();
     return choices[value]!;
@@ -128,7 +132,7 @@ function wire(type: string, value: unknown): CborValue {
       if (typeof value !== 'boolean') return reject();
       return value ? 1 : 0;
     case 'optionalParent':
-      return value === null ? new Map() : wire('Parent', value);
+      return value === null ? new Map() : wire('Parent', value, selected);
     case 'proposalBytes':
       if (!Buffer.isBuffer(value)) return reject();
       decodeEnvelopeProposal(value);
@@ -137,8 +141,12 @@ function wire(type: string, value: unknown): CborValue {
       return reject();
   }
 }
-function fromWire(type: string, value: CborValue | undefined): unknown {
-  const fields = types[type];
+function fromWire(
+  type: string,
+  value: CborValue | undefined,
+  selected: EnvelopeContext = context,
+): unknown {
+  const fields = (selected.types as WireTypes)[type];
   if (fields) {
     if (!(value instanceof Map) || value.size !== fields.length) return reject();
     const result: Record<string, unknown> = {};
@@ -146,20 +154,23 @@ function fromWire(type: string, value: CborValue | undefined): unknown {
       if (!value.has(field.key)) return reject();
       if (field.type === 'definitionDigest') {
         const digest = value.get(field.key);
-        if (!Buffer.isBuffer(digest) || !digest.equals(h32(context.definitionDigest)))
+        if (!Buffer.isBuffer(digest) || !digest.equals(h32(selected.definitionDigest)))
           return reject();
-      } else result[field.name] = fromWire(field.type, value.get(field.key));
+      } else result[field.name] = fromWire(field.type, value.get(field.key), selected);
     }
     return result;
   }
-  const choices = enums[type];
+  const choices =
+    type === 'issuance' && selected === participantEnvelopeContext
+      ? { PARTICIPANT_ROOT: 4 }
+      : enums[type];
   if (choices) {
     if (typeof value !== 'bigint') return reject();
     return Object.entries(choices).find(([, number]) => BigInt(number) === value)?.[0] ?? reject();
   }
   if (type.endsWith('Set')) {
     if (!Array.isArray(value)) return reject();
-    return value.map((item) => (type === 'uuidSet' ? fromWire('uuid', item) : item));
+    return value.map((item) => (type === 'uuidSet' ? fromWire('uuid', item, selected) : item));
   }
   switch (type) {
     case 'H32':
@@ -185,7 +196,7 @@ function fromWire(type: string, value: CborValue | undefined): unknown {
       if (typeof value !== 'string') return reject();
       return value;
     case 'optionalParent':
-      return value instanceof Map && value.size === 0 ? null : fromWire('Parent', value);
+      return value instanceof Map && value.size === 0 ? null : fromWire('Parent', value, selected);
     case 'proposalBytes':
       if (!Buffer.isBuffer(value)) return reject();
       return value;
@@ -214,7 +225,16 @@ function validProposal(value: EnvelopeProposal) {
   validScope(value.usable);
   validScope(value.grantable);
   const parent = value.issuer.parent;
-  if (value.issuance === 'PLATFORM_ROOT') {
+  if (value.issuance === 'PARTICIPANT_ROOT') {
+    if (
+      value.issuer.kind !== 'PARTICIPANT' ||
+      parent !== null ||
+      value.semanticRevision !== '1' ||
+      value.issuer.authority.participantId !== value.participantId ||
+      value.issuer.authority.participantEpoch !== value.participantEpoch
+    )
+      return reject();
+  } else if (value.issuance === 'PLATFORM_ROOT') {
     if (value.issuer.kind !== 'PLATFORM' || parent !== null || value.semanticRevision !== '1')
       return reject();
   } else {
@@ -239,12 +259,20 @@ function validProposal(value: EnvelopeProposal) {
   }
 }
 export function encodeEnvelopeProposal(value: EnvelopeProposal): Buffer {
-  const map = wire('Proposal', value);
+  const map = wire(
+    'Proposal',
+    value,
+    value.issuance === 'PARTICIPANT_ROOT' ? participantEnvelopeContext : context,
+  );
   validProposal(value);
   return encodeCbor(map);
 }
 export function decodeEnvelopeProposal(bytes: Buffer): EnvelopeProposal {
-  const value = fromWire('Proposal', decodeCbor(bytes)) as EnvelopeProposal;
+  const value = fromWire(
+    'Proposal',
+    decodeCbor(bytes),
+    envelopeContextForBytes(bytes),
+  ) as EnvelopeProposal;
   if (!encodeEnvelopeProposal(value).equals(bytes)) return reject();
   return value;
 }
@@ -286,12 +314,16 @@ function validEnvelope(value: IdentityAuthorityEnvelope) {
   if (new Set(challenges).size !== 4) return reject();
 }
 export function encodeIdentityAuthorityEnvelope(value: IdentityAuthorityEnvelope): Buffer {
-  const map = wire('Envelope', value);
+  const map = wire('Envelope', value, envelopeContextForBytes(value.proposalBytes));
   validEnvelope(value);
   return encodeCbor(map);
 }
 export function decodeIdentityAuthorityEnvelope(bytes: Buffer): IdentityAuthorityEnvelope {
-  const value = fromWire('Envelope', decodeCbor(bytes)) as IdentityAuthorityEnvelope;
+  const value = fromWire(
+    'Envelope',
+    decodeCbor(bytes),
+    envelopeContextForBytes(bytes),
+  ) as IdentityAuthorityEnvelope;
   if (!encodeIdentityAuthorityEnvelope(value).equals(bytes)) return reject();
   return value;
 }

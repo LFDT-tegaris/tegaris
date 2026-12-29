@@ -1,6 +1,5 @@
 node_modules/
 .next/
-apps/admin-web/next-env.d.ts
 test-results/
 coverage/
 dist/
@@ -9,17 +8,32 @@ target/
 .openpc-toolchain/
 .openpc-tmp/
 *.tsbuildinfo
-__pycache__/
-*.py[cod]
 
-# Local developer-only credentials and data are separately ignored in the
-# Compose directories; do not add committed .env files to this repository.
+# Local configuration, wallet credentials and protected client output.
 .env
 .env.*
 !.env.example
+compose.env
+wallet.env
+*.private.json
+*.private.jsonl
 
-# Generated dependency inventories: review separately before distribution.
-/artifacts/i01/licenses-pnpm.json
-/artifacts/i01/cargo-metadata.json
-/artifacts/i01/sbom-input-index.json
-/artifacts/dependencies/
+# Local Docker bind-mounted data and generated credentials.
+volumes/
+
+# Project-specific disposable files may include local credentials.
+/Agents
+/.*/
+!/.github/
+
+# Materialized from the private qualification package.
+/policies/modules/generated/module-trace-authority-catalog.json
+/policies/modules/generated/module-trace-semantic-corpus.jsonl
+
+# The historical scanner policy belongs to the private qualification archive.
+/config/qualification/i09-local-supply-chain-policy.json
+
+# Locally generated inventories and reports.
+/artifacts/
+
+apps/admin-web/next-env.d.ts

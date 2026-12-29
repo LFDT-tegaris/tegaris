@@ -20,6 +20,7 @@ impl TargetDispositionStore {
     ) -> Result<bool> {
         self.publish_activation_confirmation_in(
             OriginalTargetActivation {
+                policy_lineage: None,
                 peer,
                 capsule,
                 signed_token,
@@ -52,6 +53,7 @@ impl TargetDispositionStore {
         selection: DispositionSource<'_>,
     ) -> Result<bool> {
         let OriginalTargetActivation {
+            policy_lineage: _,
             peer,
             capsule,
             signed_token,
@@ -119,10 +121,13 @@ impl TargetDispositionStore {
             "{}",
             json!({"boundary":"target_activation_confirmation","stage":"source_prepared"})
         );
-        if let Some(current) = self.current_for_installed_peer(peer).await? {
+        if let Some(current) = self
+            .current_for_activation_confirmation(peer, &bootstrap.source)
+            .await?
+        {
             eprintln!(
                 "{}",
-                json!({"boundary":"target_activation_confirmation","stage":"current_head_found"})
+                json!({"boundary":"target_activation_confirmation","stage":"historical_head_read_only"})
             );
             let wire = current.signed_delivery.as_ref().ok_or_else(unavailable)?;
             let envelope: pc_runtime_types::SignedEnvelope<TargetDispositionDelivery> =
@@ -171,129 +176,152 @@ impl TargetDispositionStore {
             "{}",
             json!({"boundary":"target_activation_confirmation","stage":"new_admission"})
         );
-        let mut tx = self.pool.begin().await.map_err(|_| unavailable())?;
-        self.context(&mut tx).await?;
-        eprintln!(
-            "{}",
-            json!({"boundary":"target_activation_confirmation","stage":"context"})
-        );
-        let mut sources = prepared.lock(self, &mut tx, &peer.target_id).await?;
-        eprintln!(
-            "{}",
-            json!({"boundary":"target_activation_confirmation","stage":"sources_locked"})
-        );
-        let identity = self.bootstrap_identity(sources.transaction(), peer).await?;
-        if identity != bootstrap.target {
-            return Err(unavailable());
-        }
-        eprintln!(
-            "{}",
-            json!({"boundary":"target_activation_confirmation","stage":"identity_revalidated"})
-        );
-        let transaction: String = sqlx::query_scalar("select pg_current_xact_id()::text")
-            .fetch_one(&mut **sources.transaction())
-            .await
-            .map_err(|_| unavailable())?;
-        let mut proof = json!({"version":1,"transactionId":transaction,"targetId":peer.target_id,
-            "target":identity,"source":bootstrap.source,"capsuleDigest":bootstrap.source.capsule_digest,
-            "capsuleValidUntilNs":capsule.hard_expiry_ns.to_string(),"policyGenerationDigest":capsule.policy_bundle_digest,
-            "workloadId":prepared.workload(),"identityManifestDigest":capsule.identity_snapshot_manifest_digest,
-            "sourceMode":"FACT_FREE","originalReceiptDigest":Digest::of(signed_receipt),
-            "originalTokenDigest":Digest::of(signed_token),"occurrenceId":token.occurrence_id});
-        sources.bind_proof(&mut proof)?;
-        eprintln!(
-            "{}",
-            json!({"boundary":"target_activation_confirmation","stage":"proof_bound"})
-        );
-        self.lock_current_sources(
-            sources.transaction(),
-            &peer.target_id,
-            &proof["source"],
-            &proof,
-            "CONFIRM",
-        )
-        .await?;
-        eprintln!(
-            "{}",
-            json!({"boundary":"target_activation_confirmation","stage":"current_sources_locked"})
-        );
-        let mut live = sources.acquire().await?;
-        eprintln!(
-            "{}",
-            json!({"boundary":"target_activation_confirmation","stage":"sources_acquired"})
-        );
-        let proof_wire = fact_custody::issuer_proof_bytes(&proof)?;
-        let mut nonce = [0; 32];
-        nonce[..16].copy_from_slice(uuid::Uuid::now_v7().as_bytes());
-        nonce[16..].copy_from_slice(uuid::Uuid::now_v7().as_bytes());
-        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&self.commit_key)
-            .map_err(|_| unavailable())?;
-        mac.update(b"OPENPC_TARGET_DISPOSITION_ACTIVATION_ADMISSION_V1");
-        mac.update(&Sha256::digest(&proof_wire));
-        mac.update(&nonce);
-        let row = sqlx::query("select binding,admission_digest from openpc.begin_runtime_target_activation_confirmation($1,$2,$3)")
-            .bind(&proof_wire).bind(nonce.as_slice()).bind(mac.finalize().into_bytes().as_slice())
-            .fetch_one(&mut **live.transaction()).await.map_err(|error| {
-                if let sqlx::Error::Database(database) = &error {
-                    eprintln!(
-                        "{}",
-                        json!({
-                            "boundary": "target_activation_confirmation",
-                            "stage": "admission_database_error",
-                            "code": database.code().as_deref(),
-                            "message": database.message(),
-                            "constraint": database.constraint(),
-                        })
-                    );
+        // A concurrent target read can hold a source fence. Retry only this
+        // refusal before admission, using the same original token and receipt.
+        let source_lock_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            let mut tx = self.pool.begin().await.map_err(|_| unavailable())?;
+            self.context(&mut tx).await?;
+            eprintln!(
+                "{}",
+                json!({"boundary":"target_activation_confirmation","stage":"context"})
+            );
+            let mut sources = prepared.lock(self, &mut tx, &peer.target_id).await?;
+            eprintln!(
+                "{}",
+                json!({"boundary":"target_activation_confirmation","stage":"sources_locked"})
+            );
+            let identity = self.bootstrap_identity(sources.transaction(), peer).await?;
+            if identity != bootstrap.target {
+                return Err(unavailable());
+            }
+            eprintln!(
+                "{}",
+                json!({"boundary":"target_activation_confirmation","stage":"identity_revalidated"})
+            );
+            let transaction: String = sqlx::query_scalar("select pg_current_xact_id()::text")
+                .fetch_one(&mut **sources.transaction())
+                .await
+                .map_err(|_| unavailable())?;
+            let mut proof = json!({"version":1,"transactionId":transaction,"targetId":peer.target_id,
+                "target":identity,"source":bootstrap.source,"capsuleDigest":bootstrap.source.capsule_digest,
+                "capsuleValidUntilNs":capsule.hard_expiry_ns.to_string(),"policyGenerationDigest":capsule.policy_bundle_digest,
+                "identityManifestDigest":capsule.identity_snapshot_manifest_digest,
+                "sourceMode":"FACT_FREE","originalReceiptDigest":Digest::of(signed_receipt),
+                "originalTokenDigest":Digest::of(signed_token),"occurrenceId":token.occurrence_id});
+            prepared.actor_scope().bind_proof(&mut proof)?;
+            sources.bind_proof(&mut proof)?;
+            eprintln!(
+                "{}",
+                json!({"boundary":"target_activation_confirmation","stage":"proof_bound"})
+            );
+            let source_lock = self
+                .lock_current_sources(
+                    sources.transaction(),
+                    &peer.target_id,
+                    &proof["source"],
+                    &proof,
+                    "CONFIRM",
+                )
+                .await;
+            match source_lock {
+                Err(error)
+                    if error == TARGET_DISPOSITION_BUSY
+                        && tokio::time::Instant::now() < source_lock_deadline =>
+                {
+                    drop(sources);
+                    tx.rollback().await.map_err(|_| unavailable())?;
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    if tokio::time::Instant::now() >= source_lock_deadline {
+                        return Err(error);
+                    }
+                    continue;
                 }
-                database_error(error)
-            })?;
-        eprintln!(
-            "{}",
-            json!({"boundary":"target_activation_confirmation","stage":"admission_inserted"})
-        );
-        let mut binding: Value = row.try_get("binding").map_err(|_| unavailable())?;
-        let digest: String = row.try_get("admission_digest").map_err(|_| unavailable())?;
-        let digest = Digest::parse(digest.strip_prefix("sha256:").ok_or_else(unavailable)?)
-            .map_err(|_| unavailable())?;
-        if Digest::of(
-            canonical_bytes(&json!({"binding":binding,"activationProof":proof}))
-                .map_err(|_| unavailable())?,
-        ) != digest
-        {
-            return Err(unavailable());
+                result => result?,
+            }
+            eprintln!(
+                "{}",
+                json!({"boundary":"target_activation_confirmation","stage":"current_sources_locked"})
+            );
+            let mut live = sources.acquire().await?;
+            eprintln!(
+                "{}",
+                json!({"boundary":"target_activation_confirmation","stage":"sources_acquired"})
+            );
+            let proof_wire = fact_custody::issuer_proof_bytes(&proof)?;
+            let mut nonce = [0; 32];
+            nonce[..16].copy_from_slice(uuid::Uuid::now_v7().as_bytes());
+            nonce[16..].copy_from_slice(uuid::Uuid::now_v7().as_bytes());
+            let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&self.commit_key)
+                .map_err(|_| unavailable())?;
+            mac.update(b"OPENPC_TARGET_DISPOSITION_ACTIVATION_ADMISSION_V1");
+            mac.update(&Sha256::digest(&proof_wire));
+            mac.update(&nonce);
+            let row = sqlx::query("select binding,admission_digest from openpc.begin_runtime_target_activation_confirmation($1,$2,$3)")
+                .bind(&proof_wire).bind(nonce.as_slice()).bind(mac.finalize().into_bytes().as_slice())
+                .fetch_one(&mut **live.transaction()).await.map_err(|error| {
+                    if let sqlx::Error::Database(database) = &error {
+                        eprintln!(
+                            "{}",
+                            json!({
+                                "boundary": "target_activation_confirmation",
+                                "stage": "admission_database_error",
+                                "code": database.code().as_deref(),
+                                "message": database.message(),
+                                "constraint": database.constraint(),
+                            })
+                        );
+                    }
+                    database_error(error)
+                })?;
+            eprintln!(
+                "{}",
+                json!({"boundary":"target_activation_confirmation","stage":"admission_inserted"})
+            );
+            let mut binding: Value = row.try_get("binding").map_err(|_| unavailable())?;
+            let digest: String = row.try_get("admission_digest").map_err(|_| unavailable())?;
+            let digest = Digest::parse(digest.strip_prefix("sha256:").ok_or_else(unavailable)?)
+                .map_err(|_| unavailable())?;
+            if Digest::of(
+                canonical_bytes(&json!({"binding":binding,"activationProof":proof}))
+                    .map_err(|_| unavailable())?,
+            ) != digest
+            {
+                return Err(unavailable());
+            }
+            binding
+                .as_object_mut()
+                .ok_or_else(unavailable)?
+                .insert("committed_admission_digest".into(), json!(digest));
+            let claims: TargetDispositionDelivery =
+                serde_json::from_value(binding).map_err(|_| unavailable())?;
+            claims.validate().map_err(|_| unavailable())?;
+            eprintln!(
+                "{}",
+                json!({"boundary":"target_activation_confirmation","stage":"admission_validated"})
+            );
+            if claims.action != TargetDispositionAction::ConfirmActivation
+                || claims.target != identity
+                || claims.source != bootstrap.source
+            {
+                return Err(unavailable());
+            }
+            live.revalidate().await?;
+            eprintln!(
+                "{}",
+                json!({"boundary":"target_activation_confirmation","stage":"sources_revalidated"})
+            );
+            let fence = live.into_commit_fence().await?;
+            // The immutable admission is now durable before the first signature.
+            // SQL only returns a NEW INSERT here; a pending head cannot be retried.
+            let permit = issuance::FirstIssuePermit::commit_new(tx, fence, claims).await?;
+            eprintln!(
+                "{}",
+                json!({"boundary":"target_activation_confirmation","stage":"admission_committed"})
+            );
+            return self
+                .issue_prepared(&original, &prepared, &proof, permit)
+                .await;
         }
-        binding
-            .as_object_mut()
-            .ok_or_else(unavailable)?
-            .insert("committed_admission_digest".into(), json!(digest));
-        let claims: TargetDispositionDelivery =
-            serde_json::from_value(binding).map_err(|_| unavailable())?;
-        claims.validate().map_err(|_| unavailable())?;
-        eprintln!(
-            "{}",
-            json!({"boundary":"target_activation_confirmation","stage":"admission_validated"})
-        );
-        if claims.action != TargetDispositionAction::ConfirmActivation
-            || claims.target != identity
-            || claims.source != bootstrap.source
-        {
-            return Err(unavailable());
-        }
-        live.revalidate().await?;
-        eprintln!(
-            "{}",
-            json!({"boundary":"target_activation_confirmation","stage":"sources_revalidated"})
-        );
-        let fence = live.into_commit_fence().await?;
-        // The immutable admission is now durable before the first signature.
-        // SQL only returns a NEW INSERT here; a pending head cannot be retried.
-        let permit = issuance::FirstIssuePermit::commit_new(tx, fence, claims).await?;
-        eprintln!(
-            "{}",
-            json!({"boundary":"target_activation_confirmation","stage":"admission_committed"})
-        );
-        self.issue_prepared(&original, &prepared, &proof, permit)
-            .await
     }
 }

@@ -1,19 +1,26 @@
-//! Closed CanonicalFactIdentityV1. This is identity, never authorization or
+//! Closed C17 CanonicalFactIdentityV1. This is identity, never authorization or
 //! readiness. Admission supplies independently verified semantics and current
 //! authority; FactStore supplies the canonical generation and durable fact ID.
+#[cfg(test)]
+use crate::FACT_SCHEMA_VERSION_V1;
 use ciborium::value::Value;
 use pc_policy_core::invocation::ArgumentValue;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{
-    AdmissionError, FACT_SCHEMA_VERSION_V1, FactLifecycleState, encode_pc_cbor, sha256,
-    validate_pc_cbor,
-};
+use crate::{AdmissionError, FactLifecycleState, encode_pc_cbor, sha256, validate_pc_cbor};
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "SCREAMING_SNAKE_CASE", deny_unknown_fields)]
 pub enum FactSubject {
+    #[serde(rename_all = "camelCase")]
+    TransactionVisibility {
+        runtime_binding_id: String,
+        runtime_binding_revision: u64,
+        contract_method_policy_id: String,
+        contract_method_policy_revision: u64,
+        transaction_hash: String,
+    },
     #[serde(rename_all = "camelCase")]
     ContractStateCall {
         contract_address: String,
@@ -43,9 +50,56 @@ pub enum FactSubject {
     },
 }
 
+impl FactSubject {
+    pub const fn fact_type(&self) -> &'static str {
+        self.fact_kind().as_str()
+    }
+    pub const fn fact_kind(&self) -> FactType {
+        match self {
+            Self::ContractStateCall { .. } => FactType::ContractStateCall,
+            Self::Relationship { .. } => FactType::Relationship,
+            Self::ExternalDecision { .. } => FactType::ExternalDecision,
+            Self::TransactionVisibility { .. } => FactType::TransactionVisibility,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FactType {
+    ContractStateCall,
+    Relationship,
+    ExternalDecision,
+    TransactionVisibility,
+}
+impl FactType {
+    pub const ALL: [Self; 4] = [
+        Self::ContractStateCall,
+        Self::Relationship,
+        Self::ExternalDecision,
+        Self::TransactionVisibility,
+    ];
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ContractStateCall => "CONTRACT_STATE_CALL",
+            Self::Relationship => "RELATIONSHIP",
+            Self::ExternalDecision => "EXTERNAL_DECISION",
+            Self::TransactionVisibility => "TRANSACTION_VISIBILITY",
+        }
+    }
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.as_str() == value)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "SCREAMING_SNAKE_CASE", deny_unknown_fields)]
 pub enum FactObject {
+    #[serde(rename_all = "camelCase")]
+    TransactionViewers {
+        sender: pc_policy_core::ptv::PtvSubject,
+        viewers: Vec<pc_policy_core::ptv::PtvSubject>,
+        normalized_viewer_digest: String,
+        admission_digest: String,
+    },
     AbiResult {
         values: Vec<ArgumentValue>,
     },
@@ -174,9 +228,14 @@ impl CanonicalFactIdentity {
         };
         // These identify an observation of the key, not the preserved subject.
         // The relationship owner's transition key uses the same distinction.
-        fields.retain(|(key, _)| {
-            !matches!(key, Value::Text(name) if name == "transactionHash" || name == "sourceOccurrence")
-        });
+        if !matches!(
+            self.typed_subject,
+            FactSubject::TransactionVisibility { .. }
+        ) {
+            fields.retain(|(key, _)| {
+                !matches!(key, Value::Text(name) if name == "transactionHash" || name == "sourceOccurrence")
+            });
+        }
         let bytes = encode_pc_cbor(Value::Array(vec![
             Value::Text("pc.fact.preservation-key.v1".into()),
             Value::Text(self.participant_id.clone()),
@@ -196,6 +255,47 @@ impl CanonicalFactIdentity {
     fn semantic_fields_valid(&self) -> bool {
         let anchor = &self.chain_anchor;
         let semantics = match (&self.typed_subject, &self.typed_object) {
+            (
+                FactSubject::TransactionVisibility {
+                    runtime_binding_id,
+                    runtime_binding_revision,
+                    contract_method_policy_id,
+                    contract_method_policy_revision,
+                    transaction_hash,
+                },
+                FactObject::TransactionViewers {
+                    sender,
+                    viewers,
+                    normalized_viewer_digest,
+                    admission_digest,
+                },
+            ) => {
+                Uuid::try_parse(runtime_binding_id).is_ok_and(|id| {
+                    id.get_version_num() == 7
+                        && id.get_variant() == uuid::Variant::RFC4122
+                        && id.to_string() == *runtime_binding_id
+                }) && Uuid::try_parse(contract_method_policy_id).is_ok_and(|id| {
+                    id.get_version_num() == 7
+                        && id.get_variant() == uuid::Variant::RFC4122
+                        && id.to_string() == *contract_method_policy_id
+                }) && *runtime_binding_revision > 0
+                    && *contract_method_policy_revision > 0
+                    && hex(transaction_hash, "0x", 32)
+                    && sender.validate().is_ok()
+                    && !viewers.is_empty()
+                    && viewers.len() <= pc_policy_core::ptv::MAX_ADDITIONAL_VIEWERS + 1
+                    && viewers.iter().all(|subject| subject.validate().is_ok())
+                    && viewers.windows(2).all(|pair| pair[0] < pair[1])
+                    && viewers.contains(sender)
+                    && *normalized_viewer_digest
+                        == format!(
+                            "sha256:{}",
+                            pc_policy_core::ptv::ptv_viewer_digest(viewers).as_str()
+                        )
+                    && digest(admission_digest)
+                    && anchor.transaction_index.is_some()
+                    && anchor.log_index.is_none()
+            }
             (
                 FactSubject::ContractStateCall {
                     contract_address,
@@ -292,19 +392,14 @@ impl CanonicalFactIdentity {
                 "authority-envelope",
             )
             && urn(&anchor.finality_rule_id, "finality-rule")
-            && self.fact_semantic_version == "1.0.0"
+            && self.fact_semantic_version
+                == crate::FactFamily::of(&self.typed_subject).schema_version()
             && self.admission_policy_version == "1.0.0"
-            && self.fact_schema_id
-                == crate::record_schema(matches!(
-                    self.typed_subject,
-                    FactSubject::Relationship { .. }
-                ))
-            && self.fact_schema_version == FACT_SCHEMA_VERSION_V1
+            && self.fact_schema_id == crate::FactFamily::of(&self.typed_subject).record_schema()
+            && self.fact_schema_version
+                == crate::FactFamily::of(&self.typed_subject).schema_version()
             && self.fact_schema_digest
-                == digest_text(crate::record_schema_digest(matches!(
-                    self.typed_subject,
-                    FactSubject::Relationship { .. }
-                )))
+                == digest_text(crate::FactFamily::of(&self.typed_subject).schema_digest())
             && self.canonical_generation > 0
             && digest(&self.admission_policy_digest)
             && digest(&self.local_signing_key_id)

@@ -95,6 +95,13 @@ BEGIN
    AND NEW.creation_authority_digest='sha256:'||encode(evidence.evidence_digest,'hex')
    AND candidate.resource_id=NEW.deployment_intent_id AND candidate.state='CONSUMED' AND candidate.expected_revision=0
    AND candidate.maker_principal_id=NEW.actor_principal_id
+   AND (NEW.expires_at<=to_timestamp((captured->>'issuedAtMs')::numeric/1000)+interval '5 minutes'
+    OR (NEW.expires_at<=to_timestamp((captured->>'issuedAtMs')::numeric/1000)+interval '50 minutes'
+     AND EXISTS(SELECT 1 FROM control.session qa_session WHERE qa_session.participant_id=NEW.participant_id
+      AND qa_session.session_id=candidate.maker_session_id AND qa_session.principal_id=NEW.actor_principal_id
+      AND qa_session.duration_profile='LOCAL_QA_10X' AND qa_session.state='ACTIVE'
+      AND qa_session.session_epoch=candidate.maker_session_epoch
+      AND qa_session.idle_expires_at>clock_timestamp() AND qa_session.absolute_expires_at>=NEW.expires_at)))
    AND candidate.candidate_document->>'deploymentPolicyId'='urn:openpc:resource:'||NEW.deployment_policy_id::text
    AND candidate.candidate_document->>'runtimeTargetId'='urn:openpc:resource:'||NEW.runtime_target_id::text
    AND candidate.candidate_document->>'walletBindingId'='urn:openpc:resource:'||NEW.wallet_binding_id::text

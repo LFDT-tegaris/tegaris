@@ -73,7 +73,7 @@ impl MethodAnalysisReview {
         // Resolve the ABI and registrations from these exact source bytes.
         // A policy object alone would not prove the analysis's configuration
         // digest, even when its method ID and policy generation still matched.
-        let policies = ValidatedInvocationPolicy::load_active(
+        let policies = ValidatedInvocationPolicy::load_active_for_workload(
             configuration_bytes,
             &analysis.configuration_digest,
             policy_bytes,
@@ -96,7 +96,6 @@ impl MethodAnalysisReview {
             || root.configured_identity()?.runtime_binding_id() != analysis.root_runtime_binding_id
             || source.tenant_id != analysis.participant_id
             || source.privacy_domain_id != analysis.privacy_domain_id
-            || source.workload_id != analysis.workload_id
             || source.policy_artifact_digest != analysis.policy_artifact_digest
             || source.policy_generation_digest != analysis.policy_generation_digest
             || !source.active

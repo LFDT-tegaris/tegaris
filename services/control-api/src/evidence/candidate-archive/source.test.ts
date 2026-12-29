@@ -117,7 +117,7 @@ describe('candidate archive original bytes and complete manifest', () => {
     expect(prepareCandidateArchive(identity, payload)).toEqual(prepared);
     expect(prepared.manifest.authority).toBe('NONE');
     expect(prepared.manifest.currentReadiness).toBe('NOT_ESTABLISHED');
-  }, 20_000);
+  });
 
   it('rejects altered bytes, size, identity, chunk order/offset/count and missing or substituted records', () => {
     const payload = maximumPayload(),

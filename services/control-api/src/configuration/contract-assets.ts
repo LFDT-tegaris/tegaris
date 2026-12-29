@@ -1,9 +1,14 @@
+import { ptvFactAdmissionProfileSchema } from './ptv/fact-profile.js';
+import { ptvRecipientPolicySchema } from './ptv/recipient-policy.js';
 import { transactionPolicySchema } from './transaction-policy.js';
 import { keccak_256 } from '@noble/hashes/sha3.js';
 import { z } from 'zod';
 
 import { canonicalJson, sha256 } from './digest.js';
 import { digestSchema, openPcUrnSchema } from './resource-contracts.js';
+import { configurationErrorCodes } from './persistence/types.js';
+import { EVM_LOG_TOPIC_COUNT, MAX_ABI_ITEMS } from './contract-abi/limits.js';
+import { abiProvenanceSources, MAX_ABI_SOURCE_BASE64_BYTES } from './contract-abi/provenance.js';
 
 const actionSchema = z.object({
   actionIntentId: z.string().regex(/^ACT-[A-Z][A-Z0-9_]*-V[1-9][0-9]*$/u),
@@ -17,7 +22,7 @@ const signatureSchema = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*\([^\s]*\)$/u);
 const canonicalAbiType =
   /^(?:address|bool|string|bytes(?:[1-9]|[12][0-9]|3[0-2])?|int(?:8|16|24|32|40|48|56|64|72|80|88|96|104|112|120|128|136|144|152|160|168|176|184|192|200|208|216|224|232|240|248|256)|uint(?:8|16|24|32|40|48|56|64|72|80|88|96|104|112|120|128|136|144|152|160|168|176|184|192|200|208|216|224|232|240|248|256)|tuple)(?:\[(?:[1-9][0-9]{0,3})?\])*$/u;
 
-const abiParameterSchema: z.ZodType<unknown> = z.lazy(() =>
+const abiParameterSchema: z.ZodType<AbiParameter> = z.lazy(() =>
   z
     .object({
       name: z.string().max(256).optional(),
@@ -29,7 +34,7 @@ const abiParameterSchema: z.ZodType<unknown> = z.lazy(() =>
     .strict(),
 );
 
-const functionAbiItemSchema = z
+export const functionAbiItemSchema = z
   .object({
     type: z.literal('function'),
     name: z
@@ -41,7 +46,7 @@ const functionAbiItemSchema = z
     stateMutability: z.enum(['pure', 'view', 'nonpayable', 'payable']),
   })
   .strict();
-const eventAbiItemSchema = z
+export const eventAbiItemSchema = z
   .object({
     type: z.literal('event'),
     name: z
@@ -79,16 +84,17 @@ const abiItemSchema = z.union([
     .strict(),
 ]);
 
-type AbiParameter = {
+export type AbiParameter = {
   readonly name?: string;
   readonly type: string;
   readonly components?: readonly AbiParameter[];
   readonly indexed?: boolean;
+  readonly internalType?: string;
 };
 
-function canonicalParameterType(parameter: AbiParameter): string {
+export function canonicalParameterType(parameter: AbiParameter): string {
   if (!parameter.type.startsWith('tuple')) return parameter.type;
-  if (parameter.components === undefined) throw new Error('PC-FACT-4001');
+  if (parameter.components === undefined) throw new Error(configurationErrorCodes.invalidContract);
   return `(${parameter.components.map(canonicalParameterType).join(',')})${parameter.type.slice(5)}`;
 }
 
@@ -125,14 +131,26 @@ function validateParameter(
   const parameter = value as AbiParameter;
   const tuple = parameter.type.startsWith('tuple');
   if (tuple !== Array.isArray(parameter.components)) {
-    context.addIssue({ code: 'custom', message: 'PC-FACT-4001', path: [...path, 'components'] });
+    context.addIssue({
+      code: 'custom',
+      message: configurationErrorCodes.invalidContract,
+      path: [...path, 'components'],
+    });
   }
   if (!indexedAllowed && parameter.indexed !== undefined) {
-    context.addIssue({ code: 'custom', message: 'PC-FACT-4001', path: [...path, 'indexed'] });
+    context.addIssue({
+      code: 'custom',
+      message: configurationErrorCodes.invalidContract,
+      path: [...path, 'indexed'],
+    });
   }
   const dimensions = parameter.type.match(/\[[0-9]*\]/gu)?.length ?? 0;
   if (depth + dimensions > 16 || (tuple && parameter.components?.length === 0)) {
-    context.addIssue({ code: 'custom', message: 'PC-FACT-4001', path: [...path, 'type'] });
+    context.addIssue({
+      code: 'custom',
+      message: configurationErrorCodes.invalidContract,
+      path: [...path, 'type'],
+    });
   }
   parameter.components?.forEach((component, index) =>
     validateParameter(
@@ -148,7 +166,24 @@ function validateParameter(
 function validateAbi(abi: readonly unknown[], context: z.RefinementCtx): void {
   const signatures = new Set<string>();
   const selectors = new Set<string>();
+  const events = new Set<string>();
   abi.forEach((item, index) => {
+    const event = eventAbiItemSchema.safeParse(item);
+    if (event.success) {
+      const identity = eventSignature(event.data);
+      const indexedCount = event.data.inputs.filter((input) => input.indexed === true).length;
+      if (
+        identity === undefined ||
+        events.has(identity) ||
+        indexedCount > (event.data.anonymous ? EVM_LOG_TOPIC_COUNT : EVM_LOG_TOPIC_COUNT - 1)
+      )
+        context.addIssue({
+          code: 'custom',
+          message: configurationErrorCodes.invalidContract,
+          path: [index],
+        });
+      if (identity !== undefined) events.add(identity);
+    }
     const typed = item as {
       readonly type?: string;
       readonly inputs?: unknown[];
@@ -169,7 +204,11 @@ function validateAbi(abi: readonly unknown[], context: z.RefinementCtx): void {
     if (signature !== undefined) {
       const selector = selectorFor(signature);
       if (signatures.has(signature) || selectors.has(selector)) {
-        context.addIssue({ code: 'custom', message: 'PC-FACT-4001', path: [index] });
+        context.addIssue({
+          code: 'custom',
+          message: configurationErrorCodes.invalidContract,
+          path: [index],
+        });
       }
       signatures.add(signature);
       selectors.add(selector);
@@ -179,13 +218,16 @@ function validateAbi(abi: readonly unknown[], context: z.RefinementCtx): void {
 
 export const createAbiArtifactSchema = actionSchema
   .extend({
-    abi: z.array(abiItemSchema).min(1).max(4096),
+    resourceId: z.uuidv7().optional(),
+    abi: z.array(abiItemSchema).min(1).max(MAX_ABI_ITEMS),
     sourceDocument: z
       .string()
+      .min(1)
+      .max(MAX_ABI_SOURCE_BASE64_BYTES)
       .regex(/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u),
     provenance: z
       .object({
-        source: z.enum(['AUTHENTICATED_REGISTRY', 'SOURCE_REPOSITORY', 'LOCAL_FIXTURE']),
+        source: z.enum(abiProvenanceSources),
         locator: z.string().min(1).max(2048),
         retrievedAt: z.iso.datetime({ offset: true }),
         sourceDigest: digestSchema,
@@ -198,6 +240,7 @@ export const createAbiArtifactSchema = actionSchema
 
 export const createLogicalContractSchema = actionSchema
   .extend({
+    resourceId: z.uuidv7().optional(),
     logicalName: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/u),
     displayName: z.string().min(1).max(256),
   })
@@ -231,7 +274,11 @@ export const createRuntimeBindingSchema = actionSchema
       proxyValues.some((entry) => entry === undefined) &&
       proxyValues.some((entry) => entry !== undefined)
     ) {
-      context.addIssue({ code: 'custom', message: 'PC-FACT-4001', path: ['proxyAddress'] });
+      context.addIssue({
+        code: 'custom',
+        message: configurationErrorCodes.invalidContract,
+        path: ['proxyAddress'],
+      });
     }
   });
 
@@ -327,14 +374,37 @@ export const createContractMethodPolicySchema = actionSchema
     argumentRuleVersionId: openPcUrnSchema.optional(),
     rpcMethodPolicyDigest: digestSchema,
     nestedCallSetDigest: digestSchema,
+    ptvRecipientPolicy: ptvRecipientPolicySchema.optional(),
+    ptvFactAdmissionProfile: ptvFactAdmissionProfileSchema.optional(),
   })
   .strict()
   .superRefine((value, context) => {
+    if ((value.ptvRecipientPolicy === undefined) !== (value.ptvFactAdmissionProfile === undefined))
+      context.addIssue({
+        code: 'custom',
+        path: ['ptvFactAdmissionProfile'],
+        message: 'Private writes require a recipient policy and governed fact admission profile',
+      });
+    if (value.ptvRecipientPolicy !== undefined && value.effect !== 'WRITE')
+      context.addIssue({
+        code: 'custom',
+        path: ['ptvRecipientPolicy'],
+        message: 'Private transaction admission requires a write method',
+      });
+
     if (new Set(value.requiredRoles).size !== value.requiredRoles.length) {
-      context.addIssue({ code: 'custom', message: 'PC-FACT-4001', path: ['requiredRoles'] });
+      context.addIssue({
+        code: 'custom',
+        message: configurationErrorCodes.invalidContract,
+        path: ['requiredRoles'],
+      });
     }
     if (new Set(value.environments).size !== value.environments.length) {
-      context.addIssue({ code: 'custom', message: 'PC-FACT-4001', path: ['environments'] });
+      context.addIssue({
+        code: 'custom',
+        message: configurationErrorCodes.invalidContract,
+        path: ['environments'],
+      });
     }
   });
 
@@ -434,10 +504,31 @@ export const contractMethodPolicyResponseSchema = z
     argumentRuleVersionId: openPcUrnSchema.nullable(),
     rpcMethodPolicyDigest: digestSchema,
     nestedCallSetDigest: digestSchema,
+    ptvRecipientPolicy: ptvRecipientPolicySchema.nullable(),
+    ptvFactAdmissionProfile: ptvFactAdmissionProfileSchema.nullable(),
     state: z.enum(['PREPARED', 'ACTIVE', 'RETIRED', 'QUARANTINED']),
     ...durableRecordFields,
   })
   .strict();
+
+export const contractMethodSummaryResponseSchema = contractMethodPolicyResponseSchema.pick({
+  contractMethodPolicyId: true,
+  runtimeBindingId: true,
+  abiArtifactId: true,
+  canonicalSignature: true,
+  selector: true,
+  revision: true,
+  requiredRoles: true,
+  approvalRequirement: true,
+  state: true,
+});
+export const contractMethodSimulationSummaryResponseSchema =
+  contractMethodPolicyResponseSchema.pick({
+    contractMethodPolicyId: true,
+    canonicalSignature: true,
+    effect: true,
+    state: true,
+  });
 
 export function canonicalAbiBytes(abi: readonly unknown[]): Buffer {
   return Buffer.from(canonicalJson(abi), 'utf8');
@@ -457,10 +548,10 @@ export function assertAbiContainsFunction(abi: readonly unknown[], signature: st
     !functions.includes(signature) ||
     new Set(functions.map(selectorFor)).size !== functions.length
   )
-    throw new Error('PC-FACT-4001');
+    throw new Error(configurationErrorCodes.invalidContract);
 }
 
-function parameterTypeFor(
+export function parameterTypeFor(
   abi: readonly unknown[],
   signature: string,
   path: string,
@@ -488,7 +579,11 @@ function parameterTypeFor(
       continue;
     }
     if (parameterType !== 'tuple') return undefined;
-    parameter = parameter.components?.find((component) => component.name === segment);
+    const matches: AbiParameter[] | undefined = parameter.components?.filter(
+      (component) => component.name === segment,
+    );
+    if (matches?.length !== 1) return undefined;
+    parameter = matches[0];
     if (parameter === undefined) return undefined;
     parameterType = parameter.type;
   }
@@ -543,12 +638,12 @@ export function assertArgumentRulesMatchAbi(
         rule.operandType === 'INTEGER' &&
         values.some((value) => !integerFits(String(value), parameterType)))
     ) {
-      throw new Error('PC-FACT-4001');
+      throw new Error(configurationErrorCodes.invalidContract);
     }
     if (values !== undefined) {
       const canonicalValues = values.map((value) => canonicalRuleValue(value, rule.operandType));
       if (new Set(canonicalValues).size !== canonicalValues.length) {
-        throw new Error('PC-FACT-4001');
+        throw new Error(configurationErrorCodes.invalidContract);
       }
       const identity = canonicalJson({
         parameterPath: rule.parameterPath,
@@ -556,7 +651,7 @@ export function assertArgumentRulesMatchAbi(
         operator: rule.operator,
         values: canonicalValues,
       });
-      if (canonicalRules.has(identity)) throw new Error('PC-FACT-4001');
+      if (canonicalRules.has(identity)) throw new Error(configurationErrorCodes.invalidContract);
       canonicalRules.add(identity);
     }
   }

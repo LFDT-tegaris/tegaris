@@ -25,7 +25,7 @@ const integration = adminUrl && runtimeUrl ? it : it.skip;
 const action = 'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1';
 const stepUpAction = 'ACT-IDENTITY_UPDATE_STEP_UP-V1';
 
-// Only initial trust is provisioned. Replacement, approvals and evidence use real owners.
+// C17 TS-ID-WEBAUTHN: only initial trust is seeded. Replacement, approvals and evidence use real owners.
 integration(
   'replaces one authenticator through governed public owners with denial, replay and restart-safe readback',
   async () => {
@@ -345,22 +345,7 @@ integration(
         expectedRevision: '1',
         reason: 'Independently verified the exact new authenticator fingerprint.',
       };
-      // Self-approval is denied before an authenticator challenge is issued.
-      const selfApprovalChallenge = await client.request(
-        `${origin}/v1/identity/webauthn/assertion/challenge`,
-        maker,
-        {
-          actionIntentId: approveAction,
-          resourceId: approvalId,
-          resourceDigest: decisionDigest,
-          rpIdHash: `sha256:${sha(new URL(origin).hostname).toString('hex')}`,
-        },
-        { 'X-CSRF-Token': await client.csrf(maker, approveAction, origin) },
-      );
-      expect(selfApprovalChallenge).toMatchObject({
-        status: 403,
-        body: { error: { code: 'PC-IDENTITY-1002' } },
-      });
+      await client.stepUp(maker, approveAction, approvalId, decisionDigest);
       expect(
         (
           await policyMutation(

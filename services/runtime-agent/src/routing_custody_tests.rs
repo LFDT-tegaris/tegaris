@@ -355,3 +355,115 @@ fn write_selection_requires_the_exact_binding_chain_form_and_no_retry_profile() 
         );
     }
 }
+
+#[test]
+fn mixed_state_call_requires_exact_selected_signed_send_companion() {
+    use pc_provider_api::{IdempotencyClass, MethodDataClass, RoutePlanDraftV1};
+    use pc_runtime_types::{ContractInvocation, RequestClass, Transport};
+    let (mut routing, certification) = sources("target");
+    routing.assignments[0].risk_class = "LOW".into();
+    let binding = routing.assignments[0].runtime_binding_id.clone();
+    let mut write = routing.assignments[0].clone();
+    write.runtime_binding_id = "018f0000-0000-7000-8000-000000000102".into();
+    write.method = "eth_sendRawTransaction".into();
+    write.purpose = 3;
+    write.endpoint_role = 4;
+    write.risk_class = "HIGH".into();
+    routing.assignments.push(write);
+    let mut admitted_profile = profile();
+    admitted_profile.idempotency = IdempotencyClass::GovernedWrite;
+    admitted_profile.response_schema_digest =
+        crate::provider_response::call_result_response_schema_digest();
+    admitted_profile.normalization_rule_digest =
+        crate::provider_response::call_result_normalization_rule_digest();
+    admitted_profile.method_data_classes.push(MethodDataClass {
+        method: "eth_sendRawTransaction".into(),
+        data_class: "transaction".into(),
+    });
+    let request = RuntimeRequest {
+        visibility: None,
+        deployment: None,
+        request_id: "1".into(),
+        method: "eth_call".into(),
+        params_digest: Digest::of(b"call"),
+        transport: Transport::Http,
+        batch_index: 0,
+        request_digest: Digest::of([]),
+        class: RequestClass::Read,
+        received_at_ms: 1,
+        deadline_at_ms: 50,
+        response_budget_bytes: 1024,
+        invocation: Some(ContractInvocation {
+            chain_id: "31337".into(),
+            network_id: "local".into(),
+            genesis_digest: Digest::of(b"component-test-profile"),
+            contract_address: [1; 20],
+            proxy_address: None,
+            implementation_address: None,
+            code_digest: Digest::of(b"code"),
+            implementation_code_digest: None,
+            abi_digest: Digest::of(b"abi"),
+            calldata: vec![1, 2, 3, 4],
+            nested_calls: vec![],
+        }),
+    };
+    for case in 0..23 {
+        let mut profile = admitted_profile.clone();
+        let mut request = request.clone();
+        let mut route = routing.clone();
+        match case {
+            1 => {
+                route.assignments.pop();
+            }
+            2 => route.assignments[1].provider_profile_id = "foreign".into(),
+            3 => route.assignments[1].endpoint_id = "foreign".into(),
+            4 => route.assignments[1].purpose = 1,
+            5 => route.assignments[1].endpoint_role = 1,
+            6 => route.assignments[1].risk_class = "LOW".into(),
+            7 => route.assignments[1].chain_environment_id = "foreign".into(),
+            8 => route.assignments[1].canonical_generation += 1,
+            9 => route.assignments[1].invalidation_generation += 1,
+            10 => route.assignments[1].coherence_group_digest = Digest::of(b"foreign"),
+            11 => route.assignments[1].valid_until_ns -= 1,
+            12 => route.assignments[0].purpose = 3,
+            13 => route.assignments[0].endpoint_role = 4,
+            14 => route.assignments[0].risk_class = "HIGH".into(),
+            15 => profile.method_data_classes[0].data_class = "transaction".into(),
+            16 => {
+                profile.response_schema_digest =
+                    format!("sha256:{}", Digest::of(b"foreign").as_str())
+            }
+            17 => {
+                profile.normalization_rule_digest =
+                    format!("sha256:{}", Digest::of(b"foreign").as_str())
+            }
+            18 => profile.read_retry_budget = 1,
+            19 => {
+                profile.route_plan = RoutePlanDraftV1::HedgedSingle {
+                    hedge_threshold_millis: 1,
+                }
+            }
+            20 => request.class = RequestClass::Write,
+            21 => {
+                request.method = "eth_getTransactionReceipt".into();
+                route.assignments[0].method = request.method.clone();
+            }
+            22 => profile.chain_id = "1".into(),
+            _ => {}
+        }
+        request.request_digest = request.computed_digest().unwrap();
+        let mut certification = certification.clone();
+        let bytes = encode_provider_profile_pc_cbor(&profile).unwrap();
+        certification.certifications[0].provider_artifact_digest = Digest::of(&bytes);
+        certification.certifications[0].provider_profile_cbor = bytes;
+        let owner = InstalledRoutingAuthority {
+            routing: route,
+            certification,
+        };
+        assert_eq!(
+            owner.select(&binding, &request).is_ok(),
+            case == 0,
+            "case {case}"
+        );
+    }
+}

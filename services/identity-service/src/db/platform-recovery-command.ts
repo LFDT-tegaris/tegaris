@@ -213,10 +213,7 @@ export async function executePlatformRecoveryCommand(
       preparation.successorScope.validUntilNs = source.root.grantable.validUntilNs;
     }
     preparation.successorScope.administration.resourceIds = replaceNames(
-      // The verified predecessor already replaced its installation placeholders.
-      // Preserve that exact target set before substituting the five new names.
-      source.uneffectedPreparation?.successorScope.administration.resourceIds ??
-        preparation.successorScope.administration.resourceIds,
+      preparation.successorScope.administration.resourceIds,
     );
     if (
       source.pendingExpiry &&
@@ -248,14 +245,20 @@ export async function executePlatformRecoveryCommand(
         administrator[key].validFromNs = (
           BigInt(source.now.getTime() + 60000) * 1000000n
         ).toString();
-        administrator[key].validUntilNs = (
-          BigInt(
-            Math.min(
-              source.now.getTime() + lifetimes.administratorMs,
-              Number(BigInt(source.root.grantable.validUntilNs) / 1000000n),
-            ),
-          ) * 1000000n
-        ).toString();
+        // Receipt-bound installation declarations already approve a finite
+        // administrator lifetime. A fresh preview cannot widen that ceiling.
+        // V1 intentionally renews expired administration through its distinct
+        // custody contract, so historical V1 timestamps are not serving bounds.
+        const ceilings = [
+          BigInt(source.now.getTime() + lifetimes.administratorMs) * 1000000n,
+          BigInt(source.root.grantable.validUntilNs),
+          ...(source.enrollment.schemaVersion === 1
+            ? []
+            : [BigInt(administrator[key].validUntilNs)]),
+        ];
+        const until = ceilings.reduce((earliest, value) => (value < earliest ? value : earliest));
+        if (until <= BigInt(administrator[key].validFromNs)) throw new PlatformRecoveryError();
+        administrator[key].validUntilNs = until.toString();
         administrator[key].administration.resourceIds = replaceNames(
           administrator[key].administration.resourceIds,
         );

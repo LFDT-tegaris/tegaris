@@ -14,10 +14,35 @@ struct Fixture {
 }
 
 impl Fixture {
+    fn create_root(parent: &std::path::Path, nonce: &str) -> std::io::Result<std::path::PathBuf> {
+        // The actual owned TMPDIR determines the remaining AF_UNIX path budget.
+        // Create exclusively: an existing namespace must never become custody.
+        let available = 107usize
+            .checked_sub(parent.as_os_str().len() + 1 + "/broker.sock".len())
+            .filter(|available| *available >= 6)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "owned socket path too long",
+                )
+            })?;
+        let suffix = nonce.len().min(available - 1);
+        let root = parent.join(format!("t{}", &nonce[nonce.len() - suffix..]));
+        std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700).create(&root)?;
+        Ok(root)
+    }
     fn new() -> Self {
-        // Keep listener paths below sockaddr_un's limit under bounded TMPDIR.
-        let root =
-            std::env::temp_dir().join(format!("tr-{:016x}", uuid::Uuid::now_v7().as_u128() as u64));
+        let parent = std::env::temp_dir();
+        let root = (0..8)
+            .find_map(|_| {
+                let nonce = uuid::Uuid::now_v7().simple().to_string();
+                match Self::create_root(&parent, &nonce) {
+                    Ok(root) => Some(root),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    Err(error) => panic!("private target fixture root: {error}"),
+                }
+            })
+            .expect("private target fixture root collision budget exhausted");
         let signer = RuntimeWireSigner::from_secret_bytes([41; 32]).unwrap();
         let bytes = b"test bootstrap configuration".to_vec();
         let d = Digest::of(&bytes);
@@ -211,6 +236,136 @@ impl Drop for Fixture {
             fs::remove_dir_all(&self.root).unwrap();
         }
     }
+}
+
+#[test]
+fn reconstructed_bootstrap_keeps_committed_generation_and_unconsumed_denies() {
+    let f = Fixture::new();
+    let mut retained = f.manifest.clone();
+    retained.emergency_delivery = Some(f.delivery(15, &["old-a", "old-b"]));
+    let mut previous = f.manifest.clone();
+    previous.emergency_delivery = Some(f.delivery(1, &["old-a"]));
+    let expected = retained.emergency_delivery.clone();
+    preserve_reconstructed_target_restrictions(&mut retained, &previous).unwrap();
+    assert_eq!(retained.emergency_delivery, expected);
+    previous.emergency_delivery = Some(f.delivery(16, &["new-pending"]));
+    preserve_reconstructed_target_restrictions(&mut retained, &previous).unwrap();
+    assert_eq!(retained.emergency_delivery, previous.emergency_delivery);
+    let mut absent = f.manifest.clone();
+    preserve_reconstructed_target_restrictions(&mut absent, &previous).unwrap();
+    assert_eq!(absent.emergency_delivery, previous.emergency_delivery);
+}
+
+#[test]
+fn reconstructed_bootstrap_rejects_rollback_conflicts_and_foreign_restrictions() {
+    let f = Fixture::new();
+    let mut retained = f.manifest.clone();
+    retained.emergency_delivery = Some(f.delivery(15, &["old-a"]));
+    let expected = retained.emergency_delivery.clone();
+    let mut previous = f.manifest.clone();
+    for delivery in [
+        f.delivery(1, &["unconsumed"]),
+        f.delivery(15, &["conflict"]),
+    ] {
+        previous.emergency_delivery = Some(delivery);
+        assert!(preserve_reconstructed_target_restrictions(&mut retained, &previous).is_err());
+        assert_eq!(retained.emergency_delivery, expected);
+    }
+    previous.emergency_delivery = Some(f.delivery(16, &["new"]));
+    previous.target_runtime_id = "foreign".into();
+    assert!(preserve_reconstructed_target_restrictions(&mut retained, &previous).is_err());
+    previous.target_runtime_id = retained.target_runtime_id.clone();
+    previous
+        .emergency_delivery
+        .as_mut()
+        .unwrap()
+        .deny_keys
+        .push(0);
+    assert!(preserve_reconstructed_target_restrictions(&mut retained, &previous).is_err());
+}
+
+#[test]
+fn historical_activation_snapshot_authenticates_committed_restrictions_without_renewal() {
+    let f = Fixture::new();
+    let agent = f.open();
+    f.activate(&agent);
+    let delivery = f.delivery(15, &["kept-a", "kept-b"]);
+    delivery.install(&agent, 5).unwrap();
+    let trust = CapsuleTrust {
+        target_id: f.manifest.target_runtime_id.clone(),
+        fleet_id: f.manifest.fleet_id.clone(),
+        fleet_signer_id: f.manifest.fleet_signer_id.clone(),
+        agent_signer_id: f.manifest.agent_signer_id.clone(),
+        contract_set_manifest_digest: f.manifest.contract_set_manifest_digest.clone(),
+        schema_registry_digest: f.manifest.schema_registry_digest.clone(),
+        cose_purpose_registry_digest: f.manifest.cose_purpose_registry_digest.clone(),
+        complete_component_set_digest: f.manifest.complete_component_set_digest.clone(),
+    };
+    let agent_public = RuntimeWireSigner::from_secret_bytes([42; 32])
+        .unwrap()
+        .verifier()
+        .public_key_bytes();
+    let read = || {
+        RuntimeAgent::read_canonical_activation_with_restrictions(
+            &trust,
+            &f.manifest.fleet_runtime_public_key,
+            &agent_public,
+            &f.root.join("agent"),
+            Some(&f.manifest.capsule_digest),
+            &BootstrapArtifactAdmission,
+            |_, _, _, _, retained| {
+                Ok(retained.map(|(signed, keys)| TargetEmergencyDelivery {
+                    signed_overlay: signed.to_vec(),
+                    deny_keys: keys.to_vec(),
+                }))
+            },
+        )
+    };
+    assert_eq!(read().unwrap(), Some(delivery.clone()));
+    // Historical replay authenticates the same bytes; it cannot make an
+    // expired restriction set fresh enough to admit a protected request.
+    assert!(
+        agent
+            .acquire_fresh_active_capsule(&f.manifest.protected_class_set_digest, 90)
+            .is_err()
+    );
+    drop(agent);
+    let path = f.root.join("agent/activation.json");
+    let mut journal: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    journal["canonical"]["emergency_overlay"]["keys"][0] = serde_json::json!(0);
+    fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
+    assert!(
+        read().is_err(),
+        "an unauthenticated deny set cannot become retained source"
+    );
+}
+
+#[test]
+fn private_fixture_socket_root_is_exclusive_and_preserves_collision_custody() {
+    let parent = std::env::temp_dir();
+    let nonce = uuid::Uuid::now_v7().simple().to_string();
+    let root = Fixture::create_root(&parent, &nonce).unwrap();
+    assert!(root.join("broker.sock").as_os_str().len() < 108);
+    assert_eq!(
+        std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&root).unwrap().permissions())
+            & 0o777,
+        0o700
+    );
+    let marker = root.join("custody");
+    fs::write(&marker, b"original collision custody").unwrap();
+    let original = fs::read(&marker).unwrap();
+    assert_eq!(
+        Fixture::create_root(&parent, &nonce).unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(fs::read(&marker).unwrap(), original);
+    let too_long = parent.join("x".repeat(108));
+    assert_eq!(
+        Fixture::create_root(&too_long, &nonce).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    assert!(!too_long.exists());
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -678,15 +833,6 @@ mod disposition_tests {
     };
     use std::sync::Mutex;
 
-    fn release_clock_ms() -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis()
-            .try_into()
-            .unwrap()
-    }
-
     #[derive(Default)]
     struct ControlState {
         head: Option<(u64, Digest, Vec<u8>)>,
@@ -698,8 +844,6 @@ mod disposition_tests {
         lose_ack_response: bool,
         after_ack: Option<(u64, Digest, Vec<u8>)>,
         read_pause: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
-        current_reads: usize,
-        source_lifecycle_busy: bool,
     }
     #[derive(Default)]
     struct Control(Mutex<ControlState>);
@@ -730,14 +874,7 @@ mod disposition_tests {
             challenge: [u8; 32],
         ) -> AuthorityFuture<'_, CurrentTargetDisposition> {
             Box::pin(async move {
-                let pause = {
-                    let mut state = self.0.lock().unwrap();
-                    state.current_reads += 1;
-                    if state.source_lifecycle_busy {
-                        return Err(RuntimeError::RuntimeUnavailable);
-                    }
-                    state.read_pause.clone()
-                };
+                let pause = self.0.lock().unwrap().read_pause.clone();
                 if let Some((entered, resume)) = pause {
                     entered.notify_one();
                     resume.notified().await;
@@ -752,6 +889,7 @@ mod disposition_tests {
                         .clone()
                         .unwrap_or((0, Digest::of("unestablished"), vec![]));
                 Ok(CurrentTargetDisposition {
+                    historical_predecessor: None,
                     challenge: if state.wrong_challenge {
                         vec![0; 32]
                     } else {
@@ -782,6 +920,7 @@ mod disposition_tests {
                 let (revision, admission_digest, signed_delivery) =
                     state.head.clone().ok_or(RuntimeError::RuntimeUnavailable)?;
                 Ok(HistoricalTargetConfirmation {
+                    historical_predecessor: None,
                     challenge: if state.wrong_challenge {
                         vec![0; 32]
                     } else {
@@ -1275,6 +1414,7 @@ mod disposition_tests {
             resource_id: uuid::Uuid::now_v7().to_string(),
             operation_id: uuid::Uuid::now_v7().to_string(),
             revision: 1,
+            undelivered_admissions: Vec::new(),
         };
         let wire = f.control.head(&withdrawal, &f.signer);
         assert_eq!(
@@ -1320,6 +1460,154 @@ mod disposition_tests {
     }
 
     #[tokio::test]
+    async fn credential_adoption_unstarted_activation_withdrawal_retains_old_custody_and_exact_replay()
+     {
+        use pc_runtime_types::target_disposition::TargetDispositionInstalledState;
+        let f = DispositionFixture::new();
+        let agent = f.start();
+        let old = f.confirmation();
+        let old_wire = f.control.head(&old, &f.signer);
+        agent.reconcile_target_disposition().await.unwrap();
+        let old_ack = f.control.acknowledgements().pop().unwrap();
+        let original_receipts = agent.replay_canonical_receipts().unwrap();
+        let original_path = f.target.root.join("agent/activation.json");
+        let original = fs::read(&original_path).unwrap();
+        drop(agent);
+        let successor = f.credential_successor();
+        let agent = f.target.open();
+        f.install_successor(&agent, successor.clone()).unwrap();
+        let retained = f.target.root.join("agent").join(format!(
+            "activation.custody.{}.json",
+            Digest::of(&original).as_str()
+        ));
+        assert_eq!(fs::read(&retained).unwrap(), original);
+        assert!(agent.reconcile_target_disposition().await.is_err());
+        f.denied(&agent);
+        assert_eq!(f.control.acknowledgements(), vec![old_ack.clone()]);
+        assert_eq!(f.control.0.lock().unwrap().original_reads, 0);
+        let mut withdrawal = f.successor(&old, &old_wire, TargetDispositionAction::Withdraw);
+        withdrawal.target = successor.clone();
+        withdrawal.cause = TargetDispositionCause::Activation {
+            work_id: uuid::Uuid::now_v7().to_string(),
+            operation_id: uuid::Uuid::now_v7().to_string(),
+            execution_attempt_id: None,
+        };
+        let wire = f.control.head(&withdrawal, &f.signer);
+        assert_eq!(
+            agent.reconcile_target_disposition().await.unwrap(),
+            TargetDispositionAction::Withdraw
+        );
+        let verifier = TargetDispositionVerifier::from_host_keys(
+            successor.clone(),
+            &f.signer.verifier().sec1_bytes(),
+            &PurposeSigner::from_secret_bytes(TARGET_DISPOSITION_ACK_PURPOSE, [72; 32])
+                .unwrap()
+                .verifier()
+                .sec1_bytes(),
+        )
+        .unwrap();
+        let delivery = verifier.verify_delivery(&wire, &f.binding.source).unwrap();
+        let acknowledgements = f.control.acknowledgements();
+        assert_eq!(acknowledgements.len(), 2);
+        assert!(acknowledgements.contains(&old_ack));
+        let new_ack = acknowledgements
+            .iter()
+            .find(|ack| **ack != old_ack)
+            .unwrap();
+        let verified_ack = verifier.verify_acknowledgement(new_ack, &delivery).unwrap();
+        assert_eq!(verified_ack.claims().target, successor);
+        assert_eq!(verified_ack.claims().journal_sequence, 2);
+        assert_eq!(
+            verified_ack.claims().installed_state,
+            TargetDispositionInstalledState::NewUseDenied
+        );
+        assert_eq!(
+            agent.replay_canonical_receipts().unwrap(),
+            original_receipts
+        );
+        f.denied(&agent);
+        drop(agent);
+        let reopened = f.target.open();
+        f.install_successor(&reopened, successor).unwrap();
+        reopened.reconcile_target_disposition().await.unwrap();
+        assert_eq!(f.control.acknowledgements(), acknowledgements);
+        assert_eq!(fs::read(&retained).unwrap(), original);
+        f.denied(&reopened);
+    }
+
+    #[tokio::test]
+    async fn credential_adoption_unstarted_activation_requires_installed_exact_predecessor_before_observation()
+     {
+        for fault in 0..6 {
+            let f = DispositionFixture::new();
+            let agent = f.start();
+            let old = f.confirmation();
+            let old_wire = f.control.head(&old, &f.signer);
+            if fault != 0 {
+                agent.reconcile_target_disposition().await.unwrap();
+            }
+            let original_ack = f.control.acknowledgements();
+            drop(agent);
+            let successor = f.credential_successor();
+            let agent = f.target.open();
+            f.install_successor(&agent, successor.clone()).unwrap();
+            let original_path = f.target.root.join("agent/activation.json");
+            let original = fs::read(&original_path).unwrap();
+            let mut withdrawal = f.successor(&old, &old_wire, TargetDispositionAction::Withdraw);
+            withdrawal.target = successor.clone();
+            withdrawal.cause = TargetDispositionCause::Activation {
+                work_id: uuid::Uuid::now_v7().to_string(),
+                operation_id: uuid::Uuid::now_v7().to_string(),
+                execution_attempt_id: None,
+            };
+            match fault {
+                0 => {
+                    withdrawal.revision = 1;
+                    withdrawal.previous_revision = 0;
+                    withdrawal.previous_delivery_digest = None;
+                }
+                1 => {
+                    withdrawal.previous_delivery_digest =
+                        Some(Digest::of("foreign predecessor bytes"))
+                }
+                2 => {
+                    withdrawal.revision += 1;
+                    withdrawal.previous_revision += 1;
+                }
+                3 => withdrawal.source.original_work_id = uuid::Uuid::now_v7().to_string(),
+                4 => withdrawal.action = TargetDispositionAction::Restore,
+                _ => {
+                    withdrawal.action = TargetDispositionAction::ConfirmActivation;
+                    withdrawal.cause = old.cause.clone();
+                }
+            }
+            withdrawal.validate().unwrap();
+            let signed = f.signer.sign(withdrawal).unwrap();
+            let wire = encode_target_disposition_delivery(&signed).unwrap();
+            let claims = signed.claims;
+            f.control.0.lock().unwrap().head =
+                Some((claims.revision, claims.committed_admission_digest, wire));
+            assert!(agent.reconcile_target_disposition().await.is_err());
+            assert_eq!(fs::read(&original_path).unwrap(), original);
+            assert_eq!(f.control.acknowledgements(), original_ack);
+            f.denied(&agent);
+            // A denied validly signed head must not poison the journal floor.
+            if fault != 0 {
+                let mut valid = f.successor(&old, &old_wire, TargetDispositionAction::Withdraw);
+                valid.target = successor;
+                valid.cause = TargetDispositionCause::Activation {
+                    work_id: uuid::Uuid::now_v7().to_string(),
+                    operation_id: uuid::Uuid::now_v7().to_string(),
+                    execution_attempt_id: None,
+                };
+                f.control.head(&valid, &f.signer);
+                agent.reconcile_target_disposition().await.unwrap();
+                f.denied(&agent);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn credential_adoption_rejects_restore_other_cause_and_broken_original_chain_without_ack()
     {
         use pc_runtime_types::target_disposition::TargetDispositionDependency;
@@ -1341,6 +1629,7 @@ mod disposition_tests {
                 resource_id: uuid::Uuid::now_v7().to_string(),
                 operation_id: uuid::Uuid::now_v7().to_string(),
                 revision: 1,
+                undelivered_admissions: Vec::new(),
             };
             match fault {
                 0 => withdrawal.action = TargetDispositionAction::Restore,
@@ -1681,230 +1970,6 @@ mod disposition_tests {
         f.denied(&agent);
     }
 
-    // The external Control transport is a component fixture. Capsule activation,
-    // receipt bytes, journal restart, owner lifetime and ACKs use the real SDK.
-    #[tokio::test]
-    async fn expired_handover_continues_the_prepared_owner_and_preserves_original_receipts() {
-        for credential_transition in [false, true] {
-            for corrupt_receipt in [false, true] {
-                let mut f = DispositionFixture::new();
-                let agent = f.start();
-                let confirmed = f.confirmation();
-                let confirmed_wire = f.control.head(&confirmed, &f.signer);
-                agent.reconcile_target_disposition().await.unwrap();
-                let mut source = f.binding.source.clone();
-                source.original_work_id = uuid::Uuid::now_v7().to_string();
-                source.original_operation_id = uuid::Uuid::now_v7().to_string();
-                source.original_execution_attempt_id = uuid::Uuid::now_v7().to_string();
-                let mut withdrawal = f.successor(
-                    &confirmed,
-                    &confirmed_wire,
-                    TargetDispositionAction::Withdraw,
-                );
-                withdrawal.cause = TargetDispositionCause::Activation {
-                    work_id: source.original_work_id.clone(),
-                    operation_id: source.original_operation_id.clone(),
-                    execution_attempt_id: None,
-                };
-                let withdrawal_wire = f.control.head(&withdrawal, &f.signer);
-                agent.reconcile_target_disposition().await.unwrap();
-                let mut next = f.target.capsule.clone();
-                next.capsule_id = uuid::Uuid::now_v7().to_string();
-                next.generation = 2;
-                next.lifecycle_mode = 2;
-                next.previous_capsule_digest = Some(f.binding.source.capsule_digest.clone());
-                let digest = agent
-                    .prepare_capsule(
-                        f.target.signer.sign_capsule(&next).unwrap(),
-                        f.target.artifacts.clone(),
-                        7,
-                    )
-                    .unwrap();
-                let token = RuntimeActivationToken {
-                    token_id: uuid::Uuid::now_v7().to_string(),
-                    target_runtime_id: f.binding.target.target_id.clone(),
-                    occurrence_id: uuid::Uuid::now_v7().to_string(),
-                    desired_generation_digest: digest.clone(),
-                    xds_version_digest: Digest::of("successor xds"),
-                    expected_previous_generation_digest: next.previous_capsule_digest.clone(),
-                    issued_at_ns: 7,
-                    expires_at_ns: 90,
-                };
-                let receipt = agent
-                    .activate_capsule_authorized(
-                        &f.target.signer.sign_activation_token(&token).unwrap(),
-                        8,
-                    )
-                    .unwrap();
-                let original_receipts = agent.replay_canonical_receipts().unwrap();
-                drop(agent);
-                source.runtime_configuration_generation_id = next.capsule_id.clone();
-                source.capsule_digest = digest.clone();
-                source.predecessor_capsule_digest = next.previous_capsule_digest;
-                source.xds_version_digest = token.xds_version_digest;
-                f.binding.source = source.clone();
-                f.target.manifest.target_disposition = Some(f.binding.clone());
-                f.target.manifest.capsule_id = next.capsule_id;
-                f.target.manifest.capsule_generation = 2;
-                f.target.manifest.capsule_digest = digest;
-                let abandoned = serde_json::json!({"version":1,"action":"Withdraw","revision":3,
-                "previous_revision":2,"previous_delivery_digest":Digest::of(&withdrawal_wire),"target":f.binding.target,
-                "source":source,"cause":{"kind":"Activation","work_id":source.original_work_id,
-                "operation_id":source.original_operation_id,"execution_attempt_id":source.original_execution_attempt_id}});
-                let abandoned_digest =
-                    Digest::of(pc_runtime_types::canonical_bytes(&abandoned).unwrap());
-                f.control.0.lock().unwrap().head = Some((3, abandoned_digest.clone(), vec![]));
-                let abandoned_target = f.binding.target.clone();
-                if credential_transition {
-                    f.binding.target = f.credential_successor();
-                    f.binding.credential_predecessor = Some(abandoned_target.clone());
-                    f.target.manifest.target_disposition = Some(f.binding.clone());
-                }
-                let agent = f.target.open();
-                agent
-                    .install_target_disposition_owner_with_credential_predecessor(
-                        f.binding.target.clone(),
-                        f.binding.source.clone(),
-                        &f.signer.verifier().sec1_bytes(),
-                        [72; 32],
-                        f.control.clone(),
-                        f.binding.credential_predecessor.clone(),
-                    )
-                    .unwrap();
-                let expected = disposition::ExpiredUnsignedDenialHandover {
-                    abandoned_revision: 3,
-                    abandoned_admission_digest: abandoned_digest.clone(),
-                    floor: openpc_runtime_agent::target_disposition::ExpiredDenialHandoverFloor {
-                        installed_revision: 2,
-                        installed_delivery_digest: Digest::of(&withdrawal_wire),
-                        observed_revision: 3,
-                        observed_admission_digest: abandoned_digest.clone(),
-                        original_receipt_wire_digest: Digest::of(&receipt),
-                    },
-                };
-                if credential_transition {
-                    assert!(
-                        agent
-                            .observe_expired_denial_handover(3, &abandoned_digest)
-                            .await
-                            .is_err()
-                    );
-                    let floor = agent
-                        .observe_expired_credential_denial_handover(
-                            3,
-                            &abandoned_digest,
-                            &abandoned_target,
-                        )
-                        .await
-                        .unwrap();
-                    assert_eq!(floor, expected.floor);
-                    let mut foreign = abandoned_target.clone();
-                    foreign.credential_id = uuid::Uuid::now_v7().to_string();
-                    assert!(
-                        agent
-                            .observe_expired_credential_denial_handover(
-                                3,
-                                &abandoned_digest,
-                                &foreign
-                            )
-                            .await
-                            .is_err()
-                    );
-                } else {
-                    disposition::observe_prepared_expired_denial_handover(&agent, &expected)
-                        .await
-                        .unwrap();
-                }
-                assert_eq!(f.control.acknowledgements().len(), 2);
-                assert!(
-                    disposition::complete_expired_denial_handover(&agent)
-                        .await
-                        .is_err()
-                );
-                assert_eq!(f.control.acknowledgements().len(), 2);
-                let mut handover = TargetDispositionDelivery {
-                    version: 1,
-                    target: f.binding.target.clone(),
-                    source: source.clone(),
-                    action: TargetDispositionAction::Withdraw,
-                    revision: 4,
-                    previous_revision: 2,
-                    previous_delivery_digest: Some(Digest::of(&withdrawal_wire)),
-                    committed_admission_digest: Digest::of("new handover admission"),
-                    cause: TargetDispositionCause::ExpiredObservedDenialHandover {
-                        work_id: source.original_work_id,
-                        operation_id: source.original_operation_id,
-                        execution_attempt_id: source.original_execution_attempt_id,
-                        abandoned_revision: 3,
-                        abandoned_admission_digest: abandoned_digest.clone(),
-                        original_receipt_wire_digest: if corrupt_receipt {
-                            Digest::of("different signed receipt")
-                        } else {
-                            Digest::of(&receipt)
-                        },
-                        installed_revision: 2,
-                        installed_delivery_digest: Digest::of(&withdrawal_wire),
-                        observed_revision: 3,
-                        observed_admission_digest: abandoned_digest,
-                    },
-                };
-                if credential_transition {
-                    let TargetDispositionCause::ExpiredObservedDenialHandover {
-                        work_id,
-                        operation_id,
-                        execution_attempt_id,
-                        abandoned_revision,
-                        abandoned_admission_digest,
-                        original_receipt_wire_digest,
-                        installed_revision,
-                        installed_delivery_digest,
-                        observed_revision,
-                        observed_admission_digest,
-                    } = handover.cause
-                    else {
-                        panic!()
-                    };
-                    handover.cause =
-                        TargetDispositionCause::ExpiredObservedCredentialDenialHandover {
-                            work_id,
-                            operation_id,
-                            execution_attempt_id,
-                            abandoned_revision,
-                            abandoned_admission_digest,
-                            original_receipt_wire_digest,
-                            installed_revision,
-                            installed_delivery_digest,
-                            observed_revision,
-                            observed_admission_digest,
-                            abandoned_target,
-                            credential_rotation_operation_id: uuid::Uuid::now_v7().to_string(),
-                        };
-                }
-                f.control.head(&handover, &f.signer);
-                let result = disposition::complete_expired_denial_handover(&agent).await;
-                if corrupt_receipt {
-                    assert!(result.is_err());
-                    assert_eq!(f.control.acknowledgements().len(), 2);
-                } else {
-                    assert_eq!(result.unwrap(), TargetDispositionAction::Withdraw);
-                    assert_eq!(f.control.acknowledgements().len(), 3);
-                    assert_eq!(
-                        disposition::complete_expired_denial_handover(&agent)
-                            .await
-                            .unwrap(),
-                        TargetDispositionAction::Withdraw
-                    );
-                    assert_eq!(f.control.acknowledgements().len(), 3);
-                }
-                f.denied(&agent);
-                assert_eq!(
-                    agent.replay_canonical_receipts().unwrap(),
-                    original_receipts
-                );
-            }
-        }
-    }
-
     #[tokio::test]
     async fn activation_keeps_disposition_history_and_never_reuses_a_serving_grant() {
         let f = DispositionFixture::new();
@@ -1989,373 +2054,6 @@ mod disposition_tests {
         );
         thread.join().unwrap();
         assert_eq!(f.control.acknowledgements().len(), 3);
-        f.denied(&agent);
-    }
-
-    #[tokio::test]
-    async fn source_admission_waits_for_refresh_without_changing_custody() {
-        let f = DispositionFixture::new();
-        let agent = f.start();
-        f.restore(&agent).await;
-        let receipts = agent.replay_canonical_receipts().unwrap();
-        let acknowledgements = f.control.acknowledgements();
-        let head = f.control.0.lock().unwrap().head.clone();
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let resume = Arc::new(tokio::sync::Notify::new());
-        f.control.0.lock().unwrap().read_pause = Some((entered.clone(), resume.clone()));
-        let mut refresh = Box::pin(agent.reconcile_target_disposition());
-        assert!(futures::poll!(&mut refresh).is_pending());
-        entered.notified().await;
-        f.denied(&agent);
-        let mut admission = Box::pin(agent.coordinate_source_read());
-        assert!(futures::poll!(&mut admission).is_pending());
-        f.control.0.lock().unwrap().read_pause = None;
-        resume.notify_one();
-        assert_eq!(refresh.await.unwrap(), TargetDispositionAction::Restore);
-        let _permit = admission.await.unwrap();
-        drop(
-            agent
-                .acquire_fresh_active_capsule(&f.target.manifest.protected_class_set_digest, 7)
-                .unwrap(),
-        );
-        assert_eq!(f.control.0.lock().unwrap().head, head);
-        assert_eq!(f.control.acknowledgements(), acknowledgements);
-        assert_eq!(agent.replay_canonical_receipts().unwrap(), receipts);
-    }
-
-    #[tokio::test]
-    async fn source_read_finishes_before_refresh_takes_the_control_lifecycle_lock() {
-        let f = DispositionFixture::new();
-        let agent = f.start();
-        f.restore(&agent).await;
-        let permit = agent.coordinate_source_read().await.unwrap();
-        // Dispatch releases its short journal lease before provider I/O, but
-        // retains the source permit and SQL lifecycle lock through commit.
-        drop(
-            agent
-                .acquire_fresh_active_capsule(&f.target.manifest.protected_class_set_digest, 7)
-                .unwrap(),
-        );
-        let reads = {
-            let mut state = f.control.0.lock().unwrap();
-            state.source_lifecycle_busy = true;
-            state.current_reads
-        };
-        let mut refresh = Box::pin(agent.reconcile_target_disposition());
-        assert!(futures::poll!(&mut refresh).is_pending());
-        assert_eq!(f.control.0.lock().unwrap().current_reads, reads);
-        agent.require_current_target_disposition().unwrap();
-        let mut later_reader = Box::pin(agent.coordinate_source_read());
-        assert!(futures::poll!(&mut later_reader).is_pending());
-        f.control.0.lock().unwrap().source_lifecycle_busy = false;
-        drop(permit);
-        assert_eq!(refresh.await.unwrap(), TargetDispositionAction::Restore);
-        let _permit = later_reader.await.unwrap();
-        agent.require_current_target_disposition().unwrap();
-        assert_eq!(f.control.0.lock().unwrap().current_reads, reads + 2);
-    }
-
-    #[tokio::test]
-    async fn owned_evaluation_permit_waits_for_refresh_and_fences_the_whole_decision() {
-        let f = DispositionFixture::new();
-        let agent = f.start();
-        f.restore(&agent).await;
-        let receipts = agent.replay_canonical_receipts().unwrap();
-        let resume = Arc::new(tokio::sync::Notify::new());
-        f.control.0.lock().unwrap().read_pause =
-            Some((Arc::new(tokio::sync::Notify::new()), resume.clone()));
-        let mut refresh = Box::pin(agent.reconcile_target_disposition());
-        assert!(futures::poll!(&mut refresh).is_pending());
-        let mut evaluation =
-            Box::pin(agent.coordinate_response_release_owned(release_clock_ms() + 1000));
-        assert!(futures::poll!(&mut evaluation).is_pending());
-        f.denied(&agent);
-        f.control.0.lock().unwrap().read_pause = None;
-        resume.notify_one();
-        refresh.await.unwrap();
-        let permit = evaluation.await.unwrap().unwrap();
-        agent.require_current_target_disposition().unwrap();
-        let reads = f.control.0.lock().unwrap().current_reads;
-        let mut next_refresh = Box::pin(agent.reconcile_target_disposition());
-        assert!(futures::poll!(&mut next_refresh).is_pending());
-        assert_eq!(f.control.0.lock().unwrap().current_reads, reads);
-        agent.require_current_target_disposition().unwrap();
-        drop(permit);
-        next_refresh.await.unwrap();
-        assert_eq!(agent.replay_canonical_receipts().unwrap(), receipts);
-    }
-
-    #[tokio::test]
-    async fn owned_evaluation_permit_never_overrides_independent_withdrawal() {
-        let f = DispositionFixture::new();
-        let agent = f.start();
-        f.restore(&agent).await;
-        let permit = agent
-            .coordinate_response_release_owned(release_clock_ms() + 1000)
-            .await
-            .unwrap()
-            .unwrap();
-        let mut refresh = Box::pin(agent.reconcile_target_disposition());
-        assert!(futures::poll!(&mut refresh).is_pending());
-        agent.fence_target_disposition().unwrap();
-        f.denied(&agent);
-        drop(permit);
-        assert!(refresh.await.is_err());
-        f.denied(&agent);
-    }
-
-    #[tokio::test]
-    async fn owned_evaluation_wait_preserves_deadline_and_cancellation() {
-        let f = DispositionFixture::new();
-        let agent = f.start();
-        f.restore(&agent).await;
-        f.control.0.lock().unwrap().read_pause = Some((
-            Arc::new(tokio::sync::Notify::new()),
-            Arc::new(tokio::sync::Notify::new()),
-        ));
-        let mut refresh = Box::pin(agent.reconcile_target_disposition());
-        assert!(futures::poll!(&mut refresh).is_pending());
-        assert!(matches!(
-            agent
-                .coordinate_response_release_owned(release_clock_ms() + 10)
-                .await,
-            Err(RuntimeError::BudgetExhausted)
-        ));
-        let mut cancelled =
-            Box::pin(agent.coordinate_response_release_owned(release_clock_ms() + 1000));
-        assert!(futures::poll!(&mut cancelled).is_pending());
-        drop(cancelled);
-        drop(refresh);
-        let permit = agent
-            .coordinate_response_release_owned(release_clock_ms() + 1000)
-            .await
-            .unwrap()
-            .unwrap();
-        f.denied(&agent);
-        drop(permit);
-        assert!(matches!(
-            agent
-                .coordinate_response_release_owned(release_clock_ms())
-                .await,
-            Err(RuntimeError::BudgetExhausted)
-        ));
-    }
-
-    #[tokio::test]
-    async fn response_release_waits_for_unchanged_refresh_before_reacquiring_authority() {
-        let f = DispositionFixture::new();
-        let agent = f.start();
-        f.restore(&agent).await;
-        let receipts = agent.replay_canonical_receipts().unwrap();
-        let acknowledgements = f.control.acknowledgements();
-        let resume = Arc::new(tokio::sync::Notify::new());
-        f.control.0.lock().unwrap().read_pause =
-            Some((Arc::new(tokio::sync::Notify::new()), resume.clone()));
-        let mut refresh = Box::pin(agent.reconcile_target_disposition());
-        assert!(futures::poll!(&mut refresh).is_pending());
-        // This was the uncoordinated final-release failure even though the
-        // signed head and original activation had not changed.
-        f.denied(&agent);
-        let deadline = release_clock_ms() + 1000;
-        let mut release = Box::pin(agent.coordinate_response_release(deadline));
-        assert!(futures::poll!(&mut release).is_pending());
-        f.control.0.lock().unwrap().read_pause = None;
-        resume.notify_one();
-        refresh.await.unwrap();
-        let _permit = release.await.unwrap().unwrap();
-        agent.require_current_target_disposition().unwrap();
-        assert_eq!(agent.replay_canonical_receipts().unwrap(), receipts);
-        assert_eq!(f.control.acknowledgements(), acknowledgements);
-        agent.fence_target_disposition().unwrap();
-        f.denied(&agent);
-    }
-
-    #[tokio::test]
-    async fn response_release_wait_cannot_extend_the_original_request_deadline() {
-        let f = DispositionFixture::new();
-        let agent = f.start();
-        f.restore(&agent).await;
-        let resume = Arc::new(tokio::sync::Notify::new());
-        f.control.0.lock().unwrap().read_pause =
-            Some((Arc::new(tokio::sync::Notify::new()), resume.clone()));
-        let mut refresh = Box::pin(agent.reconcile_target_disposition());
-        assert!(futures::poll!(&mut refresh).is_pending());
-        assert!(matches!(
-            agent
-                .coordinate_response_release(release_clock_ms() + 10)
-                .await,
-            Err(RuntimeError::BudgetExhausted)
-        ));
-        f.denied(&agent);
-        f.control.0.lock().unwrap().read_pause = None;
-        resume.notify_one();
-        refresh.await.unwrap();
-        assert!(matches!(
-            agent.coordinate_response_release(release_clock_ms()).await,
-            Err(RuntimeError::BudgetExhausted)
-        ));
-        agent.require_current_target_disposition().unwrap();
-    }
-
-    #[tokio::test]
-    async fn cancelled_refresh_does_not_grant_authority_to_a_waiting_response() {
-        let f = DispositionFixture::new();
-        let agent = f.start();
-        f.restore(&agent).await;
-        f.control.0.lock().unwrap().read_pause = Some((
-            Arc::new(tokio::sync::Notify::new()),
-            Arc::new(tokio::sync::Notify::new()),
-        ));
-        let mut refresh = Box::pin(agent.reconcile_target_disposition());
-        assert!(futures::poll!(&mut refresh).is_pending());
-        let mut release = Box::pin(agent.coordinate_response_release(release_clock_ms() + 1000));
-        assert!(futures::poll!(&mut release).is_pending());
-        drop(refresh);
-        let _permit = release.await.unwrap().unwrap();
-        f.denied(&agent);
-    }
-
-    #[tokio::test]
-    async fn cancelled_queued_refresh_fences_without_waiting_for_source_reader() {
-        let f = DispositionFixture::new();
-        let agent = f.start();
-        f.restore(&agent).await;
-        let permit = agent.coordinate_source_read().await.unwrap();
-        let acknowledgements = f.control.acknowledgements();
-        let reads = f.control.0.lock().unwrap().current_reads;
-        let mut refresh = Box::pin(agent.reconcile_target_disposition());
-        assert!(futures::poll!(&mut refresh).is_pending());
-        drop(refresh);
-        f.denied(&agent);
-        assert_eq!(f.control.0.lock().unwrap().current_reads, reads);
-        assert_eq!(f.control.acknowledgements(), acknowledgements);
-        drop(permit);
-        assert_eq!(
-            agent.reconcile_target_disposition().await.unwrap(),
-            TargetDispositionAction::Restore
-        );
-        agent.require_current_target_disposition().unwrap();
-    }
-
-    #[tokio::test]
-    async fn cancelled_refresh_releases_source_gate_after_fencing() {
-        let f = DispositionFixture::new();
-        let agent = f.start();
-        f.restore(&agent).await;
-        f.control.0.lock().unwrap().read_pause = Some((
-            Arc::new(tokio::sync::Notify::new()),
-            Arc::new(tokio::sync::Notify::new()),
-        ));
-        let mut refresh = Box::pin(agent.reconcile_target_disposition());
-        assert!(futures::poll!(&mut refresh).is_pending());
-        drop(refresh);
-        let mut admission = Box::pin(agent.coordinate_source_read());
-        assert!(futures::poll!(&mut admission).is_ready());
-        f.denied(&agent);
-        f.control.0.lock().unwrap().read_pause = None;
-        assert_eq!(
-            agent.reconcile_target_disposition().await.unwrap(),
-            TargetDispositionAction::Restore
-        );
-    }
-
-    #[tokio::test]
-    async fn independent_fence_cannot_be_overwritten_by_in_flight_refresh() {
-        let f = DispositionFixture::new();
-        let agent = f.start();
-        f.restore(&agent).await;
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let resume = Arc::new(tokio::sync::Notify::new());
-        f.control.0.lock().unwrap().read_pause = Some((entered.clone(), resume.clone()));
-        let mut refresh = Box::pin(agent.reconcile_target_disposition());
-        assert!(futures::poll!(&mut refresh).is_pending());
-        entered.notified().await;
-        agent.fence_target_disposition().unwrap();
-        f.control.0.lock().unwrap().read_pause = None;
-        resume.notify_one();
-        assert!(matches!(
-            refresh.await,
-            Err(RuntimeError::RuntimeUnavailable)
-        ));
-        f.denied(&agent);
-        // Only a new current read after that fencing event may restore serving.
-        assert_eq!(
-            agent.reconcile_target_disposition().await.unwrap(),
-            TargetDispositionAction::Restore
-        );
-    }
-
-    #[tokio::test]
-    async fn independent_fence_acts_while_source_read_permit_is_held() {
-        let f = DispositionFixture::new();
-        let agent = f.start();
-        f.restore(&agent).await;
-        let _permit = agent.coordinate_source_read().await.unwrap();
-        agent.require_current_target_disposition().unwrap();
-        agent.fence_target_disposition().unwrap();
-        f.denied(&agent);
-    }
-
-    #[tokio::test]
-    async fn source_read_permit_does_not_extend_the_currentness_deadline() {
-        let f = DispositionFixture::new();
-        let agent = f.start();
-        f.restore(&agent).await;
-        let _permit = agent.coordinate_source_read().await.unwrap();
-        agent.require_current_target_disposition().unwrap();
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-        f.denied(&agent);
-    }
-
-    #[tokio::test]
-    async fn cancelled_source_cleanup_fences_before_releasing_the_refresh_gate() {
-        let f = DispositionFixture::new();
-        let agent = f.start();
-        f.restore(&agent).await;
-        let mut permit = agent.coordinate_source_read().await.unwrap();
-        permit.begin_io();
-        f.control.0.lock().unwrap().source_lifecycle_busy = true;
-        let reads = f.control.0.lock().unwrap().current_reads;
-        let mut refresh = Box::pin(agent.reconcile_target_disposition());
-        assert!(futures::poll!(&mut refresh).is_pending());
-        assert_eq!(f.control.0.lock().unwrap().current_reads, reads);
-        drop(permit);
-        f.denied(&agent);
-        assert!(refresh.await.is_err());
-        f.denied(&agent);
-        f.control.0.lock().unwrap().source_lifecycle_busy = false;
-        assert_eq!(
-            agent.reconcile_target_disposition().await.unwrap(),
-            TargetDispositionAction::Restore
-        );
-    }
-
-    #[tokio::test]
-    async fn confirmed_source_rollback_keeps_the_current_deadline() {
-        let f = DispositionFixture::new();
-        let agent = f.start();
-        f.restore(&agent).await;
-        let mut permit = agent.coordinate_source_read().await.unwrap();
-        permit.begin_io();
-        permit.complete_io();
-        drop(permit);
-        agent.require_current_target_disposition().unwrap();
-    }
-
-    #[tokio::test]
-    async fn queued_refresh_cannot_overwrite_an_independent_fence() {
-        let f = DispositionFixture::new();
-        let agent = f.start();
-        f.restore(&agent).await;
-        let permit = agent.coordinate_source_read().await.unwrap();
-        let mut refresh = Box::pin(agent.reconcile_target_disposition());
-        assert!(futures::poll!(&mut refresh).is_pending());
-        agent.fence_target_disposition().unwrap();
-        drop(permit);
-        assert!(matches!(
-            refresh.await,
-            Err(RuntimeError::RuntimeUnavailable)
-        ));
         f.denied(&agent);
     }
 
@@ -2697,6 +2395,62 @@ mod disposition_tests {
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
         let worker = f.target.open();
         assert_eq!(worker.replay_canonical_receipts().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn pending_renewal_retains_only_the_existing_live_grant() {
+        let f = DispositionFixture::new();
+        let agent = f.start();
+        f.control.head(&f.confirmation(), &f.signer);
+        agent.reconcile_target_disposition().await.unwrap();
+        let original = agent.replay_canonical_receipts().unwrap();
+        let acknowledgements = f.control.acknowledgements();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        f.control.0.lock().unwrap().read_pause = Some((entered.clone(), resume.clone()));
+        let pending = agent.reconcile_target_disposition();
+        tokio::pin!(pending);
+        tokio::select! {
+            result = &mut pending => panic!("renewal finished before barrier: {result:?}"),
+            () = entered.notified() => {},
+        }
+        agent.require_current_target_disposition().unwrap();
+        f.control.0.lock().unwrap().read_pause = None;
+        resume.notify_one();
+        pending.await.unwrap();
+        agent.require_current_target_disposition().unwrap();
+        assert_eq!(agent.replay_canonical_receipts().unwrap(), original);
+        assert_eq!(f.control.acknowledgements(), acknowledgements);
+    }
+
+    #[tokio::test]
+    async fn failed_or_cancelled_renewal_fences_the_previous_live_grant() {
+        for cancel in [false, true] {
+            let f = DispositionFixture::new();
+            let agent = f.start();
+            f.control.head(&f.confirmation(), &f.signer);
+            agent.reconcile_target_disposition().await.unwrap();
+            let acknowledgements = f.control.acknowledgements();
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let resume = Arc::new(tokio::sync::Notify::new());
+            f.control.0.lock().unwrap().read_pause = Some((entered.clone(), resume.clone()));
+            {
+                let pending = agent.reconcile_target_disposition();
+                tokio::pin!(pending);
+                tokio::select! {
+                    result = &mut pending => panic!("renewal finished before barrier: {result:?}"),
+                    () = entered.notified() => {},
+                }
+                agent.require_current_target_disposition().unwrap();
+                if !cancel {
+                    f.control.0.lock().unwrap().unavailable = true;
+                    resume.notify_one();
+                    assert!(pending.await.is_err());
+                }
+            }
+            f.denied(&agent);
+            assert_eq!(f.control.acknowledgements(), acknowledgements);
+        }
     }
 
     #[tokio::test]

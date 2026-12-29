@@ -1,5 +1,7 @@
 # Getting help
 
+Use the project issue tracker for reproducible bugs and questions. Report security concerns privately through [the security policy](SECURITY.md).
+
 Start with the [setup guide](docs/getting-started.md) and [troubleshooting guide](docs/user-guide/troubleshooting.md).
 
 For a reproducible bug, open an [issue](https://github.com/LFDT-tegaris/tegaris/issues). Include the version or commit, the steps you took, what you expected and what happened. Use synthetic examples and remove credentials, account details and private network addresses from logs.

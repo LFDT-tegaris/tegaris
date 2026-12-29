@@ -8,7 +8,6 @@ import {
   platformRecoveryFixture,
   pendingPlatformRecoveryFixture,
 } from '../domain/platform-recovery.test-fixture.js';
-import { completionContinuationFixture } from '../domain/platform-recovery-completion.test-fixture.js';
 import { activatePlatformRecoveryLease } from './platform-recovery-activation.js';
 import { readPendingPlatformRecoveryContinuation } from './platform-recovery-continuation.js';
 import { platformRecoveryLeaseActions } from '../domain/platform-recovery-lease.js';
@@ -30,8 +29,8 @@ import { envelopeFixtureId as id } from '../../../../packages/security-kernel/sr
 vi.mock('./platform-recovery-proof.js', () => ({ readPlatformRecoverySession: vi.fn() }));
 beforeEach(() => vi.resetAllMocks());
 
-async function continuationReceiptFixture(completion = false) {
-  const v = completion ? completionContinuationFixture() : pendingPlatformRecoveryFixture(),
+async function continuationReceiptFixture() {
+  const v = pendingPlatformRecoveryFixture(),
     { source, intent } = v.original;
   intent.preparation.successorScope.administration.actionIntentIds = [
     ...platformRecoveryLeaseActions,
@@ -48,9 +47,6 @@ async function continuationReceiptFixture(completion = false) {
       role: roles[i],
     });
   });
-  if (v.source.enrollment.schemaVersion === 3 && v.source.enrollment.source.activatedHandoff)
-    v.source.enrollment.source.activatedHandoff.predecessorEnrollmentDigest =
-      canonicalAuthorizationDigest(source.enrollment);
   const intentDigest = canonicalAuthorizationDigest(intent);
   const proofInputs = [
     source.enrollment.recoveryPrincipal,
@@ -671,36 +667,4 @@ it('does not attribute an unbound review to a closed continuation even when that
       canonicalAuthorizationDigest(v.row.intent.preparation),
     ),
   ).rejects.toThrow();
-});
-
-it('authenticates completion of the same partly executed preparation with its original signed activation', async () => {
-  const v = await continuationReceiptFixture(true);
-  const before = Buffer.from(v.row.evidenceCbor);
-  const result = await readPendingPlatformRecoveryContinuation(v.client, v.enrollment, v.signer);
-  expect(result.preparation).toEqual(v.preparation);
-  expect(result.preparation.supersedes).toBeDefined();
-  expect(v.row.evidenceCbor).toEqual(before);
-  expect(readPlatformRecoverySession).not.toHaveBeenCalled();
-});
-it.each([
-  'marker digest',
-  'custody',
-  'root source',
-  'planned administrator',
-  'not expired',
-  'native denial',
-  'signed bytes',
-])('denies completion with changed %s', async (changed) => {
-  const v = await continuationReceiptFixture(true);
-  const marker = v.enrollment.source.activatedHandoff!;
-  if (changed === 'marker digest') marker.predecessorEnrollmentDigest = 'sha256:' + '0'.repeat(64);
-  if (changed === 'custody') v.enrollment.custodians[0].principalId = id(999);
-  if (changed === 'root source') v.enrollment.source.receiptDigest = 'sha256:' + '9'.repeat(64);
-  if (changed === 'planned administrator') marker.administrators[0].assignmentId = id(997);
-  if (changed === 'not expired') v.row.state = 'ACTIVE';
-  if (changed === 'native denial') v.history.current = false;
-  if (changed === 'signed bytes') v.row.evidenceCbor[0] = v.row.evidenceCbor[0]! ^ 1;
-  await expect(
-    readPendingPlatformRecoveryContinuation(v.client, v.enrollment, v.signer),
-  ).rejects.toBeDefined();
 });

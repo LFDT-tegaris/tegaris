@@ -409,12 +409,17 @@ export function checkContainerBindings(rendered, services, images, containers, i
   }
 }
 
-/** Compare only fields used by existing consumers; unconnected adapters remain unqualified. */
+/** Only direct existing consumer fields are compared. Missing general C17 adapters stay open. */
 export function checkConsumedConfiguration(rendered, services, configuration) {
   const projections = [
     ['identity-service', 'IDENTITY_OIDC_ISSUER', configuration.identity.oidcIssuer],
     ['identity-service', 'IDENTITY_OIDC_CLIENT_ID', configuration.identity.clientId],
     ['control-api', 'CONTROL_API_EVIDENCE_ENVIRONMENT_ID', configuration.environmentId],
+    [
+      'runtime-target',
+      'OPENPC_TARGET_ARTIFACT_CAPACITY_BYTES',
+      String(configuration.settings['runtime.local_artifact_capacity']),
+    ],
     [
       'control-worker',
       'CONTROL_WORKER_ARTIFACT_CAPACITY_BYTES',

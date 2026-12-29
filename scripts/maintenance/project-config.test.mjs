@@ -9,21 +9,19 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 
 const repository = execFileSync('git', ['rev-parse', '--show-toplevel'], {
   encoding: 'utf8',
 }).trim();
-const common = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
-  encoding: 'utf8',
-}).trim();
-const pins = JSON.parse(readFileSync(join(dirname(common), 'package.json'), 'utf8'));
+const pins = JSON.parse(readFileSync(join(repository, 'package.json'), 'utf8'));
 assert.equal(
   process.version,
   `v${pins.engines.node}`,
   'Use the project toolchain before this regression',
 );
-const scratch = join(dirname(dirname(common)), 'Agents/tmp');
+const scratch = process.env.OPENPC_TEST_TMP_ROOT ?? tmpdir();
 const fixture = mkdtempSync(join(scratch, 'openpc-config-test.'));
 const expected = {
   autoInstallPeers: false,

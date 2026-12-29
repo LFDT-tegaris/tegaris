@@ -30,7 +30,6 @@ fn required_slots(records: usize, state: &Journal, legacy_ids: &BTreeSet<String>
             DecisionEvidenceStatus::Committed {
                 effect: pc_runtime_types::DecisionEffect::AllowForward,
                 pc_code,
-                protective_degradation: false,
                 ..
             } if pc_code == "PC-RUNTIME-0000" => 1,
             _ => 0,

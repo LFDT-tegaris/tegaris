@@ -1,3 +1,6 @@
+import { approvalResumeRequestSchema } from '@openpc/security-kernel';
+import { approvalFamilies } from './approval-families.js';
+import { policyLifecycleOperationForAction } from '@openpc/security-kernel';
 import { createHash } from 'node:crypto';
 
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
@@ -13,6 +16,7 @@ import {
   getPublicPolicyApproval,
   getPublicApprovalCandidate,
   listPublicPolicyApprovals,
+  readPublicApprovalAttempt,
   updatePublicPolicyApproval,
   type PublicApprovalScope,
 } from './db/public-approval-store.js';
@@ -46,16 +50,7 @@ const replaceApprovalSchema = z.strictObject({
   reason,
 });
 
-export const resumeApprovalSchema = z.strictObject({
-  command: z.literal('RESUME'),
-  actionIntentId: z.literal('ACT-APPROVAL_REQUESTS_UPDATE_RESOURCE-V1'),
-  actionIntentDigest: digest,
-  expectedRevision: uint64,
-  predecessorCandidateId: z.string().regex(uuidV7),
-  expectedAttempt: z.string().regex(/^[1-9][0-9]*$/u),
-  candidateDigest: digest,
-  reason,
-});
+export const resumeApprovalSchema = approvalResumeRequestSchema;
 const updateApprovalSchema = z.union([replaceApprovalSchema, resumeApprovalSchema]);
 
 const approveApprovalSchema = z.strictObject({
@@ -72,6 +67,7 @@ const listSchema = z.strictObject({
   filter: z.string().min(1).max(324).optional(),
   limit: z.coerce.number().int().min(1).max(200).default(50),
   sort: z.string().min(1).max(65).optional(),
+  family: z.enum(approvalFamilies).optional(),
 });
 
 export interface PublicApprovalActor {
@@ -194,7 +190,18 @@ export function scope(
     throw new ContractError('PC-POLICY-2005');
   }
   return {
-    authority: { ...actor, privacyDomainId, actionIntentId, resourceId },
+    authority: {
+      ...actor,
+      privacyDomainId,
+      actionIntentId,
+      resourceId,
+      ...(policyLifecycleOperationForAction(actionIntentId)
+        ? {
+            catalogOperationId:
+              policyLifecycleOperationForAction(actionIntentId)!.catalogOperationId,
+          }
+        : {}),
+    },
     participantId: actor.participantId,
     privacyDomainId,
     principalId: actor.principalId,
@@ -243,15 +250,13 @@ export function problem(
       classification:
         error instanceof PolicyIdentityUnavailable
           ? 'IdentityTransport'
-          : error instanceof PolicyTransactionConflict
-            ? 'TransactionConflict'
-            : error instanceof ContractError
-              ? 'ContractError'
-              : databaseCode
-                ? 'PostgreSQL'
-                : 'OwnerError',
+          : error instanceof ContractError
+            ? 'ContractError'
+            : databaseCode
+              ? 'PostgreSQL'
+              : 'OwnerError',
       code:
-        error instanceof PolicyIdentityUnavailable || error instanceof PolicyTransactionConflict
+        error instanceof PolicyIdentityUnavailable
           ? 'PC-INTEGRATION-5001'
           : error instanceof ContractError
             ? error.code
@@ -305,6 +310,11 @@ export function mutationAuthorizationInput(
 ) {
   return {
     actionIntentId,
+    ...(policyLifecycleOperationForAction(actionIntentId)
+      ? {
+          catalogOperationId: policyLifecycleOperationForAction(actionIntentId)!.catalogOperationId,
+        }
+      : {}),
     resourceId,
     stepUpRequired: false,
     csrfToken: requestHeaders.csrfToken,
@@ -381,6 +391,7 @@ export function registerPublicApprovalRoutes(
         query,
         authorized.sessionToken,
         authorized.actor.participantId,
+        authorized.privacyDomainId,
       );
       const result = await listPublicPolicyApprovals(
         options.pool,
@@ -415,6 +426,49 @@ export function registerPublicApprovalRoutes(
     }
   });
 
+  app.get('/api/v1/approval-requests/original', async (request, reply) => {
+    try {
+      const requestHeaders = headers(request, false);
+      const selection = z
+        .strictObject({
+          requestKey: z.uuid(),
+          proposalKey: z.string().regex(/^[A-Za-z0-9._~-]{16,128}$/u),
+          catalogOperationId: z.string().regex(/^CFG-OP-[A-Z0-9-]{1,96}$/u),
+          candidateDigest: digest,
+          checkerId: z.uuidv7(),
+          reasonDigest: digest,
+          inputDigest: digest,
+          detectDigestConflict: z.literal('true').optional(),
+        })
+        .parse(request.query);
+      const actionIntentId = 'ACT-APPROVAL_REQUESTS_READ_COLLECTION-V1';
+      const resourceId = requestHeaders.participantId;
+      const authorized = await options.authorize(request.headers, {
+        actionIntentId,
+        resourceId,
+        stepUpRequired: false,
+      });
+      const result = await readPublicApprovalAttempt(
+        options.pool,
+        scope(
+          authorized.actor,
+          authorized.privacyDomainId,
+          requestHeaders,
+          actionIntentId,
+          resourceId,
+        ),
+        { ...selection, detectDigestConflict: selection.detectDigestConflict === 'true' },
+      );
+      return responseHeaders(reply, requestHeaders, sha256(result)).send(result);
+    } catch (error) {
+      return problem(
+        reply,
+        error,
+        String(request.headers['x-request-id'] ?? '00000000-0000-7000-8000-000000000000'),
+      );
+    }
+  });
+
   app.get('/api/v1/approval-requests/:approvalRequestId', async (request, reply) => {
     try {
       const requestHeaders = headers(request, false);
@@ -440,7 +494,10 @@ export function registerPublicApprovalRoutes(
       return responseHeaders(
         reply,
         requestHeaders,
-        sha256({ resourceId: approvalRequestId, revision: approval.revision }),
+        sha256({
+          resourceId: approvalRequestId,
+          revision: approval.revision,
+        }),
       ).send(approval);
     } catch (error) {
       const traceId = String(
@@ -454,7 +511,11 @@ export function registerPublicApprovalRoutes(
     try {
       const requestHeaders = headers(request, false);
       const parsed = z.strictObject({ approvalRequestId: approvalUrn }).parse(request.params);
-      z.strictObject({}).parse(request.query);
+      const query = z
+        .strictObject({
+          view: z.literal('runtime-ceiling-reconciliation').optional(),
+        })
+        .parse(request.query);
       const approvalRequestId = idFromUrn(parsed.approvalRequestId);
       const actionIntentId = 'ACT-APPROVAL_REQUESTS_READ_RESOURCE-V1';
       const authorized = await options.authorize(request.headers, {
@@ -472,6 +533,7 @@ export function registerPublicApprovalRoutes(
           approvalRequestId,
         ),
         approvalRequestId,
+        query.view === 'runtime-ceiling-reconciliation',
       );
       return responseHeaders(reply, requestHeaders, sha256(candidate))
         .header('Cache-Control', 'no-store')
@@ -502,7 +564,12 @@ export function registerPublicApprovalRoutes(
       const authorized = await options.authorize(request.headers, {
         ...mutationAuthorizationInput(requestHeaders, parsed.actionIntentId, approvalRequestId),
         ...('command' in parsed
-          ? { approvalResume: { ...parsed, approvalRequestId: params.approvalRequestId } }
+          ? {
+              approvalResume: {
+                ...parsed,
+                approvalRequestId: params.approvalRequestId,
+              },
+            }
           : {}),
       });
       const updateScope = scope(
@@ -528,7 +595,10 @@ export function registerPublicApprovalRoutes(
           stepUpRequired: false,
           ...(binding.catalogOperationId === 'ID-OP-WORKLOAD-ROTATE'
             ? {
-                approvalResume: { ...parsed, approvalRequestId: params.approvalRequestId },
+                approvalResume: {
+                  ...parsed,
+                  approvalRequestId: params.approvalRequestId,
+                },
                 proposedMutation: {
                   candidate: binding.candidate,
                   expectedRevision: binding.expectedRevision,

@@ -1,7 +1,21 @@
+import { readAuthorizedGrantApprovalSummaries } from './domain/grant-summary-read.js';
+import { boundedReadMap } from './bounded-read-map.js';
+import {
+  grantApprovalSelector,
+  grantApprovalSummaryLimit,
+  grantApprovalSummaryErrors,
+} from './contracts/grant-approval-summary.js';
+import { roleCreate } from './contracts/role.js';
+import { authorityRoleClasses } from '../../../packages/security-kernel/src/authority-role-classes.js';
 import { registerPlatformScopeReplacementRoutes } from './platform-scope-replacement-app.js';
-import { assignmentCreate, permissionSet } from './contracts/assignment.js';
+import {
+  assignmentCreate,
+  assignmentScopeNarrowing,
+  permissionSet,
+} from './contracts/assignment.js';
 import { registerParticipantLifecycleRoutes } from './participant-lifecycle-app.js';
 import type { IdentityRuntimeVerifier } from '../../identity-service/src/domain/identity-runtime-crypto.js';
+import type { ParticipantRoleAssignmentRuntime } from './domain/participant-role-assignment-commit.js';
 import { createHash } from 'node:crypto';
 
 import Fastify, { LogController, type FastifyInstance, type FastifyReply } from 'fastify';
@@ -47,23 +61,18 @@ import { registerAccessReviewRoutes } from './access-review-app.js';
 import { participantBootstrapCreate as participantCreate } from './contracts/first-administrator.js';
 import { registerParticipantBootstrapRoutes } from './participant-bootstrap-app.js';
 import { envelopeCreate, envelopeRevocationCandidate } from './contracts/envelope.js';
+import {
+  decodeRoleCatalogueCursor,
+  encodeRoleCatalogueCursor,
+} from './domain/role-catalogue-cursor.js';
 
 const uuid = z.uuid();
 const digest = z.string().regex(/^sha256:[0-9a-f]{64}$/u);
 const pathParticipant = z.strictObject({ participantId: uuid });
 const pathResource = pathParticipant.extend({ resourceId: uuid });
 const pathEnvelope = pathParticipant.extend({ envelopeId: uuid });
-const idempotency = z.strictObject({ idempotencyKey: z.string().min(1).max(256) });
-const roleCreate = z.strictObject({
-  roleId: uuid,
-  displayName: z.string().trim().min(1).max(160),
-  actionIntentIds: z
-    .array(z.string().regex(/^ACT-[A-Z0-9_]+-V[1-9][0-9]*$/u))
-    .max(256)
-    .refine(
-      (values) => new Set(values).size === values.length,
-      'duplicate administrative capability',
-    ),
+const idempotency = z.strictObject({
+  idempotencyKey: z.string().min(1).max(256),
 });
 const delegationCreate = permissionSet.extend({
   delegationId: uuid,
@@ -84,9 +93,13 @@ export interface ParticipantAuthenticationAdapter {
 
 export interface AuthoritySignals {
   readonly boundAuthority?: BoundAuthority;
+  readonly initialPlatformProvisioning?: boolean;
+  readonly initialParticipantAdministration?: boolean;
   readonly platformPermits: boolean;
   readonly policyAvailable: boolean;
   readonly factsAvailable: boolean;
+  /** True only when the verified policy explicitly requires no fact inputs. */
+  readonly factsNotRequired?: boolean;
   readonly factsTampered: boolean;
   readonly existenceVisible: boolean;
   readonly payloadVisible: boolean;
@@ -94,10 +107,17 @@ export interface AuthoritySignals {
 }
 
 export interface AuthoritySignalAdapter {
+  selectRead?(input: {
+    readonly actor: AuthenticatedActor;
+    readonly target: z.infer<typeof authorityTarget>;
+    readonly participantReadScope: 'ROLES' | 'ASSIGNMENTS' | 'OTHER';
+  }): Promise<string | undefined>;
   resolve(input: {
     readonly actor: AuthenticatedActor;
     readonly target: z.infer<typeof authorityTarget>;
     readonly effective: EffectiveAuthority;
+    readonly participantReadScope?: 'ROLES' | 'ASSIGNMENTS' | 'OTHER';
+    readonly verificationProbe?: true;
   }): Promise<AuthoritySignals>;
 }
 
@@ -190,7 +210,10 @@ function candidateDigest(value: unknown): string {
   return `sha256:${createHash('sha256').update(stableJson(value)).digest('hex')}`;
 }
 
-function problem(code: string): { readonly code: string; readonly status: number } {
+function problem(code: string): {
+  readonly code: string;
+  readonly status: number;
+} {
   const statuses: Readonly<Record<string, number>> = {
     'PC-IDENTITY-1000': 403,
     'PC-IDENTITY-1001': 409,
@@ -236,6 +259,7 @@ export function buildParticipantService(
     actionIntentId: string,
     aggregateId: string,
     candidate: unknown,
+    participantCreationReview?: string,
   ) => {
     const idempotencyKey = headers['idempotency-key'];
     const aggregateVersion = headers['x-openpc-aggregate-version'];
@@ -295,6 +319,7 @@ export function buildParticipantService(
       idempotencyKey,
       candidateDigest: candidateHash,
       candidate,
+      participantCreationReview,
     });
     return {
       candidateHash,
@@ -492,9 +517,14 @@ export function buildParticipantService(
       for (const groupId of candidates.ids.slice(0, query.data.limit + 1)) {
         const admitted = await authorizeRead(authenticated, privacy.data, groupId);
         if (!admitted) throw new ParticipantKernelError('PC-IDENTITY-1008');
-        checked.push(
-          await kernel.getGroup(admitted, params.data.participantId, privacy.data, groupId),
-        );
+        checked.push({
+          effect: await kernel.getGroupSummary(
+            admitted,
+            params.data.participantId,
+            privacy.data,
+            groupId,
+          ),
+        });
       }
       await kernel.fenceGroupCatalogue(collection, params.data.participantId, privacy.data);
       const items = checked.slice(0, query.data.limit).map(({ effect }) => ({ effect }));
@@ -507,6 +537,77 @@ export function buildParticipantService(
       };
     });
   });
+  app.get('/v1/participants/:participantId/group-proposal-summaries', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    const params = pathParticipant.safeParse(request.params);
+    const query = z
+      .strictObject({
+        digests: z.string().min(1).max(3600),
+        approvalRequestIds: z.string().min(1).max(1900),
+      })
+      .safeParse(request.query);
+    const authenticated = await actor(request.headers.authorization);
+    const header = request.headers['openpc-privacy-domain-id'];
+    const privacy = uuid.safeParse(
+      typeof header === 'string' && header.startsWith('urn:openpc:privacy-domain:')
+        ? header.slice('urn:openpc:privacy-domain:'.length)
+        : undefined,
+    );
+    if (
+      !params.success ||
+      !query.success ||
+      !authenticated ||
+      !privacy.success ||
+      authenticated.participantId !== params.data.participantId
+    )
+      return reply.code(404).send({ error: problem('PC-IDENTITY-1008') });
+    const digests = query.data.digests.split(',');
+    const ids = query.data.approvalRequestIds.split(',');
+    if (
+      digests.length > 50 ||
+      ids.length !== digests.length ||
+      new Set(ids).size !== ids.length ||
+      digests.some((value) => !digest.safeParse(value).success) ||
+      ids.some((value) => !uuid.safeParse(value).success)
+    )
+      return reply.code(400).send({ error: problem('PC-IDENTITY-1009') });
+    return run(reply, async () => {
+      const results = await boundedReadMap(
+        digests.map((candidateDigest, index) => ({
+          candidateDigest,
+          approvalRequestId: ids[index]!,
+        })),
+        async ({ candidateDigest, approvalRequestId }) => {
+          try {
+            const resourceId = await kernel.resolveGroupProposalResource(
+              authenticated,
+              params.data.participantId,
+              privacy.data,
+              candidateDigest,
+              { approvalRequestId },
+            );
+            const admitted = await authorizeRead(authenticated, privacy.data, resourceId);
+            if (!admitted) return undefined;
+            return await kernel.getGroupProposalSummary(
+              admitted,
+              params.data.participantId,
+              privacy.data,
+              resourceId,
+              candidateDigest,
+              approvalRequestId,
+            );
+          } catch (error) {
+            if (error instanceof ParticipantKernelError && error.code === 'PC-IDENTITY-1008')
+              return undefined;
+            throw error;
+          }
+        },
+      );
+      const items = results.filter((item) => item !== undefined);
+      return { items };
+    });
+  });
+
   for (const proposal of [false, true])
     app.get(
       `/v1/participants/:participantId/${proposal ? 'group-proposals' : 'groups'}/:resourceId`,
@@ -584,7 +685,13 @@ export function buildParticipantService(
     return run(reply, () => kernel.bootstrapMetadata(authenticated));
   });
   app.post('/v1/participants/prepare', async (request, reply) => {
-    const parsed = participantCreate.safeParse(request.body),
+    const input = z
+      .strictObject({
+        candidate: participantCreate,
+        encryptedReview: z.string().min(80).max(65536),
+      })
+      .safeParse(request.body);
+    const parsed = participantCreate.safeParse(input.success ? input.data.candidate : request.body),
       authenticated = await actor(request.headers.authorization);
     if (!parsed.success || !authenticated?.platform)
       return reply.code(403).send({ error: problem('PC-IDENTITY-1000') });
@@ -598,6 +705,7 @@ export function buildParticipantService(
           'ACT-PARTICIPANTS_CREATE_RESOURCE-V1',
           parsed.data.participantId,
           parsed.data,
+          input.success ? input.data.encryptedReview : undefined,
         );
         return {
           candidate: parsed.data,
@@ -715,6 +823,13 @@ export function buildParticipantService(
       participantId: params.data.participantId,
       displayName: body.data.displayName,
       actionIntentIds: [...body.data.actionIntentIds].sort(),
+      permissionOperationIds: [...body.data.permissionOperationIds].sort(),
+      ...('roleClass' in body.data
+        ? {
+            roleClass: body.data.roleClass,
+            runtimeCapabilityIds: [...body.data.runtimeCapabilityIds].sort(),
+          }
+        : {}),
       state: 'ACTIVE' as const,
     };
     return run(
@@ -762,6 +877,8 @@ export function buildParticipantService(
     privacyDomainId: string,
     resourceId: string,
     actionIntentId = 'ACT-PARTICIPANTS_READ_RESOURCE-V1',
+    participantReadScope: 'ROLES' | 'ASSIGNMENTS' | 'OTHER' = 'OTHER',
+    verificationProbe?: true,
   ): Promise<AuthenticatedActor | undefined> => {
     const target = {
       privacyDomainId,
@@ -769,11 +886,28 @@ export function buildParticipantService(
       resourceId,
       riskClass: 'LOW',
     };
+    const selectedAssignmentId = signals.selectRead
+      ? await signals
+          .selectRead({ actor: authenticated, target, participantReadScope })
+          .catch(() => undefined)
+      : undefined;
+    if (signals.selectRead && !selectedAssignmentId) return undefined;
     const effective = await kernel
-      .effectiveAuthority(authenticated, authenticated.participantId, target)
+      .effectiveAuthority(authenticated, authenticated.participantId, {
+        ...target,
+        ...(selectedAssignmentId ? { selectedAssignmentId } : {}),
+      })
       .catch(() => undefined);
     const trusted = effective
-      ? await signals.resolve({ actor: authenticated, target, effective }).catch(() => undefined)
+      ? await signals
+          .resolve({
+            actor: authenticated,
+            target,
+            effective,
+            participantReadScope,
+            ...(verificationProbe ? { verificationProbe } : {}),
+          })
+          .catch(() => undefined)
       : undefined;
     if (
       effective === undefined ||
@@ -781,7 +915,7 @@ export function buildParticipantService(
       trusted.boundAuthority === undefined ||
       !trusted.platformPermits ||
       !trusted.policyAvailable ||
-      !trusted.factsAvailable ||
+      (!trusted.factsAvailable && !trusted.factsNotRequired) ||
       trusted.factsTampered ||
       !trusted.existenceVisible ||
       !trusted.payloadVisible ||
@@ -872,6 +1006,25 @@ export function buildParticipantService(
     });
   });
 
+  app.get('/v1/participants/:participantId', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    const params = pathParticipant.safeParse(request.params);
+    const authenticated = await actor(request.headers.authorization);
+    const privacyHeader = request.headers['openpc-privacy-domain-id'];
+    const privacy = uuid.safeParse(
+      typeof privacyHeader === 'string' && privacyHeader.startsWith('urn:openpc:privacy-domain:')
+        ? privacyHeader.slice('urn:openpc:privacy-domain:'.length)
+        : undefined,
+    );
+    if (!params.success || !authenticated?.platform || !privacy.success)
+      return reply.code(404).send({ error: problem('PC-IDENTITY-1008') });
+    return run(reply, async () => {
+      const admitted = await authorizeRead(authenticated, privacy.data, params.data.participantId);
+      if (!admitted) throw new ParticipantKernelError('PC-IDENTITY-1008');
+      return kernel.getParticipant(admitted, privacy.data, params.data.participantId);
+    });
+  });
+
   app.get('/v1/participants/:participantId/envelopes', async (request, reply) => {
     reply.header('Cache-Control', 'no-store');
     const params = pathParticipant.safeParse(request.params);
@@ -907,7 +1060,7 @@ export function buildParticipantService(
       const collection = await authorizeRead(
         authenticated,
         privacy.data,
-        params.data.participantId,
+        authenticated.platform ? authenticated.participantId : params.data.participantId,
         'ACT-PARTICIPANTS_READ_COLLECTION-V1',
       );
       if (!collection) throw new ParticipantKernelError('PC-IDENTITY-1008');
@@ -947,7 +1100,11 @@ export function buildParticipantService(
     });
   });
 
-  registerAccessReviewRoutes(app, kernel, { authenticate: actor, read: authorizeRead, problem });
+  registerAccessReviewRoutes(app, kernel, {
+    authenticate: actor,
+    read: authorizeRead,
+    problem,
+  });
   registerParticipantLifecycleRoutes(app, kernel, {
     authenticate: actor,
     read: authorizeRead,
@@ -968,6 +1125,58 @@ export function buildParticipantService(
     prepare: prepareMutation,
     authorize: authorizeMutation,
     problem,
+  });
+  app.get('/v1/participants/bootstrap-proposals', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    const query = z
+      .strictObject({
+        search: z.string().trim().max(160).default(''),
+        approvalsOnly: z
+          .enum(['0', '1'])
+          .default('0')
+          .transform((value) => value === '1'),
+        after: uuid.optional(),
+        limit: z.coerce.number().int().min(1).max(25).default(25),
+      })
+      .safeParse(request.query);
+    const authenticated = await actor(request.headers.authorization);
+    const privacyHeader = request.headers['openpc-privacy-domain-id'];
+    const privacy = uuid.safeParse(
+      typeof privacyHeader === 'string' && privacyHeader.startsWith('urn:openpc:privacy-domain:')
+        ? privacyHeader.slice('urn:openpc:privacy-domain:'.length)
+        : undefined,
+    );
+    if (!query.success || !authenticated?.platform || !privacy.success)
+      return reply.code(404).send({ error: problem('PC-IDENTITY-1008') });
+    return run(reply, async () => {
+      const admitted = await authorizeRead(
+        authenticated,
+        privacy.data,
+        authenticated.participantId,
+        'ACT-PARTICIPANTS_READ_COLLECTION-V1',
+      );
+      if (!admitted) throw new ParticipantKernelError('PC-IDENTITY-1008');
+      const page = await kernel.bootstrapProposalCatalogue(admitted, privacy.data, query.data);
+      const items = [];
+      for (const candidate of page.items) {
+        const reader = await authorizeRead(authenticated, privacy.data, candidate.participantId);
+        if (!reader) throw new ParticipantKernelError('PC-IDENTITY-1008');
+        const proposal = await kernel.getBootstrapProposal(
+          reader,
+          privacy.data,
+          candidate.participantId,
+          candidate.candidateDigest,
+        );
+        const kind = 'change' in proposal.candidate ? proposal.candidate.change.mutation : 'CREATE';
+        const displayName =
+          'displayName' in proposal.candidate
+            ? proposal.candidate.displayName
+            : (await kernel.getParticipant(reader, privacy.data, candidate.participantId))
+                .displayName;
+        items.push({ ...candidate, displayName, kind });
+      }
+      return { ...page, items };
+    });
   });
   app.get('/v1/participants/bootstrap-proposals/:resourceId/:digest', async (request, reply) => {
     reply.header('Cache-Control', 'no-store');
@@ -1035,7 +1244,13 @@ export function buildParticipantService(
         diagnostic('authenticate_scoped_role_read');
         return reply.code(404).send({ error: problem('PC-IDENTITY-1008') });
       }
-      const admitted = await authorizeRead(authenticated, privacy.data, params.data.resourceId);
+      const admitted = await authorizeRead(
+        authenticated,
+        privacy.data,
+        params.data.resourceId,
+        undefined,
+        'ROLES',
+      );
       if (!admitted) {
         diagnostic('authorize_exact_role_read');
         return reply.code(404).send({ error: problem('PC-IDENTITY-1008') });
@@ -1065,7 +1280,9 @@ export function buildParticipantService(
       .strictObject({
         search: z.string().trim().max(160).default(''),
         state: z.enum(['ALL', 'ACTIVE', 'ARCHIVED']).default('ALL'),
-        after: uuid.optional(),
+        roleClass: z.enum(authorityRoleClasses).optional(),
+        view: z.enum(['full', 'summary']).default('full'),
+        cursor: z.string().min(1).max(2048).optional(),
         limit: z.coerce.number().int().min(1).max(50).default(25),
       })
       .safeParse(request.query);
@@ -1085,39 +1302,244 @@ export function buildParticipantService(
       authenticated.participantId !== params.data.participantId
     )
       return reply.code(404).send({ error: problem('PC-IDENTITY-1008') });
+    if (!authenticated.sessionToken || !authenticated.sessionId)
+      return reply.code(404).send({ error: problem('PC-IDENTITY-1008') });
+    const cursorContext = {
+      participantId: params.data.participantId,
+      privacyDomainId: privacy.data,
+      principalId: authenticated.principalId,
+      sessionId: authenticated.sessionId,
+      search: query.data.search,
+      state: query.data.state,
+      ...(query.data.roleClass ? { roleClass: query.data.roleClass } : {}),
+      limit: query.data.limit,
+    };
+    const after = query.data.cursor
+      ? decodeRoleCatalogueCursor(query.data.cursor, cursorContext, authenticated.sessionToken)
+      : undefined;
+    if (query.data.cursor && !after)
+      return reply.code(400).send({ error: { code: 'PC-DATA-6004', status: 400 } });
     return run(reply, async () => {
       const collection = await authorizeRead(
         authenticated,
         privacy.data,
         params.data.participantId,
         'ACT-PARTICIPANTS_READ_COLLECTION-V1',
+        'ROLES',
       );
       if (!collection) throw new ParticipantKernelError('PC-IDENTITY-1008');
       const candidates = await kernel.roleCatalogueCandidates(
         collection,
         params.data.participantId,
         privacy.data,
-        query.data,
+        {
+          search: query.data.search,
+          state: query.data.state,
+          ...(query.data.roleClass ? { roleClass: query.data.roleClass } : {}),
+          limit: query.data.limit,
+          ...(after ? { after } : {}),
+        },
       );
       const checked = [];
-      for (const roleId of candidates.ids.slice(0, query.data.limit + 1)) {
-        const admitted = await authorizeRead(authenticated, privacy.data, roleId);
+      for (const roleId of candidates.ids) {
+        const admitted = await authorizeRead(
+          authenticated,
+          privacy.data,
+          roleId,
+          undefined,
+          'ROLES',
+        );
         // An unresolved candidate is not an authorized empty result. Do not
         // convert an unavailable, stale or inconsistent authority into omission.
         if (!admitted) throw new ParticipantKernelError('PC-IDENTITY-1008');
         checked.push(
-          await kernel.getRole(admitted, params.data.participantId, privacy.data, roleId),
+          query.data.view === 'summary'
+            ? {
+                effect: await kernel.getRoleSummary(
+                  admitted,
+                  params.data.participantId,
+                  privacy.data,
+                  roleId,
+                ),
+              }
+            : await kernel.getRole(admitted, params.data.participantId, privacy.data, roleId),
         );
       }
       await kernel.fenceRoleCatalogue(collection, params.data.participantId, privacy.data);
-      const items = checked.slice(0, query.data.limit);
+      const items = checked;
+      const nextCursor = candidates.nextAfter
+        ? encodeRoleCatalogueCursor(
+            cursorContext,
+            candidates.nextAfter,
+            authenticated.sessionToken!,
+          )
+        : null;
       return {
         items,
-        nextCursor: checked.length > query.data.limit ? items.at(-1)!.effect.id : null,
-        completeness: 'COMPLETE' as const,
-        authorizedEmpty: items.length === 0,
+        nextCursor,
+        completeness: nextCursor ? ('UNKNOWN' as const) : ('COMPLETE' as const),
+        authorizedEmpty: items.length === 0 && !nextCursor,
         observedAt: candidates.observedAt,
       };
+    });
+  });
+
+  app.get('/v1/participants/:participantId/approval-summaries', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    const params = pathParticipant.safeParse(request.params);
+    const query = z
+      .strictObject({
+        family: z.enum(['role', 'grant']),
+        digests: z.string().min(1).max(3600),
+        approvalRequestIds: z.string().min(1).max(1900).optional(),
+      })
+      .safeParse(request.query);
+    const authenticated = await actor(request.headers.authorization);
+    const privacyHeader = request.headers['openpc-privacy-domain-id'];
+    const privacy = uuid.safeParse(
+      typeof privacyHeader === 'string' && privacyHeader.startsWith('urn:openpc:privacy-domain:')
+        ? privacyHeader.slice('urn:openpc:privacy-domain:'.length)
+        : undefined,
+    );
+    if (
+      !params.success ||
+      !query.success ||
+      !authenticated ||
+      !privacy.success ||
+      authenticated.participantId !== params.data.participantId
+    )
+      return reply.code(404).send({ error: problem('PC-IDENTITY-1008') });
+    const digests = query.data.digests.split(',');
+    if (query.data.approvalRequestIds !== undefined) {
+      const ids = query.data.approvalRequestIds.split(',');
+      const selectors = grantApprovalSelector
+        .array()
+        .min(1)
+        .max(grantApprovalSummaryLimit)
+        .safeParse(
+          ids.map((approvalRequestId, index) => ({
+            approvalRequestId,
+            candidateDigest: digests[index],
+          })),
+        );
+      if (
+        query.data.family !== 'grant' ||
+        ids.length !== digests.length ||
+        new Set(ids).size !== ids.length ||
+        !selectors.success
+      )
+        return reply.code(400).send({ error: problem(grantApprovalSummaryErrors.invalidQuery) });
+      return run(reply, async () => {
+        const { items, timings } = await readAuthorizedGrantApprovalSummaries(
+          kernel,
+          authenticated,
+          params.data.participantId,
+          privacy.data,
+          selectors.data,
+          (resourceId, scope) =>
+            authorizeRead(authenticated, privacy.data, resourceId, undefined, scope),
+        );
+        process.stderr.write(
+          JSON.stringify({
+            event: 'grant_summary_read_completed',
+            requestId: uuid.safeParse(request.headers['x-request-id']).success
+              ? request.headers['x-request-id']
+              : request.id,
+            requestedCount: selectors.data.length,
+            returnedCount: items.length,
+            ...timings,
+          }) + '\n',
+        );
+        return { items };
+      });
+    }
+    if (
+      digests.length > 50 ||
+      new Set(digests).size !== digests.length ||
+      digests.some((value) => !digest.safeParse(value).success)
+    )
+      return reply.code(400).send({ error: problem('PC-IDENTITY-1009') });
+    return run(reply, async () => {
+      const items = [];
+      for (const candidateDigest of digests) {
+        const resourceId = await (
+          query.data.family === 'role'
+            ? kernel.resolveRoleProposalResource(
+                authenticated,
+                params.data.participantId,
+                privacy.data,
+                candidateDigest,
+              )
+            : kernel.resolveGrantProposalResource(
+                authenticated,
+                params.data.participantId,
+                privacy.data,
+                candidateDigest,
+              )
+        ).catch((error: unknown) => {
+          if (error instanceof ParticipantKernelError && error.code === 'PC-IDENTITY-1008')
+            return undefined;
+          throw error;
+        });
+        if (!resourceId) continue;
+        const admitted = await authorizeRead(
+          authenticated,
+          privacy.data,
+          resourceId,
+          undefined,
+          query.data.family === 'role' ? 'ROLES' : 'ASSIGNMENTS',
+        );
+        if (!admitted) continue;
+        if (query.data.family === 'role') {
+          const proposal = await kernel.getRoleProposal(
+            admitted,
+            params.data.participantId,
+            privacy.data,
+            candidateDigest,
+          );
+          items.push({
+            candidateDigest,
+            mutation: proposal.mutation,
+            label: proposal.proposedRole.displayName,
+          });
+        } else {
+          const proposal = await kernel.getGrantProposal(
+            admitted,
+            params.data.participantId,
+            privacy.data,
+            candidateDigest,
+          );
+          if (
+            proposal.kind !== 'assignment' ||
+            !('principalId' in proposal.proposedGrant) ||
+            !proposal.proposedGrant.roleId ||
+            (proposal.proposedGrant.capabilityIds?.length ?? 0) !== 0
+          ) {
+            const full = await authorizeRead(
+              authenticated,
+              privacy.data,
+              resourceId,
+              undefined,
+              'OTHER',
+            );
+            if (!full) continue;
+          }
+          items.push({
+            candidateDigest,
+            mutation: proposal.mutation,
+            kind: proposal.kind,
+            principalId:
+              'principalId' in proposal.proposedGrant
+                ? proposal.proposedGrant.principalId
+                : proposal.proposedGrant.granteeId,
+            roleId:
+              'principalId' in proposal.proposedGrant
+                ? (proposal.proposedGrant.roleId?.slice(-36) ?? null)
+                : null,
+          });
+        }
+      }
+      return { items };
     });
   });
 
@@ -1152,6 +1574,21 @@ export function buildParticipantService(
       );
       if (!privacyDomainId.success)
         return reply.code(404).send({ error: problem('PC-IDENTITY-1008') });
+      const proposalSelector =
+        resource === 'grant-proposals'
+          ? z.strictObject({ approvalRequestId: uuid.optional() }).safeParse(request.query)
+          : undefined;
+      if (proposalSelector && !proposalSelector.success)
+        return reply.code(400).send({ error: problem('PC-IDENTITY-1009') });
+      const roleView =
+        resource === 'roles'
+          ? z.object({ view: z.enum(['full', 'summary']).default('full') }).safeParse(request.query)
+          : undefined;
+      if (roleView && !roleView.success)
+        return reply.code(400).send({ error: problem('PC-IDENTITY-1009') });
+      const approvalRequestId = proposalSelector?.success
+        ? proposalSelector.data.approvalRequestId
+        : undefined;
       const resourceId = resource.endsWith('-proposals')
         ? await kernel[
             resource === 'role-proposals'
@@ -1162,29 +1599,103 @@ export function buildParticipantService(
             params.data.participantId,
             privacyDomainId.data,
             params.data.resourceId,
+            approvalRequestId,
           ).catch(() => undefined)
         : params.data.resourceId;
       if (resourceId === undefined)
         return reply.code(404).send({ error: problem('PC-IDENTITY-1008') });
-      const admitted = await authorizeRead(authenticated, privacyDomainId.data, resourceId);
-      if (!admitted) return reply.code(404).send({ error: problem('PC-IDENTITY-1008') });
-      return run(
-        reply,
-        async () =>
-          await kernel[
-            resource === 'envelopes'
-              ? 'getEnvelope'
-              : resource === 'roles'
-                ? 'getRole'
-                : resource === 'role-proposals'
-                  ? 'getRoleProposal'
-                  : resource === 'grant-proposals'
-                    ? 'getGrantProposal'
-                    : resource === 'delegations'
-                      ? 'getDelegation'
-                      : 'getAssignment'
-          ](admitted, params.data.participantId, privacyDomainId.data, params.data.resourceId),
+      const admitted = await authorizeRead(
+        authenticated,
+        privacyDomainId.data,
+        resourceId,
+        undefined,
+        resource === 'roles' || resource === 'role-proposals'
+          ? 'ROLES'
+          : resource === 'assignments' || resource === 'grant-proposals'
+            ? 'ASSIGNMENTS'
+            : 'OTHER',
       );
+      if (!admitted) {
+        if (
+          request.headers['openpc-read-verification'] === '1' &&
+          (resource === 'roles' || resource === 'assignments') &&
+          authenticated.platform !== true
+        ) {
+          const probe = await authorizeRead(
+            authenticated,
+            privacyDomainId.data,
+            resourceId,
+            undefined,
+            resource === 'roles' ? 'ROLES' : 'ASSIGNMENTS',
+            true,
+          );
+          if (
+            probe &&
+            (await kernel
+              .exactReadNeedsVerification(probe, privacyDomainId.data, resourceId, resource)
+              .catch(() => false))
+          ) {
+            return reply.code(403).send({
+              error: problem('PC-AUTH-0005'),
+              requiresStepUp: true,
+            });
+          }
+        }
+        return reply.code(404).send({ error: problem('PC-IDENTITY-1008') });
+      }
+      return run(reply, async () => {
+        if (roleView?.success && roleView.data.view === 'summary') {
+          return {
+            effect: await kernel.getRoleSummary(
+              admitted,
+              params.data.participantId,
+              privacyDomainId.data,
+              params.data.resourceId,
+            ),
+          };
+        }
+        const result = await kernel[
+          resource === 'envelopes'
+            ? 'getEnvelope'
+            : resource === 'roles'
+              ? 'getRole'
+              : resource === 'role-proposals'
+                ? 'getRoleProposal'
+                : resource === 'grant-proposals'
+                  ? 'getGrantProposal'
+                  : resource === 'delegations'
+                    ? 'getDelegation'
+                    : 'getAssignment'
+        ](
+          admitted,
+          params.data.participantId,
+          privacyDomainId.data,
+          params.data.resourceId,
+          approvalRequestId,
+        );
+        if (resource === 'assignments' || resource === 'grant-proposals') {
+          const grant =
+            resource === 'assignments'
+              ? (result as Awaited<ReturnType<typeof kernel.getAssignment>>).effect
+              : (result as Awaited<ReturnType<typeof kernel.getGrantProposal>>).proposedGrant;
+          const isScopedRole =
+            'principalId' in grant &&
+            Boolean(grant.roleId) &&
+            (grant.capabilityIds?.length ?? 0) === 0;
+          if (
+            !isScopedRole &&
+            !(await authorizeRead(
+              authenticated,
+              privacyDomainId.data,
+              resourceId,
+              undefined,
+              'OTHER',
+            ))
+          )
+            throw new ParticipantKernelError('PC-IDENTITY-1008');
+        }
+        return result;
+      });
     });
   }
 
@@ -1280,12 +1791,46 @@ export function buildParticipantService(
     );
   });
 
+  app.patch(
+    '/v1/participants/:participantId/assignments/:resourceId/scope',
+    async (request, reply) => {
+      const params = pathResource.safeParse(request.params);
+      const body = assignmentScopeNarrowing.safeParse(request.body);
+      const authenticated = await actor(request.headers.authorization);
+      if (
+        !params.success ||
+        !body.success ||
+        !authenticated ||
+        params.data.resourceId !== body.data.assignmentId ||
+        params.data.participantId !== authenticated.participantId
+      )
+        return reply.code(403).send({ error: problem('PC-IDENTITY-1002') });
+      return run(reply, async () =>
+        kernel.narrowAssignmentScope(
+          await authorizeMutation(
+            authenticated,
+            request.headers,
+            'ID-OP-ASSIGNMENT-NARROW-SCOPE',
+            'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1',
+            params.data.resourceId,
+            body.data,
+          ),
+          params.data.participantId,
+          body.data,
+        ),
+      );
+    },
+  );
+
   app.delete('/v1/participants/:participantId/assignments/:resourceId', async (request, reply) => {
     const params = pathResource.safeParse(request.params);
     const authenticated = await actor(request.headers.authorization);
     if (!params.success || authenticated === undefined)
       return reply.code(403).send({ error: problem('PC-IDENTITY-1002') });
-    const candidate = { kind: 'assignment', targetId: params.data.resourceId };
+    const candidate = {
+      kind: 'assignment',
+      targetId: params.data.resourceId,
+    };
     return run(reply, async () =>
       kernel.revokeAuthority(
         await authorizeMutation(
@@ -1340,7 +1885,10 @@ export function buildParticipantService(
     const authenticated = await actor(request.headers.authorization);
     if (!params.success || authenticated === undefined)
       return reply.code(403).send({ error: problem('PC-IDENTITY-1003') });
-    const candidate = { kind: 'delegation', targetId: params.data.resourceId };
+    const candidate = {
+      kind: 'delegation',
+      targetId: params.data.resourceId,
+    };
     return run(reply, async () =>
       kernel.revokeAuthority(
         await authorizeMutation(
@@ -1409,10 +1957,16 @@ export function buildPostgresParticipantService(
   identityRuntimeVerifier?: IdentityRuntimeVerifier,
   directoryGroups: ParticipantDirectoryGroupSource = unavailableDirectoryGroups,
   initialEnvelopeActivation?: InitialEnvelopeActivationRuntime,
+  roleAssignmentRuntime?: ParticipantRoleAssignmentRuntime,
 ): FastifyInstance {
   return buildParticipantService(
     new ParticipantKernel(
-      new PostgresParticipantRepository(pool, identityRuntimeVerifier, initialEnvelopeActivation),
+      new PostgresParticipantRepository(
+        pool,
+        identityRuntimeVerifier,
+        initialEnvelopeActivation,
+        roleAssignmentRuntime,
+      ),
     ),
     authentication,
     signals,

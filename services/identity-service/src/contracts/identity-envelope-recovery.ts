@@ -22,12 +22,23 @@ const nanos = z
   .refine((value) => BigInt(value) <= 18446744073709551615n && BigInt(value) % 1000n === 0n);
 export const identityEnvelopeRecoveryCustodyPurpose =
   'pc.installation.identity-envelope-repair-custody.v1' as const;
+export const identityEnvelopeIssuerReplacementCustodyPurpose =
+  'pc.installation.identity-envelope-issuer-replacement-custody.v2' as const;
 export const identityEnvelopeRecoveryLeasePurpose = 'IDENTITY_ENVELOPE_SIGNER_REPAIR_ONLY' as const;
+
+/** Immutable native preparation provenance, not permission to commit the Root.
+ * The receiving owner and every consumer must authenticate the consumed source. */
+export const identityEnvelopeRecoveryPendingReplacement = z.strictObject({
+  replacementId: id,
+  preparationApprovalId: id,
+  preparationOperationId: id,
+  preparationDigest: digest,
+});
 
 /** Explicit receiving trust, installed independently of the signed enrollment.
  * Neither an OperationsSiteDocument key nor a runtime signer is inferred here.
- * Host installation receiving trust does not define another COSE purpose code. */
-export const identityEnvelopeRecoveryReceivingTrust = z
+ * This is a host installation contract, not a new C17 COSE purpose code. */
+export const legacyIdentityEnvelopeRecoveryReceivingTrust = z
   .strictObject({
     schema: z.literal('pc.installation.identity-envelope-recovery-receiving-trust'),
     schemaVersion: z.literal(1),
@@ -63,13 +74,37 @@ export const identityEnvelopeRecoveryReceivingTrust = z
     if (!validKey || Date.parse(value.validUntil) <= Date.parse(value.validFrom))
       ctx.addIssue({ code: 'custom', message: 'Invalid recovery receiving trust' });
   });
+const issuerReplacementReceivingTrust = z
+  .strictObject({
+    ...legacyIdentityEnvelopeRecoveryReceivingTrust.shape,
+    schemaVersion: z.literal(2),
+    purpose: z.literal(identityEnvelopeIssuerReplacementCustodyPurpose),
+    pendingReplacement: identityEnvelopeRecoveryPendingReplacement,
+  })
+  .superRefine((value, ctx) => {
+    const legacy = Object.fromEntries(
+      Object.entries(value).filter(([name]) => name !== 'pendingReplacement'),
+    );
+    if (
+      !legacyIdentityEnvelopeRecoveryReceivingTrust.safeParse({
+        ...legacy,
+        schemaVersion: 1,
+        purpose: identityEnvelopeRecoveryCustodyPurpose,
+      }).success
+    )
+      ctx.addIssue({ code: 'custom', message: 'Invalid independent receiving trust' });
+  });
+export const identityEnvelopeRecoveryReceivingTrust = z.discriminatedUnion('schemaVersion', [
+  legacyIdentityEnvelopeRecoveryReceivingTrust,
+  issuerReplacementReceivingTrust,
+]);
 export type IdentityEnvelopeRecoveryReceivingTrust = z.infer<
   typeof identityEnvelopeRecoveryReceivingTrust
 >;
 
 /** Immutable, independently signed installation custody. No fabricated expired
  * handoff, ordinary administrator grant or caller-supplied verification key. */
-export const identityEnvelopeRecoveryEnrollment = z
+export const legacyIdentityEnvelopeRecoveryEnrollment = z
   .strictObject({
     schema: z.literal('pc.identity.identity-envelope-recovery-enrollment'),
     schemaVersion: z.literal(1),
@@ -120,6 +155,33 @@ export const identityEnvelopeRecoveryEnrollment = z
     )
       ctx.addIssue({ code: 'custom', message: 'Invalid independent signer recovery custody' });
   });
+const issuerReplacementEnrollment = z
+  .strictObject({
+    ...legacyIdentityEnvelopeRecoveryEnrollment.shape,
+    schemaVersion: z.literal(2),
+    purpose: z.literal(identityEnvelopeIssuerReplacementCustodyPurpose),
+    issuerTransition: z.literal('INDEPENDENT_REPLACEMENT'),
+    pendingReplacement: identityEnvelopeRecoveryPendingReplacement,
+  })
+  .superRefine((value, ctx) => {
+    const legacy = Object.fromEntries(
+      Object.entries(value).filter(
+        ([name]) => name !== 'pendingReplacement' && name !== 'issuerTransition',
+      ),
+    );
+    if (
+      !legacyIdentityEnvelopeRecoveryEnrollment.safeParse({
+        ...legacy,
+        schemaVersion: 1,
+        purpose: identityEnvelopeRecoveryCustodyPurpose,
+      }).success
+    )
+      ctx.addIssue({ code: 'custom', message: 'Invalid independent issuer replacement custody' });
+  });
+export const identityEnvelopeRecoveryEnrollment = z.discriminatedUnion('schemaVersion', [
+  legacyIdentityEnvelopeRecoveryEnrollment,
+  issuerReplacementEnrollment,
+]);
 export type IdentityEnvelopeRecoveryEnrollment = z.infer<typeof identityEnvelopeRecoveryEnrollment>;
 
 export const signedIdentityEnvelopeRecoveryEnrollment = z.strictObject({
@@ -204,28 +266,64 @@ export type IdentityEnvelopeRecoveryLease = z.infer<typeof identityEnvelopeRecov
 
 const caseState = z.enum(['DRAFT', 'REQUESTED', 'ACTIVE', 'COMPLETED', 'REVOKED', 'EXPIRED']);
 const authority = z.enum(['NONE', identityEnvelopeRecoveryLeasePurpose]);
-export const identityEnvelopeRecoverySourceView = z.strictObject({
-  enrollmentId: id,
-  purpose: z.literal(identityEnvelopeRecoveryLeasePurpose),
-  authority: z.literal('NONE'),
-  request: envelopeSigningRotationRequestSchema,
-  source: z.strictObject({
-    rootEpoch: positive,
-    rootDigest: digest,
-    oldTrustDigest: digest,
-    issuerPrincipalId: id,
-    executorPrincipalId: id,
-    custodianPrincipalIds: z.tuple([id, id]),
-  }),
-  liveCase: z.strictObject({ recoveryId: id, state: caseState }).nullable(),
+/** Derived only from authenticated immutable V2 custody. This is review data,
+ * never a caller-supplied request, discovery frame or authority assertion. */
+export const identityEnvelopeIssuerReplacementReview = z.strictObject({
+  mode: z.literal('INDEPENDENT_REPLACEMENT'),
+  enrollmentDigest: digest,
+  pendingReplacement: identityEnvelopeRecoveryPendingReplacement,
+  replacementPrincipalId: id,
+  replacementCredentialId: id,
+  replacementPublicKeyDigest: digest,
+  oldTrustDigest: digest,
+  signerEnvironmentId: z.string().min(1).max(160),
+  installationEnvironmentId: z.string().min(1).max(160),
 });
-export const identityEnvelopeRecoveryDraftView = z.strictObject({
-  intent: identityEnvelopeRecoveryIntent,
-  intentDigest: digest,
-  state: z.literal('DRAFT'),
-  authority: z.literal('NONE'),
-  assurance: z.enum(['HARDWARE_ATTESTED', 'LOCAL_QA_VIRTUAL_AUTHENTICATOR']),
-});
+export const identityEnvelopeRecoverySourceView = z
+  .strictObject({
+    enrollmentId: id,
+    purpose: z.literal(identityEnvelopeRecoveryLeasePurpose),
+    authority: z.literal('NONE'),
+    request: envelopeSigningRotationRequestSchema,
+    issuerReplacement: identityEnvelopeIssuerReplacementReview.optional(),
+    source: z.strictObject({
+      rootEpoch: positive,
+      rootDigest: digest,
+      oldTrustDigest: digest,
+      issuerPrincipalId: id,
+      executorPrincipalId: id,
+      custodianPrincipalIds: z.tuple([id, id]),
+    }),
+    liveCase: z.strictObject({ recoveryId: id, state: caseState }).nullable(),
+  })
+  .superRefine((value, ctx) => {
+    const replacement = value.issuerReplacement;
+    if (
+      replacement &&
+      (replacement.oldTrustDigest !== value.source.oldTrustDigest ||
+        replacement.replacementPrincipalId !== value.source.issuerPrincipalId ||
+        replacement.replacementCredentialId !== value.request.workloadCredentialId ||
+        replacement.signerEnvironmentId !== value.request.environmentId)
+    )
+      ctx.addIssue({ code: 'custom', message: 'Inconsistent issuer replacement review' });
+  });
+export const identityEnvelopeRecoveryDraftView = z
+  .strictObject({
+    intent: identityEnvelopeRecoveryIntent,
+    intentDigest: digest,
+    state: z.literal('DRAFT'),
+    authority: z.literal('NONE'),
+    assurance: z.enum(['HARDWARE_ATTESTED', 'LOCAL_QA_VIRTUAL_AUTHENTICATOR']),
+    issuerReplacement: identityEnvelopeIssuerReplacementReview.optional(),
+  })
+  .superRefine((value, ctx) => {
+    if (
+      value.issuerReplacement &&
+      (value.issuerReplacement.enrollmentDigest !== value.intent.enrollmentDigest ||
+        value.issuerReplacement.oldTrustDigest !== value.intent.oldTrustDigest)
+    )
+      ctx.addIssue({ code: 'custom', message: 'Inconsistent issuer replacement intent review' });
+  });
 export const identityEnvelopeRecoveryReceiptView = z
   .strictObject({
     actors: z.strictObject({
@@ -257,6 +355,7 @@ export const identityEnvelopeRecoveryReceiptView = z
     expired: z.boolean(),
     enrollmentState: z.enum(['ACTIVE', 'REVOKED']),
     receivingTrustState: z.enum(['ACTIVE', 'REVOKED']),
+    issuerReplacement: identityEnvelopeIssuerReplacementReview.optional(),
   })
   .superRefine((value, ctx) => {
     if (
@@ -271,6 +370,16 @@ export const identityEnvelopeRecoveryReceiptView = z
       ) ||
       value.recoveryId !== value.intent.recoveryId ||
       value.enrollmentId !== value.intent.enrollmentId ||
+      (value.issuerReplacement !== undefined &&
+        (value.issuerReplacement.enrollmentDigest !== value.intent.enrollmentDigest ||
+          value.issuerReplacement.oldTrustDigest !== value.intent.oldTrustDigest ||
+          (value.lease !== undefined &&
+            (value.issuerReplacement.replacementPrincipalId !==
+              value.lease.issuer.workloadPrincipalId ||
+              value.issuerReplacement.replacementCredentialId !==
+                value.lease.issuer.workloadCredentialId ||
+              value.issuerReplacement.replacementPublicKeyDigest !==
+                value.lease.issuer.workloadPublicKeyDigest)))) ||
       (value.lease === undefined) !== (value.activationEvidenceDigest === undefined) ||
       (value.lease &&
         (value.lease.recoveryId !== value.recoveryId ||

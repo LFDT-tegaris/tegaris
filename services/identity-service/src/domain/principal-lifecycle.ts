@@ -18,6 +18,34 @@ export interface PrincipalReadback {
   };
   readonly operationId: string | null;
 }
+export type PrincipalSummary = Pick<
+  PrincipalRecord,
+  'principalId' | 'participantId' | 'displayLabel' | 'kind' | 'state'
+>;
+
+/** Caller fences the exact resource before reading the catalogue projection. */
+export async function readPrincipalSummary(
+  client: PoolClient,
+  participantId: string,
+  principalId: string,
+): Promise<PrincipalSummary> {
+  const result = await client.query<
+    Pick<PrincipalRow, 'principal_id' | 'participant_id' | 'display_label' | 'kind' | 'state'>
+  >(
+    `select principal_id,participant_id,display_label,kind,state from control.principal
+     where participant_id=$1 and principal_id=$2`,
+    [participantId, principalId],
+  );
+  const row = result.rows[0];
+  if (!row) throw new IdentityKernelError('PC-IDENTITY-1008');
+  return {
+    principalId: row.principal_id,
+    participantId: row.participant_id,
+    displayLabel: row.display_label,
+    kind: row.kind,
+    state: row.state,
+  };
+}
 export interface PrincipalProposal {
   readonly candidateDigest: string;
   readonly resourceId: string;
@@ -29,6 +57,55 @@ export interface PrincipalProposal {
     PrincipalRecord,
     'principalId' | 'participantId' | 'displayLabel' | 'kind' | 'state'
   >;
+}
+
+/** A list projection, read only after the same principal fence as the full proposal. */
+export async function readPrincipalProposalSummary(
+  client: PoolClient,
+  participantId: string,
+  privacyDomainId: string,
+  resourceId: string,
+  candidateDigest: string,
+) {
+  const result = await client.query<{
+    catalog_operation_id: string;
+    state: string;
+    display_label: string | null;
+    kind: PrincipalRecord['kind'] | null;
+  }>(
+    `select candidate.catalog_operation_id,candidate.state,
+      case when candidate.catalog_operation_id='ID-OP-PRINCIPAL-PROVISION'
+        then candidate.candidate_document->>'displayLabel' else principal.display_label end as display_label,
+      case when candidate.catalog_operation_id='ID-OP-PRINCIPAL-PROVISION'
+        then candidate.candidate_document->>'kind' else principal.kind::text end as kind
+     from control.mutation_candidate candidate
+     left join control.principal principal on principal.participant_id=candidate.participant_id
+       and principal.principal_id=candidate.resource_id
+     where candidate.participant_id=$1 and candidate.privacy_domain_id=$2 and candidate.resource_id=$3
+       and candidate.candidate_digest=$4 and candidate.catalog_operation_id in
+       ('ID-OP-PRINCIPAL-PROVISION','ID-OP-PRINCIPAL-ACTIVATE','ID-OP-PRINCIPAL-SUSPEND','ID-OP-MEMBERSHIP-REMOVE')
+     for share of candidate`,
+    [participantId, privacyDomainId, resourceId, Buffer.from(candidateDigest.slice(7), 'hex')],
+  );
+  const row = result.rows[0];
+  if (result.rowCount !== 1 || !row || !row.display_label || !row.kind)
+    throw new IdentityKernelError('PC-IDENTITY-1008');
+  const mutation =
+    row.catalog_operation_id === 'ID-OP-PRINCIPAL-PROVISION'
+      ? 'PROVISION'
+      : row.catalog_operation_id === 'ID-OP-PRINCIPAL-ACTIVATE'
+        ? 'ACTIVATE'
+        : row.catalog_operation_id === 'ID-OP-MEMBERSHIP-REMOVE'
+          ? 'REMOVE'
+          : 'SUSPEND';
+  return {
+    candidateDigest,
+    resourceId,
+    mutation,
+    state: row.state,
+    label: row.display_label,
+    kind: row.kind,
+  };
 }
 
 /** Resolve only inside the selected scope; the route must authorize the returned resource before disclosure. */

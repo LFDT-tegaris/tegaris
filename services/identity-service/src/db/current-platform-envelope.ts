@@ -16,7 +16,7 @@ export function currentPlatformEnvelopeSql(
   recovery = false,
 ): string {
   if (!/^[a-z][a-z0-9_]*$/u.test(alias)) throw new Error('Invalid envelope alias');
-  return `((${alias}.representation<>'RECOVERY_V1'${recovery && !runtime ? ` or openpc.platform_recovery_envelope_current(${alias}.authority_envelope_id)` : ''}) and (${alias}.platform_context_id is null or exists(
+  const epochCurrent = `((${alias}.representation<>'RECOVERY_V1'${recovery && !runtime ? ` or openpc.platform_recovery_envelope_current(${alias}.authority_envelope_id)` : ''}) and (${alias}.platform_context_id is null or exists(
     select 1 from control.platform_context current_root
     where current_root.platform_context_id=${alias}.platform_context_id
       and current_root.state='ACTIVE'
@@ -28,4 +28,7 @@ export function currentPlatformEnvelopeSql(
           and pending_root.state='WITHDRAWING')`
           : ''
       })))`;
+  return runtime
+    ? `(${epochCurrent} and openpc.runtime_envelope_ceiling_current(${alias}.authority_envelope_id))`
+    : epochCurrent;
 }

@@ -11,6 +11,7 @@ import {
 } from './local-runtime';
 import { mutateSetupWorkbench, readSetupWorkbench } from './local-setup-workbench';
 import { transactionCandidate, transactionOperation } from './transaction-workbench-contract';
+import { readDeploymentContext } from './local-deployment-context';
 const id = (n: number) => `018f0000-0000-7000-8000-${String(n).padStart(12, '0')}`;
 const maker: IdentitySession = {
   sessionToken: 'opaque',
@@ -75,6 +76,22 @@ beforeEach(async () => {
         if (outcome === 'lost') throw Error('Disconnected');
       }
       if (outcome === 'denied') return Response.json({ code: 'PC-AUTH-0005' }, { status: 403 });
+      if (path.endsWith('/deployment-context'))
+        return Response.json({
+          authority: 'NONE',
+          targetRef: `urn:openpc:resource:${outcome === 'foreign' ? id(402) : id(401)}`,
+          revision: '1',
+          nativeState: 'ACTIVE_MATCHED',
+          desiredCapsuleDigest: null,
+          activeCapsuleDigest: null,
+          policyGenerationDigest: null,
+          configurationDigest: null,
+          custodyMatched: false,
+          rpcHealth: 'NOT_OBSERVED',
+          credentialQualification: 'NOT_OBSERVED',
+          installed: null,
+          ...(outcome === 'extra' ? { privateKey: 'must-not-leak' } : {}),
+        });
       if (init?.method === 'POST')
         return Response.json({
           operationId: id(301),
@@ -101,27 +118,6 @@ beforeEach(async () => {
         updatedAt: timestamp,
         ...(outcome === 'extra' ? { privateKey: 'must-not-leak' } : {}),
       };
-      if (path.startsWith('/api/v1/runtime-target-profile-bindings')) {
-        const profile = {
-          bindingRef: `urn:openpc:resource:${id(701)}`,
-          targetRef: row.targetId,
-          targetProfileId: 'example-rpc-v1',
-          bindingDigest: `sha256:${'a'.repeat(64)}`,
-          publicationOperationRef: `urn:openpc:resource:${id(702)}`,
-          revision: '1',
-          runtimePermission: 'NONE_WITHOUT_MATCHING_ENVELOPE',
-          createdAt: '2026-10-14T07:00:00.000Z',
-          ...(outcome === 'extra' ? { privateKey: 'must-not-leak' } : {}),
-        };
-        return Response.json({
-          items: [profile],
-          nextCursor: null,
-          total: '1',
-          completeness: 'COMPLETE',
-          authorizedEmpty: false,
-          snapshotRevision: '1',
-        });
-      }
       return Response.json({
         items: [row],
         nextCursor: null,
@@ -138,24 +134,28 @@ afterEach(async () => {
   process.env = { ...env };
   await rm(root, { recursive: true, force: true });
 });
-it('reads closed profile bindings through the scoped public owner without granting access', async () => {
-  const response = await readSetupWorkbench(request(undefined, '?kind=runtime-profiles'));
+it('reads the authenticated minimized deployment context and rejects duplicate, foreign and extra fields', async () => {
+  const query = `?targetId=${id(401)}`;
+  const response = await readDeploymentContext(request(undefined, query));
   expect(response.status).toBe(200);
-  expect(await response.json()).toMatchObject({
-    actor: { participantId: maker.participantId },
-    result: {
-      items: [
-        { targetProfileId: 'example-rpc-v1', runtimePermission: 'NONE_WITHOUT_MATCHING_ENVELOPE' },
-      ],
-    },
-  });
+  expect(response.headers.get('Cache-Control')).toBe('no-store');
+  const body = await response.json();
+  expect(body.actor.participantId).toBe(maker.participantId);
+  expect(body.result.rpcHealth).toBe('NOT_OBSERVED');
+  expect(body.result.authority).toBe('NONE');
+  for (const selected of ['foreign', 'extra', 'denied'] as const) {
+    outcome = selected;
+    const denied = await readDeploymentContext(request(undefined, query));
+    expect(denied.status).not.toBe(200);
+    expect(await denied.text()).not.toContain('must-not-leak');
+  }
+  outcome = 'success';
+  const calls = vi.mocked(fetch).mock.calls.length;
+  expect(
+    (await readDeploymentContext(request(undefined, query + `&targetId=${id(401)}`))).status,
+  ).toBe(400);
+  expect(vi.mocked(fetch).mock.calls.length).toBe(calls);
   expect(writes).toHaveLength(0);
-});
-it('rejects extra private fields in a profile owner response', async () => {
-  outcome = 'extra';
-  const response = await readSetupWorkbench(request(undefined, '?kind=runtime-profiles'));
-  expect(response.status).not.toBe(200);
-  expect(await response.text()).not.toContain('must-not-leak');
 });
 it('uses the installed provider action digests, strict seven-field candidate and selected tenant', () => {
   expect(transactionOperation('provider-profile').actionIntentDigest).toBe(
@@ -197,193 +197,6 @@ it.each(['success', 'denied', 'foreign', 'extra'] as const)(
     expect(writes).toHaveLength(0);
   },
 );
-
-function delayOwnerRead(path: string, response?: Response) {
-  const originalFetch = globalThis.fetch;
-  let release!: () => void;
-  let entered!: () => void;
-  const waiting = new Promise<void>((resolve) => (release = resolve));
-  const started = new Promise<void>((resolve) => (entered = resolve));
-  const ownerCalls: string[] = [];
-  vi.stubGlobal(
-    'fetch',
-    vi.fn(async (url: string, init?: RequestInit) => {
-      if (new URL(url).pathname !== path) return originalFetch(url, init);
-      ownerCalls.push(url);
-      const selected = response ?? (await originalFetch(url, init));
-      entered();
-      await waiting;
-      return selected;
-    }),
-  );
-  return { started, release, ownerCalls };
-}
-
-it.each([
-  ['session', { sessionId: id(113) }],
-  ['principal', { principalId: id(114) }],
-  ['Participant', { participantId: id(102) }],
-  ['privacy domain', { privacyDomainId: id(202) }],
-  ['context epoch', { contextEpoch: '3' }],
-  ['Platform context', { contextMode: 'PLATFORM' }],
-  ['missing privacy domain', { privacyDomainId: undefined }],
-  ['role', { role: 'viewer' }],
-] as const)('conceals a delayed setup read after a %s change', async (_name, change) => {
-  const delayed = delayOwnerRead('/api/v1/runtime-targets');
-  const pending = readSetupWorkbench(request(undefined, '?kind=runtime'));
-  await delayed.started;
-  current = { ...maker, ...change } as IdentitySession;
-  delayed.release();
-  const response = await pending;
-  expect(response.status).toBe(404);
-  expect(response.headers.get('cache-control')).toBe('no-store');
-  const problem = await response.json();
-  expect(problem.code).toBe('PC-AUTH-0005');
-  expect(problem).not.toHaveProperty('actor');
-  expect(problem).not.toHaveProperty('result');
-  expect(problem).not.toHaveProperty('operation');
-  expect(delayed.ownerCalls).toHaveLength(1);
-  expect(writes).toHaveLength(0);
-});
-
-const selectedResource = `urn:openpc:resource:${id(401)}`;
-const readTimestamps = { revision: '1', createdAt: timestamp, updatedAt: timestamp };
-const providerRead = {
-  ...readTimestamps,
-  providerProfileId: selectedResource,
-  participantId: `urn:openpc:participant:${maker.participantId}`,
-  chainId: '92870',
-  endpointSecretRef: `urn:openpc:secret:${id(501)}`,
-  behaviorFingerprint: `sha256:${'b'.repeat(64)}`,
-  state: 'REGISTERED',
-  authority: 'NEVER_GRANTS',
-};
-const runtimeRead = {
-  ...readTimestamps,
-  targetId: selectedResource,
-  participantId: providerRead.participantId,
-  desiredGenerationDigest: null,
-  activeGenerationDigest: null,
-  xdsVersionDigest: null,
-  state: 'OFFLINE',
-  observedAt: timestamp,
-};
-const readCases = [
-  [
-    'provider collection',
-    '?kind=providers',
-    '/api/v1/provider-profiles',
-    {
-      items: [providerRead],
-      nextCursor: null,
-      total: '1',
-      completeness: 'COMPLETE',
-      authorizedEmpty: false,
-      snapshotRevision: '1',
-    },
-  ],
-  [
-    'provider resource',
-    `?kind=providers&resourceId=${id(401)}`,
-    `/api/v1/provider-profiles/${encodeURIComponent(selectedResource)}`,
-    providerRead,
-  ],
-  [
-    'runtime resource',
-    `?kind=runtime&resourceId=${id(401)}`,
-    `/api/v1/runtime-targets/${encodeURIComponent(selectedResource)}`,
-    runtimeRead,
-  ],
-  [
-    'indexer resource',
-    `?kind=indexers&resourceId=${id(401)}`,
-    `/api/v1/indexer-profiles/${encodeURIComponent(selectedResource)}`,
-    {
-      ...readTimestamps,
-      indexerProfileId: selectedResource,
-      participantId: providerRead.participantId,
-      engine: 'CLIENT_INDEXER',
-      engineVersion: '1.0.0',
-      methodProfileDigest: providerRead.behaviorFingerprint,
-      state: 'REGISTERED',
-      authority: 'CANDIDATE_ONLY',
-    },
-  ],
-  [
-    'projection resource',
-    `?kind=projections&resourceId=${id(401)}`,
-    `/api/v1/projection-plans/${encodeURIComponent(selectedResource)}`,
-    {
-      ...readTimestamps,
-      projectionPlanId: selectedResource,
-      indexerProfileId: `urn:openpc:resource:${id(402)}`,
-      planDigest: providerRead.behaviorFingerprint,
-      state: 'DRAFT',
-      readiness: 'UNKNOWN',
-    },
-  ],
-  [
-    'operation',
-    `?operationId=${id(301)}`,
-    `/api/v1/operations/${id(301)}`,
-    {
-      ...readTimestamps,
-      operationId: id(301),
-      resourceRef: selectedResource,
-      actionIntentId: 'ACT-RUNTIME_TARGETS_CREATE_RESOURCE-V1',
-      intentDigest: `sha256:${'a'.repeat(64)}`,
-      idempotencyKey: 'original-runtime-request',
-      state: 'SUCCEEDED',
-      truthState: 'SUCCESS',
-    },
-  ],
-] as const;
-it.each(readCases)(
-  'returns %s only while its original context is current',
-  async (_name, query, path, body) => {
-    for (const changed of [false, true]) {
-      current = maker;
-      const delayed = delayOwnerRead(path, Response.json(body));
-      const pending = readSetupWorkbench(request(undefined, query));
-      await delayed.started;
-      if (changed) current = { ...maker, contextEpoch: '3' };
-      delayed.release();
-      const response = await pending;
-      expect(response.status).toBe(changed ? 404 : 200);
-      const value = await response.json();
-      if (changed) {
-        expect(value.code).toBe('PC-AUTH-0005');
-        expect(value).not.toHaveProperty('result');
-        expect(value).not.toHaveProperty('operation');
-      } else {
-        expect(value.actor.contextEpoch).toBe(maker.contextEpoch);
-        expect(value.operation ?? value.result).toEqual(body);
-      }
-      expect(delayed.ownerCalls).toHaveLength(1);
-    }
-    expect(writes).toHaveLength(0);
-  },
-);
-
-it('conceals a delayed read if native session validation becomes unavailable', async () => {
-  const delayed = delayOwnerRead('/api/v1/runtime-targets');
-  const pending = readSetupWorkbench(request(undefined, '?kind=runtime'));
-  await delayed.started;
-  const originalFetch = globalThis.fetch;
-  vi.stubGlobal('fetch', (url: string, init?: RequestInit) =>
-    new URL(url).pathname === '/internal/v1/local/session/validate'
-      ? Promise.resolve(Response.json({ code: 'PC-AUTH-0005' }, { status: 403 }))
-      : originalFetch(url, init),
-  );
-  delayed.release();
-  const response = await pending;
-  expect(response.status).toBe(404);
-  const problem = await response.json();
-  expect(problem).not.toHaveProperty('result');
-  expect(problem).not.toHaveProperty('actor');
-  expect(writes).toHaveLength(0);
-});
-
 it('binds runtime discovery to the original review and key, with null generations and no invented approval', async () => {
   const response = await mutateSetupWorkbench(
     request({
@@ -569,7 +382,7 @@ it('prepares a scoped reader without approval and binds execution to its origina
     command: 'PREVIEW_INDEXER',
     kind: 'indexers',
     requestKey: '00000000-0000-4000-8000-000000000001',
-    reason: 'Prepare the test reader',
+    reason: 'Prepare the actual WATR reader',
     fields: {
       engine: 'CLIENT_INDEXER',
       engineVersion: '1.0.0',

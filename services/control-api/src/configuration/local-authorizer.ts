@@ -43,7 +43,11 @@ export function createLocalConfigurationAuthorizer(
             sessionToken: input.sessionToken,
             privacyDomainId,
             actionIntentId: input.actionIntentId,
+            ...(input.catalogOperationId === undefined
+              ? {}
+              : { catalogOperationId: input.catalogOperationId }),
             resourceId: input.resourceId,
+            proposedMutation: input.proposedMutation,
             stepUpRequired: false,
             csrfToken: input.csrfToken,
             origin: input.origin,
@@ -80,6 +84,8 @@ export function createLocalConfigurationAuthorizer(
           sessionToken: input.sessionToken,
           privacyDomainId,
           actionIntentId: input.actionIntentId,
+          catalogOperationId: input.catalogOperationId,
+          proposedMutation: input.proposedMutation,
           resourceId: input.resourceId,
           stepUpRequired: false,
         }),

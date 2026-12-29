@@ -12,6 +12,9 @@ pc-runtime-types = { path = "../../crates/pc-runtime-types" }
 ciborium.workspace = true
 pc-provider-api = { path = "../../crates/pc-provider-api" }
 reqwest.workspace = true
+futures.workspace = true
+tokio-tungstenite.workspace = true
+tokio-rustls = { version = "=0.26.4", default-features = false, features = ["ring"] }
 rustls = { workspace = true, features = ["ring"] }
 secrecy.workspace = true
 serde = { workspace = true, features = ["derive"] }
@@ -23,6 +26,3 @@ thiserror.workspace = true
 time = { workspace = true, features = ["formatting"] }
 tokio = { workspace = true, features = ["fs", "macros", "rt-multi-thread", "sync", "test-util", "time"] }
 uuid = { workspace = true, features = ["v7"] }
-
-[dev-dependencies]
-tokio-rustls = { version = "=0.26.4", default-features = false, features = ["ring"] }

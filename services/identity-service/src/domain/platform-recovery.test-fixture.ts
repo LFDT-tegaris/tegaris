@@ -245,10 +245,7 @@ export function pendingExpiryPlatformRecoveryFixture() {
               activationAttempt: '3',
             }
           : { state: 'ABSENT' as const },
-    })) as Extract<
-      import('../contracts/platform-recovery.js').PlatformPendingAdministrationExpiry,
-      { schemaVersion: 1 }
-    >['administrators'],
+    })) as import('../contracts/platform-recovery.js').PlatformPendingAdministrationExpiry['administrators'],
   };
   const { continuation: _old, ...rootSource } =
     prior.source.enrollment.schemaVersion === 3

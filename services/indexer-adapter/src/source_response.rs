@@ -11,7 +11,7 @@ pub(super) fn validate(
     if body.is_empty() || body.len() > maximum_bytes || maximum_depth == 0 {
         return Err(CandidateStoreError::InvalidBinding);
     }
-    let mut response = openpc_multi_rpc::parse_strict_json(body, maximum_depth.min(64) as u32)
+    let response = openpc_multi_rpc::parse_strict_json(body, maximum_depth.min(64) as u32)
         .map_err(|_| CandidateStoreError::InvalidBinding)?;
     let object = response
         .as_object()
@@ -37,11 +37,7 @@ pub(super) fn validate(
             .map_err(|_| CandidateStoreError::InvalidBinding)?;
         }
         "EVENT_LOG" => logs(request, result)?,
-        "BLOCK_HEADER" => {
-            response["result"] =
-                openpc_multi_rpc::source_header::normalize_provider_header(result, request.block)
-                    .map_err(|_| CandidateStoreError::InvalidBinding)?;
-        }
+        "BLOCK_HEADER" => header(request, result)?,
         _ => return Err(CandidateStoreError::InvalidBinding),
     }
     let canonical = openpc_multi_rpc::rfc8785_canonical_bytes(&response)
@@ -127,99 +123,8 @@ fn logs(request: &DecodedAcquisitionRequest, result: &Value) -> Result<(), Candi
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn request() -> DecodedAcquisitionRequest {
-        DecodedAcquisitionRequest {
-            body: br#"{"jsonrpc":"2.0","id":"header","method":"eth_getBlockByNumber","params":["0x188a",false]}"#.to_vec(),
-            id: "\"header\"".into(),
-            class: MethodDataClass {
-                method: "eth_getBlockByNumber(false)".into(),
-                data_class: "BLOCK_HEADER".into(),
-            },
-            block: 6282,
-            target_id: "header-source".into(),
-        }
-    }
-
-    fn response() -> Value {
-        let header: Value = serde_json::from_str(include_str!(
-            "../../multi-rpc/tests/fixtures/synthetic-provider-header.json"
-        ))
-        .unwrap();
-        json!({"jsonrpc":"2.0","id":"header","result":header})
-    }
-
-    #[test]
-    fn acquisition_releases_only_the_canonical_header_class() {
-        let original = response();
-        let admitted = request()
-            .validate_response(&serde_json::to_vec(&original).unwrap(), 131_072, 8)
-            .unwrap();
-        let canonical: Value = serde_json::from_slice(&admitted).unwrap();
-        assert_eq!(canonical.as_object().unwrap().len(), 3);
-        assert_eq!(canonical["result"].as_object().unwrap().len(), 25);
-        assert_eq!(canonical["result"]["hash"], original["result"]["hash"]);
-        assert_eq!(
-            canonical["result"]["stateRoot"],
-            original["result"]["stateRoot"]
-        );
-        assert_eq!(
-            canonical["result"]["transactions"],
-            original["result"]["transactions"]
-        );
-        assert!(canonical["result"]["withdrawalsRoot"].is_null());
-        assert!(canonical["result"]["requestsHash"].is_null());
-        for field in [
-            "mixHash",
-            "blockGasCost",
-            "minDelayExcess",
-            "timestampMilliseconds",
-        ] {
-            assert!(canonical["result"].get(field).is_none());
-        }
-        assert_eq!(
-            request().validate_response(&admitted, 131_072, 8).unwrap(),
-            admitted
-        );
-    }
-
-    #[test]
-    fn normalization_does_not_admit_uncorrelated_or_private_responses() {
-        for (pointer, value) in [
-            ("/id", json!("other-request")),
-            ("/jsonrpc", json!("1.0")),
-            ("/result/number", json!("0x188b")),
-            (
-                "/result/transactions",
-                json!([{"hash":"0x1234", "input":"private"}]),
-            ),
-            ("/result/timestampMilliseconds", json!("0x0")),
-        ] {
-            let mut raw = response();
-            *raw.pointer_mut(pointer).unwrap() = value;
-            assert!(
-                request()
-                    .validate_response(&serde_json::to_vec(&raw).unwrap(), 131_072, 8)
-                    .is_err()
-            );
-        }
-        let mut raw = response();
-        raw["result"]["privatePayload"] = json!("0x1234");
-        assert!(
-            request()
-                .validate_response(&serde_json::to_vec(&raw).unwrap(), 131_072, 8)
-                .is_err()
-        );
-        let mut raw = response();
-        raw["error"] = json!({"code":-32000, "message":"unavailable"});
-        assert!(
-            request()
-                .validate_response(&serde_json::to_vec(&raw).unwrap(), 131_072, 8)
-                .is_err()
-        );
-    }
+fn header(request: &DecodedAcquisitionRequest, result: &Value) -> Result<(), CandidateStoreError> {
+    openpc_multi_rpc::source_header::SourceBlockHeader::decode(result, request.block)
+        .map(|_| ())
+        .map_err(|_| CandidateStoreError::InvalidBinding)
 }

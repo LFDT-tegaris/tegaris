@@ -150,6 +150,8 @@ mod tests {
         };
         let policy = VisibilityPolicy {
             policy_id: "018f0000-0000-7000-8000-000000000102".into(),
+            owner_policy_id: None,
+            event_filter: None,
             selector: resource.selector.clone(),
             mode: VisibilityMode::Static,
             effect: RpcEffect::Allow,

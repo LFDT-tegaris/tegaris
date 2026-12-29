@@ -319,7 +319,7 @@ it('forwards the checked browser Origin when the reverse proxy gives NextRequest
     }),
   );
   vi.stubGlobal('fetch', fetch);
-  const proxied = new NextRequest('http://admin-web:3000/api/v1/ui/platform-recovery-workbench', {
+  const proxied = new NextRequest('http://admin-web:8090/api/v1/ui/platform-recovery-workbench', {
     method: 'POST',
     headers: {
       'origin': 'http://localhost:8080',
@@ -646,7 +646,7 @@ it.each(['POST', 'GET'])(
     });
     const fetch = vi.fn().mockResolvedValue(new Response(null, { status: 404 }));
     vi.stubGlobal('fetch', fetch);
-    const value = new NextRequest(`http://admin-web:3000/api/v1/ui/workload-workbench?${query}`, {
+    const value = new NextRequest(`http://admin-web:8090/api/v1/ui/workload-workbench?${query}`, {
       method,
       headers: {
         host: 'localhost:8080',
@@ -707,7 +707,7 @@ it.each(['', 'user@localhost:8080', 'localhost:8080/path', 'foreign.invalid'])(
     const fetch = vi.fn();
     vi.stubGlobal('fetch', fetch);
     const response = await readWorkloadWorkbench(
-      new NextRequest(`http://admin-web:3000/api/v1/ui/workload-workbench?${query}`, {
+      new NextRequest(`http://admin-web:8090/api/v1/ui/workload-workbench?${query}`, {
         headers: { host, origin: 'http://localhost:8080' },
       }),
     );
@@ -778,7 +778,7 @@ it.each([
     });
     const fetch = vi.fn();
     vi.stubGlobal('fetch', fetch);
-    const value = new NextRequest(`http://admin-web:3000/api/v1/ui/workload-workbench?${query}`, {
+    const value = new NextRequest(`http://admin-web:8090/api/v1/ui/workload-workbench?${query}`, {
       method,
       headers: {
         host,

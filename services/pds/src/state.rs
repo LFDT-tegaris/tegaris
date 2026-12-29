@@ -5,9 +5,7 @@ use pc_runtime_types::{
 };
 use serde::Serialize;
 
-use crate::{
-    IdentityAssertionBindings, ValidatedInvocationAuthorization, ValidatedInvocationPolicy,
-};
+use crate::{ActorIdentityBindings, ValidatedInvocationAuthorization, ValidatedInvocationPolicy};
 
 /// A lease must hold the owner fences for activation, revocation, fact eligibility
 /// and evidence reservation until it is dropped. Implementations belong to the
@@ -18,6 +16,9 @@ pub trait LocalDecisionOwner: Send + Sync {
 
 pub trait LocalDecisionLease {
     fn state(&self) -> &LocalDecisionState;
+    fn wallet_request_context(&self) -> RuntimeResult<Option<crate::WalletRequestContext>> {
+        Ok(None)
+    }
 
     /// Check durable owner health while the fences remain held. Failure must not
     /// mint a capability. Dropping the lease releases any unused reservation.
@@ -49,7 +50,7 @@ pub struct LocalDecisionState {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub visibility_read: Option<pc_policy_core::visibility_policy::ValidatedVisibilityRead>,
     pub authorization: ValidatedInvocationAuthorization,
-    pub identity: IdentityAssertionBindings,
+    pub identity: ActorIdentityBindings,
     pub emergency_deny: bool,
     pub evidence: EvidenceCapacity,
     pub valid_until_ms: u64,

@@ -44,6 +44,7 @@ export type CiglSettingsDefinition = z.infer<typeof ciglSettingsDefinitionSchema
 export const createCiglSettingsSchema = z.strictObject({
   actionIntentId: z.literal('ACT-CIGL_SETTINGS_CREATE_RESOURCE-V1'),
   actionIntentDigest: digestSchema,
+  resourceId: z.uuidv7().optional(),
   reason: z.string().min(1).max(1024),
   definition: ciglSettingsDefinitionSchema,
 });

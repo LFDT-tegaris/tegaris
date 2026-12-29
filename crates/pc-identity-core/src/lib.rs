@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Identity-owned wire contracts and state machines for OpenPC R1.
+//! Identity-owned wire contracts and state machines for Tegaris.
 
 mod credential;
 mod mfa;

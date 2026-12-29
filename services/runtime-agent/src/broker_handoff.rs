@@ -8,6 +8,9 @@ use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
 };
+pub mod protocol;
+mod socket;
+pub use socket::{BrokerWebsocket, BrokerWebsocketSession};
 
 struct Entry {
     body: Vec<u8>,
@@ -17,6 +20,7 @@ struct Entry {
 enum Dispatch {
     Read(Box<ReadDispatch>),
     Submission(Box<crate::request_route::CapturedSubmission>),
+    Socket(Box<dyn BrokerWebsocketSession>),
 }
 struct ReadDispatch {
     prepared: PreparedReadDispatch,
@@ -28,6 +32,7 @@ impl Entry {
         match self.dispatch {
             Dispatch::Read(read) => broker.reject_prepared(read.prepared, error),
             Dispatch::Submission(submission) => submission.reject(&error),
+            Dispatch::Socket(_) => Ok(()),
         }
     }
 }
@@ -46,6 +51,40 @@ pub struct BrokerHandoffStore {
 }
 
 impl BrokerHandoffStore {
+    pub(crate) fn publish_socket(
+        &self,
+        session: Box<dyn BrokerWebsocketSession>,
+        intent: &pc_policy_core::wallet_rpc::websocket_upgrade::WalletRpcUpgradeIntent,
+        deadline_at_ms: u64,
+    ) -> RuntimeResult<String> {
+        self.insert(Entry {
+            body: socket::intent_bytes(intent)?,
+            deadline_at_ms,
+            dispatch: Dispatch::Socket(session),
+        })
+    }
+
+    pub(crate) fn take_socket(
+        &self,
+        token: &str,
+        intent: &pc_policy_core::wallet_rpc::websocket_upgrade::WalletRpcUpgradeIntent,
+    ) -> RuntimeResult<Box<dyn BrokerWebsocketSession>> {
+        let entry = self.take(token)?;
+        if entry.body != socket::intent_bytes(intent)?
+            || crate::target_state::wall_clock_ns()? / 1_000_000 >= entry.deadline_at_ms
+        {
+            entry.reject(&self.broker, RuntimeError::InvalidAuthorization)?;
+            return Err(RuntimeError::InvalidAuthorization);
+        }
+        match entry.dispatch {
+            Dispatch::Socket(session) => Ok(session),
+            _ => {
+                entry.reject(&self.broker, RuntimeError::InvalidAuthorization)?;
+                Err(RuntimeError::InvalidAuthorization)
+            }
+        }
+    }
+
     pub fn new(
         broker: Arc<BrokerService>,
         capacity: usize,
@@ -126,7 +165,7 @@ impl BrokerHandoffStore {
     }
 
     fn insert(&self, entry: Entry) -> RuntimeResult<String> {
-        if entry.body.is_empty() || entry.body.len() > 4 * 1024 * 1024 {
+        if entry.body.is_empty() || entry.body.len() > protocol::MAX_HANDOFF_BODY_BYTES {
             entry.reject(&self.broker, RuntimeError::InvalidInput)?;
             return Err(RuntimeError::InvalidInput);
         }
@@ -155,22 +194,7 @@ impl BrokerHandoffStore {
     /// Remove before any await. A token therefore authorizes at most one
     /// provider execution even when requests race or the provider times out.
     pub async fn execute(&self, token: &str, presented_body: &[u8]) -> RuntimeResult<Vec<u8>> {
-        validate_token(token)?;
-        let entry = {
-            let mut state = self
-                .state
-                .lock()
-                .map_err(|_| RuntimeError::RuntimeUnavailable)?;
-            let entry = state
-                .entries
-                .remove(token)
-                .ok_or(RuntimeError::InvalidAuthorization)?;
-            state.body_bytes = state
-                .body_bytes
-                .checked_sub(entry.body.len())
-                .ok_or(RuntimeError::RuntimeUnavailable)?;
-            entry
-        };
+        let entry = self.take(token)?;
         if entry.body.as_slice() != presented_body {
             entry.reject(&self.broker, RuntimeError::InvalidAuthorization)?;
             return Err(RuntimeError::InvalidAuthorization);
@@ -178,6 +202,7 @@ impl BrokerHandoffStore {
         let read = match entry.dispatch {
             Dispatch::Read(read) => read,
             Dispatch::Submission(submission) => return submission.execute_response().await,
+            Dispatch::Socket(_) => return Err(RuntimeError::InvalidAuthorization),
         };
         let ReadDispatch {
             prepared,
@@ -200,6 +225,25 @@ impl BrokerHandoffStore {
             .response
             .map(|response| response.body)
             .ok_or(RuntimeError::ResponseWithheld)
+    }
+
+    fn take(&self, token: &str) -> RuntimeResult<Entry> {
+        validate_token(token)?;
+        {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| RuntimeError::RuntimeUnavailable)?;
+            let entry = state
+                .entries
+                .remove(token)
+                .ok_or(RuntimeError::InvalidAuthorization)?;
+            state.body_bytes = state
+                .body_bytes
+                .checked_sub(entry.body.len())
+                .ok_or(RuntimeError::RuntimeUnavailable)?;
+            Ok(entry)
+        }
     }
 
     /// Close expired volatile entries without provider contact. This prevents a
@@ -250,7 +294,7 @@ impl BrokerHandoffStore {
     }
 }
 
-fn validate_token(token: &str) -> RuntimeResult<()> {
+pub(crate) fn validate_token(token: &str) -> RuntimeResult<()> {
     let parsed = uuid::Uuid::parse_str(token).map_err(|_| RuntimeError::InvalidAuthorization)?;
     if parsed.get_version_num() != 7 || parsed.to_string() != token {
         return Err(RuntimeError::InvalidAuthorization);

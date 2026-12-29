@@ -2,6 +2,8 @@
 //! consumes its persisted rate slot; failure or restart never refunds a send.
 use super::*;
 
+pub(super) const MAXIMUM_SOURCE_RATE_WINDOW_MS: u32 = 3_600_000;
+
 pub struct SourceReadEvidenceInput {
     pub request_digest: Digest,
     pub source_scope_digest: Digest,
@@ -23,7 +25,7 @@ impl DecisionEvidenceStore {
         let valid_until_ns = input.valid_until_ns.min(active.expires_at_ns());
         if active.capsule().target_runtime_id != self.target_id
             || now_ns >= valid_until_ns
-            || !(1..=3_600_000).contains(&input.rate_window_ms)
+            || !(1..=MAXIMUM_SOURCE_RATE_WINDOW_MS).contains(&input.rate_window_ms)
             || !(1..=10_000).contains(&input.maximum_requests)
         {
             return Err(RuntimeError::InvalidInput);

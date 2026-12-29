@@ -3,6 +3,7 @@
 //! approved contract bindings and reviewed provider observation. A target still
 //! verifies the signed sources, capsule generation and live connection lease.
 
+use crate::runtime_configuration_input::RUNTIME_ARTIFACT_BUSY;
 use openpc_multi_rpc::{
     provider_connection::{ConnectionRecord, ConnectionStatus},
     qualify_provider_profile,
@@ -23,6 +24,10 @@ use sqlx::{PgPool, Row};
 use std::collections::BTreeSet;
 
 mod deployment;
+mod owner_queries;
+mod read_methods;
+mod selection;
+pub use read_methods::supports_read_requirements;
 
 pub const ROUTING_ARTIFACT_ID: &str = "openpc.routing.snapshot";
 pub const CERTIFICATION_ARTIFACT_ID: &str = "openpc.provider.certification";
@@ -31,6 +36,8 @@ pub const CERTIFICATION_DEFINITION: &[u8] = b"openpc.provider-certification.sour
 
 #[derive(Clone, Debug)]
 pub struct GovernedRoutingPublicationInput {
+    pub event_provider: Option<pc_policy_core::invocation::ConfigurationArtifactV1>,
+    pub read_provider: Option<pc_policy_core::invocation::ConfigurationArtifactV1>,
     pub configuration_work_id: String,
     pub runtime_configuration_generation_id: String,
     pub runtime_target_id: String,
@@ -82,7 +89,38 @@ struct CurrentOwner {
     provider_artifact_cbor: Vec<u8>,
     connection: ConnectionRecord,
     risk_class: String,
+    read_risk_class: Option<String>,
     governed_write: bool,
+    stateful: bool,
+}
+
+async fn require_publication_fence(
+    acquisition: impl std::future::Future<Output = Result<bool, sqlx::Error>>,
+) -> Result<(), String> {
+    match acquisition.await {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            eprintln!(
+                r#"{{"event":"runtime_activation_deferred","boundary":"routing_lifecycle_fence","reason":"busy"}}"#
+            );
+            Err(RUNTIME_ARTIFACT_BUSY.into())
+        }
+        Err(_) => Err("routing lifecycle fence unavailable".into()),
+    }
+}
+
+fn assignment_risk<'a>(read: Option<&'a str>, primary: &'a str, method: &str) -> Option<&'a str> {
+    if method == "eth_call" {
+        read.filter(|risk| *risk == "LOW")
+    } else {
+        Some(primary)
+    }
+}
+
+impl CurrentOwner {
+    fn assignment_risk(&self, method: &str) -> Option<&str> {
+        assignment_risk(self.read_risk_class.as_deref(), &self.risk_class, method)
+    }
 }
 
 impl RoutingPublicationRepository {
@@ -125,10 +163,93 @@ impl RoutingPublicationRepository {
             .await
             .map_err(|_| "routing publication transaction unavailable")?;
         self.set_context(&mut transaction).await?;
-        let owner = self.current_owner(&mut transaction, input, now_ns).await?;
-        let chain_environment_id = self
-            .validate_bindings(&mut transaction, input, &owner)
+        // All reference producers serialize with evidence retirement. Acquire
+        // its exact scope before source/row locks, so ordinary contention is a
+        // retryable pre-effect BUSY signal instead of three failed work attempts.
+        require_publication_fence(
+            sqlx::query_scalar::<_, bool>(
+                "select pg_try_advisory_xact_lock(hashtextextended('evidence-lifecycle:'||openpc.current_participant_id()::text,0))",
+            )
+            .fetch_one(&mut *transaction),
+        )
+        .await?;
+        let mut primary_input = input.clone();
+        if input.read_provider.is_some() {
+            primary_input.read_runtime_binding_ids.clear();
+            primary_input.visibility_resources.clear();
+        }
+        let owner = self
+            .current_owner(&mut transaction, &primary_input, now_ns, None)
             .await?;
+        let chain_environment_id = self
+            .validate_bindings(&mut transaction, &primary_input, &owner)
+            .await?;
+        let read_owner = if let Some(artifact) = &input.read_provider {
+            let mut read_input = input.clone();
+            read_input.write_runtime_binding_ids.clear();
+            read_input.deployment_policies.clear();
+            let read = self
+                .current_owner(
+                    &mut transaction,
+                    &read_input,
+                    now_ns,
+                    Some(&artifact.artifact_id),
+                )
+                .await?;
+            if !owner.governed_write
+                || read.governed_write
+                || artifact.artifact_kind
+                    != pc_policy_core::invocation::ConfigurationArtifactKind::ProviderProfile
+                || read.provider_profile_id != artifact.artifact_id
+                || read.provider_artifact_cbor != artifact.payload_cbor
+                || parse_stored_digest(&read.provider_artifact_digest)? != artifact.artifact_digest
+                || self
+                    .validate_bindings(&mut transaction, &read_input, &read)
+                    .await?
+                    != chain_environment_id
+            {
+                return Err("separate qualified read/write selection rejected".into());
+            }
+            Some(read)
+        } else {
+            None
+        };
+        let event_owner = if let Some(artifact) = &input.event_provider {
+            let mut event_input = input.clone();
+            event_input.read_runtime_binding_ids.clear();
+            event_input.write_runtime_binding_ids.clear();
+            event_input.deployment_policies.clear();
+            event_input.visibility_resources.retain(|resource| {
+                matches!(
+                    resource.selector,
+                    pc_policy_core::visibility_policy::VisibilitySelector::Event { .. }
+                )
+            });
+            let event = self
+                .current_owner(
+                    &mut transaction,
+                    &event_input,
+                    now_ns,
+                    Some(&artifact.artifact_id),
+                )
+                .await?;
+            if !event.stateful
+                || artifact.artifact_kind
+                    != pc_policy_core::invocation::ConfigurationArtifactKind::ProviderProfile
+                || event.provider_profile_id != artifact.artifact_id
+                || event.provider_artifact_cbor != artifact.payload_cbor
+                || parse_stored_digest(&event.provider_artifact_digest)? != artifact.artifact_digest
+                || self
+                    .validate_bindings(&mut transaction, &event_input, &event)
+                    .await?
+                    != chain_environment_id
+            {
+                return Err("exact WSS source selection rejected".into());
+            }
+            Some(event)
+        } else {
+            None
+        };
         let observation_bindings = if owner.governed_write {
             deployment::observation_bindings(
                 &mut transaction,
@@ -141,79 +262,26 @@ impl RoutingPublicationRepository {
         } else {
             Vec::new()
         };
-        let selected_routes = observation_assignments(
-            selected_assignments(input, owner.governed_write),
-            &observation_bindings,
-        )?;
-        let valid_until_ns = owner
-            .observation_valid_until_ms
-            .checked_mul(1_000_000)
-            .ok_or_else(|| "routing publication validity overflow".to_owned())?;
-        if now_ns >= valid_until_ns {
-            return Err("routing publication observation expired".into());
-        }
-        let mrpc_profile = governed_mrpc_profile(&self.worker_id, owner.governed_write)?;
+        let mrpc_profile =
+            governed_mrpc_profile_for_selection(&self.worker_id, owner.governed_write, input)?;
         let mrpc_runtime_profile_digest = mrpc_profile.semantic_digest().map_err(runtime_error)?;
         let mrpc_runtime_profile = mrpc_profile
             .sign(&self.profile_signer)
             .map_err(runtime_error)?;
-        let coherence_group_digest = Digest::of(
-            serde_json::to_vec(&(
-                &owner.provider_profile_id,
-                &owner.connection.endpoint_id,
-                &owner.connection.configuration_digest,
-                &input.generation_digest,
-                &mrpc_runtime_profile_digest,
-            ))
-            .map_err(|_| "routing publication coherence rejected")?,
-        );
-        let assignments = selected_routes
-            .iter()
-            .map(|(binding, method, role, purpose)| RoutingAssignment {
-                runtime_binding_id: binding.clone(),
-                method: (*method).into(),
-                risk_class: owner.risk_class.clone(),
-                provider_profile_id: owner.provider_profile_id.clone(),
-                endpoint_id: owner.connection.endpoint_id.clone(),
-                endpoint_role: *role,
-                purpose: *purpose,
-                chain_environment_id: chain_environment_id.clone(),
-                canonical_generation: input.runtime_generation,
-                invalidation_generation: input.runtime_generation,
-                coherence_group_digest: coherence_group_digest.clone(),
-                valid_until_ns,
-                required_facts: input.required_facts.clone(),
-            })
-            .collect();
-        let routing = RoutingSnapshotSource {
-            version: 1,
-            participant_id: self.participant_id.clone(),
-            privacy_domain_id: self.privacy_domain_id.clone(),
-            target_id: input.runtime_target_id.clone(),
-            runtime_generation: input.runtime_generation,
-            policy_generation_digest: input.policy_generation_digest.clone(),
-            mrpc_runtime_profile_digest: mrpc_runtime_profile_digest.clone(),
-            assignments,
-        };
-        let certification = ProviderCertificationSource {
-            version: 1,
-            participant_id: self.participant_id.clone(),
-            privacy_domain_id: self.privacy_domain_id.clone(),
-            target_id: input.runtime_target_id.clone(),
-            runtime_generation: input.runtime_generation,
-            policy_generation_digest: input.policy_generation_digest.clone(),
-            mrpc_runtime_profile_digest: mrpc_runtime_profile_digest.clone(),
-            certifications: vec![ProviderCertification {
-                provider_profile_id: owner.provider_profile_id.clone(),
-                provider_artifact_digest: parse_stored_digest(&owner.provider_artifact_digest)?,
-                provider_profile_cbor: owner.provider_artifact_cbor.clone(),
-                endpoint_id: owner.connection.endpoint_id.clone(),
-                connection_configuration_digest: owner.connection.configuration_digest.clone(),
-                valid_from_ns: now_ns,
-                valid_until_ns,
-                required_facts: input.required_facts.clone(),
-            }],
-        };
+        let (routing, certification, valid_until_ns) = selection::sources(
+            input,
+            &owner,
+            read_owner.as_ref(),
+            event_owner.as_ref(),
+            &observation_bindings,
+            &chain_environment_id,
+            &self.participant_id,
+            &self.privacy_domain_id,
+            &mrpc_runtime_profile_digest,
+            now_ns,
+        )?;
+        let expected_routing = routing.clone();
+        let expected_certification = certification.clone();
         let mut built = build_publication(
             &self.signer,
             &self.worker_id,
@@ -263,10 +331,22 @@ impl RoutingPublicationRepository {
         .bind(&built.certification_authority)
         .bind(stored_digest(&built.certification_authority_content_digest))
         .bind(stored_digest(&built.certification_authority_digest))
-        .bind(owner.observation_valid_until_ms as f64)
+        .bind((valid_until_ns / 1_000_000) as f64)
         .execute(&mut *transaction)
         .await
-        .map_err(|_| "routing publication insert rejected")?;
+        .map_err(|error| {
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "event": "routing_publication_database_rejected",
+                    "stage": "insert",
+                    "work_id": input.configuration_work_id,
+                    "target_id": input.runtime_target_id,
+                    "sqlstate": error.as_database_error().and_then(|e| e.code()).as_deref(),
+                })
+            );
+            "routing publication insert rejected"
+        })?;
         let selected = read_in_transaction(
             &mut transaction,
             &input.runtime_configuration_generation_id,
@@ -277,13 +357,10 @@ impl RoutingPublicationRepository {
         .await?;
         built.publication_id = selected.publication_id.clone();
         if inserted.rows_affected() == 0 {
-            validate_replayed_publication(
+            selection::validate_replay(
                 &selected,
-                input,
-                &owner,
-                &chain_environment_id,
-                &selected_routes,
-                self,
+                &expected_routing,
+                &expected_certification,
                 now_ns,
             )?;
         } else if selected != built {
@@ -342,71 +419,18 @@ impl RoutingPublicationRepository {
         transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         input: &GovernedRoutingPublicationInput,
         now_ns: u64,
+        provider_override: Option<&str>,
     ) -> Result<CurrentOwner, String> {
-        let row = sqlx::query(
-            r#"select g.provider_profile_id::text,p.chain_id provider_chain_id,
-              p.revision::bigint provider_revision,
-              o.observation_id::text,o.observation_digest,
-              floor(extract(epoch from o.valid_until)*1000)::bigint observation_valid_until_ms,
-              o.observation,q.result_receipt,
-              (select risk_class from control.action_intent
-                where action_intent_id='ACT-RUNTIME_READ_RPC-V1'
-                  and resource_type='runtime-rpc' and operation_class='READ'
-                  and risk_class='LOW' and maker_checker_required=false
-                  and step_up_required=false and idempotency_required=false
-                  and existence_disclosure='NONE'
-                  and payload_disclosure='AUTHORIZED_MINIMAL'
-                  and evidence_class='READ_RUNTIME_RPC') risk_class,
-              (select risk_class from control.action_intent
-                where action_intent_id='ACT-DEPLOYMENT_SUBMISSIONS_CREATE_RESOURCE-V1'
-                  and resource_type='deployment-submission' and operation_class='CREATE'
-                  and risk_class='HIGH' and maker_checker_required=true
-                  and step_up_required=true and idempotency_required=true
-                  and evidence_class='DEPLOYMENT_SUBMISSION') deployment_risk_class
-            from control.runtime_configuration_generation g
-            join control.configuration_work w
-              on w.runtime_configuration_generation_id=g.runtime_configuration_generation_id
-             and w.participant_id=g.participant_id and w.privacy_domain_id=g.privacy_domain_id
-            join control.runtime_target t on t.runtime_target_id=g.runtime_target_id
-             and t.participant_id=g.participant_id and t.privacy_domain_id=g.privacy_domain_id
-            join control.provider_profile p on p.provider_profile_id=g.provider_profile_id
-             and p.participant_id=g.participant_id and p.privacy_domain_id=g.privacy_domain_id
-            join control.provider_probe_observation o on o.observation_id=p.qualification_observation_id
-             and o.provider_profile_id=p.provider_profile_id and o.participant_id=p.participant_id
-             and o.privacy_domain_id=p.privacy_domain_id
-            join control.configuration_work q on q.resource_id=p.provider_profile_id
-             and q.participant_id=p.participant_id and q.privacy_domain_id=p.privacy_domain_id
-             and q.work_kind='PROVIDER_QUALIFICATION' and q.state='COMPLETED'
-            where g.runtime_configuration_generation_id=$1::text::uuid
-              and g.runtime_target_id=$2::text::uuid and g.participant_id=$3::text::uuid
-              and g.privacy_domain_id=$4::text::uuid and g.state in ('ACTIVATING','ACTIVE')
-              and g.generation_digest=$5 and g.policy_generation_digest=$6
-              and w.configuration_work_id=$7::text::uuid and w.work_kind='RUNTIME_ACTIVATION'
-              and w.state in ('LEASED','RECONCILING','COMPLETED')
-              and (w.state<>'LEASED' or w.lease_owner=$8)
-              and p.state in ('QUALIFIED','ACTIVE') and p.revision=o.observed_revision+2
-              and o.state='OBSERVED' and o.input_digest=p.behavior_fingerprint
-              and o.observation_id::text=q.result_receipt->>'liveObservationId'
-              and o.observation_digest=q.result_receipt->>'liveObservationDigest'
-              and o.observation=q.result_receipt->'liveObservation'
-              and q.result_receipt->>'artifactDigest'=p.behavior_fingerprint
-              and o.valid_until>to_timestamp($9::double precision/1000000000.0)
-              and (t.desired_generation_digest=g.generation_digest
-                or t.active_generation_digest=g.generation_digest)
-            for share of g,w,t,p,o,q"#,
+        let row = owner_queries::current_owner_row(
+            transaction,
+            input,
+            &self.participant_id,
+            &self.privacy_domain_id,
+            &self.worker_id,
+            provider_override,
+            now_ns,
         )
-        .bind(&input.runtime_configuration_generation_id)
-        .bind(&input.runtime_target_id)
-        .bind(&self.participant_id)
-        .bind(&self.privacy_domain_id)
-        .bind(stored_digest(&input.generation_digest))
-        .bind(stored_digest(&input.policy_generation_digest))
-        .bind(&input.configuration_work_id)
-        .bind(&self.worker_id)
-        .bind(now_ns as f64)
-        .fetch_one(&mut **transaction)
-        .await
-        .map_err(|_| "current routing owners unavailable")?;
+        .await?;
         let observation: Value = row
             .try_get("observation")
             .map_err(|_| "provider observation invalid")?;
@@ -453,48 +477,63 @@ impl RoutingPublicationRepository {
         }
         let governed_write =
             profile.idempotency == pc_provider_api::IdempotencyClass::GovernedWrite;
+        let stateful = profile.idempotency == pc_provider_api::IdempotencyClass::StatefulSession;
         if governed_write {
-            deployment::validate_profile(&profile)?;
+            // Ordinary contract submission does not deploy a contract. Require
+            // trace/code/nonce acquisition only for selected deployment rules.
+            if !input.deployment_policies.is_empty() {
+                deployment::validate_profile(&profile)?;
+            }
+            if !input.write_runtime_binding_ids.is_empty()
+                && !profile.method_data_classes.iter().any(|pair| {
+                    pair.method == "eth_sendRawTransaction" && pair.data_class == "transaction"
+                })
+            {
+                return Err("qualified contract submission provider methods unavailable".into());
+            }
             if input.deployment_policies.is_empty() && input.write_runtime_binding_ids.is_empty() {
                 return Err("governed write routing selection missing".into());
+            }
+        } else if stateful {
+            if input.visibility_resources.is_empty()
+                || input.visibility_resources.iter().any(|resource| {
+                    !matches!(
+                        resource.selector,
+                        pc_policy_core::visibility_policy::VisibilitySelector::Event { .. }
+                    )
+                })
+                || observation.get("probe_scope").and_then(Value::as_str)
+                    != Some(openpc_multi_rpc::provider_connection::websocket_probe::WSS_CONNECTIVITY_PROBE_SCOPE)
+                || observation.get("admission_scope").and_then(Value::as_str) != Some("BOUNDED_QA")
+            {
+                return Err("WSS qualification scope rejected".into());
             }
         } else if profile.idempotency != pc_provider_api::IdempotencyClass::IdempotentRead
             || (input.read_runtime_binding_ids.is_empty() && input.visibility_resources.is_empty())
         {
             return Err("read routing selection missing".into());
         }
-        if !governed_write
-            && !input.read_runtime_binding_ids.is_empty()
-            && !profile
-                .method_data_classes
-                .iter()
-                .any(|item| item.method == "eth_call" && item.data_class == "STATE_CALL")
-        {
+        if !supports_read_requirements(&profile, !input.read_runtime_binding_ids.is_empty(), &[]) {
             return Err("provider route data class unsupported".into());
         }
-        if !governed_write {
-            for (_, method, _, _) in visibility_assignments(input) {
-                let class = match method {
-                    "eth_getLogs" => "EVENT_LOG",
-                    "eth_getTransactionByHash" => "TRANSACTION",
-                    _ => "RECEIPT",
-                };
-                if !profile
-                    .method_data_classes
-                    .iter()
-                    .any(|entry| entry.method == method && entry.data_class == class)
-                {
-                    return Err("provider visibility data class unsupported".into());
-                }
-            }
-        }
         if !governed_write
+            && !stateful
+            && !supports_read_requirements(
+                &profile,
+                !input.read_runtime_binding_ids.is_empty(),
+                &input.visibility_resources,
+            )
+        {
+            return Err("provider read requirements unsupported".into());
+        }
+
+        if (!governed_write || !input.read_runtime_binding_ids.is_empty())
             && profile.response_schema_digest
                 != openpc_runtime_agent::provider_response::call_result_response_schema_digest()
         {
             return Err("provider route response schema unsupported".into());
         }
-        if !governed_write
+        if (!governed_write || !input.read_runtime_binding_ids.is_empty())
             && profile.normalization_rule_digest
                 != openpc_runtime_agent::provider_response::call_result_normalization_rule_digest()
         {
@@ -527,7 +566,16 @@ impl RoutingPublicationRepository {
                     "risk_class"
                 })
                 .map_err(|_| "runtime route risk class unavailable")?,
+            read_risk_class: if input.read_runtime_binding_ids.is_empty() {
+                None
+            } else {
+                Some(
+                    row.try_get("risk_class")
+                        .map_err(|_| "runtime read route risk class unavailable")?,
+                )
+            },
             governed_write,
+            stateful,
         })
     }
 
@@ -608,13 +656,17 @@ impl RoutingPublicationRepository {
                 ));
             }
         }
-        let (bindings, effect) = if owner.governed_write {
-            (&input.write_runtime_binding_ids, "WRITE")
-        } else {
-            (&input.read_runtime_binding_ids, "READ")
-        };
-        for binding in bindings {
-            let row = sqlx::query(
+        // Authenticate every selected binding independently; a write-capable
+        // provider cannot lend its authority to an unchecked read binding.
+        for (bindings, effect) in [
+            (&input.read_runtime_binding_ids, "READ"),
+            (&input.write_runtime_binding_ids, "WRITE"),
+        ] {
+            if effect == "WRITE" && !owner.governed_write && !bindings.is_empty() {
+                return Err("qualified write provider required".into());
+            }
+            for binding in bindings {
+                let row = sqlx::query(
                 r#"select b.chain_id,b.network_id,b.genesis_digest
                   from control.contract_runtime_binding b
                   where b.runtime_binding_id=$1::text::uuid and b.participant_id=$2::text::uuid
@@ -632,25 +684,26 @@ impl RoutingPublicationRepository {
             .fetch_one(&mut **transaction)
             .await
             .map_err(|_| "governed contract binding unavailable")?;
-            let chain_id: String = row.try_get("chain_id").map_err(|_| "chain id invalid")?;
-            let network_id: String = row
-                .try_get("network_id")
-                .map_err(|_| "network id invalid")?;
-            let genesis_digest: String = row
-                .try_get("genesis_digest")
-                .map_err(|_| "genesis digest invalid")?;
-            if chain_id != profile.chain_id
-                || network_id != profile.network_id
-                || genesis_digest != profile.genesis_hash
-            {
-                return Err("governed contract binding chain mismatch".into());
-            }
-            let current = format!("{chain_id}:{network_id}:{genesis_digest}");
-            if environment
-                .replace(current.clone())
-                .is_some_and(|old| old != current)
-            {
-                return Err("cross-chain route publication rejected".into());
+                let chain_id: String = row.try_get("chain_id").map_err(|_| "chain id invalid")?;
+                let network_id: String = row
+                    .try_get("network_id")
+                    .map_err(|_| "network id invalid")?;
+                let genesis_digest: String = row
+                    .try_get("genesis_digest")
+                    .map_err(|_| "genesis digest invalid")?;
+                if chain_id != profile.chain_id
+                    || network_id != profile.network_id
+                    || genesis_digest != profile.genesis_hash
+                {
+                    return Err("governed contract binding chain mismatch".into());
+                }
+                let current = format!("{chain_id}:{network_id}:{genesis_digest}");
+                if environment
+                    .replace(current.clone())
+                    .is_some_and(|old| old != current)
+                {
+                    return Err("cross-chain route publication rejected".into());
+                }
             }
         }
         if owner.governed_write && !input.deployment_policies.is_empty() {
@@ -662,89 +715,6 @@ impl RoutingPublicationRepository {
             environment.ok_or_else(|| "governed contract binding set empty".into())
         }
     }
-}
-
-fn validate_replayed_publication(
-    selected: &PublishedRoutingArtifacts,
-    input: &GovernedRoutingPublicationInput,
-    owner: &CurrentOwner,
-    chain_environment_id: &str,
-    expected_assignments: &[(String, &'static str, u64, u64)],
-    repository: &RoutingPublicationRepository,
-    now_ns: u64,
-) -> Result<(), String> {
-    let mrpc_runtime_profile_digest =
-        &governed_mrpc_profile(&repository.worker_id, owner.governed_write)?
-            .semantic_digest()
-            .map_err(runtime_error)?;
-    let routing = decode_canonical::<RoutingSnapshotSource>(&selected.routing_source)?;
-    let certification =
-        decode_canonical::<ProviderCertificationSource>(&selected.certification_source)?;
-    let valid_until_ns = owner
-        .observation_valid_until_ms
-        .checked_mul(1_000_000)
-        .ok_or_else(|| "routing publication validity overflow".to_owned())?;
-    let coherence_group_digest = Digest::of(
-        serde_json::to_vec(&(
-            &owner.provider_profile_id,
-            &owner.connection.endpoint_id,
-            &owner.connection.configuration_digest,
-            &input.generation_digest,
-            mrpc_runtime_profile_digest,
-        ))
-        .map_err(|_| "routing publication coherence rejected")?,
-    );
-    let common_matches = routing.version == 1
-        && certification.version == 1
-        && routing.participant_id == certification.participant_id
-        && routing.participant_id == repository.participant_id
-        && routing.privacy_domain_id == certification.privacy_domain_id
-        && routing.privacy_domain_id == repository.privacy_domain_id
-        && routing.target_id == input.runtime_target_id
-        && certification.target_id == input.runtime_target_id
-        && routing.runtime_generation == input.runtime_generation
-        && certification.runtime_generation == input.runtime_generation
-        && routing.policy_generation_digest == input.policy_generation_digest
-        && certification.policy_generation_digest == input.policy_generation_digest
-        && routing.mrpc_runtime_profile_digest == *mrpc_runtime_profile_digest
-        && certification.mrpc_runtime_profile_digest == *mrpc_runtime_profile_digest;
-    let assignments_match = routing.assignments.len() == expected_assignments.len()
-        && routing.assignments.iter().zip(expected_assignments).all(
-            |(assignment, (binding, method, role, purpose))| {
-                assignment.runtime_binding_id == *binding
-                    && assignment.method == *method
-                    && assignment.risk_class == owner.risk_class
-                    && assignment.provider_profile_id == owner.provider_profile_id
-                    && assignment.endpoint_id == owner.connection.endpoint_id
-                    && assignment.endpoint_role == *role
-                    && assignment.purpose == *purpose
-                    && assignment.chain_environment_id == chain_environment_id
-                    && assignment.canonical_generation == input.runtime_generation
-                    && assignment.invalidation_generation == input.runtime_generation
-                    && assignment.coherence_group_digest == coherence_group_digest
-                    && assignment.valid_until_ns == valid_until_ns
-                    && assignment.required_facts == input.required_facts
-            },
-        );
-    let certification_matches = match certification.certifications.as_slice() {
-        [item] => {
-            item.provider_profile_id == owner.provider_profile_id
-                && item.provider_artifact_digest
-                    == parse_stored_digest(&owner.provider_artifact_digest)?
-                && item.provider_profile_cbor == owner.provider_artifact_cbor
-                && item.endpoint_id == owner.connection.endpoint_id
-                && item.connection_configuration_digest == owner.connection.configuration_digest
-                && item.valid_from_ns > 0
-                && item.valid_from_ns <= now_ns
-                && item.valid_until_ns == valid_until_ns
-                && item.required_facts == input.required_facts
-        }
-        _ => false,
-    };
-    if !common_matches || !assignments_match || !certification_matches {
-        return Err("routing publication replay substitution rejected".into());
-    }
-    Ok(())
 }
 
 fn validate_input(input: &GovernedRoutingPublicationInput, now_ns: u64) -> Result<(), String> {
@@ -815,7 +785,7 @@ fn validate_input(input: &GovernedRoutingPublicationInput, now_ns: u64) -> Resul
     }
 }
 
-fn build_publication(
+pub fn build_publication(
     signer: &RuntimeWireSigner,
     signer_id: &str,
     routing: RoutingSnapshotSource,
@@ -898,11 +868,8 @@ async fn read_in_transaction(
         join control.provider_profile provider on provider.provider_profile_id=p.provider_profile_id
          and provider.participant_id=p.participant_id and provider.privacy_domain_id=p.privacy_domain_id
          and provider.revision=p.provider_revision and provider.state in ('QUALIFIED','ACTIVE')
-        join control.provider_probe_observation o
-          on o.observation_id=p.qualification_observation_id
-         and o.provider_profile_id=p.provider_profile_id and o.participant_id=p.participant_id
-         and o.privacy_domain_id=p.privacy_domain_id
-         and o.observation_digest=p.qualification_observation_digest and o.state='OBSERVED'
+        cross join lateral openpc.current_provider_evidence(provider.provider_profile_id,
+          provider.behavior_fingerprint,NULL,p.qualification_observation_id) o
         left join control.runtime_activation_observation activation
           on activation.configuration_work_id=p.configuration_work_id
          and activation.runtime_configuration_generation_id=p.runtime_configuration_generation_id
@@ -910,7 +877,8 @@ async fn read_in_transaction(
          and activation.generation_digest=p.generation_digest
         where p.runtime_configuration_generation_id=$1::text::uuid
           and p.valid_until>to_timestamp($2::double precision/1000000000.0)
-          and o.valid_until>to_timestamp($2::double precision/1000000000.0)
+          and o.evidence_digest=p.qualification_observation_digest
+          and o.valid_until>=p.valid_until
           and ((g.state='ACTIVATING' and t.desired_generation_digest=g.generation_digest)
             or (g.state='ACTIVE' and activation.capsule_digest=t.active_generation_digest))"#,
     )
@@ -968,6 +936,15 @@ async fn read_in_transaction(
         )?,
     };
     verify_readback(&result, verifier, profile_verifier)?;
+    let certification =
+        decode_canonical::<ProviderCertificationSource>(&result.certification_source)?;
+    owner_queries::require_current_certifications(
+        transaction,
+        generation_id,
+        &certification,
+        now_ns,
+    )
+    .await?;
     Ok(result)
 }
 
@@ -1058,6 +1035,12 @@ fn selected_assignments(
                     (binding.clone(), "eth_getTransactionReceipt", 4, 4),
                 ]
             })
+            .chain(
+                input
+                    .read_runtime_binding_ids
+                    .iter()
+                    .map(|id| (id.clone(), "eth_call", 1, 1)),
+            )
             .collect()
     } else {
         input
@@ -1072,22 +1055,66 @@ fn selected_assignments(
 fn visibility_assignments(
     input: &GovernedRoutingPublicationInput,
 ) -> Vec<(String, &'static str, u64, u64)> {
-    use pc_policy_core::visibility_policy::VisibilitySelector;
     input
         .visibility_resources
         .iter()
         .filter_map(|resource| {
-            let method = match resource.selector {
-                VisibilitySelector::Event { .. } => "eth_getLogs",
-                VisibilitySelector::Transaction { .. } => "eth_getTransactionByHash",
-                VisibilitySelector::Receipt { .. } => "eth_getTransactionReceipt",
-                _ => return None,
-            };
+            let (method, _) = read_methods::visibility_read_method(&resource.selector)?;
             Some((resource.selector.resource_id().into(), method, 1, 1))
         })
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
+}
+
+pub(crate) use openpc_multi_rpc::runtime_profile::{
+    MIXED_RUNTIME_PROFILE_ID, PTV_RUNTIME_PROFILE_ID,
+};
+
+fn governed_mrpc_profile_for_selection(
+    signer_id: &str,
+    governed_write: bool,
+    input: &GovernedRoutingPublicationInput,
+) -> Result<MrpcRuntimeProfile, String> {
+    let mut profile = governed_mrpc_profile(signer_id, governed_write)?;
+    // Invoked only after current_owner/validate_bindings authenticate the
+    // selected sources. Provider write capability alone never enables a read.
+    if governed_write
+        && (!input.read_runtime_binding_ids.is_empty() || !input.visibility_resources.is_empty())
+        && (!input.write_runtime_binding_ids.is_empty() || !input.deployment_policies.is_empty())
+    {
+        if input.read_provider.is_some() {
+            profile.profile_id = PTV_RUNTIME_PROFILE_ID.into();
+            profile.coherence_rules_digest =
+                Digest::of(b"openpc.mrpc.coherence.ptv-read-and-submission.v1");
+        } else {
+            profile.profile_id = MIXED_RUNTIME_PROFILE_ID.into();
+            profile.coherence_rules_digest =
+                Digest::of(b"openpc.mrpc.coherence.hash-pinned-call-and-submission.v1");
+        }
+    }
+    if input.event_provider.is_some() {
+        use openpc_multi_rpc::runtime_profile::*;
+        if !input.visibility_resources.iter().any(|resource| {
+            matches!(
+                resource.selector,
+                pc_policy_core::visibility_policy::VisibilitySelector::Event { .. }
+            )
+        }) {
+            return Err("event profile requires an admitted event selector".into());
+        }
+        if governed_write
+            && (!input.write_runtime_binding_ids.is_empty()
+                || !input.deployment_policies.is_empty())
+        {
+            profile.profile_id = EVENT_HTTP_SUBMISSION_RUNTIME_PROFILE_ID.into();
+            profile.coherence_rules_digest = Digest::of(EVENT_HTTP_SUBMISSION_COHERENCE_DEFINITION);
+        } else {
+            profile.profile_id = EVENT_HTTP_RUNTIME_PROFILE_ID.into();
+            profile.coherence_rules_digest = Digest::of(EVENT_HTTP_COHERENCE_DEFINITION);
+        }
+    }
+    Ok(profile)
 }
 
 fn governed_mrpc_profile(signer_id: &str, deployment: bool) -> Result<MrpcRuntimeProfile, String> {
@@ -1333,7 +1360,14 @@ mod tests {
             selected_assignments(&write, false),
             vec![("binding".into(), "eth_call", 1, 1),]
         );
-        assert_eq!(selected_assignments(&write, true).len(), 2);
+        assert_eq!(
+            selected_assignments(&write, true),
+            vec![
+                ("binding".into(), "eth_sendRawTransaction", 4, 3),
+                ("binding".into(), "eth_getTransactionReceipt", 4, 4),
+                ("binding".into(), "eth_call", 1, 1),
+            ]
+        );
         write.write_runtime_binding_ids.push("binding".into());
         assert!(validate_input(&write, 1).is_err());
 
@@ -1363,5 +1397,113 @@ mod tests {
         assert!(selected_assignments(&visibility, true).is_empty());
         visibility.visibility_resources[0].contract_binding = None;
         assert!(validate_input(&visibility, 1).is_err());
+    }
+    fn mixed_test_input(read: bool, write: bool) -> GovernedRoutingPublicationInput {
+        GovernedRoutingPublicationInput {
+            configuration_work_id: "work".into(),
+            runtime_configuration_generation_id: "generation".into(),
+            runtime_target_id: "target".into(),
+            runtime_generation: 1,
+            generation_digest: Digest::of(b"generation"),
+            policy_generation_digest: Digest::of(b"policy"),
+            read_runtime_binding_ids: if read { vec!["reader".into()] } else { vec![] },
+            write_runtime_binding_ids: if write { vec!["writer".into()] } else { vec![] },
+            deployment_policies: vec![],
+            visibility_resources: vec![],
+            required_facts: vec![],
+        }
+    }
+
+    #[test]
+    fn mixed_profile_requires_selected_reads_and_writes_and_preserves_legacy_signed_bytes() {
+        let signer = ProfileSigner::from_secret_bytes([21; 32]).unwrap();
+        for (input, write_provider) in [
+            (mixed_test_input(true, false), false),
+            (mixed_test_input(false, true), true),
+        ] {
+            let original = governed_mrpc_profile("publisher", write_provider).unwrap();
+            let selected =
+                governed_mrpc_profile_for_selection("publisher", write_provider, &input).unwrap();
+            assert_eq!(
+                selected.sign(&signer).unwrap(),
+                original.sign(&signer).unwrap()
+            );
+        }
+        let mixed =
+            governed_mrpc_profile_for_selection("publisher", true, &mixed_test_input(true, true))
+                .unwrap();
+        assert_eq!(mixed.profile_id, MIXED_RUNTIME_PROFILE_ID);
+        assert_eq!(
+            MrpcRuntimeProfile::verify(&signer.verifier(), &mixed.sign(&signer).unwrap()).unwrap(),
+            mixed
+        );
+        assert_ne!(
+            mixed.semantic_digest().unwrap(),
+            governed_mrpc_profile("publisher", true)
+                .unwrap()
+                .semantic_digest()
+                .unwrap()
+        );
+        assert_ne!(
+            governed_mrpc_profile_for_selection("publisher", true, &mixed_test_input(false, true))
+                .unwrap()
+                .profile_id,
+            MIXED_RUNTIME_PROFILE_ID
+        );
+        assert_ne!(
+            governed_mrpc_profile_for_selection("publisher", true, &mixed_test_input(true, false))
+                .unwrap()
+                .profile_id,
+            MIXED_RUNTIME_PROFILE_ID
+        );
+    }
+
+    #[test]
+    fn mixed_routes_retain_write_pairs_and_select_only_the_declared_read_binding() {
+        let pure = selected_assignments(&mixed_test_input(false, true), true);
+        assert_eq!(
+            pure,
+            vec![
+                ("writer".into(), "eth_sendRawTransaction", 4, 3),
+                ("writer".into(), "eth_getTransactionReceipt", 4, 4)
+            ]
+        );
+        let mixed = selected_assignments(&mixed_test_input(true, true), true);
+        assert_eq!(&mixed[..2], &pure);
+        assert_eq!(mixed[2], ("reader".into(), "eth_call", 1, 1));
+        assert_eq!(mixed.len(), 3);
+        assert!(!mixed.iter().any(|route| route.0 == "unselected"));
+    }
+    #[test]
+    fn mixed_read_risk_never_inherits_write_risk_or_missing_catalog_authority() {
+        assert_eq!(
+            assignment_risk(Some("LOW"), "HIGH", "eth_call"),
+            Some("LOW")
+        );
+        assert_eq!(
+            assignment_risk(Some("LOW"), "HIGH", "eth_sendRawTransaction"),
+            Some("HIGH")
+        );
+        assert_eq!(assignment_risk(None, "HIGH", "eth_call"), None);
+        assert_eq!(assignment_risk(Some("HIGH"), "HIGH", "eth_call"), None);
+        assert_eq!(
+            assignment_risk(None, "LOW", "eth_getTransactionReceipt"),
+            Some("LOW")
+        );
+    }
+    #[tokio::test]
+    async fn lifecycle_contention_is_busy_before_publication_without_hiding_failures() {
+        assert_eq!(require_publication_fence(async { Ok(true) }).await, Ok(()));
+        assert_eq!(
+            require_publication_fence(async { Ok(false) }).await,
+            Err(RUNTIME_ARTIFACT_BUSY.into())
+        );
+        assert_eq!(
+            require_publication_fence(async {
+                Err(sqlx::Error::Protocol("private database details".into()))
+            })
+            .await,
+            Err("routing lifecycle fence unavailable".into())
+        );
     }
 }

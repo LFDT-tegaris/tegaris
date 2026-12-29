@@ -11,9 +11,15 @@ import {
 } from './identity-runtime-authorization.js';
 import type { IdentityRuntimeCryptoAdapter } from './identity-runtime-crypto.js';
 import { localOperationId } from './local-operation-id.js';
-import { authorizeLocalPolicyAction } from './policy-authorization.js';
+import {
+  authorizeLocalPolicyAction,
+  authorizeLocalPolicyActionForSession,
+} from './policy-authorization.js';
 import { authorizeLocalConfigurationMutation } from './local-configuration-authorization.js';
-import { sessionPrivacyContext } from './session-privacy-context.js';
+import {
+  sessionPrivacyContext,
+  sessionPrivacyContextForSession,
+} from './session-privacy-context.js';
 
 interface BootstrapProof {
   readonly signerCredentialId: string;
@@ -31,12 +37,46 @@ export function createLocalIdentityAuthorizationAdapter(
   identityRuntimeCrypto: IdentityRuntimeCryptoAdapter,
 ): IdentityAuthorizationAdapter {
   return {
+    async authorizeReadBound(input) {
+      const session = await kernel.sessionSnapshot(input.actor.sessionToken, {
+        recordActivity: false,
+      });
+      const privacyDomainId = await sessionPrivacyContextForSession(pool, session);
+      const context = await authorizeLocalPolicyActionForSession(
+        pool,
+        kernel,
+        {
+          sessionToken: input.actor.sessionToken,
+          privacyDomainId,
+          actionIntentId: input.actionIntentId,
+          participantReadScope: input.participantReadScope,
+          resourceId: input.resourceId,
+          stepUpRequired: false,
+        },
+        session,
+      );
+      return {
+        participantId: context.participantId,
+        privacyDomainId,
+        principalId: context.principalId,
+        sessionId: context.sessionId,
+        sessionEpoch: context.sessionEpoch,
+        participantEpoch: context.participantEpoch,
+        principalEpoch: context.principalEpoch,
+        assignmentId: context.assignmentId,
+        assignmentRowVersion: context.assignmentRowVersion,
+        authorityEnvelopeId: context.authorityEnvelopeId,
+        authorityEpoch: context.authorityEpoch,
+        delegationEpoch: context.delegationEpoch,
+      };
+    },
     async propose(input) {
       const privacyDomainId = await sessionPrivacyContext(pool, kernel, input.actor.sessionToken);
       const context = await authorizeLocalPolicyAction(pool, kernel, {
         sessionToken: input.actor.sessionToken,
         privacyDomainId,
         actionIntentId: input.actionIntentId,
+        participantReadScope: input.participantReadScope,
         catalogOperationId: input.catalogOperationId,
         resourceId: input.resourceId,
         proposedMutation:
@@ -67,11 +107,7 @@ export function createLocalIdentityAuthorizationAdapter(
       const privacyDomainId = await sessionPrivacyContext(pool, kernel, input.actor.sessionToken);
       const platformContextSelection =
         (input.actionIntentId === 'ACT-IDENTITY_CREATE_SESSION-V1' &&
-          input.catalogOperationId === 'ID-OP-SESSION-CONTEXT-SELECT' &&
           input.resourceId === input.actor.participantId) ||
-        (input.actionIntentId === 'ACT-IDENTITY_CREATE_SESSION-V1' &&
-          input.catalogOperationId === 'ID-OP-SESSION-REFRESH' &&
-          input.resourceId === input.actor.sessionToken.split('.')[1]) ||
         (input.actionIntentId === 'ACT-IDENTITY_DELETE_SESSION-V1' &&
           input.resourceId === input.actor.sessionToken.split('.')[1]) ||
         (input.actionIntentId === 'ACT-IDENTITY_UPDATE_STEP_UP-V1' &&
@@ -82,6 +118,7 @@ export function createLocalIdentityAuthorizationAdapter(
           sessionToken: input.actor.sessionToken,
           privacyDomainId,
           actionIntentId: input.actionIntentId,
+          participantReadScope: input.participantReadScope,
           catalogOperationId: input.catalogOperationId!,
           resourceId: input.resourceId,
           stepUpRequired: false,
@@ -159,6 +196,7 @@ export function createLocalIdentityAuthorizationAdapter(
           actionIntentId: input.actionIntentId,
           catalogOperationId: input.catalogOperationId,
           resourceId: input.resourceId,
+          participantReadScope: input.participantReadScope,
           stepUpCandidateDigest: input.stepUpCandidateDigest,
           stepUpRequired: false,
           allowPlatformContextSelection: platformContextSelection,

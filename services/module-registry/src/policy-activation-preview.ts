@@ -25,7 +25,7 @@ export const policyActivationPreviewSchema = z.strictObject({
         expectedPredecessorDigest: digest.nullable(),
         configurationDigest: digest,
         providerProfileId: z.uuidv7(),
-        projectionPlanId: z.uuidv7(),
+        projectionPlanId: z.uuidv7().nullable(),
         configuredMatch: z.boolean(),
       }),
     )
@@ -36,6 +36,16 @@ export const policyActivationPreviewSchema = z.strictObject({
 const hex = (value: Buffer) => `sha256:${value.toString('hex')}`;
 const hash = (value: unknown) =>
   `sha256:${createHash('sha256').update(canonicalJson(value)).digest('hex')}`;
+
+export function targetMatches(target: TargetCandidate, policyDigest: string): boolean {
+  return (
+    !target.historicalOnly &&
+    target.state === 'ACTIVE_MATCHED' &&
+    target.activeGenerationDigest !== null &&
+    target.activeGenerationDigest === target.desiredGenerationDigest &&
+    target.policyGenerationDigest === policyDigest
+  );
+}
 
 /** Configuration match is not runtime permission or acceptance. Fresh governed
  * custody and native readback remain separate even for an unchanged policy. */
@@ -48,11 +58,7 @@ export function activationPreview(release: ReleaseCandidate, targets: readonly T
     configurationDigest: hex(target.configurationDigest),
     providerProfileId: target.providerProfileId,
     projectionPlanId: target.projectionPlanId,
-    configuredMatch:
-      target.state === 'ACTIVE_MATCHED' &&
-      target.activeGenerationDigest !== null &&
-      target.activeGenerationDigest === target.desiredGenerationDigest &&
-      target.policyGenerationDigest === targetGenerationDigest,
+    configuredMatch: targetMatches(target, targetGenerationDigest),
   }));
   const source = {
     releaseBundleId: `urn:openpc:resource:${release.releaseBundleId}`,

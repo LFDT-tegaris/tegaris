@@ -1,7 +1,7 @@
 use super::*;
 use openpc_multi_rpc::provider_probe::{
-    BlockHeaderProbePlan, EventLogProbePlan, HashPinnedCallProbePlan, MissingHeaderResponse,
-    ProbeError, probe_hash_pinned_call,
+    BlockHeaderProbePlan, EventLogProbePlan, HashPinnedCallProbePlan, ProbeError,
+    probe_hash_pinned_call,
 };
 use serde_json::{Value, json};
 
@@ -38,14 +38,6 @@ enum Behavior {
     FullTransactions,
     WrongHeader,
     FabricatedMissingHeader,
-    UnfinalizedHeader,
-    HeaderUnavailable,
-    HeaderWrongErrorCode,
-    HeaderWrongResponseId,
-    HeaderErrorWithData,
-    HeaderErrorWithResult,
-    HeaderErrorDrift,
-    AvalancheHeader,
     WrongEventScope,
     IgnoreMissingEventBlock,
 }
@@ -58,17 +50,6 @@ pub(super) fn source_header() -> Value {
         "transactions":[hash],"uncles":[],"baseFeePerGas":null,"withdrawalsRoot":null,
         "blobGasUsed":null,"excessBlobGas":null,"parentBeaconBlockRoot":null,"requestsHash":null})
 }
-pub(super) fn avalanche_source_header() -> Value {
-    let mut header = source_header();
-    let object = header.as_object_mut().unwrap();
-    object.remove("requestsHash");
-    object.remove("withdrawalsRoot");
-    object.insert("mixHash".into(), json!(format!("0x{}", "00".repeat(32))));
-    object.insert("blockGasCost".into(), json!("0x0"));
-    object.insert("minDelayExcess".into(), json!("0x1"));
-    object.insert("timestampMilliseconds".into(), json!("0x3e9"));
-    header
-}
 fn header_plan() -> HashPinnedCallProbePlan {
     let mut plan = plan();
     plan.block_header = Some(BlockHeaderProbePlan {
@@ -76,13 +57,11 @@ fn header_plan() -> HashPinnedCallProbePlan {
             openpc_multi_rpc::rfc8785_canonical_bytes(&source_header()).unwrap(),
         ),
         unknown_block_number: 99,
-        unknown_block_response: MissingHeaderResponse::Null,
     });
     plan
 }
 async fn provider(certs: &Certificates, behavior: Behavior) -> Provider {
     let versions = AtomicUsize::new(0);
-    let missing_headers = AtomicUsize::new(0);
     Provider::start_with_handler(certs.server_config("server"), move |request| {
         let header_end = request.windows(4).position(|v| v == b"\r\n\r\n").unwrap() + 4;
         let value: Value = serde_json::from_slice(&request[header_end..]).unwrap();
@@ -94,22 +73,12 @@ async fn provider(certs: &Certificates, behavior: Behavior) -> Provider {
                 match value["params"][0].as_str().unwrap() {
                     "0x0" => json!({ "hash": format!("0x{}", "11".repeat(32)), "number": "0x0" }),
                     "0xa" => {
-                        let mut header=if matches!(behavior,Behavior::AvalancheHeader) {avalanche_source_header()} else {source_header()};
+                        let mut header=source_header();
                         if matches!(behavior, Behavior::FullTransactions) {header["transactions"]=json!([{"hash":"0x1234","input":"0xsecret"}]);}
                         if matches!(behavior, Behavior::WrongHeader) {header["hash"]=json!(format!("0x{}","34".repeat(32)));}
                         header
                     },
                     "0x63" if matches!(behavior,Behavior::FabricatedMissingHeader) => source_header(),
-                    "0x63" if matches!(behavior, Behavior::UnfinalizedHeader | Behavior::HeaderUnavailable | Behavior::HeaderWrongErrorCode | Behavior::HeaderWrongResponseId | Behavior::HeaderErrorWithData | Behavior::HeaderErrorWithResult | Behavior::HeaderErrorDrift) => {
-                        let count=missing_headers.fetch_add(1,Ordering::SeqCst);
-                        let message=if matches!(behavior,Behavior::HeaderUnavailable) || matches!(behavior,Behavior::HeaderErrorDrift) && count>0 {"service unavailable"} else {"cannot query unfinalized data"};
-                        let code=if matches!(behavior,Behavior::HeaderWrongErrorCode) {-32001} else {-32000};
-                        reply["error"]=json!({"code":code,"message":message});
-                        if matches!(behavior,Behavior::HeaderWrongResponseId) {reply["id"]=json!("unrelated-request");}
-                        if matches!(behavior,Behavior::HeaderErrorWithData) {reply["error"]["data"]=json!({"private":"diagnostics"});}
-                        if matches!(behavior,Behavior::HeaderErrorWithResult) {reply["result"]=Value::Null;}
-                        Value::Null
-                    },
                     "0x63" => Value::Null,
                     other=>panic!("unexpected header selector {other}"),
                 }
@@ -157,95 +126,6 @@ async fn provider(certs: &Certificates, behavior: Behavior) -> Provider {
     }, Duration::ZERO).await
 }
 
-#[test]
-fn missing_header_response_preserves_old_corpus_and_has_closed_opt_in() {
-    let old = json!({
-        "expected_header_digest": Digest::of(b"header"),
-        "unknown_block_number": 99,
-    });
-    let parsed: BlockHeaderProbePlan = serde_json::from_value(old.clone()).unwrap();
-    assert_eq!(serde_json::to_value(parsed).unwrap(), old);
-    let mut opted_in = header_plan();
-    opted_in
-        .block_header
-        .as_mut()
-        .unwrap()
-        .unknown_block_response = MissingHeaderResponse::UnfinalizedDataRejected;
-    assert_ne!(
-        opted_in.content_digest().unwrap(),
-        header_plan().content_digest().unwrap()
-    );
-    let mut arbitrary = old;
-    arbitrary["unknown_block_response"] = json!("ServiceUnavailable");
-    assert!(serde_json::from_value::<BlockHeaderProbePlan>(arbitrary).is_err());
-}
-
-#[tokio::test]
-async fn unfinalized_header_corpus_requires_exact_correlated_repeatable_rejection() {
-    let certs = Certificates::new();
-    for (index, behavior, opted_in, accepted) in [
-        (0, Behavior::UnfinalizedHeader, true, true),
-        (1, Behavior::UnfinalizedHeader, false, false),
-        (2, Behavior::Exact, true, false),
-        (3, Behavior::HeaderUnavailable, true, false),
-        (4, Behavior::HeaderWrongErrorCode, true, false),
-        (5, Behavior::HeaderWrongResponseId, true, false),
-        (6, Behavior::HeaderErrorWithData, true, false),
-        (7, Behavior::HeaderErrorWithResult, true, false),
-        (8, Behavior::HeaderErrorDrift, true, false),
-        (9, Behavior::FabricatedMissingHeader, true, false),
-    ] {
-        let mut plan = header_plan();
-        if opted_in {
-            plan.block_header.as_mut().unwrap().unknown_block_response =
-                MissingHeaderResponse::UnfinalizedDataRejected;
-        }
-        let peer = provider(&certs, behavior).await;
-        let registry = ConnectionRegistry::open(
-            &certs.path.join(format!("unfinalized-header-{index}")),
-            "target-1",
-            1,
-        )
-        .unwrap();
-        registry
-            .install(
-                "provider-1",
-                0,
-                connection_generation(&certs, peer.port, 1, 1),
-            )
-            .await
-            .unwrap();
-        let connection = registry.readback("endpoint-1").await.unwrap();
-        let result = probe_hash_pinned_call(
-            &registry,
-            &connection,
-            &plan,
-            Instant::now() + Duration::from_secs(10),
-        )
-        .await;
-        if accepted {
-            let observation = result.unwrap();
-            assert_eq!(observation.exchanges().len(), 22);
-            assert_eq!(observation.plan_digest(), &plan.content_digest().unwrap());
-            assert!(
-                !serde_json::to_string(&observation)
-                    .unwrap()
-                    .contains("cannot query")
-            );
-        } else {
-            assert_eq!(result.unwrap_err(), ProbeError::Exactness);
-            assert!(
-                peer.contacts()
-                    <= if matches!(behavior, Behavior::HeaderErrorDrift) {
-                        15
-                    } else {
-                        6
-                    }
-            );
-        }
-    }
-}
-
 #[tokio::test]
 async fn header_qualification_requires_its_own_exact_live_corpus() {
     let certs = Certificates::new();
@@ -264,7 +144,6 @@ async fn header_qualification_requires_its_own_exact_live_corpus() {
         Behavior::FullTransactions,
         Behavior::WrongHeader,
         Behavior::FabricatedMissingHeader,
-        Behavior::AvalancheHeader,
     ]
     .into_iter()
     .enumerate()
@@ -285,20 +164,14 @@ async fn header_qualification_requires_its_own_exact_live_corpus() {
             .await
             .unwrap();
         let connection = registry.readback("endpoint-1").await.unwrap();
-        let mut plan = header_plan();
-        if matches!(behavior, Behavior::AvalancheHeader) {
-            plan.block_header.as_mut().unwrap().expected_header_digest = Digest::of(
-                openpc_multi_rpc::rfc8785_canonical_bytes(&avalanche_source_header()).unwrap(),
-            );
-        }
         let result = probe_hash_pinned_call(
             &registry,
             &connection,
-            &plan,
+            &header_plan(),
             Instant::now() + Duration::from_secs(10),
         )
         .await;
-        if matches!(behavior, Behavior::Exact | Behavior::AvalancheHeader) {
+        if matches!(behavior, Behavior::Exact) {
             assert_eq!(result.unwrap().exchanges().len(), 22);
         } else {
             assert_eq!(result.unwrap_err(), ProbeError::Exactness);

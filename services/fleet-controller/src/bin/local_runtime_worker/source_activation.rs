@@ -22,6 +22,8 @@ pub(super) fn bootstrap(
     let signer = RuntimeWireSigner::from_secret_bytes(config.fleet_key)
         .map_err(|_| "source bootstrap signer unavailable")?;
     Ok(TargetBootstrapManifest {
+        artifact_capacity_bytes: Some(config.artifact_capacity_bytes),
+        data_refresh: None,
         version: 1,
         participant_id: work.participant_id.clone(),
         privacy_domain_id: work.privacy_domain_id.clone(),
@@ -50,6 +52,7 @@ pub(super) fn bootstrap(
         protected_class_set_digest: protected_class_set_digest(),
         source_only: true,
         emergency_delivery,
+        allocation_delivery: None,
         suspended_for_work: None,
         target_disposition: Some(target_disposition),
     })
@@ -70,7 +73,9 @@ pub(super) fn capsule(
     .map_err(|_| "source generation rejected")?;
     if !custody.compiled.policies.is_empty()
         || !custody.compiled.deployment_policies.is_empty()
-        || (generation.indexer_policies.is_empty() && generation.visibility_policies.is_empty())
+        || (generation.indexer_policies.is_empty()
+            && generation.visibility_policies.is_empty()
+            && !pc_policy_core::invocation::is_deny_all_generation(&generation))
         || !generation.required_facts.is_empty()
         || custody.identity.expires_at_ns <= now_ns.saturating_add(1_000_000_000)
     {
@@ -93,15 +98,9 @@ pub(super) fn capsule(
         custody.identity.manifest_digest.clone(),
         custody.identity.manifest_cose.clone(),
     )?;
-    add_component(
-        &mut artifacts,
-        &mut components,
-        "openpc.identity.runtime-profile",
-        "identity-profile",
-        (3010, 2),
-        custody.identity.profile_digest.clone(),
-        custody.identity.profile_cose.clone(),
-    )?;
+    custody
+        .identity
+        .add_profile_components(&mut artifacts, &mut components)?;
     add_authority_source(
         &mut artifacts,
         &mut components,
@@ -182,7 +181,7 @@ pub(super) fn capsule(
     let owners = build_governed_source_owners(trust, observed_admission)?;
     owners
         .indexer
-        .admit_policies(&capsule, &artifacts)
+        .admit_custody(&capsule, &artifacts)
         .map_err(|_| "source policy custody rejected")?;
     owners
         .identity
@@ -207,7 +206,14 @@ pub(super) fn is_source_only(work: &ClaimedWork) -> bool {
     };
     pc_policy_core::semantics::PolicySemanticDocument::decode(&policy.artifact_cbor).is_ok_and(
         |d| {
-            (!d.indexer_policies.is_empty() || !d.visibility_policies.is_empty())
+            (!d.indexer_policies.is_empty()
+                || !d.visibility_policies.is_empty()
+                || (d.schema_version
+                    == pc_policy_core::semantics::EVENT_LIFECYCLE_SEMANTIC_SCHEMA_VERSION
+                    && d.event_composition.as_ref().is_some_and(|c| {
+                        c.kind == Some(pc_policy_core::semantics::EventCompositionKind::Withdraw)
+                    })
+                    && d.required_facts.is_empty()))
                 && d.contract_policies.is_empty()
                 && d.deployment_policies.is_empty()
         },

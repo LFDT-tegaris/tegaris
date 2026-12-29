@@ -1,6 +1,7 @@
 import type { Pool } from 'pg';
+import { localQaDurationMultiplier } from '../../../../../packages/security-kernel/src/local-qa-duration-profile.js';
 import { requireDeploymentModules } from '../../../../module-registry/src/db/module-lifecycle-store.js';
-import type { ModuleReleaseVerifier } from '../../../../module-registry/src/db/module-release-store.js';
+import type { RetainedModuleReleaseVerifier } from '../../../../module-registry/src/db/module-release-store.js';
 import type { IdentityRuntimeVerifier } from '../../../../identity-service/src/domain/identity-runtime-crypto.js';
 import { loadPolicyDeploymentInputs } from '../../../../module-registry/src/db/deployment-policy-inputs.js';
 import { authorizeRuntimeArtifactRead } from '../../../../module-registry/src/db/runtime-artifact-materialization.js';
@@ -25,7 +26,7 @@ export class DeploymentIntentRepository {
   constructor(
     pool: Pool,
     verifier?: IdentityRuntimeVerifier,
-    private readonly moduleVerifier?: ModuleReleaseVerifier,
+    private readonly moduleVerifier?: RetainedModuleReleaseVerifier,
   ) {
     this.mutations = new AtomicConfigurationMutation(pool, verifier);
     this.reads = new ScopedConfigurationRead(pool);
@@ -70,6 +71,7 @@ export class DeploymentIntentRepository {
         generationDigest: string;
         routingDigest: string;
         routeValidUntil: Date;
+        parentAuthorityValidUntil: Date;
         walletAddress: string;
         walletEpoch: string;
         envelopeDigest: string;
@@ -81,6 +83,8 @@ export class DeploymentIntentRepository {
         `select version.semantic_cbor as "semanticCbor",version.semantic_digest as "semanticDigest",
         generation.dependency_closure_digest as "dependencyClosureDigest",target.policy_generation_digest as "generationDigest",
         route.routing_source_digest as "routingDigest",route.valid_until as "routeValidUntil",
+        least(envelope.valid_until,upper(assignment.valid_during),(select s.absolute_expires_at from control.session s
+          where s.participant_id=target.participant_id and s.session_id=$11 and s.principal_id=$5)) as "parentAuthorityValidUntil",
         wallet.wallet_address as "walletAddress",wallet.binding_epoch::text as "walletEpoch",
         encode(envelope.semantic_digest,'hex') as "envelopeDigest",assignment.role_id as "roleId",
         floor(extract(epoch from clock_timestamp())*1000)::text as "nowMs",
@@ -134,6 +138,7 @@ export class DeploymentIntentRepository {
           authority.delegationEpoch,
           authority.assignmentId,
           executionPrincipalId ?? null,
+          authority.sessionId,
         ],
       );
       const owner = scoped.rows[0];
@@ -160,11 +165,10 @@ export class DeploymentIntentRepository {
       const publication = publications.find(
         (value) => value.deploymentPolicyId === id(input.deploymentPolicyId),
       );
-      if (
-        !publication ||
-        !publication.definition.requiredRoles.every((role) => role === owner.roleId)
-      )
-        throw new ConfigurationRepositoryError('PC-AUTH-0005');
+      // The maker's management role is not the execution workload's role.
+      // Preparation records immutable inputs; submission and native admission
+      // independently evaluate the current executor against this publication.
+      if (!publication) throw new ConfigurationRepositoryError('PC-AUTH-0005');
       const walletChain = await client.query(
         'select 1 from control.wallet_binding where wallet_binding_id=$1 and chain_id=$2',
         [id(input.walletBindingId), publication.definition.chainId],
@@ -199,9 +203,10 @@ export class DeploymentIntentRepository {
       }
       const nowMs = Number(owner.nowMs);
       const expiresAtMs = Math.min(
-        nowMs + 300_000,
+        nowMs + 300_000 * localQaDurationMultiplier(process.env),
         Date.parse(publication.definition.expiresAt),
         owner.routeValidUntil.getTime(),
+        owner.parentAuthorityValidUntil.getTime(),
         nativeValue?.validUntil.getTime() ?? Number.POSITIVE_INFINITY,
       );
       const authorityDigest = authority.evidenceDigest.toString('hex');

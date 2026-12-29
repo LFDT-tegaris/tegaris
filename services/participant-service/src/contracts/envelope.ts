@@ -55,7 +55,7 @@ export const typedEnvelopeCreate = z.strictObject({
   schemaVersion: z.literal(1),
   // Existing public resource references encode newly created UUIDv7 identities.
   envelopeId: uuid.refine((value) => value[14] === '7', 'New envelope IDs must be UUIDv7'),
-  issuance: z.enum(['PLATFORM_ROOT', 'CHILD']),
+  issuance: z.enum(['PLATFORM_ROOT', 'CHILD', 'PARTICIPANT_ROOT']),
   // Explicit root replacement handoff; this never admits future runtime scope.
   platformScopeReplacementId: z.uuidv7().optional(),
   usable: envelopeScopeSchema,

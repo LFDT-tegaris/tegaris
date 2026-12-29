@@ -1,7 +1,11 @@
 //! Compose a signed method's root policy, trusted trace, reviewed profile,
 //! registered targets, typed method constraints and current shared grants.
 //! This is one required evidence layer; it does not reserve a nonce or send.
-use super::observer::{ObservationScope, ObservedCiglTrace};
+use super::{
+    CrossCheckedTrace,
+    observer::{ObservationScope, ObservedCiglTrace},
+    read_observer::ObservedReadCiglTrace,
+};
 use crate::{
     provider_connection::{ConnectionRecord, now_ms},
     route_witness::VerifiedChainAnchor,
@@ -17,21 +21,114 @@ use pc_policy_core::{
         program::{CurrentStateEvidence, ProgramResult},
     },
     invocation::{
-        ActiveInvocationScope, InvocationEvaluation, evaluate_invocation,
-        evaluate_nested_contract_method, resolve_nested_contract_invocation,
+        ActiveInvocationScope, InvocationEvaluation, ValidatedInvocationPolicy,
+        evaluate_invocation, evaluate_nested_contract_method, resolve_nested_contract_invocation,
     },
 };
 use pc_runtime_types::{Digest, RuntimeError, RuntimeRequest, RuntimeResult, canonical_bytes};
+use std::collections::BTreeSet;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn authority_now_ns() -> RuntimeResult<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| RuntimeError::RuntimeUnavailable)?
+        .as_nanos()
+        .try_into()
+        .map_err(|_| RuntimeError::RuntimeUnavailable)
+}
 
 pub struct SignedMethodContext<'a> {
     pub connection: &'a ConnectionRecord,
     pub request: &'a RuntimeRequest,
     pub transaction: &'a SignedTransaction,
+    pub grant_restrictions: Option<pc_policy_core::cigl::grants::GrantRestrictions<'a>>,
     pub anchor: &'a VerifiedChainAnchor,
     pub configuration_digest: &'a Digest,
     pub policy_artifact_digest: &'a Digest,
     pub policy_generation_digest: &'a Digest,
     pub route_witness_set_digest: &'a Digest,
+}
+
+/// Read-specific context contains no signed transaction, nonce or signer.
+pub struct ReadMethodContext<'a> {
+    pub connection: &'a ConnectionRecord,
+    pub request: &'a RuntimeRequest,
+    pub anchor: &'a VerifiedChainAnchor,
+    pub configuration_digest: &'a Digest,
+    pub policy_artifact_digest: &'a Digest,
+    pub policy_generation_digest: &'a Digest,
+    pub route_witness_set_digest: &'a Digest,
+    pub grant_restrictions: Option<pc_policy_core::cigl::grants::GrantRestrictions<'a>>,
+}
+impl<'a> SignedMethodContext<'a> {
+    pub(super) fn method_context(&self) -> ReadMethodContext<'a> {
+        ReadMethodContext {
+            connection: self.connection,
+            request: self.request,
+            anchor: self.anchor,
+            configuration_digest: self.configuration_digest,
+            policy_artifact_digest: self.policy_artifact_digest,
+            policy_generation_digest: self.policy_generation_digest,
+            route_witness_set_digest: self.route_witness_set_digest,
+            grant_restrictions: self.grant_restrictions,
+        }
+    }
+}
+
+pub(super) enum MethodObservation<'a> {
+    Signed(&'a ObservedCiglTrace, &'a SignedTransaction),
+    Read(&'a ObservedReadCiglTrace),
+}
+impl MethodObservation<'_> {
+    pub(super) fn validate(
+        &self,
+        context: &ReadMethodContext<'_>,
+        scope: &ObservationScope<'_>,
+        now: u64,
+    ) -> RuntimeResult<()> {
+        match self {
+            Self::Signed(observation, transaction) => observation.validate(
+                context.connection,
+                context.request,
+                transaction,
+                context.anchor,
+                scope,
+                now,
+            ),
+            Self::Read(observation) => observation.validate(
+                context.connection,
+                context.request,
+                context.anchor,
+                scope,
+                now,
+            ),
+        }
+    }
+    pub(super) fn trace(&self) -> &CrossCheckedTrace {
+        match self {
+            Self::Signed(observation, _) => observation.trace(),
+            Self::Read(observation) => observation.trace(),
+        }
+    }
+    pub(super) fn code_digest(&self, address: &[u8; 20]) -> RuntimeResult<&Digest> {
+        match self {
+            Self::Signed(observation, _) => observation.code_digest(address),
+            Self::Read(observation) => observation.code_digest(address),
+        }
+    }
+    pub(super) fn digest(&self) -> RuntimeResult<Digest> {
+        match self {
+            Self::Signed(observation, _) => observation.digest(),
+            Self::Read(observation) => observation.digest(),
+        }
+    }
+    fn surface(&self) -> InteractionSurface {
+        match self {
+            Self::Signed(_, _) => InteractionSurface::RawSubmission,
+            Self::Read(_) => InteractionSurface::EthCall,
+        }
+    }
 }
 
 pub struct MethodCiglDecision {
@@ -79,6 +176,56 @@ pub fn evaluate_signed_method_profile(
     if context.request.deployment.is_some() || context.request.invocation.is_none() {
         return Err(RuntimeError::Denied);
     }
+    evaluate_method_profile(
+        MethodObservation::Signed(observation, context.transaction),
+        profile,
+        subjects,
+        state,
+        &context.method_context(),
+        None,
+        revalidate,
+    )
+}
+
+pub fn evaluate_read_method_profile<S: CurrentInteractionSubjects>(
+    observation: &ObservedReadCiglTrace,
+    profile: &ValidatedMethodProfile,
+    subjects: &S,
+    state: &impl CurrentStateEvidence,
+    context: &ReadMethodContext<'_>,
+    scoped_subjects: Option<&dyn Fn(&ValidatedInvocationPolicy) -> RuntimeResult<S>>,
+    revalidate: &impl Fn() -> RuntimeResult<()>,
+) -> RuntimeResult<MethodCiglDecision> {
+    revalidate()?;
+    if context.request.method != "eth_call"
+        || context.request.class != pc_runtime_types::RequestClass::Read
+        || context.request.deployment.is_some()
+        || context.request.visibility.is_some()
+        || context.request.invocation.is_none()
+    {
+        return Err(RuntimeError::Denied);
+    }
+    context.request.validate_digest()?;
+    evaluate_method_profile(
+        MethodObservation::Read(observation),
+        profile,
+        subjects,
+        state,
+        context,
+        scoped_subjects,
+        revalidate,
+    )
+}
+
+fn evaluate_method_profile<S: CurrentInteractionSubjects>(
+    observation: MethodObservation<'_>,
+    profile: &ValidatedMethodProfile,
+    subjects: &S,
+    state: &impl CurrentStateEvidence,
+    context: &ReadMethodContext<'_>,
+    scoped_subjects: Option<&dyn Fn(&ValidatedInvocationPolicy) -> RuntimeResult<S>>,
+    revalidate: &impl Fn() -> RuntimeResult<()>,
+) -> RuntimeResult<MethodCiglDecision> {
     let authorization = subjects.invocation_authorization()?;
     let facts = authorization.facts();
     let scope = ActiveInvocationScope {
@@ -98,18 +245,9 @@ pub fn evaluate_signed_method_profile(
         route_witness_set_digest: context.route_witness_set_digest,
     };
     let now = now_ms().map_err(|_| RuntimeError::RuntimeUnavailable)?;
-    let now_ns = now
-        .checked_mul(1_000_000)
-        .ok_or(RuntimeError::InvalidInput)?;
+    let now_ns = authority_now_ns()?;
     subjects.require_current(now_ns)?;
-    observation.validate(
-        context.connection,
-        context.request,
-        context.transaction,
-        context.anchor,
-        &observation_scope,
-        now,
-    )?;
+    observation.validate(context, &observation_scope, now)?;
     if observation.trace().steps() == 0
         || observation.trace().inspection().limits() != definition.limits
     {
@@ -143,7 +281,34 @@ pub fn evaluate_signed_method_profile(
             ProgramResult::Indeterminate(_) => return Err(RuntimeError::ResponseWithheld),
         }
     }
+    let grant_scope = GrantScope {
+        profile_id: &definition.profile_id,
+        profile_revision: definition.revision,
+        profile_digest: &profile.grants().profile_digest,
+        participant_id: &facts.participant_id,
+        privacy_domain_id: &facts.privacy_domain_id,
+        surface: observation.surface(),
+    };
+    let mut common_roles = BTreeSet::new();
+    if scoped_subjects.is_some() {
+        let method_roles = root_policy
+            .artifact()
+            .method_required_roles
+            .as_ref()
+            .ok_or(RuntimeError::Denied)?;
+        common_roles.extend(
+            facts
+                .roles
+                .iter()
+                .filter(|role| method_roles.is_empty() || method_roles.contains(role))
+                .cloned(),
+        );
+        if common_roles.is_empty() {
+            return Err(RuntimeError::Denied);
+        }
+    }
     let mut required = Vec::with_capacity(frames.len() - 1);
+    let mut matches = Vec::with_capacity(frames.len() - 1);
     for frame in &frames[1..] {
         let (rule, method) = profile.reviewed_call(
             *frame.caller(),
@@ -161,41 +326,57 @@ pub fn evaluate_signed_method_profile(
             frame.input().to_vec(),
             code_at,
         )?;
-        evaluate_nested_contract_method(&invocation, method, authorization, &evaluation)?;
-        required.push(RequiredMethodInteraction {
+        let interaction = RequiredMethodInteraction {
             interaction_id: &rule.interaction_id,
             runtime_binding_id: method.configured_identity()?.runtime_binding_id(),
             selector: method.selector(),
-        });
+        };
+        if let Some(resolve_subjects) = scoped_subjects {
+            let frame_subjects = resolve_subjects(method)?;
+            let frame_authorization = frame_subjects.invocation_authorization()?;
+            evaluate_nested_contract_method(&invocation, method, frame_authorization, &evaluation)?;
+            let method_roles = method
+                .artifact()
+                .method_required_roles
+                .as_ref()
+                .ok_or(RuntimeError::Denied)?;
+            common_roles.retain(|role| method_roles.is_empty() || method_roles.contains(role));
+            matches.extend(profile.grants().match_restricted_interactions(
+                &[interaction],
+                &grant_scope,
+                &frame_subjects,
+                authority_now_ns()?,
+                Some(&mut common_roles),
+                context.grant_restrictions.as_ref(),
+            )?);
+        } else {
+            evaluate_nested_contract_method(&invocation, method, authorization, &evaluation)?;
+            required.push(interaction);
+        }
     }
-    let matches = profile.grants().match_required(
+    if scoped_subjects.is_none() {
+        matches = profile.grants().match_restricted_interactions(
         &required,
-        &GrantScope {
-            profile_id: &definition.profile_id,
-            profile_revision: definition.revision,
-            profile_digest: &profile.grants().profile_digest,
-            participant_id: &facts.participant_id,
-            privacy_domain_id: &facts.privacy_domain_id,
-            surface: InteractionSurface::RawSubmission,
-        },
+        &grant_scope,
         subjects,
         now_ns,
-    )?;
+        None,
+        context.grant_restrictions.as_ref(),
+    ).inspect_err(|error| {
+        if matches!(error, RuntimeError::Denied) {
+            eprintln!("{}", serde_json::json!({"event":"native_cigl_grants_denied",
+                "request_digest":context.request.request_digest, "profile_digest":profile.grants().profile_digest,
+                "gate":"CIGL_REQUIRED_METHOD_GRANTS", "required_count":required.len(), "truncated":required.len()>64,
+                "required":required.iter().take(64).map(|method| serde_json::json!({
+                    "interaction_id":method.interaction_id, "runtime_binding_id":method.runtime_binding_id,
+                    "selector":method.selector})).collect::<Vec<_>>() }));
+        }
+    })?;
+    }
     revalidate()?;
     let completed = now_ms().map_err(|_| RuntimeError::RuntimeUnavailable)?;
-    subjects.require_current(
-        completed
-            .checked_mul(1_000_000)
-            .ok_or(RuntimeError::InvalidInput)?,
-    )?;
-    observation.validate(
-        context.connection,
-        context.request,
-        context.transaction,
-        context.anchor,
-        &observation_scope,
-        completed,
-    )?;
+    subjects.require_current(authority_now_ns()?)?;
+    observation.validate(context, &observation_scope, completed)?;
     Ok(MethodCiglDecision {
         request_digest: context.request.request_digest.clone(),
         profile_digest: profile.grants().profile_digest.clone(),

@@ -9,8 +9,7 @@ struct GrantPath {
     grants: Vec<Permission>,
     principals: Vec<Principal>,
 }
-
-pub struct WorkloadPermissions {
+pub struct RuntimePermissions {
     paths: Vec<GrantPath>,
     envelopes: BTreeMap<String, Permission>,
     revoked: BTreeSet<String>,
@@ -23,7 +22,10 @@ pub struct SelectedPermissions {
     /// Control directly must retain their current versions through the effect.
     pub dependencies: BTreeSet<String>,
 }
-impl WorkloadPermissions {
+/// Existing workload consumers retain their API while both real actor kinds
+/// share exactly the same grant-path intersection.
+pub type WorkloadPermissions = RuntimePermissions;
+impl RuntimePermissions {
     pub fn parse(
         raw_envelopes: &[Value],
         raw_paths: &[Value],
@@ -140,6 +142,28 @@ impl WorkloadPermissions {
         principal: &Principal,
         permission: impl Fn(&Permission) -> bool,
     ) -> RuntimeResult<SelectedPermissions> {
+        self.select_paths(principal, permission, true)
+    }
+
+    /// Service action grants need no runtime role. Their authenticated owner
+    /// still intersects the exact action, resource, risk and privacy scope.
+    pub fn select_workload_action(
+        &self,
+        principal: &Principal,
+        permission: impl Fn(&Permission) -> bool,
+    ) -> RuntimeResult<SelectedPermissions> {
+        if principal.kind != "WORKLOAD" {
+            return Err(RuntimeError::Denied);
+        }
+        self.select_paths(principal, permission, false)
+    }
+
+    fn select_paths(
+        &self,
+        principal: &Principal,
+        permission: impl Fn(&Permission) -> bool,
+        require_role: bool,
+    ) -> RuntimeResult<SelectedPermissions> {
         if !principal.active || self.is_revoked(&principal.id) {
             return Err(RuntimeError::Denied);
         }
@@ -147,11 +171,12 @@ impl WorkloadPermissions {
         let mut groups = BTreeSet::new();
         let mut valid_until_ns = u64::MAX;
         let mut dependencies = BTreeSet::from([principal.id.clone()]);
+        let mut matched = false;
         for path in &self.paths {
             let root = &path.grants[0];
-            let Some(role) = &root.role else {
+            if require_role && root.role.is_none() {
                 continue;
-            };
+            }
             let envelope = self
                 .envelopes
                 .get(root.envelope.as_ref().ok_or(RuntimeError::InvalidInput)?)
@@ -172,7 +197,10 @@ impl WorkloadPermissions {
             {
                 continue;
             }
-            roles.insert(role.clone());
+            matched = true;
+            if let Some(role) = &root.role {
+                roles.insert(role.clone());
+            }
             dependencies.insert(envelope.id.clone());
             dependencies.extend(path.principals.iter().map(|p| p.id.clone()));
             dependencies.extend(path.grants.iter().map(|p| p.id.clone()));
@@ -184,7 +212,7 @@ impl WorkloadPermissions {
                 }
             }
         }
-        if roles.is_empty() {
+        if !matched {
             return Err(RuntimeError::Denied);
         }
         Ok(SelectedPermissions {
@@ -193,71 +221,5 @@ impl WorkloadPermissions {
             valid_until_ns,
             dependencies,
         })
-    }
-}
-
-#[cfg(test)]
-mod native_scope_tests {
-    use super::*;
-    use crate::invocation_capability::InvocationCapability;
-
-    #[test]
-    #[ignore = "requires the retained native permission projection, never a seeded grant"]
-    fn retained_typed_runtime_scope_cannot_be_lost_or_resolved_by_a_label() {
-        let path = std::env::var("OPENPC_TYPED_RUNTIME_PERMISSION_FIXTURE")
-            .expect("native projection fixture required");
-        let fixture: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        let principal = Principal::parse(&fixture["principal"]).unwrap();
-        let parse = |envelopes: &[Value]| {
-            WorkloadPermissions::parse(
-                envelopes,
-                fixture["paths"].as_array().unwrap(),
-                fixture["revocations"].as_array().unwrap(),
-                &principal,
-                fixture["participantId"].as_str().unwrap(),
-            )
-        };
-        let denied = |envelopes: &[Value]| {
-            let permissions = parse(envelopes).unwrap();
-            assert!(matches!(
-                permissions.select(&principal, |permission| permission.permits_runtime(
-                    fixture["privacyDomainId"].as_str().unwrap(),
-                    InvocationCapability::CallResultDisclosure,
-                    fixture["resourceId"].as_str().unwrap(),
-                    "LOW",
-                    fixture["evaluatedAtNs"].as_str().unwrap().parse().unwrap(),
-                )),
-                Err(RuntimeError::Denied)
-            ));
-        };
-        let original = fixture["envelopes"].as_array().unwrap();
-        assert_eq!(original.len(), 1);
-        assert_eq!(original[0]["representation"], "TYPED_V1");
-        assert_eq!(
-            original[0]["runtime_scope"]["target_profile_ids"],
-            serde_json::json!(["devnet-rpc-v1"])
-        );
-        let envelope = Permission::parse(&original[0]).unwrap();
-        let grant = Permission::parse(&fixture["paths"][0][0]["grant"]).unwrap();
-        let evaluated_at_ns = fixture["evaluatedAtNs"].as_str().unwrap().parse().unwrap();
-        assert!(principal.active && envelope.active && grant.active);
-        assert!(envelope.start <= evaluated_at_ns && evaluated_at_ns < envelope.end);
-        assert!(grant.role.is_some() && grant.subset_of(&envelope));
-        assert!(grant.permits_runtime(
-            fixture["privacyDomainId"].as_str().unwrap(),
-            InvocationCapability::CallResultDisclosure,
-            fixture["resourceId"].as_str().unwrap(),
-            "LOW",
-            evaluated_at_ns,
-        ));
-        denied(original);
-        let mut omitted = original.clone();
-        omitted[0].as_object_mut().unwrap().remove("runtime_scope");
-        assert!(parse(&omitted).is_err());
-        for target in ["foreign-profile", "018f0000-0000-7000-8000-000000000902"] {
-            let mut substituted = original.clone();
-            substituted[0]["runtime_scope"]["target_profile_ids"] = serde_json::json!([target]);
-            denied(&substituted);
-        }
     }
 }

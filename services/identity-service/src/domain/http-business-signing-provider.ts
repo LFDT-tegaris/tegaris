@@ -14,7 +14,7 @@ const lookupSchema = z.discriminatedUnion('state', [
   z.strictObject({ state: z.literal('OBSERVED'), observation: businessProviderObservationSchema }),
 ]);
 
-/** Private provider transport, never a public OpenPC signing endpoint. Every client has its own mTLS identity. */
+/** Private provider transport, never a public Tegaris signing endpoint. Every client has its own mTLS identity. */
 export function createHttpBusinessSigningProvider(config: {
   readonly origin: string;
   readonly certificate: Buffer;

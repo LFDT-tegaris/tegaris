@@ -76,6 +76,9 @@ pub type LocalResponseFuture<'a> = std::pin::Pin<
 >;
 
 pub trait ProtectedRequest: Send {
+    fn event_context(&self) -> Option<&pc_runtime_types::Digest> {
+        None
+    }
     /// Internal provider safety observations complete before the final PDS
     /// decision. Ordinary read owners retain their synchronous preparation.
     fn prepare_evaluation<'a>(
@@ -130,31 +133,23 @@ pub trait ProtectedRequest: Send {
     ) -> RuntimeResult<Vec<(String, Vec<u8>)>>;
     /// Revalidate the owner and commit response/effect evidence before release.
     fn release_response(&mut self, body: &[u8]) -> RuntimeResult<Vec<u8>>;
-    /// Wait for an in-flight owner refresh before the final synchronous checks.
-    /// This hook must not dispatch a provider or retry an evidence commit.
-    fn prepare_release_response<'a>(
-        &'a mut self,
-        body: &'a [u8],
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = RuntimeResult<Vec<u8>>> + Send + 'a>>
-    {
-        Box::pin(async move { self.release_response(body) })
-    }
 }
-pub type RequestBeginFuture<'a> = std::pin::Pin<
-    Box<dyn std::future::Future<Output = RuntimeResult<Box<dyn ProtectedRequest>>> + Send + 'a>,
->;
-
 pub trait ExtProcRequestOwner: Send + Sync {
-    /// Wait for an in-flight owner refresh before capturing request authority.
-    /// Implementations must preserve exact generation and durable-outcome checks.
-    fn prepare_begin<'a>(
-        &'a self,
-        peer: &'a crate::WorkloadPeer,
-        generation: &'a EnvoyGeneration,
-        headers: &'a [(String, Vec<u8>)],
-        trace: &'a RequestTraceId,
-    ) -> RequestBeginFuture<'a> {
-        Box::pin(async move { self.begin(peer, generation, headers, trace) })
+    fn begin_socket_upgrade(
+        &self,
+        _generation: &EnvoyGeneration,
+        _headers: &[(String, Vec<u8>)],
+        _trace: &RequestTraceId,
+    ) -> RuntimeResult<String> {
+        Err(RuntimeError::Denied)
+    }
+    fn begin_wallet(
+        &self,
+        _generation: &EnvoyGeneration,
+        _headers: &[(String, Vec<u8>)],
+        _trace: &RequestTraceId,
+    ) -> RuntimeResult<Box<dyn ProtectedRequest>> {
+        Err(RuntimeError::InvalidAuthorization)
     }
     fn begin(
         &self,
@@ -365,10 +360,6 @@ impl ExtProcService {
                         } else {
                             RuntimeError::RuntimeUnavailable
                         };
-                        eprintln!(
-                            "{}",
-                            serde_json::json!({"event":"protected_stream_ended","stage":stage,"pcCode":error.pc_code(),"traceId":trace.as_str()})
-                        );
                         let response = self.failure_response(&mut context, error, &trace);
                         send_response(&sender, response, stop.clone()).await;
                     }
@@ -438,21 +429,34 @@ impl ExtProcService {
         }
         let response = match (message.request, *stage) {
             (Some(RequestBody::RequestHeaders(headers)), 0) => {
-                if headers.end_of_stream {
+                let end_of_stream = headers.end_of_stream;
+                let headers = self.headers(headers)?;
+                if headers.iter().any(|(name, _)| name == "upgrade") {
+                    let capability = self
+                        .owner
+                        .begin_socket_upgrade(generation, &headers, trace)?;
+                    crate::broker_handoff::validate_token(&capability)?;
+                    *stage = 4;
+                    return Ok(socket_upgrade_response(capability));
+                }
+                if end_of_stream {
                     return Err(RuntimeError::InvalidInput);
                 }
-                let headers = self.headers(headers)?;
                 let now_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_err(|_| RuntimeError::RuntimeUnavailable)?
                     .as_millis()
                     .try_into()
                     .map_err(|_| RuntimeError::RuntimeUnavailable)?;
-                let peer = crate::WorkloadPeer::from_envoy_headers(&headers, now_ms)?;
                 *context = Some(
-                    self.owner
-                        .prepare_begin(&peer, generation, &headers, trace)
-                        .await?,
+                    if headers.iter().any(|(name, _)| {
+                        name.eq_ignore_ascii_case(crate::request_peer::WALLET_PROOF_HEADER)
+                    }) {
+                        self.owner.begin_wallet(generation, &headers, trace)?
+                    } else {
+                        let peer = crate::WorkloadPeer::from_envoy_headers(&headers, now_ms)?;
+                        self.owner.begin(&peer, generation, &headers, trace)?
+                    },
                 );
                 *stage = 1;
                 ResponseBody::RequestHeaders(common(
@@ -461,11 +465,17 @@ impl ExtProcService {
                             header: Some(HeaderValue {
                                 key: ":path".into(),
                                 value: String::new(),
-                                raw_value: b"/openpc/broker/v1/dispatch".to_vec(),
+                                raw_value: crate::broker_handoff::protocol::DISPATCH_PATH
+                                    .as_bytes()
+                                    .to_vec(),
                             }),
                             append_action: 2,
                         }],
-                        remove_headers: vec!["x-openpc-runtime-capability".into()],
+                        remove_headers: vec![
+                            "x-openpc-runtime-capability".into(),
+                            "authorization".into(),
+                            crate::request_peer::WALLET_PROOF_HEADER.into(),
+                        ],
                     }),
                     None,
                 ))
@@ -478,12 +488,20 @@ impl ExtProcService {
                         return Err(RuntimeError::BudgetExhausted);
                     }
                     *stage = 4;
-                    return Ok(local_response(response));
+                    return Ok(local_response_with_context(
+                        response,
+                        context.event_context(),
+                    ));
                 }
                 let input = context.prepare_evaluation(&body.body).await?;
                 let decision = self.pds.evaluate_for(&input, context.decision_owner())?;
                 if decision.effect != DecisionEffect::AllowForward || decision.capability.is_none()
                 {
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({"event":"protected_decision_denied",
+                            "pcCode":decision.pc_code,"traceId":trace.as_str()})
+                    );
                     context.record_denial(&decision, trace)?;
                     *stage = 4;
                     let error = RuntimeError::from_local_code(&decision.pc_code)
@@ -520,14 +538,15 @@ impl ExtProcService {
                 ))
             }
             (Some(RequestBody::ResponseHeaders(headers)), 2) => {
-                if headers.end_of_stream {
-                    return Err(RuntimeError::ResponseWithheld);
-                }
+                let end_of_stream = headers.end_of_stream;
                 let headers = self.headers(headers)?;
                 let admitted = context
                     .as_mut()
                     .ok_or(RuntimeError::RuntimeUnavailable)?
                     .response_headers(&headers)?;
+                if end_of_stream {
+                    return Err(RuntimeError::ResponseWithheld);
+                }
                 let mutation = response_headers::mutation(&headers, admitted, self.limits)?;
                 *stage = 3;
                 ResponseBody::ResponseHeaders(common(Some(mutation), None))
@@ -537,8 +556,7 @@ impl ExtProcService {
                 let filtered = context
                     .as_mut()
                     .ok_or(RuntimeError::RuntimeUnavailable)?
-                    .prepare_release_response(&body.body)
-                    .await?;
+                    .release_response(&body.body)?;
                 if filtered.len() > self.limits.body_bytes {
                     return Err(RuntimeError::ResponseWithheld);
                 }
@@ -554,6 +572,7 @@ impl ExtProcService {
         };
         Ok(ProcessingResponse {
             response: Some(response),
+            mode_override: None,
         })
     }
     fn headers(&self, input: HttpHeaders) -> RuntimeResult<Vec<(String, Vec<u8>)>> {
@@ -603,25 +622,83 @@ fn common(
     }
 }
 
-fn local_response(body: Vec<u8>) -> ProcessingResponse {
+fn socket_upgrade_response(capability: String) -> ProcessingResponse {
+    use crate::broker_handoff::protocol::{HANDOFF_HEADER, SOCKET_PATH};
     ProcessingResponse {
-        response: Some(ResponseBody::Immediate(ImmediateResponse {
-            status: Some(HttpStatus { code: 200 }),
-            headers: Some(HeaderMutation {
+        response: Some(ResponseBody::RequestHeaders(common(
+            Some(HeaderMutation {
                 set_headers: [
-                    ("content-type", "application/json"),
-                    ("cache-control", "no-store"),
+                    (":path", SOCKET_PATH.as_bytes().to_vec()),
+                    (HANDOFF_HEADER, capability.into_bytes()),
                 ]
                 .into_iter()
-                .map(|(name, value)| HeaderValueOption {
+                .map(|(key, raw_value)| HeaderValueOption {
                     header: Some(HeaderValue {
-                        key: name.into(),
+                        key: key.into(),
                         value: String::new(),
-                        raw_value: value.as_bytes().to_vec(),
+                        raw_value,
                     }),
                     append_action: 2,
                 })
                 .collect(),
+                remove_headers: vec![
+                    "authorization".into(),
+                    crate::request_peer::WALLET_PROOF_HEADER.into(),
+                    "cookie".into(),
+                    "x-forwarded-client-cert".into(),
+                ],
+            }),
+            None,
+        ))),
+        mode_override: Some(ProcessingMode {
+            request_header_mode: HeaderSendMode::Default as i32,
+            response_header_mode: HeaderSendMode::Skip as i32,
+            request_body_mode: BodySendMode::None as i32,
+            response_body_mode: BodySendMode::None as i32,
+            request_trailer_mode: HeaderSendMode::Skip as i32,
+            response_trailer_mode: HeaderSendMode::Skip as i32,
+        }),
+    }
+}
+
+fn local_response(body: Vec<u8>) -> ProcessingResponse {
+    local_response_with_context(body, None)
+}
+
+fn local_response_with_context(
+    body: Vec<u8>,
+    event_context: Option<&pc_runtime_types::Digest>,
+) -> ProcessingResponse {
+    let mut headers: Vec<_> = [
+        ("content-type", "application/json"),
+        ("cache-control", "no-store"),
+    ]
+    .into_iter()
+    .map(|(name, value)| HeaderValueOption {
+        header: Some(HeaderValue {
+            key: name.into(),
+            value: String::new(),
+            raw_value: value.as_bytes().to_vec(),
+        }),
+        append_action: 2,
+    })
+    .collect();
+    if let Some(context) = event_context {
+        headers.push(HeaderValueOption {
+            header: Some(HeaderValue {
+                key: pc_runtime_types::event::CONTEXT_HEADER.into(),
+                value: String::new(),
+                raw_value: format!("sha256:{}", context.as_str()).into_bytes(),
+            }),
+            append_action: 2,
+        });
+    }
+    ProcessingResponse {
+        mode_override: None,
+        response: Some(ResponseBody::Immediate(ImmediateResponse {
+            status: Some(HttpStatus { code: 200 }),
+            headers: Some(HeaderMutation {
+                set_headers: headers,
                 remove_headers: vec![],
             }),
             body,
@@ -644,6 +721,7 @@ fn denial_with_id(
         .unwrap_or(serde_json::Value::Null);
     let fault = error.public_error();
     ProcessingResponse {
+        mode_override: None,
         response: Some(ResponseBody::Immediate(ImmediateResponse {
             status: Some(HttpStatus {
                 code: fault.http_status,
@@ -665,7 +743,7 @@ fn denial_with_id(
                     "code":fault.json_rpc_code, "message":fault.message,
                     "data":{
                         "pcCode":fault.pc_code, "truthState":fault.truth_state,
-                        "retryable":false, "traceId":trace.as_str(),
+                        "retryable":error.retryable(), "traceId":trace.as_str(),
                         "attemptId":null, "signedTransactionHash":null,
                     },
                 },

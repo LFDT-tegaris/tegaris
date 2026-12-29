@@ -1,7 +1,14 @@
 #![forbid(unsafe_code)]
-
-#[path = "local_runtime_worker/activation_observation.rs"]
-mod activation_observation;
+#[path = "local_runtime_worker/activation_lifetime.rs"]
+mod activation_lifetime;
+#[path = "local_runtime_worker/activation_sequence.rs"]
+mod activation_sequence;
+#[path = "local_runtime_worker/execution_intent.rs"]
+mod execution_intent;
+#[path = "local_runtime_worker/expired_activation.rs"]
+mod expired_activation;
+#[path = "local_runtime_worker/startup_handoff.rs"]
+mod startup_handoff;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -11,6 +18,14 @@ use std::{
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+#[path = "local_runtime_worker/data_refresh.rs"]
+mod data_refresh;
+#[path = "local_runtime_worker/identity_publication.rs"]
+mod identity_publication;
+#[path = "local_runtime_worker/ptv_publication.rs"]
+mod ptv_publication;
+use identity_publication::{IdentityPublication, load_identity_publication};
 
 use openpc_fact_service::{FactSignatureVerifier, PolicyFactReader, VerifiedShard};
 use openpc_fleet_controller::contract_policy::{
@@ -69,26 +84,30 @@ use sqlx::{
 
 type WorkerResult<T> = Result<T, String>;
 const TARGET_DISPOSITION_PENDING: &str = "target withdrawal acknowledgement pending";
-#[path = "local_runtime_worker/activation_maintenance.rs"]
-mod activation_maintenance;
+#[path = "local_runtime_worker/activation_inputs.rs"]
+mod activation_inputs;
 #[path = "local_runtime_worker/cigl_activation.rs"]
 mod cigl_activation;
 #[path = "local_runtime_worker/cigl_invalidation.rs"]
 mod cigl_invalidation;
 #[path = "local_runtime_worker/cigl_profile.rs"]
 mod cigl_profile;
+#[path = "local_runtime_worker/credential_adoption.rs"]
+mod credential_adoption;
 #[path = "local_runtime_worker/discovery.rs"]
 mod discovery;
 #[path = "local_runtime_worker/discovery_retry.rs"]
 mod discovery_retry;
 #[path = "local_runtime_worker/disposition_restore.rs"]
 mod disposition_restore;
-#[path = "local_runtime_worker/expired_activation.rs"]
-mod expired_activation;
+#[path = "local_runtime_worker/historical_completion.rs"]
+mod historical_completion;
 #[path = "local_runtime_worker/platform_scope.rs"]
 mod platform_scope;
 #[path = "local_runtime_worker/projection_admission.rs"]
 mod projection_admission;
+#[path = "local_runtime_worker/qa_preparation_release.rs"]
+mod qa_preparation_release;
 #[cfg(test)]
 #[path = "local_runtime_worker/recovery_tests.rs"]
 mod recovery_tests;
@@ -169,6 +188,25 @@ struct ObservedArtifactAdmission {
 }
 
 impl ArtifactAdmission for ObservedArtifactAdmission {
+    fn validate_data_refresh_bundle(
+        &self,
+        base: &RuntimeCapsule,
+        current: &RuntimeCapsule,
+        artifacts: &BTreeMap<Digest, Vec<u8>>,
+    ) -> pc_runtime_types::RuntimeResult<BTreeSet<Digest>> {
+        self.inner
+            .validate_data_refresh_bundle(base, current, artifacts)
+    }
+
+    fn release_failed_preparation(
+        &self,
+        capsule: &RuntimeCapsule,
+        signed_digest: &Digest,
+        disposition: Option<&openpc_runtime_agent::target_disposition::RetainedDispositionCustody>,
+        now_ns: u64,
+    ) -> pc_runtime_types::RuntimeResult<bool> {
+        qa_preparation_release::admit(capsule, signed_digest, disposition, now_ns)
+    }
     fn validate(
         &self,
         component: &ArtifactComponent,
@@ -233,8 +271,10 @@ fn prior_target_manifest(
         return Ok(None);
     };
     let directory = Path::new("/runtime/target-bootstrap").join(target_id);
-    if !directory.join("bootstrap.json").exists() {
-        return Ok(None);
+    match fs::symlink_metadata(directory.join("bootstrap.json")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("target bootstrap inaccessible".into()),
+        Ok(_) => {}
     }
     let fleet_public =
         PurposeSigner::from_secret_bytes(PURPOSE_ACTIVATION_RECEIPT_V1, config.fleet_key)
@@ -286,7 +326,10 @@ fn prior_governed_owners(
     config: &Config,
     target_id: &str,
     expected_digest: Option<&Digest>,
-) -> WorkerResult<Option<openpc_fleet_controller::runtime_target::GovernedRuntimeOwners>> {
+) -> WorkerResult<Option<(
+    openpc_fleet_controller::runtime_target::GovernedRuntimeOwners,
+    openpc_fleet_controller::runtime_target::GovernedJournalAdmission,
+)>> {
     let Some(manifest) = prior_target_manifest(config, target_id, expected_digest)? else {
         return Ok(None);
     };
@@ -309,35 +352,19 @@ fn prior_governed_owners(
         fact_verify_key_id: &config.fact_verify_key_id,
         mrpc_runtime_profile: &manifest.mrpc_runtime_profile,
     };
-    Ok(Some(build_governed_runtime_owners(
-        trust,
-        true,
-        observed_admission,
-    )?))
-}
-
-#[derive(Clone, Debug)]
-struct IdentityPublication {
-    manifest_digest: Digest,
-    manifest_cose: Vec<u8>,
-    profile_digest: Digest,
-    profile_cose: Vec<u8>,
-    contents: Vec<Vec<u8>>,
-    expires_at_ns: u64,
+    let journal = openpc_fleet_controller::runtime_target::GovernedJournalAdmission::new(&trust);
+    let owners = build_governed_runtime_owners(trust, true, observed_admission)?;
+    Ok(Some((owners, journal)))
 }
 
 #[derive(Clone)]
 struct GovernedCustodyMaterial<'a> {
+    ptv: Option<Arc<openpc_fact_service::ptv_publication::PtvIndexPublication>>,
     identity: IdentityPublication,
     fact: Option<VerifiedShard>,
     invocation: &'a CompiledContractPolicyBundle,
     cigl_settings: openpc_fleet_controller::cigl_publication::VerifiedCiglSettingsSources,
     cigl_profiles: Option<&'a openpc_fleet_controller::cigl_publication::profile_activation::VerifiedProfileActivation>,
-}
-
-enum WorkCompletion {
-    Current(Option<Digest>, Value, Digest),
-    Historical(disposition_restore::HistoricalCompletionCandidate),
 }
 
 #[derive(Clone, Debug)]
@@ -351,6 +378,7 @@ struct ClaimedWork {
     participant_id: String,
     privacy_domain_id: String,
     configuration_cbor: Vec<u8>,
+    configuration_input_id: String,
     configuration_digest: Digest,
     policy: Option<ClaimedPolicy>,
     related_profile_receipt: Option<Value>,
@@ -741,12 +769,8 @@ fn join_runtime_invocation_configuration(
         .resource_artifacts
         .iter()
         .any(|artifact| artifact.artifact_kind == ConfigurationArtifactKind::CiglProfile);
-    match profiles {
-        Some(profiles) => profiles
-            .require_profile_artifacts(&runtime_invocation_configuration)
-            .map_err(|_| "governed CIGL profile source mismatch")?,
-        None if has_profiles => return Err("governed CIGL publication unavailable".into()),
-        None => {}
+    if profiles.is_none() && has_profiles {
+        return Err("governed CIGL publication unavailable".into());
     }
     let mut joined = resource_configuration.resource_artifacts;
     joined.extend(
@@ -756,6 +780,28 @@ fn join_runtime_invocation_configuration(
             .filter(|artifact| artifact.artifact_kind == ConfigurationArtifactKind::CiglProfile),
     );
     runtime_invocation_configuration.resource_artifacts = joined;
+    for approved in runtime_invocation_configuration
+        .assets
+        .iter()
+        .filter_map(|asset| asset.ptv_fact_admission_profile.as_ref())
+    {
+        let current = pc_policy_core::ptv::PtvFactAdmissionProfile::resolve(
+            &runtime_invocation_configuration,
+            &approved.profile_id,
+        )
+        .map_err(|_| "missing PTV admission resources")?;
+        if !approved.permits_renewal(&current) {
+            return Err("PTV admission rules differ from the approved method".into());
+        }
+    }
+    // Provider resources arrive at this join, after contract/profile composition.
+    // Check the approved complete profile set and exact transitioned provider
+    // here, before the enclosing configuration can be signed or installed.
+    if let Some(profiles) = profiles {
+        profiles
+            .require_profile_artifacts(&runtime_invocation_configuration)
+            .map_err(|_| "governed CIGL profile or provider source mismatch")?;
+    }
     let runtime_invocation_configuration =
         encode_active_invocation_configuration(&runtime_invocation_configuration)
             .map_err(|_| "runtime invocation configuration join rejected")?;
@@ -815,15 +861,9 @@ fn governed_runtime_capsule(
         custody.identity.manifest_digest.clone(),
         custody.identity.manifest_cose.clone(),
     )?;
-    add_component(
-        &mut artifacts,
-        &mut components,
-        "openpc.identity.runtime-profile",
-        "identity-profile",
-        (3010, 2),
-        custody.identity.profile_digest.clone(),
-        custody.identity.profile_cose.clone(),
-    )?;
+    custody
+        .identity
+        .add_profile_components(&mut artifacts, &mut components)?;
 
     let authority_signer_id = config.worker_id.as_str();
     add_authority_source(
@@ -875,6 +915,9 @@ fn governed_runtime_capsule(
         Digest::of(openpc_runtime_agent::indexer_custody::NO_FACT_PUBLICATION)
     };
 
+    if let Some(ptv) = &custody.ptv {
+        ptv_publication::add_components(ptv, &mut artifacts, &mut components)?;
+    }
     artifacts.insert(
         routing.routing_source_digest.clone(),
         routing.routing_source.clone(),
@@ -1035,6 +1078,8 @@ impl Config {
         if required("OPENPC_LOCAL_RUNTIME")? != "1" {
             return Err("local runtime gate is closed".into());
         }
+        openpc_fleet_controller::runtime_receipts::deployment_receipt_capacity()?;
+        activation_lifetime::minimum_ms()?;
         let config = Self {
             host: required("CONTROL_WORKER_DATABASE_HOST")?,
             port: required("CONTROL_WORKER_DATABASE_PORT")?
@@ -1170,7 +1215,13 @@ impl RuntimePlane {
             Ok(path) => Some(Arc::new(openpc_fleet_controller::target_disposition::TargetDispositionStore::from_host_installation(
                 pool.clone(),worker.participant_id.clone(),worker.privacy_domain_id.clone(),
                 worker.fleet_key,read_key(&path)?,BTreeMap::new())?.with_source_custody(source_custody.clone())
-                .with_identity_runtime_trust(&worker.identity_runtime_public_key)?)),
+                .with_identity_runtime_trust(&worker.identity_runtime_public_key)?
+                .with_data_refresh_installation(openpc_fleet_controller::runtime_data_refresh::DataRefreshInstallation::new(
+                    PathBuf::from("/runtime"), Path::new(&config.pds_socket).with_file_name("ptv-data.sock"),
+                    PurposeSigner::from_secret_bytes(PURPOSE_ACTIVATION_RECEIPT_V1, worker.fleet_key)
+                        .map_err(|_| "data refresh bootstrap trust unavailable")?.verifier().sec1_bytes(),
+                    worker.worker_id.clone(), facts.reader().clone(), facts.verifier().clone(),
+                ).map_err(|_| "data refresh installation rejected")?))),
             // Legacy non-serving harnesses need no new authority. With no
             // installed owner the RPC is absent; target reconciliation denies.
             Err(std::env::VarError::NotPresent) => None,
@@ -1254,7 +1305,7 @@ impl RuntimePlane {
             }
         })
         .await
-        .map_err(|_| "xDS ACK barrier timed out".to_owned())?
+        .map_err(|_| XDS_ACK_PENDING.to_owned())?
     }
 }
 
@@ -1322,92 +1373,6 @@ async fn load_cigl_settings(
     Ok(sources)
 }
 
-async fn load_identity_publication(
-    pool: &PgPool,
-    config: &Config,
-    target_id: &str,
-    now_ns: u64,
-) -> WorkerResult<IdentityPublication> {
-    let mut transaction = pool
-        .begin()
-        .await
-        .map_err(|_| "identity publication transaction unavailable".to_owned())?;
-    set_context(&mut transaction, config).await?;
-    let row = sqlx::query(
-        r#"select s.snapshot_id::text,s.manifest_digest,s.manifest_cose,
-                  s.profile_digest,s.profile_cose,s.expires_at_ns::text
-             from control.identity_runtime_snapshot_head h
-             join control.identity_runtime_snapshot s
-               on s.snapshot_id=h.snapshot_id and s.participant_id=h.participant_id
-              and s.privacy_domain_id=h.privacy_domain_id
-              and s.target_runtime_id=h.target_runtime_id
-            where h.participant_id=$1::text::uuid
-              and h.privacy_domain_id=$2::text::uuid
-              and h.target_runtime_id=$3::text::uuid
-              and s.expires_at_ns>$4::numeric+30000000000"#,
-    )
-    .bind(&config.participant_id)
-    .bind(&config.privacy_domain_id)
-    .bind(target_id)
-    .bind(now_ns.to_string())
-    .fetch_one(&mut *transaction)
-    .await
-    .map_err(|error| match error {
-        sqlx::Error::RowNotFound => "current identity runtime publication absent".to_owned(),
-        sqlx::Error::Database(_) => "identity runtime publication query rejected".to_owned(),
-        _ => "identity runtime publication read unavailable".to_owned(),
-    })?;
-    let snapshot_id: String = row
-        .try_get("snapshot_id")
-        .map_err(|_| "identity publication invalid".to_owned())?;
-    let contents: Vec<Vec<u8>> = sqlx::query_scalar(
-        r#"select payload from control.identity_runtime_snapshot_content
-            where participant_id=$1::text::uuid and privacy_domain_id=$2::text::uuid
-              and snapshot_id=$3::text::uuid
-            order by case content_kind when 'SHARD' then 0 when 'ROLE_ASSIGNMENTS' then 1 else 2 end,
-                     ordinal,content_digest"#,
-    )
-    .bind(&config.participant_id)
-    .bind(&config.privacy_domain_id)
-    .bind(&snapshot_id)
-    .fetch_all(&mut *transaction)
-    .await
-    .map_err(|_| "identity publication content unavailable".to_owned())?;
-    if contents.is_empty() {
-        return Err("identity publication content empty".into());
-    }
-    let expires_at_ns: String = row
-        .try_get("expires_at_ns")
-        .map_err(|_| "identity publication validity invalid".to_owned())?;
-    let publication = IdentityPublication {
-        manifest_digest: digest_from_database(
-            &row.try_get::<Vec<u8>, _>("manifest_digest")
-                .map_err(|_| "identity manifest digest invalid".to_owned())?,
-            "identity manifest",
-        )?,
-        manifest_cose: row
-            .try_get("manifest_cose")
-            .map_err(|_| "identity manifest unavailable".to_owned())?,
-        profile_digest: digest_from_database(
-            &row.try_get::<Vec<u8>, _>("profile_digest")
-                .map_err(|_| "identity profile digest invalid".to_owned())?,
-            "identity profile",
-        )?,
-        profile_cose: row
-            .try_get("profile_cose")
-            .map_err(|_| "identity profile unavailable".to_owned())?,
-        contents,
-        expires_at_ns: expires_at_ns
-            .parse()
-            .map_err(|_| "identity publication validity invalid".to_owned())?,
-    };
-    transaction
-        .commit()
-        .await
-        .map_err(|_| "identity publication commit failed".to_owned())?;
-    Ok(publication)
-}
-
 async fn load_fact_publication(
     control: &PgPool,
     config: &Config,
@@ -1460,6 +1425,18 @@ async fn claim(pool: &PgPool, config: &Config) -> WorkerResult<Option<ClaimedWor
         .await
         .map_err(|_| "claim begin failed".to_owned())?;
     set_context(&mut transaction, config).await?;
+    // Even an empty UPDATE fires the lifecycle trigger. Recheck under the claim locks below.
+    let due: bool = sqlx::query_scalar("select exists(select 1 from control.configuration_work
+          where participant_id=$1::text::uuid and privacy_domain_id=$2::text::uuid
+            and work_kind<>'CIGL_PROFILE_COMPILATION'
+            and (state='PENDING' or (state='LEASED' and lease_until<clock_timestamp())
+              or (state='RECONCILING' and reconcile_after<=clock_timestamp())))")
+        .bind(&config.participant_id).bind(&config.privacy_domain_id)
+        .fetch_one(&mut *transaction).await.map_err(|_| "claim eligibility unavailable")?;
+    if !due {
+        transaction.rollback().await.map_err(|_| "claim scope release failed")?;
+        return Ok(None);
+    }
     sqlx::query("select pg_advisory_xact_lock(hashtextextended('openpc-policy-generations:'||$1||':'||$2,0))")
         .bind(&config.participant_id).bind(&config.privacy_domain_id)
         .execute(&mut *transaction).await.map_err(|_| "claim generation fence unavailable")?;
@@ -1470,15 +1447,125 @@ async fn claim(pool: &PgPool, config: &Config) -> WorkerResult<Option<ClaimedWor
              -- new-use/current-view gates, even after retirement.
              select w.configuration_work_id,w.configuration_digest,w.execution_started_at is not null as started
                from control.configuration_work w
+             left join control.policy_generation policy on policy.participant_id=w.participant_id
+               and policy.privacy_domain_id=w.privacy_domain_id
+               and 'sha256:'||encode(policy.generation_digest,'hex')=w.policy_generation_digest
+             left join control.policy_version policy_version on policy_version.policy_version_id=policy.policy_version_id
+               and policy_version.participant_id=policy.participant_id and policy_version.privacy_domain_id=policy.privacy_domain_id
+             left join control.policy_artifact policy_artifact on policy_artifact.participant_id=policy.participant_id
+               and policy_artifact.privacy_domain_id=policy.privacy_domain_id
+               and policy_artifact.semantic_digest=policy_version.semantic_digest and policy_artifact.payload_digest=policy.artifact_digest,
+               control.runtime_configuration_input configuration,control.module_installation installation,
+               control.module_version version,control.module_registration module
               where w.participant_id=$1::text::uuid and w.privacy_domain_id=$2::text::uuid
                 and w.work_kind<>'CIGL_PROFILE_COMPILATION'
                 and (w.state='PENDING'
                   or (w.state='LEASED' and w.lease_until<clock_timestamp())
                   or (w.state='RECONCILING' and w.reconcile_after<=clock_timestamp()))
+                and not exists (select 1 from control.configuration_work earlier
+                  where earlier.participant_id=w.participant_id and earlier.privacy_domain_id=w.privacy_domain_id
+                    and earlier.resource_id=w.resource_id and earlier.work_kind=w.work_kind
+                    and earlier.state in ('PENDING','LEASED','RECONCILING')
+                    and (earlier.created_at,earlier.configuration_work_id)<(w.created_at,w.configuration_work_id))
                 and case when w.execution_started_at is not null then true else
                   openpc.runtime_artifact_new_use_allowed(w.participant_id,w.privacy_domain_id,
                     decode(substring(w.configuration_digest from 8),'hex')) is true end
-              order by (w.state='RECONCILING'),w.created_at,w.configuration_work_id limit 1
+              and installation.participant_id=w.participant_id
+              and installation.privacy_domain_id=w.privacy_domain_id and installation.state='ENABLED'
+              and version.module_version_id=installation.module_version_id
+              and module.module_id=version.module_id and module.module_id='pc.config.assets'
+              and configuration.module_installation_id=installation.module_installation_id
+              and configuration.participant_id=w.participant_id and configuration.privacy_domain_id=w.privacy_domain_id
+              and w.configuration_digest='sha256:'||encode(configuration.configuration_digest,'hex')
+              and case when w.execution_started_at is not null then
+                configuration.runtime_configuration_input_id=w.runtime_configuration_input_id else exists (
+                select 1 from control.runtime_configuration_input_current_metadata current_configuration
+                 where current_configuration.runtime_configuration_input_id=
+                   configuration.runtime_configuration_input_id) end
+              and case when w.execution_started_at is not null then true else 1=(select count(*) from control.module_installation exact_installation
+                join control.module_version exact_version
+                  on exact_version.module_version_id=exact_installation.module_version_id
+                join control.module_registration exact_module
+                  on exact_module.module_id=exact_version.module_id
+                 and exact_module.module_id='pc.config.assets'
+                join control.runtime_configuration_input_current_metadata exact_configuration
+                  on exact_configuration.module_installation_id=exact_installation.module_installation_id
+                 and exact_configuration.active=true
+               where exact_installation.participant_id=w.participant_id
+                 and exact_installation.privacy_domain_id=w.privacy_domain_id
+                 and exact_installation.state='ENABLED'
+                 and 'sha256:'||encode(exact_configuration.configuration_digest,'hex')=
+                   w.configuration_digest) end
+              and ((w.work_kind='PROVIDER_QUALIFICATION'
+                and (w.policy_generation_digest is null or
+                  (policy.policy_generation_id is not null and policy_version.policy_version_id is not null
+                   and policy_artifact.payload_digest is not null and policy.fact_generation_digest is not null))
+                and exists (select 1 from control.mutation_candidate candidate
+                  join control.idempotency_record result
+                    on result.participant_id=candidate.participant_id
+                   and result.privacy_domain_id=candidate.privacy_domain_id
+                   and result.operation_id=candidate.consumed_operation_id
+                   and result.input_digest=candidate.candidate_digest
+                   and result.catalog_operation_id=candidate.catalog_operation_id
+                   and result.action_intent_id=candidate.action_intent_id
+                   and result.principal_id=candidate.maker_principal_id
+                   and result.idempotency_key=candidate.idempotency_key
+                   and result.expected_aggregate_version=candidate.expected_revision
+                  where candidate.participant_id=w.participant_id
+                    and candidate.privacy_domain_id=w.privacy_domain_id
+                    and candidate.resource_id=w.resource_id
+                    and candidate.consumed_operation_id=w.operation_id
+                    and candidate.catalog_operation_id='CFG-OP-QUALIFY-PROVIDER-PROFILE'
+                    and candidate.action_intent_id='ACT-PROVIDER_APPROVE_QUALIFICATION-V1'
+                    and candidate.state='CONSUMED' and result.terminal_state='COMMITTED'
+                    and candidate.candidate_document->>'inputDigest'=w.input_digest
+                    and candidate.candidate_digest=sha256(convert_to(openpc.signing_canonical_json(candidate.candidate_document),'UTF8'))))
+                or (w.policy_generation_digest is null
+                and w.work_kind in ('INDEXER_ADMISSION','PROJECTION_VALIDATION')
+                and not exists(select 1 from control.policy_generation history
+                  where history.participant_id=w.participant_id and history.privacy_domain_id=w.privacy_domain_id))
+                or (w.work_kind<>'PROVIDER_QUALIFICATION' and policy.participant_id=w.participant_id
+              and policy.privacy_domain_id=w.privacy_domain_id
+              and (policy.active=true or
+                (w.work_kind='PROVIDER_QUALIFICATION' and policy.state='PREPARED'
+                 and not policy.active and exists (
+                   select 1 from control.policy_release_bundle release
+                    where release.participant_id=policy.participant_id
+                      and release.privacy_domain_id=policy.privacy_domain_id
+                      and release.policy_version_id=policy.policy_version_id
+                      and release.approval_request_id=policy.approval_request_id
+                      and release.manifest_digest=policy.generation_digest
+                      and release.state in ('PUBLISHED','STAGED')))
+               or exists (
+                select 1 from control.policy_activation_occurrence_target occurrence_target
+                join control.policy_activation_occurrence occurrence
+                  on occurrence.participant_id=occurrence_target.participant_id
+                 and occurrence.privacy_domain_id=occurrence_target.privacy_domain_id
+                 and occurrence.activation_occurrence_id=occurrence_target.activation_occurrence_id
+                join control.policy_activation activation
+                  on activation.participant_id=occurrence.participant_id
+                 and activation.privacy_domain_id=occurrence.privacy_domain_id
+                 and activation.policy_activation_id=occurrence.activation_occurrence_id
+               where occurrence_target.participant_id=w.participant_id
+                 and occurrence_target.privacy_domain_id=w.privacy_domain_id
+                 and occurrence_target.configuration_work_id=w.configuration_work_id
+                 and ((occurrence_target.phase='FORWARD'
+                       and occurrence.policy_generation_id=policy.policy_generation_id
+                       and policy.state='PREPARED')
+                      or (occurrence_target.phase='ROLLBACK'
+                          and activation.state='ACTIVE'
+                          and activation.prior_generation_digest=policy.generation_digest
+                          and policy.state='RETIRED'))))
+              and 'sha256:'||encode(policy.generation_digest,'hex')=w.policy_generation_digest
+              and policy_version.policy_version_id=policy.policy_version_id
+              and policy_version.participant_id=policy.participant_id
+              and policy_version.privacy_domain_id=policy.privacy_domain_id
+              and policy_artifact.participant_id=policy.participant_id
+              and policy_artifact.privacy_domain_id=policy.privacy_domain_id
+              and policy_artifact.semantic_digest=policy_version.semantic_digest
+              and policy_artifact.payload_digest=policy.artifact_digest))
+
+              order by (w.state='RECONCILING'),w.created_at,w.configuration_work_id
            ), candidate as (
              select w.*
                from control.configuration_work w join admitted a
@@ -1489,11 +1576,13 @@ async fn claim(pool: &PgPool, config: &Config) -> WorkerResult<Option<ClaimedWor
                 and (w.state='PENDING'
                   or (w.state='LEASED' and w.lease_until<clock_timestamp())
                   or (w.state='RECONCILING' and w.reconcile_after<=clock_timestamp()))
+              order by (w.state='RECONCILING'),w.created_at,w.configuration_work_id
               for update of w skip locked limit 1
            )
            update control.configuration_work w
               set state='LEASED',attempt_count=w.attempt_count+1,lease_owner=$3,
-                  lease_until=clock_timestamp()+interval '30 seconds',last_error_code=null,
+                  runtime_configuration_input_id=configuration.runtime_configuration_input_id,
+                  lease_until=clock_timestamp()+case when w.work_kind='RUNTIME_ACTIVATION' and w.execution_started_at is not null then interval '300 seconds' else interval '30 seconds' end,last_error_code=null,
                   updated_at=clock_timestamp()
              from candidate c
              left join control.policy_generation policy on policy.participant_id=c.participant_id
@@ -1514,7 +1603,8 @@ async fn claim(pool: &PgPool, config: &Config) -> WorkerResult<Option<ClaimedWor
               and configuration.module_installation_id=installation.module_installation_id
               and configuration.participant_id=w.participant_id and configuration.privacy_domain_id=w.privacy_domain_id
               and w.configuration_digest='sha256:'||encode(configuration.configuration_digest,'hex')
-              and case when w.execution_started_at is not null then true else exists (
+              and case when w.execution_started_at is not null then
+                configuration.runtime_configuration_input_id=w.runtime_configuration_input_id else exists (
                 select 1 from control.runtime_configuration_input_current_metadata current_configuration
                  where current_configuration.runtime_configuration_input_id=
                    configuration.runtime_configuration_input_id) end
@@ -1532,15 +1622,38 @@ async fn claim(pool: &PgPool, config: &Config) -> WorkerResult<Option<ClaimedWor
                  and exact_installation.state='ENABLED'
                  and 'sha256:'||encode(exact_configuration.configuration_digest,'hex')=
                    w.configuration_digest) end
-              and ((w.policy_generation_digest is null
-                and w.work_kind in ('PROVIDER_QUALIFICATION','INDEXER_ADMISSION','PROJECTION_VALIDATION')
+              and ((w.work_kind='PROVIDER_QUALIFICATION'
+                and (w.policy_generation_digest is null or
+                  (policy.policy_generation_id is not null and policy_version.policy_version_id is not null
+                   and policy_artifact.payload_digest is not null and policy.fact_generation_digest is not null))
+                and exists (select 1 from control.mutation_candidate candidate
+                  join control.idempotency_record result
+                    on result.participant_id=candidate.participant_id
+                   and result.privacy_domain_id=candidate.privacy_domain_id
+                   and result.operation_id=candidate.consumed_operation_id
+                   and result.input_digest=candidate.candidate_digest
+                   and result.catalog_operation_id=candidate.catalog_operation_id
+                   and result.action_intent_id=candidate.action_intent_id
+                   and result.principal_id=candidate.maker_principal_id
+                   and result.idempotency_key=candidate.idempotency_key
+                   and result.expected_aggregate_version=candidate.expected_revision
+                  where candidate.participant_id=w.participant_id
+                    and candidate.privacy_domain_id=w.privacy_domain_id
+                    and candidate.resource_id=w.resource_id
+                    and candidate.consumed_operation_id=w.operation_id
+                    and candidate.catalog_operation_id='CFG-OP-QUALIFY-PROVIDER-PROFILE'
+                    and candidate.action_intent_id='ACT-PROVIDER_APPROVE_QUALIFICATION-V1'
+                    and candidate.state='CONSUMED' and result.terminal_state='COMMITTED'
+                    and candidate.candidate_document->>'inputDigest'=w.input_digest
+                    and candidate.candidate_digest=sha256(convert_to(openpc.signing_canonical_json(candidate.candidate_document),'UTF8'))))
+                or (w.policy_generation_digest is null
+                and w.work_kind in ('INDEXER_ADMISSION','PROJECTION_VALIDATION')
                 and not exists(select 1 from control.policy_generation history
                   where history.participant_id=w.participant_id and history.privacy_domain_id=w.privacy_domain_id))
-                or (policy.participant_id=w.participant_id
+                or (w.work_kind<>'PROVIDER_QUALIFICATION' and policy.participant_id=w.participant_id
               and policy.privacy_domain_id=w.privacy_domain_id
               and (policy.active=true or
-                (w.work_kind in ('PROVIDER_QUALIFICATION','INDEXER_ADMISSION','PROJECTION_VALIDATION')
-                 and policy.state='PREPARED'
+                (w.work_kind='PROVIDER_QUALIFICATION' and policy.state='PREPARED'
                  and not policy.active and exists (
                    select 1 from control.policy_release_bundle release
                     where release.participant_id=policy.participant_id
@@ -1607,6 +1720,8 @@ async fn claim(pool: &PgPool, config: &Config) -> WorkerResult<Option<ClaimedWor
               where w.work_kind='RUNTIME_ACTIVATION'
                 and prior.resource_id=generation.provider_profile_id
                 and prior.work_kind='PROVIDER_QUALIFICATION' and prior.state='COMPLETED'
+                and prior.participant_id=w.participant_id and prior.privacy_domain_id=w.privacy_domain_id
+                and prior.configuration_digest=w.configuration_digest
               order by prior.completed_at desc limit 1) provider_receipt,
              (select prior.result_receipt from control.configuration_work prior
                join control.runtime_configuration_generation generation
@@ -1614,6 +1729,8 @@ async fn claim(pool: &PgPool, config: &Config) -> WorkerResult<Option<ClaimedWor
               where w.work_kind='RUNTIME_ACTIVATION'
                 and prior.resource_id=generation.projection_plan_id
                 and prior.work_kind='PROJECTION_VALIDATION' and prior.state='COMPLETED'
+                and prior.participant_id=w.participant_id and prior.privacy_domain_id=w.privacy_domain_id
+                and prior.configuration_digest=w.configuration_digest
               order by prior.completed_at desc limit 1) projection_receipt,
              coalesce((select jsonb_agg(jsonb_build_object(
                'generationMatches',(
@@ -1626,6 +1743,7 @@ async fn claim(pool: &PgPool, config: &Config) -> WorkerResult<Option<ClaimedWor
                      and version.policy_generation_digest=w.policy_generation_digest))),
                'assetId',method.contract_method_policy_id::text,
                'runtimeBindingId',binding.runtime_binding_id::text,
+               'runtimeBindingRevision',binding.revision::text,'ptvRecipientPolicy',method.ptv_recipient_policy,'ptvFactAdmissionProfile',method.ptv_fact_admission_profile,
                'transactionPolicy',binding.transaction_policy,
                'policyVersion',method.revision::text,
                'tenantId',method.participant_id::text,
@@ -1687,14 +1805,9 @@ async fn claim(pool: &PgPool, config: &Config) -> WorkerResult<Option<ClaimedWor
                where target.runtime_target_id=w.runtime_target_id) active_generation_digest,
              (select target.xds_version_digest from control.runtime_target target
                where target.runtime_target_id=w.runtime_target_id) active_xds_version_digest,
-             case when w.denied_predecessor_work_id is not null then
-              (select c.capsule_generation from control.runtime_denied_predecessor c
-               where c.configuration_work_id=w.denied_predecessor_work_id and c.participant_id=w.participant_id
-                and c.privacy_domain_id=w.privacy_domain_id and c.runtime_target_id=w.runtime_target_id
-                and c.capsule_digest=w.predecessor_digest)
-             else coalesce((select max((prior.result_receipt->>'capsuleGeneration')::bigint)
+             coalesce((select max((prior.result_receipt->>'capsuleGeneration')::bigint)
                from control.configuration_work prior
-               where prior.runtime_target_id=w.runtime_target_id and prior.state='COMPLETED'),0) end
+               where prior.runtime_target_id=w.runtime_target_id and prior.state='COMPLETED'),0)
                as journal_sequence"#,
     )
     .bind(&config.participant_id)
@@ -1725,14 +1838,38 @@ async fn claim(pool: &PgPool, config: &Config) -> WorkerResult<Option<ClaimedWor
     } else {
         Vec::new()
     };
+    let journal_sequence = if let Some(row) = &row {
+        let completed: i64 = row
+            .try_get("journal_sequence")
+            .map_err(|_| "invalid journal sequence")?;
+        let target: Option<String> = row
+            .try_get("runtime_target_id")
+            .map_err(|_| "invalid sequence target")?;
+        let predecessor: Option<String> = row
+            .try_get("predecessor_digest")
+            .map_err(|_| "invalid sequence predecessor")?;
+        match (target, predecessor) {
+            (Some(target), Some(predecessor)) => {
+                activation_sequence::installed_floor(
+                    &mut transaction,
+                    &config.participant_id,
+                    &config.privacy_domain_id,
+                    &target,
+                    &predecessor,
+                    completed,
+                )
+                .await?
+            }
+            _ => completed,
+        }
+    } else {
+        0
+    };
     transaction
         .commit()
         .await
         .map_err(|_| "claim commit failed".to_owned())?;
     let Some(row) = row else { return Ok(None) };
-    let journal_sequence: i64 = row
-        .try_get("journal_sequence")
-        .map_err(|_| "invalid journal sequence".to_owned())?;
     Ok(Some(ClaimedWork {
         work_id: row
             .try_get("configuration_work_id")
@@ -1759,6 +1896,9 @@ async fn claim(pool: &PgPool, config: &Config) -> WorkerResult<Option<ClaimedWor
             .try_get("privacy_domain_id")
             .map_err(|_| "invalid privacy domain".to_owned())?,
         configuration_cbor,
+        configuration_input_id: row
+            .try_get("input_id")
+            .map_err(|_| "claim input identity rejected")?,
         configuration_digest: parse_digest(
             row.try_get("configuration_digest")
                 .map_err(|_| "invalid configuration digest".to_owned())?,
@@ -1977,10 +2117,10 @@ async fn record_bootstrap_source_restriction(
         }
         None => source.require_legacy_consumer(tx).await,
     }
-    .map_err(|_| "target bootstrap source custody unavailable".into())
+    .map_err(|error| native_source_admission_failure(&error).into())
 }
 
-async fn mark_effect_started(
+async fn mark_effect_started_once(
     pool: &PgPool,
     work: &ClaimedWork,
     config: &Config,
@@ -2005,13 +2145,14 @@ async fn mark_effect_started(
         return Err("runtime artifact retired".into());
     }
     let attempt_id: String = sqlx::query_scalar(
-        "update control.configuration_work set execution_attempt_id=uuidv7(),execution_started_at=clock_timestamp(),updated_at=clock_timestamp() where configuration_work_id=$1::text::uuid and state='LEASED' and lease_owner=$2 and lease_until>clock_timestamp() and execution_attempt_id is null and execution_started_at is null and participant_id=$3::text::uuid and privacy_domain_id=$4::text::uuid and configuration_digest=$5 and exists(select 1 from control.runtime_configuration_input_current_metadata input where input.participant_id=$3::text::uuid and input.privacy_domain_id=$4::text::uuid and 'sha256:'||encode(input.configuration_digest,'hex')=$5) returning execution_attempt_id::text",
+        "update control.configuration_work set execution_attempt_id=uuidv7(),execution_started_at=clock_timestamp(),updated_at=clock_timestamp() where configuration_work_id=$1::text::uuid and state='LEASED' and lease_owner=$2 and lease_until>clock_timestamp() and execution_attempt_id is null and execution_started_at is null and participant_id=$3::text::uuid and privacy_domain_id=$4::text::uuid and configuration_digest=$5 and runtime_configuration_input_id=$6::text::uuid and exists(select 1 from control.runtime_configuration_input_current_metadata input where input.participant_id=$3::text::uuid and input.privacy_domain_id=$4::text::uuid and input.runtime_configuration_input_id=$6::text::uuid and 'sha256:'||encode(input.configuration_digest,'hex')=$5) returning execution_attempt_id::text",
     )
     .bind(&work.work_id)
     .bind(&config.worker_id)
     .bind(&work.participant_id)
     .bind(&work.privacy_domain_id)
     .bind(format!("sha256:{}", work.configuration_digest.as_str()))
+    .bind(&work.configuration_input_id)
     .fetch_one(&mut *transaction)
     .await
     .map_err(|_| "execution boundary compare-and-set rejected".to_owned())?;
@@ -2022,6 +2163,53 @@ async fn mark_effect_started(
     Ok(attempt_id)
 }
 
+// Retain the exact preparation through transient source contention. An error
+// other than the authenticated BUSY signal is never retried or converted to pass.
+async fn retry_prepared_effect_boundary<T, F, Fut>(
+    deadline: tokio::time::Instant,
+    mut attempt: F,
+) -> WorkerResult<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = WorkerResult<T>>,
+{
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(RUNTIME_ARTIFACT_BUSY.into());
+        }
+        match tokio::time::timeout_at(deadline, attempt()).await {
+            Ok(Err(error)) if error == RUNTIME_ARTIFACT_BUSY => {
+                tokio::time::sleep_until(
+                    (tokio::time::Instant::now() + Duration::from_millis(25)).min(deadline),
+                )
+                .await;
+            }
+            // A returned commit result remains authoritative at the deadline.
+            Ok(result) => return result,
+            Err(_) => return Err(RUNTIME_ARTIFACT_BUSY.into()),
+        }
+    }
+}
+
+async fn mark_effect_started(
+    pool: &PgPool,
+    work: &ClaimedWork,
+    config: &Config,
+) -> WorkerResult<String> {
+    let result = retry_prepared_effect_boundary(
+        tokio::time::Instant::now() + Duration::from_secs(4),
+        || mark_effect_started_once(pool, work, config),
+    )
+    .await;
+    match result {
+        Ok(attempt) => Ok(attempt),
+        Err(error) => match execution_intent::read_committed(pool, config, work).await? {
+            Some(attempt) => Ok(attempt),
+            None => Err(error),
+        },
+    }
+}
+
 async fn record_runtime_observation(
     pool: &PgPool,
     work: &ClaimedWork,
@@ -2030,99 +2218,139 @@ async fn record_runtime_observation(
     capsule_digest: &Digest,
     receipt: &Value,
 ) -> WorkerResult<Digest> {
-    activation_observation::record(
-        pool,
-        work,
-        config,
-        execution_attempt_id,
-        capsule_digest,
-        receipt,
-    )
-    .await
-}
-
-async fn execute_runtime(
-    persistence: ExecutionPersistence<'_>,
-    work: &ClaimedWork,
-    config: &Config,
-    plane: Option<&RuntimePlane>,
-) -> WorkerResult<(Digest, Value, Digest)> {
+    let generation_id = work
+        .generation_id
+        .as_deref()
+        .ok_or_else(|| "runtime generation missing".to_owned())?;
     let target_id = work
         .target_id
         .as_deref()
         .ok_or_else(|| "runtime target missing".to_owned())?;
+    let generation_digest = work
+        .generation_digest
+        .as_ref()
+        .ok_or_else(|| "runtime generation digest missing".to_owned())?;
     let xds_version_digest = work
         .xds_version_digest
         .as_ref()
-        .ok_or_else(|| "xds version missing".to_owned())?;
-    if work.active_generation_digest.is_some() != work.active_xds_version_digest.is_some() {
-        return Err("incomplete durable active journal".into());
-    }
-    if work.predecessor_digest != work.active_generation_digest {
-        // An expired observed effect is never presented as confirmed active.
-        // Its separately acknowledged denial cursor supplies physical custody.
-        let matches = match persistence {
-            ExecutionPersistence::Durable(pool) => {
-                let mut tx = pool
-                    .begin()
+        .ok_or_else(|| "runtime xds digest missing".to_owned())?;
+    let receipt_digest = Digest::of(
+        canonical_bytes(receipt).map_err(|_| "activation receipt encoding rejected".to_owned())?,
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        let mut transaction = pool
+            .begin()
+            .await
+            .map_err(|_| "activation observation begin failed".to_owned())?;
+        set_context(&mut transaction, config).await?;
+        let inserted = sqlx::query(
+            "insert into control.runtime_activation_observation(participant_id,privacy_domain_id,configuration_work_id,operation_id,execution_attempt_id,runtime_configuration_generation_id,runtime_target_id,generation_digest,capsule_digest,xds_version_digest,activation_receipt,activation_receipt_digest) values ($1::text::uuid,$2::text::uuid,$3::text::uuid,$4::text::uuid,$5::text::uuid,$6::text::uuid,$7::text::uuid,$8,$9,$10,$11,$12)",
+        )
+        .bind(&work.participant_id)
+        .bind(&work.privacy_domain_id)
+        .bind(&work.work_id)
+        .bind(&work.operation_id)
+        .bind(execution_attempt_id)
+        .bind(generation_id)
+        .bind(target_id)
+        .bind(format!("sha256:{}", generation_digest.as_str()))
+        .bind(format!("sha256:{}", capsule_digest.as_str()))
+        .bind(format!("sha256:{}", xds_version_digest.as_str()))
+        .bind(receipt)
+        .bind(format!("sha256:{}", receipt_digest.as_str()))
+        .execute(&mut *transaction)
+        .await;
+        match inserted {
+            Ok(_) => {
+                transaction
+                    .commit()
                     .await
-                    .map_err(|_| "denied predecessor read unavailable")?;
-                set_context(&mut tx, config).await?;
-                let matched: bool = sqlx::query_scalar("select coalesce(openpc.runtime_work_predecessor_matches(w.configuration_work_id),false) from control.configuration_work w where w.configuration_work_id=$1::text::uuid and w.participant_id=$2::text::uuid and w.privacy_domain_id=$3::text::uuid and w.runtime_target_id=$4::text::uuid and w.predecessor_digest=$5 and w.state='LEASED' and w.lease_owner=$6 and w.lease_until>clock_timestamp() and w.denied_predecessor_work_id is not null")
-                    .bind(&work.work_id).bind(&work.participant_id).bind(&work.privacy_domain_id)
-                    .bind(target_id).bind(work.predecessor_digest.as_ref().map(|d|format!("sha256:{}",d.as_str())))
-                    .bind(&config.worker_id).fetch_one(&mut *tx).await.map_err(|_| "denied predecessor rejected")?;
-                tx.rollback()
-                    .await
-                    .map_err(|_| "denied predecessor read release unconfirmed")?;
-                matched
+                    .map_err(|_| "activation observation commit failed".to_owned())?;
+                return Ok(receipt_digest);
             }
-            #[cfg(test)]
-            ExecutionPersistence::TestOnlyBypass => false,
-        };
-        if !matches {
-            return Err("predecessor does not match active generation".into());
+            Err(error) => {
+                transaction
+                    .rollback()
+                    .await
+                    .map_err(|_| "activation observation rollback failed".to_owned())?;
+                // The exact native effect has already run. Retry only its
+                // receipt write after PostgreSQL confirms a rolled-back attempt.
+                let error = owned_transaction_error_at(error, "activation observation rejected");
+                let next = tokio::time::Instant::now() + Duration::from_millis(25);
+                if error != RUNTIME_ARTIFACT_BUSY || next >= deadline {
+                    return Err(error);
+                }
+                tokio::time::sleep_until(next).await;
+            }
         }
     }
+}
+
+struct PreparedRuntimePolicy {
+    provider_cbor: Vec<u8>,
+    profile_cbor: Vec<u8>,
+    projection_cbor: Vec<u8>,
+    projection_required: bool,
+    contract_policies: Option<CompiledContractPolicyBundle>,
+    required_facts: Vec<pc_policy_core::semantics::FactReference>,
+    governed_routing_ready: bool,
+    selected_read_asset_ids: Vec<String>,
+    selected_write_asset_ids: Vec<String>,
+}
+
+async fn prepare_runtime_policy(
+    persistence: ExecutionPersistence<'_>,
+    work: &ClaimedWork,
+    config: &Config,
+) -> WorkerResult<PreparedRuntimePolicy> {
     let provider_receipt = work
         .provider_receipt
         .as_ref()
         .ok_or_else(|| "qualified provider receipt unavailable".to_owned())?;
-    let projection_receipt = work
-        .projection_receipt
-        .as_ref()
-        .ok_or_else(|| "validated projection receipt unavailable".to_owned())?;
     let provider_cbor = receipt_bytes(provider_receipt, "artifactCbor")?;
-    let profile_cbor = receipt_bytes(projection_receipt, "profileArtifactCbor")?;
-    let projection_cbor = receipt_bytes(projection_receipt, "artifactCbor")?;
+    activation_inputs::provider(work, &provider_cbor)?;
     let provider_digest = provider_receipt
         .get("artifactDigest")
         .and_then(Value::as_str)
         .ok_or_else(|| "qualified provider digest unavailable".to_owned())?;
-    let projection_digest = projection_receipt
-        .get("artifactDigest")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "validated projection digest unavailable".to_owned())?;
-    let qualified_provider = qualify_provider_profile(&provider_cbor, provider_digest)
+    qualify_provider_profile(&provider_cbor, provider_digest)
         .map_err(|_| "qualified provider replay rejected".to_owned())?;
-    validate_projection_admission(&profile_cbor, &projection_cbor, projection_digest)
-        .map_err(|_| "validated projection replay rejected".to_owned())?;
-    let workload_id = pc_policy_core::invocation::active_invocation_workload(
+    let projection = activation_inputs::projection(work)?;
+    let projection_required = projection.is_some();
+    let (profile_cbor, projection_cbor) = projection
+        .map(|inputs| (inputs.profile_cbor, inputs.plan_cbor))
+        .unwrap_or_default();
+    let actor_scope = pc_policy_core::invocation::active_invocation_participant_scope(
         &work.configuration_cbor,
         &work.configuration_digest,
         &work.participant_id,
         &work.privacy_domain_id,
     )
-    .map_err(|_| "runtime configuration workload scope rejected".to_owned())?;
+    .map_err(|_| "runtime Participant applicability rejected")?;
+    let workload_id = if actor_scope.is_some() {
+        String::new()
+    } else {
+        pc_policy_core::invocation::active_invocation_workload(
+            &work.configuration_cbor,
+            &work.configuration_digest,
+            &work.participant_id,
+            &work.privacy_domain_id,
+        )
+        .map_err(|_| "runtime configuration workload scope rejected".to_owned())?
+    };
     let typed_document =
         pc_policy_core::semantics::PolicySemanticDocument::decode(&work.policy()?.artifact_cbor);
     let (
-        mut contract_policies,
+        contract_policies,
         required_facts,
         governed_routing_ready,
         selected_read_asset_ids,
         selected_write_asset_ids,
     ) = if let Ok(document) = typed_document {
+        if !document.indexer_policies.is_empty() && !projection_required {
+            return Err("indexer policy projection missing from consumed configuration".into());
+        }
         if document.digest()? != work.policy()?.artifact_digest {
             return Err("policy semantic digest rejected".into());
         }
@@ -2177,10 +2405,13 @@ async fn execute_runtime(
             .contract_policy_assets
             .iter()
             .filter(|asset| {
-                document
-                    .contract_policies
-                    .iter()
-                    .any(|reference| reference.contract_method_policy_id == asset.asset_id)
+                document.contract_policies.iter().any(|reference| {
+                    reference.contract_method_policy_id == asset.asset_id
+                        || reference
+                            .ptv_source
+                            .as_ref()
+                            .is_some_and(|s| s.contract_method_policy_id == asset.asset_id)
+                })
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -2191,13 +2422,19 @@ async fn execute_runtime(
             .collect::<Vec<_>>();
         let selected_write_asset_ids = selected
             .iter()
-            .filter(|asset| asset.effect == "WRITE")
+            .filter(|asset| {
+                asset.effect == "WRITE"
+                    && document
+                        .contract_policies
+                        .iter()
+                        .any(|reference| reference.contract_method_policy_id == asset.asset_id)
+            })
             .map(|asset| asset.asset_id.clone())
             .collect::<Vec<_>>();
         let required_facts = document.required_facts.clone();
         (
             Some(
-                pc_policy_core::contract_simulation::compile_document_with_visibility(
+                pc_policy_core::contract_simulation::compile_document_with_actor_scope(
                     &document,
                     &selected,
                     &deployments,
@@ -2205,6 +2442,7 @@ async fn execute_runtime(
                     &visibility,
                     &workload_id,
                     &work.policy()?.generation_digest,
+                    actor_scope.as_ref(),
                 )?,
             ),
             required_facts,
@@ -2248,11 +2486,70 @@ async fn execute_runtime(
             Vec::new(),
         )
     };
-    let profile_activation = match persistence {
+    Ok(PreparedRuntimePolicy {
+        provider_cbor,
+        profile_cbor,
+        projection_cbor,
+        projection_required,
+        contract_policies,
+        required_facts,
+        governed_routing_ready,
+        selected_read_asset_ids,
+        selected_write_asset_ids,
+    })
+}
+
+#[cfg(test)]
+async fn execute_runtime(
+    persistence: ExecutionPersistence<'_>,
+    work: &ClaimedWork,
+    config: &Config,
+    plane: Option<&RuntimePlane>,
+) -> WorkerResult<(Digest, Value, Digest)> {
+    let prepared = prepare_runtime_policy(persistence, work, config).await?;
+    execute_runtime_prepared(persistence, work, config, plane, prepared).await
+}
+
+async fn execute_runtime_prepared(
+    persistence: ExecutionPersistence<'_>,
+    work: &ClaimedWork,
+    config: &Config,
+    plane: Option<&RuntimePlane>,
+    prepared: PreparedRuntimePolicy,
+) -> WorkerResult<(Digest, Value, Digest)> {
+    let target_id = work
+        .target_id
+        .as_deref()
+        .ok_or_else(|| "runtime target missing".to_owned())?;
+    let xds_version_digest = work
+        .xds_version_digest
+        .as_ref()
+        .ok_or_else(|| "xds version missing".to_owned())?;
+    if work.active_generation_digest.is_some() != work.active_xds_version_digest.is_some() {
+        return Err("incomplete durable active journal".into());
+    }
+    if work.predecessor_digest != work.active_generation_digest {
+        return Err("predecessor does not match active generation".into());
+    }
+    let PreparedRuntimePolicy {
+        provider_cbor,
+        profile_cbor,
+        projection_cbor,
+        projection_required,
+        mut contract_policies,
+        required_facts,
+        governed_routing_ready,
+        selected_read_asset_ids,
+        selected_write_asset_ids,
+    } = prepared;
+    let mut profile_activation = match persistence {
         ExecutionPersistence::Durable(pool) => cigl_activation::prepare(pool, config, work).await?,
         #[cfg(test)]
         ExecutionPersistence::TestOnlyBypass => None,
     };
+    let candidate_profiles = profile_activation.as_ref().map(|prepared| prepared.sources.clone());
+    let base_policy = profile_activation.as_ref().and(contract_policies.clone());
+    let result = async {
     if let Some(prepared) = &profile_activation {
         let base = contract_policies
             .take()
@@ -2263,6 +2560,10 @@ async fn execute_runtime(
                 .bind_invocation(base)
                 .map_err(|_| "CIGL invocation composition rejected")?,
         );
+    }
+    // Keep the verified inputs, never the grant lock, during routing and Fact I/O.
+    if let Some(prepared) = profile_activation.take() {
+        prepared.rollback().await?;
     }
     let visibility_resources = contract_policies
         .as_ref()
@@ -2301,7 +2602,8 @@ async fn execute_runtime(
             &invocation.policy_digest,
         )
         .map_err(|_| "source policy generation rejected")?;
-        if generation.indexer_policies.is_empty() && generation.visibility_policies.is_empty() {
+        if generation.indexer_policies.is_empty() && generation.visibility_policies.is_empty()
+            && !pc_policy_core::invocation::is_deny_all_generation(&generation) {
             return Err("admitted policies empty".into());
         }
         #[cfg(not(test))]
@@ -2468,6 +2770,12 @@ async fn execute_runtime(
             let published = repository
                 .publish(
                     &GovernedRoutingPublicationInput {
+                        event_provider: activation_inputs::event_provider(work, &visibility_resources)?,
+                        read_provider: activation_inputs::read_provider(
+                            work,
+                            &read_runtime_binding_ids,
+                            &visibility_resources,
+                        )?,
                         configuration_work_id: work.work_id.clone(),
                         runtime_configuration_generation_id: generation_id.to_owned(),
                         runtime_target_id: target_id.to_owned(),
@@ -2506,6 +2814,7 @@ async fn execute_runtime(
                 }
             };
             Some(GovernedCustodyMaterial {
+                ptv: ptv_publication::load(config, control_pool, target_id, invocation, work).await?,
                 identity: load_identity_publication(control_pool, config, target_id, now_ns)
                     .await?,
                 fact: if required_facts.is_empty() {
@@ -2515,15 +2824,13 @@ async fn execute_runtime(
                 },
                 invocation,
                 cigl_settings: load_cigl_settings(control_pool, config, work).await?,
-                cigl_profiles: profile_activation
-                    .as_ref()
-                    .map(|prepared| &prepared.sources),
+                cigl_profiles: candidate_profiles.as_ref(),
             })
         }
         (None, _) => None,
         (Some(_), None) => return Err("governed invocation custody unavailable".into()),
     };
-    if profile_activation.is_some() && governed_custody.is_none() {
+    if candidate_profiles.is_some() && governed_custody.is_none() {
         return Err("CIGL governed custody unavailable".into());
     }
     #[cfg(test)]
@@ -2564,6 +2871,7 @@ async fn execute_runtime(
         .map_err(|_| "runtime artifact size overflow".to_owned())?,
         available_capacity_bytes: config.artifact_capacity_bytes,
     };
+    let mut identity_pin = None;
     let (capsule_digest, execution_attempt_id, mut receipt_value, capsule_expiry_ns) =
         match persistence {
             ExecutionPersistence::Durable(pool) => {
@@ -2591,6 +2899,11 @@ async fn execute_runtime(
                         now_ns,
                     )?
                 } else {
+                    if !projection_required {
+                        return Err(
+                            "projection-free activation requires governed artifact owners".into(),
+                        );
+                    }
                     canonical_runtime_capsule(
                         work,
                         provider_cbor.clone(),
@@ -2611,6 +2924,7 @@ async fn execute_runtime(
                 {
                     admission = previous;
                 }
+                activation_lifetime::require(capsule.hard_expiry_ns, now_ms()?.saturating_mul(1_000_000))?;
                 let stable = Digest::of(b"OpenPC R1 runtime primary registry v1");
                 let complete_component_set_digest =
                     Digest::of(b"OpenPC R1 runtime complete component set v1");
@@ -2618,10 +2932,6 @@ async fn execute_runtime(
                     .map_err(|_| "canonical agent signer unavailable".to_owned())?;
                 let fleet_signer = RuntimeWireSigner::from_secret_bytes(config.fleet_key)
                     .map_err(|_| "canonical Fleet signer unavailable".to_owned())?;
-                activation_observation::require_activation_budget(
-                    capsule.hard_expiry_ns,
-                    now_ms()?.saturating_mul(1_000_000),
-                )?;
                 let agent_directory = Path::new("/runtime/agent").join(target_id);
                 fs::DirBuilder::new()
                     .recursive(true)
@@ -2633,16 +2943,51 @@ async fn execute_runtime(
                     std::os::unix::fs::PermissionsExt::from_mode(0o700),
                 )
                 .map_err(|_| "target journal permissions unavailable".to_owned())?;
-                let suspended = if let Some(prepared) = &profile_activation {
-                    Some(
-                        prepared
-                            .suspend(pool, config, work, &plane.source_custody)
-                            .await?,
-                    )
-                } else {
-                    retained_target::suspend_current(pool, config, work, &plane.source_custody)
-                        .await?
+                let listener_capsule_id = capsule.capsule_id.clone();
+                let listener = ProtectedListenerConfig {
+                    event_socket_lifetime_ms: activation_inputs::event_socket_lifetime(work)?,
+                    target_id,
+                    capsule_id: &listener_capsule_id,
+                    capsule_generation: capsule.generation,
+                    request_timeout_ms: activation_inputs::request_timeout(work)?,
+                    bind_address: &plane.config.protected_bind,
+                    port: plane.config.protected_port,
+                    pds_socket: &plane.config.pds_socket,
+                    broker_socket: &plane.config.broker_socket,
+                    certificate_file: &plane.config.protected_certificate,
+                    private_key_file: &plane.config.protected_key,
+                    workload_ca_file: &plane.config.workload_ca,
                 };
+                // Validate the complete package and listener without publishing
+                // ADS or taking the serving target's exclusive journal writer.
+                capsule.encode().map_err(|_| "canonical capsule rejected")?;
+                admission.validate_bundle(&capsule, &artifacts)
+                    .map_err(|_| "candidate artifact closure rejected")?;
+                openpc_fleet_controller::envoy_resources::protected_resources(listener.clone())
+                    .map_err(|_| "candidate listener rejected")?;
+                let needs_identity = source_only || governed.is_some();
+                if needs_identity {
+                    // Discard an obsolete candidate before disturbing the current listener.
+                    // Do not hold the publication row during withdrawal or ADS waits.
+                    match identity_publication::pin_for_activation(pool, config, work, &capsule).await {
+                        Ok(pin) => pin.rollback().await.map_err(|_| RUNTIME_ARTIFACT_BUSY)?,
+                        Err(error) if error == "activation identity changed before native effect" =>
+                            return Err(activation_lifetime::NEEDS_FRESH_SOURCES.into()),
+                        Err(error) => return Err(error),
+                    }
+                }
+                if !discovery::connected(pool, config, target_id).await? {
+                    return Err(XDS_ACK_PENDING.into());
+                }
+                activation_lifetime::retain_for_cutover(pool, config, work).await?;
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+                withdraw_for_cutover(pool, config, work, plane, deadline).await?;
+                let suspended = retained_target::suspend_current(
+                    pool, config, work, &plane.source_custody,
+                ).await?;
+                if candidate_profiles.is_some() && suspended.is_none() {
+                    return Err("CIGL handoff predecessor unavailable".into());
+                }
                 let trust = CapsuleTrust {
                     target_id: target_id.to_owned(),
                     fleet_id: "openpc-local-runtime-fleet".into(),
@@ -2653,16 +2998,15 @@ async fn execute_runtime(
                     cose_purpose_registry_digest: stable,
                     complete_component_set_digest,
                 };
-                let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
                 let agent = loop {
-                    match RuntimeAgent::try_open_canonical(
+                    match RuntimeAgent::try_open_canonical_with_receipt_capacity(
                         trust.clone(),
                         &fleet_signer.verifier().public_key_bytes(),
                         config.agent_key,
-                        64,
+                        openpc_fleet_controller::runtime_receipts::deployment_receipt_capacity()?,
                         config.artifact_capacity_bytes,
                         &agent_directory,
-                        admission.clone(),
+                        observed_admission("canonical_target_host", admission.clone()),
                     )
                     .map_err(|_| "canonical runtime agent open rejected")?
                     {
@@ -2682,6 +3026,18 @@ async fn execute_runtime(
                         "canonical predecessor does not match durable active generation".into(),
                     );
                 }
+                let allocation_delivery = agent.with_allocation_overlay(|retained| {
+                    Ok(retained.map(|(signed, keys)| openpc_fleet_controller::runtime_target::TargetEmergencyDelivery {
+                        signed_overlay: signed.to_vec(), deny_keys: keys.to_vec(),
+                    }))
+                }).map_err(|_| "allocation restriction custody rejected")?;
+                let allocation_delivery = if let Some(previous) = &suspended {
+                    let mut preserved = previous.clone();
+                    preserved.allocation_delivery = allocation_delivery;
+                    openpc_fleet_controller::runtime_target::preserve_reconstructed_target_restrictions(
+                        &mut preserved, previous).map_err(|_| "allocation pending custody rejected")?;
+                    preserved.allocation_delivery
+                } else { allocation_delivery };
                 let renewed = if let Some(previous) = &suspended {
                     renew_target_restrictions(
                         &agent,
@@ -2697,6 +3053,44 @@ async fn execute_runtime(
                 if let Some((generation, _)) = &renewed {
                     capsule.emergency_deny_generation = *generation;
                 }
+                let allocation_source = data_refresh::activation_allocation_source(
+                    config, &capsule, &artifacts, &fleet_signer.verifier(),
+                )?;
+                // A queue retry must not mint different bytes while the native
+                // journal still owns a live preparation of this exact work.
+                let retry_now_ns = now_ms()?
+                    .saturating_mul(1_000_000)
+                    .max(capsule.not_before_ns);
+                let retained_preparation = agent
+                    .retained_preparation_for_retry(&capsule, &artifacts, retry_now_ns)
+                    .map_err(|error| {
+                        // Occupancy can change after the passive preflight. Only
+                        // authenticated different live custody is deferrable;
+                        // altered bytes for this capsule remain a hard failure.
+                        match retained_target::defer_for_preparation(config, target_id, Some(&capsule.capsule_id)) {
+                            Ok(true) => {
+                                eprintln!("{}", serde_json::json!({"event":"configuration_preparation_raced",
+                                    "workId":work.work_id,"targetId":target_id,"pcCode":error.pc_code(),"executionStarted":false}));
+                                RUNTIME_ARTIFACT_BUSY.to_owned()
+                            }
+                            Ok(false) => "canonical retained preparation changed".to_owned(),
+                            Err(reason) => reason,
+                        }
+                    })?;
+                let signed_capsule = if let Some((original, signed)) = retained_preparation {
+                    capsule = original;
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({"event":"canonical_preparation_original_reused",
+                        "work_id":work.work_id,"operation_id":work.operation_id,"target_id":target_id,
+                        "capsule_id":capsule.capsule_id,"expiry_extended":false})
+                    );
+                    signed
+                } else {
+                    fleet_signer
+                        .sign_capsule(&capsule)
+                        .map_err(|_| "canonical capsule signing rejected".to_owned())?
+                };
                 let capsule_digest = capsule
                     .digest()
                     .map_err(|_| "canonical capsule digest rejected".to_owned())?;
@@ -2713,24 +3107,10 @@ async fn execute_runtime(
                 .map_err(|_| "canonical ADS owner rejected".to_owned())?;
                 let prepared = coordinator
                     .prepare_versioned(
-                        fleet_signer
-                            .sign_capsule(&capsule)
-                            .map_err(|_| "canonical capsule signing rejected".to_owned())?,
+                        signed_capsule,
                         artifacts,
                         work.occurrence_id.as_deref().unwrap_or(&work.work_id),
-                        ProtectedListenerConfig {
-                            target_id,
-                            capsule_id: &capsule_id,
-                            capsule_generation,
-                            request_timeout_ms: qualified_provider.timeout_budget_millis,
-                            bind_address: &plane.config.protected_bind,
-                            port: plane.config.protected_port,
-                            pds_socket: &plane.config.pds_socket,
-                            broker_socket: &plane.config.broker_socket,
-                            certificate_file: &plane.config.protected_certificate,
-                            private_key_file: &plane.config.protected_key,
-                            workload_ca_file: &plane.config.workload_ca,
-                        },
+                        listener,
                         xds_version_digest.clone(),
                         preparation_now_ns,
                     )
@@ -2740,16 +3120,98 @@ async fn execute_runtime(
                             error.pc_code()
                         )
                     })?;
-                plane.wait_for_ack(target_id).await?;
-                let discovery =
-                    discovery::ActivationDiscovery::fence(pool, config, target_id).await?;
-                // Preparation, ADS and journal handoff can consume publication validity.
-                // Decline before consuming the effect; never extend the signed deadline.
-                activation_observation::require_activation_budget(
-                    capsule.hard_expiry_ns,
-                    now_ms()?.saturating_mul(1_000_000),
-                )?;
-                let execution_attempt_id = mark_effect_started(pool, work, config).await?;
+                let ack = tokio::time::timeout_at(deadline, plane.wait_for_ack(target_id))
+                    .await.unwrap_or_else(|_| Err(XDS_ACK_PENDING.to_owned()));
+                if let Err(error) = ack {
+                    coordinator.fail_before_activation(&prepared)
+                        .map_err(|_| "unacknowledged preparation abort rejected")?;
+                    return Err(error);
+                }
+                if let Err(error) = activation_lifetime::require(capsule.hard_expiry_ns, now_ms()?.saturating_mul(1_000_000)) {
+                    coordinator.fail_before_activation(&prepared)
+                        .map_err(|_| "near-expiry preparation abort rejected")?;
+                    return Err(error);
+                }
+                // Acquire the final grant fence only after ADS, and compare the
+                // complete invocation against the previously validated candidate.
+                let final_profile: WorkerResult<()> = async {
+                    if let Some(base) = base_policy {
+                        let current = cigl_activation::prepare(pool, config, work).await?
+                            .ok_or("CIGL activation source disappeared during preparation")?;
+                        let compiled = current.sources.bind_invocation(base)
+                            .map_err(|_| "CIGL activation source changed during preparation")?;
+                        let reviewed = contract_policies.as_ref().ok_or("CIGL preflight policy unavailable")?;
+                        if compiled.configuration_cbor != reviewed.configuration_cbor
+                            || compiled.policy_cbor != reviewed.policy_cbor
+                        {
+                            return Err("CIGL activation source changed during preparation".into());
+                        }
+                        profile_activation = Some(current);
+                    }
+                    Ok(())
+                }.await;
+                if let Err(reason) = final_profile {
+                    coordinator.fail_before_activation(&prepared)
+                        .map_err(|_| "profile preparation abort rejected")?;
+                    return Err(reason);
+                }
+                let mut discovery = match discovery::ActivationDiscovery::fence(pool, config, target_id).await {
+                    Ok(discovery) => discovery,
+                    Err(error) => {
+                        coordinator.fail_before_activation(&prepared)
+                            .map_err(|_| "discovery preparation abort rejected")?;
+                        return Err(error);
+                    }
+                };
+                if needs_identity {
+                    // Check the actual signed preparation, including retained preparations.
+                    match identity_publication::pin_for_activation(pool, config, work, &capsule).await {
+                        Ok(pin) => identity_pin = Some(pin),
+                        Err(error) => {
+                            discovery.release().await?;
+                            coordinator.fail_before_activation(&prepared)
+                                .map_err(|_| "identity preparation abort rejected")?;
+                            return Err(error);
+                        }
+                    }
+                }
+                // Commit the durable intent before retaining the exclusive source
+                // fence on another connection. Both paths invoke the same SQL
+                // owner; retaining it first makes the worker contend with itself.
+                // A committed intent is not activation authority: the fresh exact
+                // source fence below remains held through native activation.
+                if tokio::time::Instant::now() >= deadline {
+                    coordinator.fail_before_activation(&prepared)
+                        .map_err(|_| "cutover deadline abort rejected")?;
+                    discovery.release().await?;
+                    return Err(RUNTIME_ARTIFACT_BUSY.into());
+                }
+                let execution_attempt_id = match mark_effect_started(pool, work, config).await {
+                    Ok(id) => id,
+                    Err(error) => {
+                        // The durable marker can be uncertain, but activation
+                        // has not issued a token. Keep the marker's original
+                        // reconciliation result and retire only this staging.
+                        coordinator.fail_before_activation(&prepared)
+                            .map_err(|_| execution_intent::RECONCILE)?;
+                        discovery.release().await.map_err(|_| execution_intent::RECONCILE)?;
+                        return Err(error);
+                    }
+                };
+                if let Err(error) = discovery.retain_input(work, deadline).await {
+                    discovery.release().await?;
+                    coordinator.fail_before_activation(&prepared)
+                        .map_err(|_| "input-change controller fence rejected")?;
+                    eprintln!("{}", serde_json::json!({"event":"activation_final_input_rejected", "workId":work.work_id,"intentCommitted":true,"reason":error}));
+                    return Err(execution_intent::RECONCILE.into());
+                }
+                if tokio::time::Instant::now() >= deadline ||
+                    activation_lifetime::require(capsule.hard_expiry_ns, now_ms()?.saturating_mul(1_000_000)).is_err() {
+                    coordinator.fail_before_activation(&prepared)
+                        .map_err(|_| execution_intent::RECONCILE)?;
+                    discovery.release().await?;
+                    return Err(execution_intent::RECONCILE.into());
+                }
                 let activation_now_ns = now_ms()?.saturating_mul(1_000_000);
                 let signed_receipt = discovery.activate(plane, target_id, || {
                     coordinator
@@ -2790,24 +3252,25 @@ async fn execute_runtime(
                     .bootstrap_for_activation(&plane.target_identity(target_id)?, &capsule)
                     .await?;
                 if let Some(custody) = &source_custody {
-                    write_target_bootstrap(
-                        &Path::new("/runtime/target-bootstrap").join(target_id),
-                        source_activation::bootstrap(
+                    let mut bootstrap = source_activation::bootstrap(
                             work,
                             config,
                             custody,
                             &capsule,
                             renewed.map(|(_, delivery)| delivery),
                             target_disposition,
-                        )?,
-                        config.fleet_key,
-                    )?;
+                        )?;
+                    bootstrap.allocation_delivery = allocation_delivery.clone();
+                    data_refresh::publish_allocation_bootstrap(pool, config, bootstrap, allocation_source.as_ref()).await?;
                 } else if let Some((routing, custody)) =
                     routing_publication.as_ref().zip(governed_custody.as_ref())
                 {
-                    write_target_bootstrap(
-                        &Path::new("/runtime/target-bootstrap").join(target_id),
+                    data_refresh::publish_allocation_bootstrap(
+                        pool,
+                        config,
                         TargetBootstrapManifest {
+                            artifact_capacity_bytes: Some(config.artifact_capacity_bytes),
+                            data_refresh: None,
                             version: 1,
                             participant_id: work.participant_id.clone(),
                             privacy_domain_id: work.privacy_domain_id.clone(),
@@ -2840,11 +3303,12 @@ async fn execute_runtime(
                             protected_class_set_digest: protected_class_set_digest(),
                             source_only: false,
                             emergency_delivery: renewed.map(|(_, delivery)| delivery),
+                            allocation_delivery: allocation_delivery.clone(),
                             suspended_for_work: None,
                             target_disposition: Some(target_disposition),
                         },
-                        config.fleet_key,
-                    )?;
+                        allocation_source.as_ref(),
+                    ).await?;
                 } else {
                     retire_target_bootstrap(
                         &Path::new("/runtime/target-bootstrap").join(target_id),
@@ -3033,7 +3497,7 @@ async fn execute_runtime(
     // The effect and its observation are durable. Release the old profile TX
     // before the native confirmation independently acquires current sources;
     // holding both would contend with this same worker's CIGL fence.
-    if let Some(prepared) = profile_activation {
+    if let Some(prepared) = profile_activation.take() {
         prepared.release().await?;
     }
     if matches!(persistence, ExecutionPersistence::Durable(_)) {
@@ -3046,6 +3510,11 @@ async fn execute_runtime(
                 disposition_restore::ConfirmationMode::OriginalObservation,
             )
             .await?;
+        }
+        // The independent admission has revalidated the same head. Never
+        // keep a publication locked while waiting for a protected request.
+        if let Some(pin) = identity_pin {
+            pin.rollback().await.map_err(|_| "activation identity release unavailable")?;
         }
         let observed_at_ms = if profiled || governed_confirmation {
             let receipt = RuntimeWireSigner::from_secret_bytes(config.agent_key)
@@ -3090,6 +3559,118 @@ async fn execute_runtime(
         }
     }
     Ok((capsule_digest, receipt_value, receipt_digest))
+    }.await;
+    if let Some(prepared) = profile_activation.take() {
+        prepared.rollback().await?;
+    }
+    result
+}
+
+fn native_source_admission_failure(
+    error: &openpc_fleet_controller::runtime_artifact_source::SourceCustodyError,
+) -> &'static str {
+    match error {
+        openpc_fleet_controller::runtime_artifact_source::SourceCustodyError::Busy => {
+            RUNTIME_ARTIFACT_BUSY
+        }
+        _ => "native source custody unavailable",
+    }
+}
+
+async fn withdraw_for_cutover(
+    pool: &PgPool,
+    config: &Config,
+    work: &ClaimedWork,
+    plane: &RuntimePlane,
+    acknowledgement_deadline: tokio::time::Instant,
+) -> WorkerResult<()> {
+    if work.predecessor_digest.is_some() {
+        require_work_configuration(work, config)?;
+        let target = work.target_id.as_deref().ok_or("runtime target missing")?;
+        let peer = plane.register_target(target)?;
+        if retained_target::defer_for_preparation(
+            config,
+            target,
+            work.generation_id.as_deref(),
+        )? && !retained_target::can_reconcile_preparation(pool, config, work, target).await? {
+            eprintln!(
+                "{}",
+                serde_json::json!({"event":"configuration_preparation_occupied",
+                "workId":work.work_id,"targetId":target,"executionStarted":false})
+            );
+            return Err(activation_lifetime::PREPARATION_OCCUPIED.into());
+        }
+        let disposition = plane
+            .disposition
+            .as_ref()
+            .ok_or("target disposition installation unavailable")?;
+        let mut prior =
+            match prior_target_manifest(config, target, work.predecessor_digest.as_ref())? {
+                Some(prior) => prior,
+                None => startup_handoff::reconstruct(pool, config, work, plane).await?,
+            };
+        if prior.target_disposition.is_none() {
+            let retained = retained_target::read_installed(config, target)
+                .map_err(|_| "target disposition original custody unavailable")?;
+            if retained
+                .capsule
+                .digest()
+                .map_err(|_| "target disposition capsule rejected")?
+                != prior.capsule_digest
+            {
+                return Err("target disposition original capsule changed".into());
+            }
+            prior.target_disposition = Some(
+                disposition
+                    .bootstrap_for_activation(&peer, &retained.capsule)
+                    .await?,
+            );
+            let mut prior_tx = pool
+                .begin()
+                .await
+                .map_err(|_| "prior source transaction unavailable")?;
+            set_context(&mut prior_tx, config).await?;
+            record_bootstrap_source_restriction(
+                &mut prior_tx,
+                &plane.source_custody,
+                &prior,
+                "prior-bootstrap-binding",
+            )
+            .await?;
+            write_target_bootstrap(
+                &Path::new("/runtime/target-bootstrap").join(target),
+                prior,
+                config.fleet_key,
+            )?;
+        }
+        // Commit pending denial before acquiring CIGL/source/evidence
+        // fences. Bootstrap custody metadata above cannot authorize serving;
+        // no activation effect precedes exact ACK.
+        loop {
+            let acknowledged = disposition
+                .publish_activation_withdrawal(&peer, &work.work_id, &config.worker_id)
+                .await?;
+            // Native ACK can arrive before a retry. It never skips the
+            // foreign-suspension handoff before execution/profile fences.
+            if retained_target::finish_withdrawal_handoff(
+                acknowledged,
+                acknowledgement_deadline,
+                retained_target::adopt_expired_suspension(pool, config, work, plane),
+            )
+            .await?
+            {
+                break;
+            }
+            if tokio::time::Instant::now() >= acknowledgement_deadline {
+                return Err(TARGET_DISPOSITION_PENDING.into());
+            }
+            // Reconcile the same original admission while the lease and
+            // authority are live. Returning immediately would postpone a
+            // normal ACK until lease expiry and consume freshness needlessly.
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+    Ok(())
 }
 
 async fn execute(
@@ -3120,82 +3701,32 @@ async fn execute(
             },
         )
         .await
-        .map_err(|_| "native source custody unavailable")?;
+        .map_err(|error| {
+            let disposition = native_source_admission_failure(&error);
+            eprintln!(
+                "{}",
+                serde_json::json!({"event":"native_source_consumer_rejected",
+                    "workId":work.work_id,"workKind":work.work_kind,
+                    "targetId":work.target_id,"sourceError":format!("{error:?}"),
+                    "disposition":disposition,"executionStarted":false})
+            );
+            disposition
+        })?;
     source_tx
         .commit()
         .await
         .map_err(|_| "native source transaction unavailable")?;
     if work.work_kind == "RUNTIME_ACTIVATION" {
-        if work.predecessor_digest.is_some() {
-            require_work_configuration(work, config)?;
-            let target = work.target_id.as_deref().ok_or("runtime target missing")?;
-            let peer = plane.register_target(target)?;
-            let disposition = plane
-                .disposition
-                .as_ref()
-                .ok_or("target disposition installation unavailable")?;
-            let mut prior =
-                prior_target_manifest(config, target, work.predecessor_digest.as_ref())?
-                    .ok_or("target disposition original bootstrap missing")?;
-            if prior.target_disposition.is_none() {
-                let retained = retained_target::read_installed(config, target)
-                    .map_err(|_| "target disposition original custody unavailable")?;
-                if retained
-                    .capsule
-                    .digest()
-                    .map_err(|_| "target disposition capsule rejected")?
-                    != prior.capsule_digest
-                {
-                    return Err("target disposition original capsule changed".into());
-                }
-                prior.target_disposition = Some(
-                    disposition
-                        .bootstrap_for_activation(&peer, &retained.capsule)
-                        .await?,
-                );
-                let mut prior_tx = pool
-                    .begin()
-                    .await
-                    .map_err(|_| "prior source transaction unavailable")?;
-                set_context(&mut prior_tx, config).await?;
-                record_bootstrap_source_restriction(
-                    &mut prior_tx,
-                    &plane.source_custody,
-                    &prior,
-                    "prior-bootstrap-binding",
-                )
-                .await?;
-                write_target_bootstrap(
-                    &Path::new("/runtime/target-bootstrap").join(target),
-                    prior,
-                    config.fleet_key,
-                )?;
-            }
-            // Commit pending denial before acquiring CIGL/source/evidence
-            // fences. Bootstrap custody metadata above cannot authorize serving;
-            // no activation effect precedes exact ACK.
-            let acknowledgement_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-            loop {
-                if disposition
-                    .publish_activation_withdrawal(&peer, &work.work_id, &config.worker_id)
-                    .await?
-                {
-                    break;
-                }
-                if tokio::time::Instant::now() >= acknowledgement_deadline {
-                    return Err(TARGET_DISPOSITION_PENDING.into());
-                }
-                // Reconcile the same original admission while the lease and
-                // authority are live. Returning immediately would postpone a
-                // normal ACK until lease expiry and consume freshness needlessly.
-                tokio::time::sleep(Duration::from_millis(250)).await;
-            }
-        }
-        let (capsule, receipt, receipt_digest) = execute_runtime(
+        let prepared =
+            prepare_runtime_policy(ExecutionPersistence::Durable(pool), work, config).await?;
+        activation_lifetime::preflight(pool, config, work)
+            .await?;
+        let (capsule, receipt, receipt_digest) = execute_runtime_prepared(
             ExecutionPersistence::Durable(pool),
             work,
             config,
             Some(plane),
+            prepared,
         )
         .await?;
         Ok((Some(capsule), receipt, receipt_digest))
@@ -3216,11 +3747,19 @@ async fn execute(
               where p.provider_profile_id=$1::text::uuid and p.state='SHADOW'
                 and p.behavior_fingerprint=$2 and o.input_digest=$2
                 and o.configuration_digest=$3 and p.revision=o.observed_revision+1
-                and o.state='OBSERVED' and o.valid_until>clock_timestamp()"#,
+                and o.state='OBSERVED' and o.valid_until>clock_timestamp()
+                and exists (select 1 from control.mutation_candidate c
+                  where c.consumed_operation_id=$4::text::uuid and c.participant_id=p.participant_id
+                    and c.privacy_domain_id=p.privacy_domain_id and c.resource_id=p.provider_profile_id
+                    and c.catalog_operation_id='CFG-OP-QUALIFY-PROVIDER-PROFILE'
+                    and c.action_intent_id='ACT-PROVIDER_APPROVE_QUALIFICATION-V1'
+                    and c.state='CONSUMED' and c.expected_revision=o.observed_revision
+                    and c.candidate_document->>'inputDigest'=o.input_digest)"#,
             )
             .bind(&work.resource_id)
             .bind(&work.input_digest)
             .bind(format!("sha256:{}", work.configuration_digest.as_str()))
+            .bind(&work.operation_id)
             .fetch_one(&mut *transaction)
             .await
             .map_err(|_| "reviewed provider observation unavailable")?;
@@ -3244,7 +3783,7 @@ async fn reconcile_runtime_observation(
     work: &ClaimedWork,
     config: &Config,
     plane: &RuntimePlane,
-) -> WorkerResult<Option<WorkCompletion>> {
+) -> WorkerResult<Option<(Digest, Value, Digest)>> {
     let execution_attempt_id = work
         .execution_attempt_id
         .as_deref()
@@ -3347,6 +3886,20 @@ async fn reconcile_runtime_observation(
         {
             return Err("observed canonical receipt binding rejected".into());
         }
+        if work.predecessor_digest.is_some() {
+            let original = retained_target::read_installed(config, target_id)
+                .map_err(|_| "activation identity journal unavailable")?;
+            if original.manifest.capsule_digest != capsule_digest || original.activation_receipt != signed {
+                return Err("activation identity journal mismatch".into());
+            }
+            let mut tx = result_transaction(pool, config, "RUNTIME_ACTIVATION").await?;
+            if expired_activation::undelivered(&mut tx, work).await?.is_some() {
+                return Err(expired_activation::UNDELIVERED.into());
+            }
+            if identity_publication::superseded_while_withdrawn(&mut tx, work, &original.capsule).await? {
+                return Err(expired_activation::SUPERSEDED.into());
+            }
+        }
         if profiled || source_activation::is_source_only(work) {
             cigl_activation::reconcile_observed(
                 pool,
@@ -3374,18 +3927,9 @@ async fn reconcile_runtime_observation(
                         "target_id": target_id,
                         "execution_attempt_id": execution_attempt_id,
                         "capsule_expires_at_ns": expires_at_ns.to_string(),
-                        "disposition": "verify_original_completion_or_retain_ambiguity",
+                        "disposition": "park_write_ambiguity",
                     })
                 );
-                if work.predecessor_digest.is_none() {
-                    return Ok(Some(WorkCompletion::Historical(
-                        disposition_restore::HistoricalCompletionCandidate::new(
-                            work,
-                            &capsule_digest,
-                            &receipt_digest,
-                        )?,
-                    )));
-                }
                 return Err(disposition_restore::EXPIRED_OBSERVED_ACTIVATION.into());
             }
             disposition_restore::confirm_observed(
@@ -3423,11 +3967,7 @@ async fn reconcile_runtime_observation(
             return Err("observed activation receipt binding rejected".into());
         }
     }
-    Ok(Some(WorkCompletion::Current(
-        Some(capsule_digest),
-        receipt,
-        receipt_digest,
-    )))
+    Ok(Some((capsule_digest, receipt, receipt_digest)))
 }
 
 async fn append_result_event(
@@ -3467,55 +4007,51 @@ async fn update_operation_result(
     .await
 }
 
-fn completion_uncertain(error: &str) -> bool {
-    matches!(
-        error,
-        "completion commit failed" | "result transaction begin failed"
-    ) || error.starts_with("completion rollback unconfirmed: ")
-        || error.starts_with("result fence rollback unconfirmed: ")
+fn owned_transaction_error_at(error: sqlx::Error, fallback: &'static str) -> String {
+    let category = owned_transaction_error(error);
+    if category == RUNTIME_ARTIFACT_BUSY {
+        category
+    } else {
+        fallback.into()
+    }
 }
 
-fn record_result_failure(event: &str, primary: &str) -> bool {
-    let record = format!(
-        "{}\n",
-        serde_json::json!({"event":event,"primary_error":primary})
+// Only owned database boundaries use this category; callers must finish rollback
+// before returning Busy. A commit transport error is never classified here.
+fn owned_transaction_error(error: sqlx::Error) -> String {
+    let sqlstate = error
+        .as_database_error()
+        .and_then(|database| database.code());
+    let busy = error.as_database_error().is_some_and(|database| {
+        matches!(
+            database.code().as_deref(),
+            Some("40001" | "40P01" | "55P03")
+        ) || (database.code().as_deref() == Some("P0001") && database.message() == "PC-DATA-6007")
+    });
+    eprintln!(
+        "{}",
+        serde_json::json!({"event":"runtime_owned_transaction_error",
+        "sqlstate":sqlstate,"classification":if busy { "BUSY" } else { "UNAVAILABLE" }})
     );
-    // A failed diagnostic sink must never prevent the transaction rollback.
-    std::io::Write::write_all(&mut std::io::stderr(), record.as_bytes()).is_err()
+    if busy {
+        RUNTIME_ARTIFACT_BUSY.into()
+    } else {
+        "owned runtime transaction unavailable".into()
+    }
 }
 
-async fn result_roots<'a>(
+async fn result_transaction<'a>(
     pool: &'a PgPool,
     config: &Config,
     work_kind: &str,
-) -> WorkerResult<Transaction<'a, Postgres>> {
-    result_roots_with_deadlines(pool, config, work_kind, false).await
-}
-
-async fn result_roots_with_deadlines<'a>(
-    pool: &'a PgPool,
-    config: &Config,
-    work_kind: &str,
-    maintenance: bool,
 ) -> WorkerResult<Transaction<'a, Postgres>> {
     let mut transaction = pool
         .begin()
         .await
         .map_err(|_| "result transaction begin failed".to_owned())?;
-    if maintenance {
-        for setting in [
-            "set local TimeZone='UTC'",
-            "set local lock_timeout='2s'",
-            "set local statement_timeout='10s'",
-            "set local idle_in_transaction_session_timeout='15s'",
-        ] {
-            sqlx::query(setting)
-                .execute(&mut *transaction)
-                .await
-                .map_err(|_| "maintenance database deadline unavailable")?;
-        }
-    }
     let result: WorkerResult<()> = async {
+    sqlx::query("set local lock_timeout='5s'").execute(&mut *transaction).await
+        .map_err(owned_transaction_error)?;
     // All results retain the Participant root before generation/resource locks
     // and outbox FK checks. Runtime results additionally retain grant sources.
     sqlx::query("select openpc.set_request_context('PARTICIPANT',$1::text::uuid,$2::text::uuid,uuidv7(),'ACT-CIGL_ANALYSES_READ_RESOURCE-V1',false)")
@@ -3532,182 +4068,154 @@ async fn result_roots_with_deadlines<'a>(
         .await
         .map_err(|_| "result Participant fence rejected")?;
     if work_kind == "RUNTIME_ACTIVATION" {
-        openpc_fleet_controller::cigl_publication::profile_invalidation::lock_sources(
-            &mut transaction,
-        )
-        .await
-        .map_err(|_| "result source fence rejected".to_owned())?;
+        // Participant root is already retained above. Use the existing fail-fast
+        // grant owner so another source transaction cannot stall settlement.
+        let isolation: String = sqlx::query_scalar(
+            "select current_setting('transaction_isolation') from openpc.lock_cigl_grant_sources(true)",
+        ).fetch_one(&mut *transaction).await.map_err(owned_transaction_error)?;
+        if isolation != "read committed" {
+            return Err("result source isolation rejected".into());
+        }
     }
     set_context(&mut transaction, config).await?;
+    let acquired: bool = sqlx::query_scalar("select pg_try_advisory_xact_lock(hashtextextended('openpc-policy-generations:'||$1||':'||$2,0))")
+        .bind(&config.participant_id).bind(&config.privacy_domain_id)
+        .fetch_one(&mut *transaction).await.map_err(owned_transaction_error)?;
+    if !acquired {
+        return Err(RUNTIME_ARTIFACT_BUSY.into());
+    }
     Ok(())
     }.await;
-    if let Err(error) = result {
-        let diagnostic_failed = record_result_failure("result_fence_failed", &error);
-        if transaction.rollback().await.is_err() {
-            return Err(format!(
-                "result fence rollback unconfirmed: {}",
-                serde_json::json!({"primary":error,"diagnosticFailed":diagnostic_failed})
-            ));
+    match result {
+        Ok(()) => Ok(transaction),
+        Err(error) => {
+            transaction
+                .rollback()
+                .await
+                .map_err(|_| "result transaction rollback failed")?;
+            Err(error)
         }
-        return Err(error);
     }
-    Ok(transaction)
 }
 
-async fn result_transaction<'a>(
-    pool: &'a PgPool,
+const XDS_ACK_PENDING: &str = "runtime xDS acknowledgement pending";
+
+const SETTLEMENT_PENDING: &str = "original runtime settlement pending";
+
+async fn settlement_readback(
+    pool: &PgPool,
     config: &Config,
-    work_kind: &str,
-) -> WorkerResult<Transaction<'a, Postgres>> {
-    let mut transaction = result_roots(pool, config, work_kind).await?;
-    sqlx::query("select pg_advisory_xact_lock(hashtextextended('openpc-policy-generations:'||openpc.current_participant_id()::text||':'||openpc.current_privacy_domain_id()::text,0))")
-        .execute(&mut *transaction).await.map_err(|_| "result generation fence unavailable")?;
-    Ok(transaction)
+    work: &ClaimedWork,
+) -> Option<(String, bool, Option<String>)> {
+    let mut tx = pool.begin().await.ok()?;
+    let result: WorkerResult<(String, bool, Option<String>)> = async {
+        sqlx::query("set transaction read only").execute(&mut *tx).await
+            .map_err(|_| "settlement readback unavailable")?;
+        set_context(&mut tx, config).await?;
+        sqlx::query_as("select state::text,execution_started_at is null and execution_attempt_id is null,result_receipt_digest from control.configuration_work where configuration_work_id=$1::text::uuid and operation_id=$2::text::uuid and participant_id=$3::text::uuid and privacy_domain_id=$4::text::uuid")
+            .bind(&work.work_id).bind(&work.operation_id).bind(&work.participant_id)
+            .bind(&work.privacy_domain_id).fetch_one(&mut *tx).await
+            .map_err(|_| "settlement original readback unavailable".into())
+    }.await;
+    tx.rollback().await.ok()?;
+    result.ok()
 }
 
 async fn complete(
     pool: &PgPool,
     work: &ClaimedWork,
     config: &Config,
-    plane: &RuntimePlane,
-    input: WorkCompletion,
-) -> WorkerResult<()> {
-    let mut transaction = result_roots(pool, config, &work.work_kind).await?;
-    let result = async {
-        let resolved = resolve_completion(&mut transaction, work, config, plane, input).await?;
-        complete_in(&mut transaction, work, config, resolved).await
-    }
-    .await;
-    match result {
-        Ok(()) => transaction
-            .commit()
-            .await
-            .map_err(|_| "completion commit failed".to_owned()),
-        Err(error) => {
-            let diagnostic_failed = record_result_failure("completion_failed", &error);
-            if transaction.rollback().await.is_err() {
-                return Err(format!(
-                    "completion rollback unconfirmed: {}",
-                    serde_json::json!({"primary":error,"diagnosticFailed":diagnostic_failed})
-                ));
-            }
-            Err(error)
-        }
-    }
-}
-
-struct ResolvedCompletion {
-    capsule_value: Option<Digest>,
+    capsule_digest: Option<&Digest>,
     receipt: Value,
-    digest_value: Digest,
-    observed_at: Option<String>,
-    historical: bool,
-}
-
-async fn resolve_completion(
-    transaction: &mut Transaction<'_, Postgres>,
-    work: &ClaimedWork,
-    config: &Config,
-    plane: &RuntimePlane,
-    input: WorkCompletion,
-) -> WorkerResult<ResolvedCompletion> {
-    let historical = matches!(&input, WorkCompletion::Historical(_));
-    let (capsule_value, receipt, digest_value, observed_at) = match input {
-        WorkCompletion::Current(capsule, receipt, digest) => (capsule, receipt, digest, None),
-        WorkCompletion::Historical(candidate) => {
-            let verified = candidate
-                .verify_in(transaction, config, plane, work)
-                .await?;
-            let ns = verified.observed_at_ns();
-            (
-                Some(verified.capsule_digest().clone()),
-                verified.receipt().clone(),
-                verified.receipt_digest().clone(),
-                Some(format!(
-                    "{}.{:06} seconds",
-                    ns / 1_000_000_000,
-                    (ns % 1_000_000_000) / 1_000
-                )),
-            )
-        }
-    };
-    Ok(ResolvedCompletion {
-        capsule_value,
-        receipt,
-        digest_value,
-        observed_at,
-        historical,
-    })
-}
-
-async fn complete_in(
-    transaction: &mut Transaction<'_, Postgres>,
-    work: &ClaimedWork,
-    config: &Config,
-    resolved: ResolvedCompletion,
+    receipt_digest: &Digest,
 ) -> WorkerResult<()> {
-    let ResolvedCompletion {
-        capsule_value,
-        receipt,
-        digest_value,
-        observed_at,
-        historical,
-    } = resolved;
-    set_context(transaction, config).await?;
-    sqlx::query("select pg_advisory_xact_lock(hashtextextended('openpc-policy-generations:'||openpc.current_participant_id()::text||':'||openpc.current_privacy_domain_id()::text,0))")
-        .execute(&mut **transaction).await.map_err(|_| "result generation fence unavailable")?;
-    let capsule_digest = capsule_value.as_ref();
-    let receipt_digest = &digest_value;
+    for attempt in 1..=3 {
+        match complete_once(
+            pool,
+            work,
+            config,
+            capsule_digest,
+            receipt.clone(),
+            receipt_digest,
+        )
+        .await
+        {
+            Err(error) if error == RUNTIME_ARTIFACT_BUSY && attempt < 3 => {
+                tokio::time::sleep(Duration::from_millis(25 * attempt)).await;
+            }
+            Err(error) if error == "completion commit failed" => {
+                // The native observation already exists. Only exact committed
+                // result readback can turn an uncertain commit into success.
+                if let Some((state, _, digest)) = settlement_readback(pool, config, work).await {
+                    if state == "COMPLETED"
+                        && digest == Some(format!("sha256:{}", receipt_digest.as_str()))
+                    {
+                        return Ok(());
+                    }
+                }
+                return Err(SETTLEMENT_PENDING.into());
+            }
+            result => return result,
+        }
+    }
+    Err(RUNTIME_ARTIFACT_BUSY.into())
+}
+
+async fn complete_once(
+    pool: &PgPool,
+    work: &ClaimedWork,
+    config: &Config,
+    capsule_digest: Option<&Digest>,
+    receipt: Value,
+    receipt_digest: &Digest,
+) -> WorkerResult<()> {
     let payload =
         canonical_bytes(&receipt).map_err(|_| "result receipt encoding rejected".to_owned())?;
-    let source_revision = source_revision::lock(transaction, work).await?;
+    let mut transaction = result_transaction(pool, config, &work.work_kind).await?;
+    let result: WorkerResult<()> = async {
+    let source_revision = source_revision::lock(&mut transaction, work).await?;
     if let Some(revision) = &source_revision {
         revision.require_current()?;
     }
     if work.work_kind == "PROJECTION_VALIDATION" {
-        projection_admission::assert_current(transaction, work, &receipt).await?;
+        projection_admission::assert_current(&mut transaction, work, &receipt).await?;
     }
     let event_id: String = sqlx::query_scalar("select uuidv7()::text")
-        .fetch_one(&mut **transaction)
+        .fetch_one(&mut *transaction)
         .await
-        .map_err(|_| "result event id unavailable".to_owned())?;
+        .map_err(|error| owned_transaction_error_at(error, "result event id unavailable"))?;
     let work_count = sqlx::query(
-        "update control.configuration_work set state='COMPLETED',lease_owner=null,lease_until=null,reconcile_after=null,result_receipt=$1,result_receipt_digest=$2,result_event_id=$3::text::uuid,last_error_code=null,completed_at=clock_timestamp(),updated_at=clock_timestamp() where configuration_work_id=$4::text::uuid and state='LEASED' and lease_owner=$5 and (not $6::boolean or (lease_until>clock_timestamp() and execution_attempt_id=$7::text::uuid and runtime_configuration_generation_id=$8::text::uuid and runtime_target_id=$9::text::uuid and configuration_digest=$10 and attempt_count=$11))",
+        "update control.configuration_work set state='COMPLETED',lease_owner=null,lease_until=null,reconcile_after=null,result_receipt=$1,result_receipt_digest=$2,result_event_id=$3::text::uuid,last_error_code=null,completed_at=clock_timestamp(),updated_at=clock_timestamp() where configuration_work_id=$4::text::uuid and state='LEASED' and lease_owner=$5",
     )
     .bind(&receipt)
     .bind(format!("sha256:{}", receipt_digest.as_str()))
     .bind(&event_id)
     .bind(&work.work_id)
     .bind(&config.worker_id)
-    .bind(historical)
-    .bind(work.execution_attempt_id.as_deref())
-    .bind(work.generation_id.as_deref())
-    .bind(work.target_id.as_deref())
-    .bind(format!("sha256:{}",work.configuration_digest.as_str()))
-    .bind(work.attempt_count)
-    .execute(&mut **transaction)
+    .execute(&mut *transaction)
     .await
-    .map_err(|_| "work completion failed".to_owned())?
+    .map_err(|error| owned_transaction_error_at(error, "work completion failed"))?
     .rows_affected();
     if work_count != 1 {
         return Err("completion compare-and-set rejected".into());
     }
     let revision: i64 = match work.work_kind.as_str() {
         "PROVIDER_QUALIFICATION" => sqlx::query_scalar(
-            "update control.provider_profile p set state='QUALIFIED',revision=revision+1,updated_at=clock_timestamp() where p.provider_profile_id=$1::text::uuid and p.state='SHADOW' and p.behavior_fingerprint=$2 and exists (select 1 from control.provider_probe_observation o where o.observation_id=p.qualification_observation_id and o.provider_profile_id=p.provider_profile_id and o.participant_id=p.participant_id and o.privacy_domain_id=p.privacy_domain_id and o.state='OBSERVED' and o.input_digest=$2 and o.configuration_digest=$3 and o.observation_id::text=$4 and o.observation_digest=$5 and p.revision=o.observed_revision+1 and o.valid_until>clock_timestamp()) returning revision::bigint",
+            "update control.provider_profile p set state='QUALIFIED',revision=revision+1,updated_at=clock_timestamp() where p.provider_profile_id=$1::text::uuid and p.state='SHADOW' and p.behavior_fingerprint=$2 and exists (select 1 from control.provider_probe_observation o where o.observation_id=p.qualification_observation_id and o.provider_profile_id=p.provider_profile_id and o.participant_id=p.participant_id and o.privacy_domain_id=p.privacy_domain_id and o.state='OBSERVED' and o.input_digest=$2 and o.configuration_digest=$3 and o.observation_id::text=$4 and o.observation_digest=$5 and p.revision=o.observed_revision+1 and o.valid_until>clock_timestamp() and exists (select 1 from control.mutation_candidate c where c.consumed_operation_id=$6::text::uuid and c.participant_id=p.participant_id and c.privacy_domain_id=p.privacy_domain_id and c.resource_id=p.provider_profile_id and c.catalog_operation_id='CFG-OP-QUALIFY-PROVIDER-PROFILE' and c.action_intent_id='ACT-PROVIDER_APPROVE_QUALIFICATION-V1' and c.state='CONSUMED' and c.expected_revision=o.observed_revision and c.candidate_document->>'inputDigest'=o.input_digest)) returning revision::bigint",
         )
         .bind(&work.resource_id)
         .bind(&work.input_digest)
         .bind(format!("sha256:{}",work.configuration_digest.as_str()))
         .bind(receipt.get("liveObservationId").and_then(Value::as_str))
         .bind(receipt.get("liveObservationDigest").and_then(Value::as_str))
-        .fetch_one(&mut **transaction)
+        .bind(&work.operation_id)
+        .fetch_one(&mut *transaction)
         .await
-        .map_err(|_| "provider completion rejected".to_owned())?,
+        .map_err(|error| owned_transaction_error_at(error, "provider completion rejected"))?,
         "INDEXER_ADMISSION" | "PROJECTION_VALIDATION" => source_revision
             .as_ref()
             .ok_or_else(|| "source revision missing".to_owned())?
-            .finish(transaction, work, true)
+            .finish(&mut transaction, work, true)
             .await?,
         "RUNTIME_ACTIVATION" => {
             let generation_id = work
@@ -3729,19 +4237,18 @@ async fn complete_in(
             let capsule_digest = capsule_digest
                 .ok_or_else(|| "runtime capsule digest missing".to_owned())?;
             let generation_count = sqlx::query(
-                "update control.runtime_configuration_generation set state='ACTIVE',activated_at=coalesce(timestamptz 'epoch'+$2::text::interval,clock_timestamp()),revision=revision+1 where runtime_configuration_generation_id=$1::text::uuid and state='ACTIVATING'",
+                "update control.runtime_configuration_generation set state='ACTIVE',activated_at=clock_timestamp(),revision=revision+1 where runtime_configuration_generation_id=$1::text::uuid and state='ACTIVATING'",
             )
             .bind(generation_id)
-            .bind(observed_at.as_deref())
-            .execute(&mut **transaction)
+            .execute(&mut *transaction)
             .await
-            .map_err(|_| "generation completion failed".to_owned())?
+            .map_err(|error| owned_transaction_error_at(error, "generation completion failed"))?
             .rows_affected();
             if generation_count != 1 {
                 return Err("generation completion compare-and-set rejected".into());
             }
             let target_revision: i64 = sqlx::query_scalar(
-                "update control.runtime_target set desired_generation_digest=$1,active_generation_digest=$1,xds_version_digest=$2,state='ACTIVE_MATCHED',observed_at=case when $7::text is null then clock_timestamp() else greatest(observed_at,timestamptz 'epoch'+$7::text::interval) end,revision=revision+1,updated_at=clock_timestamp() where runtime_target_id=$3::text::uuid and ((state='STAGING' and desired_generation_digest=$4) or ($5 and state='FAILED' and active_generation_digest=$6)) returning revision::bigint",
+                "update control.runtime_target set desired_generation_digest=$1,active_generation_digest=$1,xds_version_digest=$2,state='ACTIVE_MATCHED',observed_at=clock_timestamp(),revision=revision+1,updated_at=clock_timestamp() where runtime_target_id=$3::text::uuid and ((state='STAGING' and desired_generation_digest=$4) or ($5 and state='FAILED' and active_generation_digest=$6)) returning revision::bigint",
             )
             .bind(format!("sha256:{}", capsule_digest.as_str()))
             .bind(format!("sha256:{}", xds_version_digest.as_str()))
@@ -3753,10 +4260,9 @@ async fn complete_in(
                     .as_ref()
                     .map(|digest| format!("sha256:{}", digest.as_str())),
             )
-            .bind(observed_at.as_deref())
-            .fetch_one(&mut **transaction)
+            .fetch_one(&mut *transaction)
             .await
-            .map_err(|_| "target completion rejected".to_owned())?;
+            .map_err(|error| owned_transaction_error_at(error, "target completion rejected"))?;
             {
                 let mapped = sqlx::query(
                     "update control.policy_activation_occurrence_target set state=case phase when 'ROLLBACK' then 'ROLLED_BACK' else 'ACTIVE_MATCHED' end,observed_generation_digest=$1,activation_receipt_digest=$2,updated_at=clock_timestamp() where participant_id=$3::text::uuid and privacy_domain_id=$4::text::uuid and configuration_work_id=$5::text::uuid and state in ('STAGING','WRITE_AMBIGUITY') returning activation_occurrence_id::text,phase",
@@ -3766,9 +4272,9 @@ async fn complete_in(
                 .bind(&work.participant_id)
                 .bind(&work.privacy_domain_id)
                 .bind(&work.work_id)
-                .fetch_optional(&mut **transaction)
+                .fetch_optional(&mut *transaction)
                 .await
-                .map_err(|_| "activation occurrence target completion rejected".to_owned())?;
+                .map_err(|error| owned_transaction_error_at(error, "activation occurrence target completion rejected"))?;
                 if let Some(mapped) = mapped {
                     let occurrence_id: String = mapped
                         .try_get("activation_occurrence_id")
@@ -3783,9 +4289,9 @@ async fn complete_in(
                     .bind(&work.privacy_domain_id)
                     .bind(&occurrence_id)
                     .bind(&phase)
-                    .fetch_one(&mut **transaction)
+                    .fetch_one(&mut *transaction)
                     .await
-                    .map_err(|_| "activation occurrence aggregation rejected".to_owned())?;
+                    .map_err(|error| owned_transaction_error_at(error, "activation occurrence aggregation rejected"))?;
                     let aggregate_state: String = aggregate
                         .try_get("state")
                         .map_err(|_| "activation occurrence state invalid".to_owned())?;
@@ -3799,17 +4305,15 @@ async fn complete_in(
                         let target_generation_digest: Vec<u8> = aggregate
                             .try_get("target_generation_digest")
                             .map_err(|_| "target generation digest invalid".to_owned())?;
-                        if !historical {
                         sqlx::query(
                             "update control.policy_generation set state='RETIRED',active=false where participant_id=$1::text::uuid and privacy_domain_id=$2::text::uuid and active=true and policy_generation_id<>$3::text::uuid and scope_digest=(select scope_digest from control.policy_generation where participant_id=$1::text::uuid and privacy_domain_id=$2::text::uuid and policy_generation_id=$3::text::uuid)",
                         )
                         .bind(&work.participant_id)
                         .bind(&work.privacy_domain_id)
                         .bind(&policy_generation_id)
-                        .execute(&mut **transaction)
+                        .execute(&mut *transaction)
                         .await
-                        .map_err(|_| "prior policy retirement rejected".to_owned())?;
-                        }
+                        .map_err(|error| owned_transaction_error_at(error, "prior policy retirement rejected"))?;
                         let activated_generation = sqlx::query(
                             "update control.policy_generation set state='ACTIVE',active=true where participant_id=$1::text::uuid and privacy_domain_id=$2::text::uuid and policy_generation_id=$3::text::uuid and generation_digest=$4 and (state='PREPARED' or (state='ACTIVE' and active=true))",
                         )
@@ -3817,9 +4321,9 @@ async fn complete_in(
                         .bind(&work.privacy_domain_id)
                         .bind(&policy_generation_id)
                         .bind(&target_generation_digest)
-                        .execute(&mut **transaction)
+                        .execute(&mut *transaction)
                         .await
-                        .map_err(|_| "policy generation activation rejected".to_owned())?
+                        .map_err(|error| owned_transaction_error_at(error, "policy generation activation rejected"))?
                         .rows_affected();
                         if activated_generation != 1 {
                             return Err("policy generation activation compare-and-set rejected".into());
@@ -3830,9 +4334,9 @@ async fn complete_in(
                         .bind(&work.participant_id)
                         .bind(&work.privacy_domain_id)
                         .bind(&occurrence_id)
-                        .execute(&mut **transaction)
+                        .execute(&mut *transaction)
                         .await
-                        .map_err(|_| "policy activation completion rejected".to_owned())?
+                        .map_err(|error| owned_transaction_error_at(error, "policy activation completion rejected"))?
                         .rows_affected();
                         if activated_occurrence != 1 {
                             return Err("policy activation completion compare-and-set rejected".into());
@@ -3843,9 +4347,9 @@ async fn complete_in(
                         .bind(&work.participant_id)
                         .bind(&work.privacy_domain_id)
                         .bind(&release_bundle_id)
-                        .execute(&mut **transaction)
+                        .execute(&mut *transaction)
                         .await
-                        .map_err(|_| "release activation completion rejected".to_owned())?
+                        .map_err(|error| owned_transaction_error_at(error, "release activation completion rejected"))?
                         .rows_affected();
                         if activated_release != 1 {
                             return Err("release activation completion compare-and-set rejected".into());
@@ -3864,18 +4368,18 @@ async fn complete_in(
                         .bind(&work.privacy_domain_id)
                         .bind(&occurrence_id)
                         .bind(&policy_generation_id)
-                        .fetch_one(&mut **transaction)
+                        .fetch_one(&mut *transaction)
                         .await
-                        .map_err(|_| "rollback predecessor policy unavailable".to_owned())?;
+                        .map_err(|error| owned_transaction_error_at(error, "rollback predecessor policy unavailable"))?;
                         let retired_current = sqlx::query(
                             "update control.policy_generation set state='RETIRED',active=false where participant_id=$1::text::uuid and privacy_domain_id=$2::text::uuid and policy_generation_id=$3::text::uuid and state='ACTIVE' and active=true",
                         )
                         .bind(&work.participant_id)
                         .bind(&work.privacy_domain_id)
                         .bind(&policy_generation_id)
-                        .execute(&mut **transaction)
+                        .execute(&mut *transaction)
                         .await
-                        .map_err(|_| "rollback current policy retirement rejected".to_owned())?
+                        .map_err(|error| owned_transaction_error_at(error, "rollback current policy retirement rejected"))?
                         .rows_affected();
                         if retired_current != 1 {
                             return Err("rollback current policy retirement compare-and-set rejected".into());
@@ -3886,9 +4390,9 @@ async fn complete_in(
                         .bind(&work.participant_id)
                         .bind(&work.privacy_domain_id)
                         .bind(&prior_generation_id)
-                        .execute(&mut **transaction)
+                        .execute(&mut *transaction)
                         .await
-                        .map_err(|_| "rollback predecessor policy activation rejected".to_owned())?
+                        .map_err(|error| owned_transaction_error_at(error, "rollback predecessor policy activation rejected"))?
                         .rows_affected();
                         if activated_prior != 1 {
                             return Err("rollback predecessor activation compare-and-set rejected".into());
@@ -3899,9 +4403,9 @@ async fn complete_in(
                         .bind(&work.participant_id)
                         .bind(&work.privacy_domain_id)
                         .bind(&occurrence_id)
-                        .execute(&mut **transaction)
+                        .execute(&mut *transaction)
                         .await
-                        .map_err(|_| "rollback activation retirement rejected".to_owned())?
+                        .map_err(|error| owned_transaction_error_at(error, "rollback activation retirement rejected"))?
                         .rows_affected();
                         if retired_activation != 1 {
                             return Err("rollback activation retirement compare-and-set rejected".into());
@@ -3912,9 +4416,9 @@ async fn complete_in(
                         .bind(&work.participant_id)
                         .bind(&work.privacy_domain_id)
                         .bind(&release_bundle_id)
-                        .execute(&mut **transaction)
+                        .execute(&mut *transaction)
                         .await
-                        .map_err(|_| "release rollback completion rejected".to_owned())?
+                        .map_err(|error| owned_transaction_error_at(error, "release rollback completion rejected"))?
                         .rows_affected();
                         if rolled_back_release != 1 {
                             return Err("release rollback completion compare-and-set rejected".into());
@@ -3941,7 +4445,7 @@ async fn complete_in(
         _ => return Err("unsupported work result aggregate".into()),
     };
     append_result_event(
-        transaction,
+        &mut transaction,
         work,
         &event_id,
         event_type,
@@ -3950,8 +4454,22 @@ async fn complete_in(
         receipt_digest,
     )
     .await?;
-    update_operation_result(transaction, work, "SUCCEEDED", "SUCCESS", revision).await?;
+    update_operation_result(&mut transaction, work, "SUCCEEDED", "SUCCESS", revision).await?;
     Ok(())
+    }.await;
+    match result {
+        Ok(()) => transaction
+            .commit()
+            .await
+            .map_err(|_| "completion commit failed".to_owned()),
+        Err(error) => {
+            transaction
+                .rollback()
+                .await
+                .map_err(|_| "completion rollback failed")?;
+            Err(error)
+        }
+    }
 }
 
 async fn retry_or_fail(
@@ -3962,7 +4480,57 @@ async fn retry_or_fail(
     source: &openpc_fleet_controller::runtime_artifact_source::RuntimeArtifactSourceWorker,
     park_expired_observation: bool,
 ) -> WorkerResult<bool> {
-    let mut transaction = result_transaction(pool, config, &work.work_kind).await?;
+    for attempt in 1..=3 {
+        match retry_or_fail_once(
+            pool,
+            work,
+            config,
+            dependency_superseded,
+            source,
+            park_expired_observation,
+        )
+        .await
+        {
+            Err(error) if error == RUNTIME_ARTIFACT_BUSY && attempt < 3 => {
+                tokio::time::sleep(Duration::from_millis(25 * attempt)).await;
+            }
+            Err(error) if error == RUNTIME_ARTIFACT_BUSY || error == "failure commit failed" => {
+                // Preserve the original work. Uncertainty never replays its
+                // native effect or assumes that failure/restoration committed.
+                if let Some((state, unstarted, _)) = settlement_readback(pool, config, work).await {
+                    if state == "FAILED" {
+                        return Ok(unstarted && work.work_kind == "RUNTIME_ACTIVATION");
+                    }
+                }
+                eprintln!(
+                    "{}",
+                    serde_json::json!({"event":"configuration_settlement_pending","workId":work.work_id,"stage":"failure","commitUncertain":error == "failure commit failed"})
+                );
+                activation_lifetime::defer(pool, config, work).await;
+                return Ok(false);
+            }
+            result => return result,
+        }
+    }
+    Ok(false)
+}
+
+async fn retry_or_fail_once(
+    pool: &PgPool,
+    work: &ClaimedWork,
+    config: &Config,
+    dependency_superseded: bool,
+    source: &openpc_fleet_controller::runtime_artifact_source::RuntimeArtifactSourceWorker,
+    park_expired_observation: bool,
+) -> WorkerResult<bool> {
+    let mut transaction = match result_transaction(pool, config, &work.work_kind).await {
+        Ok(transaction) => transaction,
+        Err(error) if error == RUNTIME_ARTIFACT_BUSY => {
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    };
+    let result: WorkerResult<bool> = async {
     let source_revision = source_revision::lock(&mut transaction, work).await?;
     let source_superseded = source_revision
         .as_ref()
@@ -3974,7 +4542,7 @@ async fn retry_or_fail(
     .bind(&config.worker_id)
     .fetch_one(&mut *transaction)
     .await
-    .map_err(|_| "failure disposition work unavailable".to_owned())?;
+    .map_err(|error| owned_transaction_error_at(error, "failure disposition work unavailable"))?;
     let no_effect = if effect_started && work.work_kind == "RUNTIME_ACTIVATION" {
         retained_target::no_effect(&mut transaction, config, work, source).await?
     } else {
@@ -3993,7 +4561,7 @@ async fn retry_or_fail(
         .bind(park_expired_observation)
         .execute(&mut *transaction)
         .await
-        .map_err(|_| "ambiguity disposition failed".to_owned())?
+        .map_err(|error| owned_transaction_error_at(error, "ambiguity disposition failed"))?
         .rows_affected();
         if changed != 1 {
             return Err("ambiguity disposition compare-and-set rejected".into());
@@ -4006,14 +4574,14 @@ async fn retry_or_fail(
         .bind(&work.work_id)
         .execute(&mut *transaction)
         .await
-        .map_err(|_| "activation occurrence ambiguity disposition failed".to_owned())?;
+        .map_err(|error| owned_transaction_error_at(error, "activation occurrence ambiguity disposition failed"))?;
         let revision: i64 = sqlx::query_scalar(
             "select revision::bigint from control.runtime_target where runtime_target_id=$1::text::uuid",
         )
         .bind(target_id)
         .fetch_one(&mut *transaction)
         .await
-        .map_err(|_| "runtime target truth unavailable".to_owned())?;
+        .map_err(|error| owned_transaction_error_at(error, "runtime target truth unavailable"))?;
         update_operation_result(
             &mut transaction,
             work,
@@ -4022,11 +4590,7 @@ async fn retry_or_fail(
             revision,
         )
         .await?;
-        return transaction
-            .commit()
-            .await
-            .map(|_| false)
-            .map_err(|_| "ambiguity disposition commit failed".to_owned());
+        return Ok(false);
     }
     let terminal = dependency_superseded
         || source_superseded
@@ -4048,16 +4612,12 @@ async fn retry_or_fail(
         .bind(&config.worker_id)
         .execute(&mut *transaction)
         .await
-        .map_err(|_| "retry disposition failed".to_owned())?
+        .map_err(|error| owned_transaction_error_at(error, "retry disposition failed"))?
         .rows_affected();
         if changed != 1 {
             return Err("retry compare-and-set rejected".into());
         }
-        return transaction
-            .commit()
-            .await
-            .map(|_| false)
-            .map_err(|_| "retry commit failed".to_owned());
+        return Ok(false);
     }
 
     let mut receipt = serde_json::json!({
@@ -4075,9 +4635,9 @@ async fn retry_or_fail(
     let event_id: String = sqlx::query_scalar("select uuidv7()::text")
         .fetch_one(&mut *transaction)
         .await
-        .map_err(|_| "failure event id unavailable".to_owned())?;
+        .map_err(|error| owned_transaction_error_at(error, "failure event id unavailable"))?;
     let changed = sqlx::query(
-        "update control.configuration_work set state='FAILED',lease_owner=null,lease_until=null,result_receipt=$1,result_receipt_digest=$2,result_event_id=$3::text::uuid,last_error_code=$4,completed_at=clock_timestamp(),updated_at=clock_timestamp() where configuration_work_id=$5::text::uuid and state='LEASED' and lease_owner=$6",
+        "update control.configuration_work set state='FAILED',lease_owner=null,lease_until=null,reconcile_after=null,result_receipt=$1,result_receipt_digest=$2,result_event_id=$3::text::uuid,last_error_code=$4,completed_at=clock_timestamp(),updated_at=clock_timestamp() where configuration_work_id=$5::text::uuid and state='LEASED' and lease_owner=$6",
     )
     .bind(&receipt)
     .bind(format!("sha256:{}", receipt_digest.as_str()))
@@ -4087,20 +4647,34 @@ async fn retry_or_fail(
     .bind(&config.worker_id)
     .execute(&mut *transaction)
     .await
-    .map_err(|_| "failure disposition failed".to_owned())?
+    .map_err(|error| owned_transaction_error_at(error, "failure disposition failed"))?
     .rows_affected();
     if changed != 1 {
         return Err("failure compare-and-set rejected".into());
     }
 
     let revision: i64 = match work.work_kind.as_str() {
-        "PROVIDER_QUALIFICATION" => sqlx::query_scalar(
-            "update control.provider_profile set state='QUARANTINED',revision=revision+1,updated_at=clock_timestamp() where provider_profile_id=$1::text::uuid and state='SHADOW' returning revision::bigint",
-        )
-        .bind(&work.resource_id)
-        .fetch_one(&mut *transaction)
-        .await
-        .map_err(|_| "provider failure disposition rejected".to_owned())?,
+        "PROVIDER_QUALIFICATION" => {
+            let quarantined: Option<i64> = sqlx::query_scalar(
+                "update control.provider_profile p set state='QUARANTINED',revision=revision+1,updated_at=clock_timestamp() where p.provider_profile_id=$1::text::uuid and p.state='SHADOW' and exists (select 1 from control.mutation_candidate c where c.consumed_operation_id=$2::text::uuid and c.participant_id=p.participant_id and c.privacy_domain_id=p.privacy_domain_id and c.resource_id=p.provider_profile_id and c.catalog_operation_id='CFG-OP-QUALIFY-PROVIDER-PROFILE' and c.action_intent_id='ACT-PROVIDER_APPROVE_QUALIFICATION-V1' and c.state='CONSUMED' and p.revision=c.expected_revision+1 and c.candidate_document->>'inputDigest'=p.behavior_fingerprint) returning revision::bigint",
+            )
+            .bind(&work.resource_id)
+            .bind(&work.operation_id)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(|error| owned_transaction_error_at(error, "provider failure disposition rejected"))?;
+            match quarantined {
+                Some(revision) => revision,
+                None => sqlx::query_scalar(
+                    "select p.revision::bigint from control.provider_profile p join control.mutation_candidate c on c.resource_id=p.provider_profile_id and c.participant_id=p.participant_id and c.privacy_domain_id=p.privacy_domain_id where p.provider_profile_id=$1::text::uuid and c.consumed_operation_id=$2::text::uuid and c.catalog_operation_id='CFG-OP-QUALIFY-PROVIDER-PROFILE' and c.action_intent_id='ACT-PROVIDER_APPROVE_QUALIFICATION-V1' and c.state='CONSUMED' and (p.revision>c.expected_revision+1 or p.state<>'SHADOW')",
+                )
+                .bind(&work.resource_id)
+                .bind(&work.operation_id)
+                .fetch_one(&mut *transaction)
+                .await
+                .map_err(|error| owned_transaction_error_at(error, "superseded provider qualification disposition rejected"))?,
+            }
+        },
         "INDEXER_ADMISSION" | "PROJECTION_VALIDATION" => source_revision
             .as_ref()
             .ok_or_else(|| "source revision missing".to_owned())?
@@ -4121,7 +4695,7 @@ async fn retry_or_fail(
             .bind(generation_id)
             .execute(&mut *transaction)
             .await
-            .map_err(|_| "generation failure disposition failed".to_owned())?
+            .map_err(|error| owned_transaction_error_at(error, "generation failure disposition failed"))?
             .rows_affected();
             if generation_count != 1 {
                 return Err("generation failure compare-and-set rejected".into());
@@ -4132,7 +4706,7 @@ async fn retry_or_fail(
             .bind(target_id)
             .fetch_one(&mut *transaction)
             .await
-            .map_err(|_| "target failure disposition rejected".to_owned())?;
+            .map_err(|error| owned_transaction_error_at(error, "target failure disposition rejected"))?;
             sqlx::query(
                 "with mapped as (update control.policy_activation_occurrence_target set state='FAILED',updated_at=clock_timestamp() where participant_id=$1::text::uuid and privacy_domain_id=$2::text::uuid and configuration_work_id=$3::text::uuid and state in ('STAGING','WRITE_AMBIGUITY') returning activation_occurrence_id,phase), counts as (select target.activation_occurrence_id,target.phase,count(*)::bigint total,count(*) filter (where target.state in ('ACTIVE_MATCHED','ROLLED_BACK'))::bigint matched,count(*) filter (where target.state='FAILED' or target.configuration_work_id=$3::text::uuid)::bigint failed from control.policy_activation_occurrence_target target join mapped on mapped.activation_occurrence_id=target.activation_occurrence_id and mapped.phase=target.phase where target.participant_id=$1::text::uuid and target.privacy_domain_id=$2::text::uuid group by target.activation_occurrence_id,target.phase) update control.policy_activation_occurrence occurrence set matched_target_count=counts.matched,state=case when counts.matched>0 then 'PARTIAL' when counts.failed=counts.total then 'FAILED' when counts.phase='ROLLBACK' then 'ROLLING_BACK' else 'STAGING' end,revision=revision+1,updated_at=clock_timestamp() from counts where occurrence.participant_id=$1::text::uuid and occurrence.privacy_domain_id=$2::text::uuid and occurrence.activation_occurrence_id=counts.activation_occurrence_id",
             )
@@ -4141,7 +4715,7 @@ async fn retry_or_fail(
             .bind(&work.work_id)
             .execute(&mut *transaction)
             .await
-            .map_err(|_| "activation occurrence failure aggregation rejected".to_owned())?;
+            .map_err(|error| owned_transaction_error_at(error, "activation occurrence failure aggregation rejected"))?;
             target_revision
         }
         _ => return Err("unsupported work failure".into()),
@@ -4167,11 +4741,24 @@ async fn retry_or_fail(
     )
     .await?;
     update_operation_result(&mut transaction, work, "FAILED", "FAILED", revision).await?;
-    transaction
-        .commit()
-        .await
-        .map(|_| !effect_started && work.work_kind == "RUNTIME_ACTIVATION")
-        .map_err(|_| "failure commit failed".to_owned())
+    Ok(!effect_started && work.work_kind == "RUNTIME_ACTIVATION")
+    }.await;
+    match result {
+        Ok(restoration_needed) => {
+            transaction
+                .commit()
+                .await
+                .map_err(|_| "failure commit failed")?;
+            Ok(restoration_needed)
+        }
+        Err(error) => {
+            transaction
+                .rollback()
+                .await
+                .map_err(|_| "failure rollback failed")?;
+            Err(error)
+        }
+    }
 }
 
 async fn ready(pool: &PgPool) -> WorkerResult<()> {
@@ -4241,14 +4828,11 @@ struct ResourceConfigurationRequest {
     #[serde(default)]
     assets: Vec<pc_policy_core::invocation::InvocationConfigurationAssetV1>,
     #[serde(default)]
-    base_configuration: Option<ResourceConfigurationBase>,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ResourceConfigurationBase {
-    configuration_cbor_hex: String,
-    configuration_digest: String,
+    participant_scope: bool,
+    #[serde(default)]
+    cigl_settings_cbor: Option<Vec<u8>>,
+    #[serde(default)]
+    ptv_fact_profile: Option<pc_policy_core::ptv::PtvFactAdmissionProfile>,
 }
 
 #[derive(serde::Deserialize)]
@@ -4322,38 +4906,6 @@ fn encode_resource_configuration_document(bytes: &[u8]) -> WorkerResult<serde_js
     if input.indexers.len() > 16 || input.projections.len() > 16 || input.assets.len() > 1024 {
         return Err("resource configuration bounds rejected".into());
     }
-    // Adding a provider must not discard another network's installed resources.
-    // The base is data for preparation; the source owner still admits each
-    // public resource and records a new import before it can be used.
-    let base = input
-        .base_configuration
-        .map(|base| {
-            if base.configuration_cbor_hex.len() > 8 * 1024 * 1024 {
-                return Err("resource configuration base oversized".to_owned());
-            }
-            let bytes = parse_hex_bytes(&base.configuration_cbor_hex)
-                .map_err(|_| "resource configuration base encoding rejected".to_owned())?;
-            let digest = base
-                .configuration_digest
-                .strip_prefix("sha256:")
-                .ok_or("resource configuration base digest rejected")?;
-            let digest = Digest::parse(digest)
-                .map_err(|_| "resource configuration base digest rejected".to_owned())?;
-            let configuration = decode_active_invocation_configuration(&bytes, &digest)
-                .map_err(|_| "resource configuration base rejected".to_owned())?;
-            let workload = active_invocation_workload(
-                &bytes,
-                &digest,
-                &input.participant_id,
-                &input.privacy_domain_id,
-            )
-            .map_err(|_| "resource configuration base scope rejected".to_owned())?;
-            if workload != input.workload_id || !configuration.deployment_policies.is_empty() {
-                return Err("resource configuration base scope rejected".to_owned());
-            }
-            Ok(configuration)
-        })
-        .transpose()?;
     let mut ids = BTreeSet::new();
     let mut artifacts = Vec::new();
     let mut network = None;
@@ -4471,38 +5023,47 @@ fn encode_resource_configuration_document(bytes: &[u8]) -> WorkerResult<serde_js
             return Err("resource configuration contract binding rejected".into());
         }
     }
-    artifacts.sort_by(|a, b| a.artifact_id.cmp(&b.artifact_id));
-    if let Some(base) = &base
-        && (artifacts.iter().any(|added| {
-            base.resource_artifacts
-                .iter()
-                .any(|existing| existing.artifact_id == added.artifact_id)
-        }) || input.assets.iter().any(|added| {
-            base.assets.iter().any(|existing| {
-                existing.asset_id == added.asset_id
-                    || (added.runtime_binding_id.is_some()
-                        && existing.runtime_binding_id == added.runtime_binding_id)
-            })
-        }))
-    {
-        return Err("resource configuration base resource conflict".into());
+    // Older inputs implied Participant scope through the CIGL settings.
+    let participant_scope = input.participant_scope || input.cigl_settings_cbor.is_some();
+    if let Some(profile) = &input.ptv_fact_profile {
+        if !participant_scope
+            || !input.assets.is_empty()
+            || profile.participant_id != input.participant_id
+            || profile.privacy_domain_id != input.privacy_domain_id
+            || profile.chain_id != input.chain_id
+            || profile.network_id != network_id
+            || profile.genesis_digest.as_str() != genesis_hash.trim_start_matches("sha256:")
+            || !ids.insert(profile.profile_id.clone())
+        {
+            return Err("PTV configuration scope rejected".into());
+        }
+        artifacts.push(profile.artifact().map_err(|_| "invalid PTV profile")?);
     }
-    let mut configuration = base.unwrap_or_else(|| ActiveInvocationConfigurationV1 {
-        schema_version: "1.0".into(),
-        workload_scope: Some(InvocationConfigurationScope {
-            participant_id: input.participant_id.clone(),
-            privacy_domain_id: input.privacy_domain_id.clone(),
-            workload_id: input.workload_id.clone(),
-        }),
-        assets: Vec::new(),
-        deployment_policies: Vec::new(),
-        visibility_resources: Vec::new(),
-        resource_artifacts: Vec::new(),
-    });
-    configuration.assets.extend(input.assets);
-    configuration.resource_artifacts.extend(artifacts);
-    let descriptors = configuration
-        .resource_artifacts
+    if let Some(payload_cbor) = input.cigl_settings_cbor {
+        use pc_policy_core::cigl::settings::{ConfiguredCiglSettings, SettingsScope};
+        use pc_policy_core::invocation::ConfigurationArtifactKind;
+        let source = ConfiguredCiglSettings::from_cbor(&payload_cbor)
+            .map_err(|_| "resource configuration CIGL settings rejected")?;
+        if !input.assets.is_empty()
+            || source.participant_id != input.participant_id
+            || source.privacy_domain_id != input.privacy_domain_id
+            || !matches!(&source.definition.scope, SettingsScope::Chain {
+                chain_id, network_id: settings_network, genesis_digest: settings_genesis,
+            } if chain_id == &input.chain_id && settings_network == &network_id
+                && settings_genesis == &genesis_hash)
+            || !ids.insert(source.settings_id.clone())
+        {
+            return Err("resource configuration CIGL settings scope rejected".into());
+        }
+        artifacts.push(ConfigurationArtifactV1 {
+            artifact_id: source.settings_id,
+            artifact_kind: ConfigurationArtifactKind::CiglSettings,
+            artifact_digest: Digest::of(&payload_cbor),
+            payload_cbor,
+        });
+    }
+    artifacts.sort_by(|a, b| a.artifact_id.cmp(&b.artifact_id));
+    let descriptors = artifacts
         .iter()
         .map(|artifact| {
             serde_json::json!({
@@ -4511,20 +5072,87 @@ fn encode_resource_configuration_document(bytes: &[u8]) -> WorkerResult<serde_js
             })
         })
         .collect::<Vec<_>>();
+    let configuration = ActiveInvocationConfigurationV1 {
+        participant_scope: participant_scope.then(|| {
+            pc_policy_core::invocation::InvocationActorScope::Participant {
+                participant_id: input.participant_id.clone(),
+                privacy_domain_id: input.privacy_domain_id.clone(),
+            }
+        }),
+        schema_version: if participant_scope {
+            pc_policy_core::invocation::PARTICIPANT_EMPTY_CONFIGURATION_SCHEMA.into()
+        } else {
+            "1.0".into()
+        },
+        workload_scope: (!participant_scope).then(|| InvocationConfigurationScope {
+            participant_id: input.participant_id.clone(),
+            privacy_domain_id: input.privacy_domain_id.clone(),
+            workload_id: input.workload_id,
+        }),
+        assets: input.assets,
+        deployment_policies: Vec::new(),
+        visibility_resources: Vec::new(),
+        resource_artifacts: artifacts,
+    };
+    if let Some(profile) = input.ptv_fact_profile {
+        pc_policy_core::ptv::PtvFactAdmissionProfile::resolve(&configuration, &profile.profile_id)
+            .map_err(|_| "PTV provider binding rejected")?;
+    }
     let bytes = encode_active_invocation_configuration(&configuration)
         .map_err(|_| "resource configuration encoding rejected")?;
     let digest = Digest::of(&bytes);
-    active_invocation_workload(
-        &bytes,
-        &digest,
-        &input.participant_id,
-        &input.privacy_domain_id,
-    )
-    .map_err(|_| "resource configuration scope rejected")?;
+    if participant_scope {
+        pc_policy_core::invocation::active_invocation_participant_scope(
+            &bytes, &digest, &input.participant_id, &input.privacy_domain_id,
+        )
+        .map_err(|_| "resource configuration Participant scope rejected")?
+        .ok_or("resource configuration Participant scope missing")?;
+    } else {
+        active_invocation_workload(
+            &bytes, &digest, &input.participant_id, &input.privacy_domain_id,
+        )
+        .map_err(|_| "resource configuration scope rejected")?;
+    }
     Ok(
         serde_json::json!({ "configurationCborHex": hex_bytes(&bytes),
         "configurationDigest": format!("sha256:{}", digest.as_str()), "resourceArtifacts": descriptors, "authority": "NONE" }),
     )
+}
+
+fn redacted_background_failure(error: &str) -> &'static str {
+    match error {
+        RUNTIME_ARTIFACT_BUSY => "RUNTIME_ARTIFACT_BUSY",
+        "CIGL invalidation task failed" => "CIGL_TASK_JOIN_FAILED",
+        "CIGL invalidation task stopped" => "CIGL_TASK_STOPPED",
+        "provider probe task failed" => "PROVIDER_TASK_JOIN_FAILED",
+        "provider probe task stopped" => "PROVIDER_TASK_STOPPED",
+        "ADS server stopped" => "ADS_SERVER_STOPPED",
+        "target bootstrap unavailable" => "TARGET_BOOTSTRAP_UNAVAILABLE",
+        "target bootstrap size rejected" => "TARGET_BOOTSTRAP_SIZE_REJECTED",
+        "target bootstrap encoding rejected" => "TARGET_BOOTSTRAP_ENCODING_REJECTED",
+        "target bootstrap signature rejected" => "TARGET_BOOTSTRAP_SIGNATURE_REJECTED",
+        "CIGL invalidation targets unavailable" => "CIGL_TARGET_SCAN_UNAVAILABLE",
+        "CIGL invalidation local target scope rejected" => "CIGL_TARGET_SCOPE_REJECTED",
+        "CIGL invalidation source custody unavailable" => "CIGL_SOURCE_CUSTODY_UNAVAILABLE",
+        "CIGL invalidation fence unavailable" => "CIGL_FENCE_UNAVAILABLE",
+        "CIGL invalidation sources unavailable" => "CIGL_SOURCES_UNAVAILABLE",
+        "CIGL invalidation transaction unavailable" => "CIGL_TRANSACTION_UNAVAILABLE",
+        "CIGL invalidation scope rejected" => "CIGL_SCOPE_REJECTED",
+        "CIGL invalidation target scan unavailable" => "CIGL_TARGET_SCAN_UNAVAILABLE",
+        "CIGL invalidation source release failed" => "CIGL_SOURCE_RELEASE_FAILED",
+        "provider probe claim commit failed" => "PROVIDER_CLAIM_COMMIT_FAILED",
+        "provider source fence unavailable" => "PROVIDER_SOURCE_FENCE_UNAVAILABLE",
+        "provider renewal rollback failed" => "PROVIDER_RENEWAL_ROLLBACK_FAILED",
+        "provider publication rollback failed" => "PROVIDER_PUBLICATION_ROLLBACK_FAILED",
+        "provider claim rollback failed" => "PROVIDER_CLAIM_ROLLBACK_FAILED",
+        "provider source materialization unavailable" => "PROVIDER_SOURCE_UNAVAILABLE",
+        "provider probe lease rejected" => "PROVIDER_LEASE_REJECTED",
+        "provider observation candidate changed" => "PROVIDER_CANDIDATE_CHANGED",
+        "provider observed revision changed" => "PROVIDER_REVISION_CHANGED",
+        "provider observation persistence failed" => "PROVIDER_OBSERVATION_PERSISTENCE_FAILED",
+        "provider observation commit failed" => "PROVIDER_OBSERVATION_COMMIT_FAILED",
+        _ => "UNCLASSIFIED_OWNER_FAILURE",
+    }
 }
 
 #[tokio::main]
@@ -4533,30 +5161,9 @@ async fn main() {
     // errors, SQL, credentials or retained business payloads.
     let mut phase = "command";
     let result: WorkerResult<()> = async {
+        openpc_multi_rpc::provider_probe_source::initialize_test_validity()?;
+        pc_runtime_types::workload_assertion_lifetime::milliseconds()?;
         let arguments: Vec<String> = env::args().collect();
-        if arguments.get(1).map(String::as_str)==Some("handover-expired-credential-denial") {
-            phase="expired_credential_denial_handover";
-            if arguments.len()!=4 {return Err("credential denial handover requires sealed intent and digest".into());}
-            return expired_activation::run_credential_handover(Path::new(&arguments[2]),&arguments[3]).await;
-        }
-        if arguments.get(1).map(String::as_str)==Some("handover-expired-denial") {
-            phase="expired_denial_handover";
-            if arguments.len()!=4 {return Err("expired handover requires sealed intent and digest".into());}
-            return expired_activation::run_handover(Path::new(&arguments[2]),&arguments[3]).await;
-        }
-        if arguments.get(1).map(String::as_str) == Some("deny-expired-activation") {
-            phase="expired_activation_denial";
-            if arguments.len()!=4 {return Err("expired denial requires sealed intent and digest".into());}
-            return expired_activation::run(Path::new(&arguments[2]),&arguments[3]).await;
-        }
-        if arguments.get(1).map(String::as_str) == Some("complete-original-activation") {
-            phase = "original_activation_maintenance";
-            if arguments.len() != 4 {
-                return Err("original activation maintenance requires a sealed intent file and digest".into());
-            }
-            return activation_maintenance::run(Path::new(&arguments[2]), &arguments[3]).await;
-        }
-
         if arguments.get(1).map(String::as_str) == Some("encode-resource-configuration") {
             phase = "resource_configuration";
             if arguments.len() != 3 { return Err("resource configuration requires one input file".into()); }
@@ -4576,9 +5183,26 @@ async fn main() {
             phase = "runtime_source_installation";
             return install_source_custody().await;
         }
+        if arguments.get(1).map(String::as_str) == Some("runtime-broker-journal-upgrade") {
+            if arguments.len() != 3 || !matches!(arguments[2].as_str(), "check" | "apply") { return Err("Broker upgrade requires check or apply".into()); }
+            phase = "broker_journal_upgrade";
+            return openpc_fleet_controller::runtime_target_service::broker_journal_upgrade_from_environment(arguments[2] == "apply");
+        }
+        if arguments.get(1).map(String::as_str) == Some("verify-submission-journal") {
+            if arguments.len() != 5 { return Err("journal verification requires a snapshot, target and hash".into()); }
+            let no_start = openpc_multi_rpc::journal::WriteJournal::inspect_submission_snapshot(
+                Path::new(&arguments[2]), &arguments[3], &arguments[4],
+            ).map_err(|_| "submission journal snapshot rejected")?;
+            println!("{}", serde_json::json!({"noStart":no_start}));
+            return Ok(());
+        }
         if arguments.get(1).map(String::as_str) == Some("runtime-evidence-snapshot") {
             if arguments.len() != 3 { return Err("evidence snapshot requires a stream".into()); }
             return openpc_fleet_controller::runtime_target_service::evidence_snapshot_from_environment(&arguments[2]);
+        }
+        if arguments.get(1).map(String::as_str) == Some("runtime-profile-inspect") {
+            if arguments.len() != 2 { return Err("profile inspection accepts no overrides".into()); }
+            return openpc_fleet_controller::runtime_target_service::inspect_profile_from_environment();
         }
         if arguments.get(1).map(String::as_str) == Some("runtime-target-ready") {
             if arguments.len() != 2 { return Err("target readiness accepts no arguments".into()); }
@@ -4686,7 +5310,13 @@ async fn main() {
             );
             return Ok(());
         }
-        activation_maintenance::require_remaining_arguments(&arguments)?;
+        // Reject unsupported operator commands before opening the worker database.
+        match (arguments.get(1).map(String::as_str), arguments.len()) {
+            (None, 1)
+            | (Some("healthcheck" | "source-custody-initialize" | "fact-admission-once"), 2)
+            | (Some("source-custody-restore"), 3) => {}
+            _ => return Err("unsupported control worker command or arguments".into()),
+        }
         phase = "configuration";
         let config = Config::read()?;
         phase = "control_database";
@@ -4737,9 +5367,17 @@ async fn main() {
             return Ok(());
         }
         phase = "runtime_plane";
+        // A cutover can simultaneously retain profile, discovery and Identity
+        // fences and must still commit its independent execution marker. A
+        // background invalidation waiting on those fences must not consume
+        // the marker's connection. There is one serial execution loop.
+        let activation_pool = config.connect().await?;
         let plane = RuntimePlane::start(&config, &pool, facts, source_custody.clone()).await?;
         let mut disposition_recovery = disposition_restore::Recovery::default();
+        let mut historical_completion = historical_completion::Recovery::default();
         let mut platform_withdrawal = platform_scope::Withdrawal::default();
+        let mut credential_renewal = credential_adoption::Renewal::default();
+        let mut data_installer = data_refresh::Installer::default();
         phase = "settled_transport";
         let mut settled_restore_pending = match settled_transport::restore(&pool, &config, &plane).await {
             Ok(()) => false,
@@ -4764,10 +5402,17 @@ async fn main() {
                 Ok::<(), String>(())
             })
         });
+        let local_cigl_reader = plane.disposition.as_ref().and_then(|store| {
+            let certificate = fs::read(&plane.config.target_client_certificate).ok()?;
+            let peer = runtime_tls::target_identity_from_pem(&certificate).ok()?;
+            Some((peer, Arc::clone(store)))
+        });
         let mut cigl_invalidation_task = tokio::spawn(cigl_invalidation::run(
             pool.clone(), config.participant_id.clone(), config.privacy_domain_id.clone(), config.fleet_key, source_custody.clone(),
+            local_cigl_reader,
         ));
         let mut reported_idle_poll = false;
+        let mut admission_deferred = false;
         loop {
             phase = "runtime_source_custody_ongoing";
             if materialization.as_ref().is_some_and(|server| !server.healthy()) {
@@ -4783,18 +5428,23 @@ async fn main() {
             }
             phase = "background_tasks";
             if plane.server.is_finished() {
+                phase = "background_ads_server";
                 return Err("ADS server stopped".into());
             }
             if cigl_invalidation_task.is_finished() {
+                phase = "background_cigl_invalidation";
                 (&mut cigl_invalidation_task).await.map_err(|_| "CIGL invalidation task failed")??;
                 return Err("CIGL invalidation task stopped".into());
             }
             if probe_task.as_ref().is_some_and(|task|task.is_finished()) {
+                phase = "background_provider_probe";
                 probe_task.take().expect("finished probe task").await
                     .map_err(|_| "provider probe task failed")??;
                 return Err("provider probe task stopped".into());
             }
             disposition_recovery.tick(&pool, &config, &plane).await;
+            historical_completion.tick(&pool, &config, &plane).await;
+            credential_renewal.tick(&pool, &config, &plane).await;
             platform_withdrawal.tick(&pool, &config, &plane).await;
             if settled_restore_pending {
                 phase = "settled_transport";
@@ -4806,8 +5456,20 @@ async fn main() {
             }
             phase = "signing_provider_queue";
             signing_worker.tick(&pool, &config.participant_id, &config.privacy_domain_id).await?;
-            phase = "fact_admission";
-            fact_admission.tick(&pool, &config.participant_id, &config.privacy_domain_id).await?;
+            // Retry from the durable cursor on the next poll. Capsule assembly
+            // still requires admission and a current Fact publication for PTV.
+            let deferred = fact_admission.tick(&pool, &config.participant_id, &config.privacy_domain_id).await.is_err();
+            if deferred != admission_deferred {
+                eprintln!("{}", serde_json::json!({
+                    "level": if deferred { "warn" } else { "info" },
+                    "event": if deferred { "fact_admission_deferred" } else { "fact_admission_resumed" }
+                }));
+                admission_deferred = deferred;
+            }
+            if !settled_restore_pending {
+                phase = "runtime_data_installation";
+                data_installer.tick(&pool, &config, &plane).await;
+            }
             if let Some(source) = &runtime_inputs {
                 phase = "runtime_input";
                 source.refresh_guarded(&pool, &config.participant_id, &config.privacy_domain_id, &source_custody).await?;
@@ -4838,24 +5500,25 @@ async fn main() {
                         Err("non-runtime work entered reconciliation".into())
                     } else {
                         match reconcile_runtime_observation(&pool, &work, &config, &plane).await {
-                            Ok(Some(completion)) => Ok(completion),
+                            Ok(Some((capsule, receipt, receipt_digest))) => {
+                                Ok((Some(capsule), receipt, receipt_digest))
+                            }
                             Ok(None) => Err("activation observation not yet available".into()),
                             Err(error) => Err(error),
                         }
                     }
                 } else {
-                    execute(&pool, &work, &config, &plane).await
-                        .map(|(capsule, receipt, digest)| WorkCompletion::Current(capsule, receipt, digest))
+                    execute(&activation_pool, &work, &config, &plane).await
                 };
                 match result {
-                    Ok(input) => {
-                        let historical = matches!(&input, WorkCompletion::Historical(_));
+                    Ok((capsule, receipt, receipt_digest)) => {
                         let completion = complete(
                             &pool,
                             &work,
                             &config,
-                            &plane,
-                            input,
+                            capsule.as_ref(),
+                            receipt,
+                            &receipt_digest,
                         )
                         .await;
                         match completion {
@@ -4867,30 +5530,41 @@ async fn main() {
                                     disposition_restore::newly_failed(&config, &plane, &work).await;
                                 }
                             }
-                            Err(error) if historical && completion_uncertain(&error) => {
-                                return Err(error);
-                            }
-                            Err(error) if historical && (error == openpc_fleet_controller::target_disposition::TARGET_DISPOSITION_BUSY || error == RUNTIME_ARTIFACT_BUSY) => {
-                                tokio::time::sleep(Duration::from_millis(250)).await;
-                            }
-                            Err(_) if historical => {
-                                eprintln!("{}", serde_json::json!({"event":"historical_activation_settlement_unavailable","work_id":work.work_id,"disposition":"retain_write_ambiguity"}));
-                                retry_or_fail(&pool, &work, &config, false, &source_custody, true).await?;
+                            Err(error) if error == RUNTIME_ARTIFACT_BUSY || error == SETTLEMENT_PENDING => {
+                                activation_lifetime::defer(&pool, &config, &work).await;
                             }
                             result => result?,
                         }
                     }
-                    Err(error) if error == RUNTIME_ARTIFACT_BUSY || error == TARGET_DISPOSITION_PENDING
+                    Err(error) if error == activation_lifetime::NEEDS_FRESH_SOURCES
+                        || error == activation_lifetime::PREPARATION_OCCUPIED
+                        || error == RUNTIME_ARTIFACT_BUSY || error == XDS_ACK_PENDING || error == TARGET_DISPOSITION_PENDING
                         || error == openpc_fleet_controller::target_disposition::TARGET_DISPOSITION_BUSY => {
-                        // No effect began. Retain the original lease/identity;
-                        // normal lease expiry retries without failure/replay.
-                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        eprintln!("{}", serde_json::json!({"event":"configuration_execution_deferred",
+                            "workId":work.work_id,"workKind":work.work_kind,
+                            "reason":error,"reconcileOnly":work.reconcile_only}));
+                        // The guarded deferral can shorten only unstarted work.
+                        // STARTED/uncertain effects retain original reconciliation.
+                        activation_lifetime::defer(&pool, &config, &work).await;
                     }
-                    Err(error) if error == disposition_restore::EXPIRED_OBSERVED_ACTIVATION => {
-                        retry_or_fail(&pool, &work, &config, false, &source_custody, true).await?;
+                    Err(error) if error == disposition_restore::EXPIRED_OBSERVED_ACTIVATION
+                        || error == expired_activation::UNDELIVERED
+                        || error == expired_activation::SUPERSEDED => {
+                        match expired_activation::settle(&pool, &config, &work).await {
+                            Err(error) if error == RUNTIME_ARTIFACT_BUSY || error == SETTLEMENT_PENDING => {
+                                activation_lifetime::defer(&pool, &config, &work).await;
+                            }
+                            result => result?,
+                        }
                     }
                     Err(error) => {
-                        cigl_activation::restore_unstarted(&pool, &config, &work).await?;
+                        match cigl_activation::restore_unstarted(&pool, &config, &work).await {
+                            Err(recovery) if recovery == RUNTIME_ARTIFACT_BUSY => {
+                                activation_lifetime::defer(&pool, &config, &work).await;
+                                continue;
+                            }
+                            result => result?,
+                        }
                         // Never log provider/database text or private inputs. These
                         // closed categories identify the owner requiring correction.
                         let boundary = match error.as_str() {
@@ -5012,7 +5686,9 @@ async fn main() {
             _ => "runtime",
         };
         eprintln!(
-            r#"{{"level":"error","event":"control_worker_stopped","boundary":"{boundary}","phase":"{phase}"}}"#
+            "{}",
+            serde_json::json!({"level":"error","event":"control_worker_stopped","boundary":boundary,
+            "phase":phase,"gate":redacted_background_failure(&error)})
         );
         std::process::exit(1);
     }
@@ -5020,24 +5696,6 @@ async fn main() {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn completion_uncertainty_never_enters_the_reschedule_path() {
-        for error in [
-            "completion commit failed",
-            "result transaction begin failed",
-            "completion rollback unconfirmed: {\"primary\":\"validation failed\"}",
-            "result fence rollback unconfirmed: {\"primary\":\"owner busy\"}",
-        ] {
-            assert!(super::completion_uncertain(error));
-        }
-        for error in [
-            "historical completion policy scope advanced",
-            "target disposition owner busy",
-            "validation failed",
-        ] {
-            assert!(!super::completion_uncertain(error));
-        }
-    }
     use super::*;
     use openpc_pds::{
         AbiType, ActiveInvocationConfigurationV1, ActiveInvocationPolicyGenerationV1,
@@ -5269,6 +5927,7 @@ mod tests {
             participant_id: "018f0000-0000-7000-8000-000000000101".into(),
             privacy_domain_id: "018f0000-0000-7000-8000-000000000201".into(),
             configuration_cbor: Vec::new(),
+            configuration_input_id: "018f0000-0000-7000-8000-000000000405".into(),
             configuration_digest: Digest::of([]),
             policy: Some(ClaimedPolicy {
                 artifact_cbor: Vec::new(),
@@ -5388,170 +6047,6 @@ mod tests {
                 encode_resource_configuration_document(&serde_json::to_vec(&input).unwrap())
                     .unwrap_err(),
                 "resource configuration scope rejected",
-            );
-        }
-    }
-
-    fn resource_configuration_append_input() -> (serde_json::Value, serde_json::Value) {
-        let input = resource_configuration_input();
-        let base =
-            encode_resource_configuration_document(&serde_json::to_vec(&input).unwrap()).unwrap();
-        let mut added = input.clone();
-        added["chain_id"] = serde_json::json!("2");
-        added["providers"][0]["resource_id"] =
-            serde_json::json!("018f0000-0000-7000-8000-000000000412");
-        added["providers"][0]["profile"]["chain_id"] = serde_json::json!("2");
-        added["providers"][0]["profile"]["network_id"] = serde_json::json!("second-network");
-        added["providers"][0]["profile"]["genesis_hash"] =
-            serde_json::json!(format!("sha256:{}", "22".repeat(32)));
-        added["providers"][0]
-            .as_object_mut()
-            .unwrap()
-            .remove("artifact_digest");
-        for field in ["indexers", "projections", "assets"] {
-            added[field] = serde_json::json!([]);
-        }
-        added["base_configuration"] = serde_json::json!({
-            "configuration_cbor_hex": base["configurationCborHex"],
-            "configuration_digest": base["configurationDigest"],
-        });
-        (input, added)
-    }
-
-    #[test]
-    fn resource_configuration_appends_a_network_without_replacing_installed_resources() {
-        for explicit_scope in [true, false] {
-            let (input, mut added) = resource_configuration_append_input();
-            let bytes = parse_hex_bytes(
-                added["base_configuration"]["configuration_cbor_hex"]
-                    .as_str()
-                    .unwrap(),
-            )
-            .unwrap();
-            let mut base =
-                decode_active_invocation_configuration(&bytes, &Digest::of(&bytes)).unwrap();
-            if !explicit_scope {
-                base.workload_scope = None;
-                let bytes = encode_active_invocation_configuration(&base).unwrap();
-                added["base_configuration"] = serde_json::json!({
-                    "configuration_cbor_hex": hex_bytes(&bytes),
-                    "configuration_digest": format!("sha256:{}", Digest::of(&bytes).as_str()),
-                });
-            }
-            let result =
-                encode_resource_configuration_document(&serde_json::to_vec(&added).unwrap())
-                    .unwrap();
-            assert_eq!(result["authority"], "NONE");
-            let bytes = parse_hex_bytes(result["configurationCborHex"].as_str().unwrap()).unwrap();
-            let digest = Digest::of(&bytes);
-            let combined = decode_active_invocation_configuration(&bytes, &digest).unwrap();
-            assert_eq!(combined.assets, base.assets);
-            assert_eq!(combined.deployment_policies, base.deployment_policies);
-            assert_eq!(combined.visibility_resources, base.visibility_resources);
-            assert_eq!(combined.workload_scope, base.workload_scope);
-            assert_eq!(
-                &combined.resource_artifacts[..base.resource_artifacts.len()],
-                base.resource_artifacts.as_slice()
-            );
-            assert_eq!(
-                combined.resource_artifacts.len(),
-                base.resource_artifacts.len() + 1
-            );
-            let new = combined.resource_artifacts.last().unwrap();
-            assert_eq!(new.artifact_id, "018f0000-0000-7000-8000-000000000412");
-            assert_eq!(
-                qualify_provider_profile(
-                    &new.payload_cbor,
-                    &format!("sha256:{}", new.artifact_digest.as_str())
-                )
-                .unwrap()
-                .chain_id,
-                "2"
-            );
-            assert_eq!(
-                pc_policy_core::invocation::active_invocation_workload(
-                    &bytes,
-                    &digest,
-                    input["participant_id"].as_str().unwrap(),
-                    input["privacy_domain_id"].as_str().unwrap(),
-                )
-                .unwrap(),
-                input["workload_id"].as_str().unwrap()
-            );
-            assert_eq!(result["resourceArtifacts"].as_array().unwrap().len(), 4);
-        }
-    }
-
-    #[test]
-    fn resource_configuration_base_rejects_changed_bytes_or_scope() {
-        let (_, added) = resource_configuration_append_input();
-        for (pointer, value) in [
-            (
-                "/base_configuration/configuration_digest",
-                serde_json::json!(label("replacement")),
-            ),
-            (
-                "/base_configuration/configuration_cbor_hex",
-                serde_json::json!(format!(
-                    "{}00",
-                    added["base_configuration"]["configuration_cbor_hex"]
-                        .as_str()
-                        .unwrap()
-                )),
-            ),
-            (
-                "/participant_id",
-                serde_json::json!("018f0000-0000-7000-8000-000000000999"),
-            ),
-            (
-                "/privacy_domain_id",
-                serde_json::json!("018f0000-0000-7000-8000-000000000999"),
-            ),
-            (
-                "/workload_id",
-                serde_json::json!("urn:openpc:workload:018f0000-0000-7000-8000-000000000999"),
-            ),
-        ] {
-            let mut invalid = added.clone();
-            *invalid.pointer_mut(pointer).unwrap() = value;
-            assert!(
-                encode_resource_configuration_document(&serde_json::to_vec(&invalid).unwrap())
-                    .unwrap_err()
-                    .starts_with("resource configuration base")
-            );
-        }
-        let mut invalid = added;
-        invalid["base_configuration"]["qualification"] = serde_json::json!("QUALIFIED");
-        assert_eq!(
-            encode_resource_configuration_document(&serde_json::to_vec(&invalid).unwrap())
-                .unwrap_err(),
-            "resource configuration input rejected"
-        );
-    }
-
-    #[test]
-    fn resource_configuration_base_rejects_resource_or_binding_replacement() {
-        let (input, added) = resource_configuration_append_input();
-        let mut invalid = added.clone();
-        invalid["providers"][0]["resource_id"] = input["providers"][0]["resource_id"].clone();
-        assert_eq!(
-            encode_resource_configuration_document(&serde_json::to_vec(&invalid).unwrap())
-                .unwrap_err(),
-            "resource configuration base resource conflict"
-        );
-        for same_asset in [true, false] {
-            let mut invalid = added.clone();
-            invalid["chain_id"] = input["chain_id"].clone();
-            invalid["providers"][0]["profile"] = input["providers"][0]["profile"].clone();
-            invalid["assets"] = input["assets"].clone();
-            if !same_asset {
-                invalid["assets"][0]["asset_id"] =
-                    serde_json::json!("018f0000-0000-7000-8000-000000000413");
-            }
-            assert_eq!(
-                encode_resource_configuration_document(&serde_json::to_vec(&invalid).unwrap())
-                    .unwrap_err(),
-                "resource configuration base resource conflict"
             );
         }
     }
@@ -5683,6 +6178,7 @@ mod tests {
         let profile_cbor = encode_provider_profile_pc_cbor(&provider_profile()).unwrap();
         let profile_digest = Digest::of(&profile_cbor);
         let configuration = ActiveInvocationConfigurationV1 {
+            participant_scope: None,
             workload_scope: None,
             visibility_resources: Vec::new(),
             deployment_policies: Vec::new(),
@@ -5717,6 +6213,7 @@ mod tests {
     #[test]
     fn runtime_invocation_join_retains_contract_assets_and_active_resources() {
         let contract_configuration = ActiveInvocationConfigurationV1 {
+            participant_scope: None,
             workload_scope: None,
             visibility_resources: Vec::new(),
             deployment_policies: Vec::new(),
@@ -5729,6 +6226,7 @@ mod tests {
         let profile_cbor = encode_provider_profile_pc_cbor(&provider_profile()).unwrap();
         let resource_id = "018f0000-0000-7000-8000-000000000403";
         let resource_configuration = ActiveInvocationConfigurationV1 {
+            participant_scope: None,
             workload_scope: None,
             visibility_resources: Vec::new(),
             deployment_policies: Vec::new(),
@@ -5818,6 +6316,7 @@ mod tests {
     fn workload_scope_comes_from_admitted_configuration_and_rejects_mixed_tenants() {
         let asset = invocation_asset();
         let mut configuration = ActiveInvocationConfigurationV1 {
+            participant_scope: None,
             workload_scope: None,
             visibility_resources: Vec::new(),
             deployment_policies: Vec::new(),
@@ -5897,6 +6396,7 @@ mod tests {
         let indexer_digest = Digest::of(&indexer);
         let plan_digest = Digest::of(&plan);
         let configuration = ActiveInvocationConfigurationV1 {
+            participant_scope: None,
             workload_scope: None,
             visibility_resources: Vec::new(),
             deployment_policies: Vec::new(),
@@ -5926,6 +6426,7 @@ mod tests {
         let configuration_cbor = encode_active_invocation_configuration(&configuration).unwrap();
         let policy_generation_digest = Digest::of("policy-generation");
         let rpc_policy = pc_policy_core::rpc_policy::RpcSurfacePolicy {
+            event_scope: None,
             schema_version: "1.0.0".into(),
             participant_id: "018f0000-0000-7000-8000-000000000101".into(),
             privacy_domain_id: "018f0000-0000-7000-8000-000000000201".into(),
@@ -6224,5 +6725,99 @@ mod tests {
         invalidation.rollback().await.unwrap();
         pool.close().await;
         admin.close().await;
+    }
+}
+
+#[cfg(test)]
+mod prepared_effect_retry_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn same_preparation_retries_busy_without_reminting_or_hiding_other_failure() {
+        let calls = AtomicUsize::new(0);
+        let result = retry_prepared_effect_boundary(
+            tokio::time::Instant::now() + Duration::from_secs(1),
+            || async {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(RUNTIME_ARTIFACT_BUSY.into())
+                } else {
+                    Ok("original-attempt")
+                }
+            },
+        )
+        .await;
+        assert_eq!(result, Ok("original-attempt"));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let calls = AtomicUsize::new(0);
+        let result: WorkerResult<()> = retry_prepared_effect_boundary(
+            tokio::time::Instant::now() + Duration::from_secs(1),
+            || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err("execution boundary compare-and-set rejected".into())
+            },
+        )
+        .await;
+        assert_eq!(
+            result,
+            Err("execution boundary compare-and-set rejected".into())
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn original_deadline_blocks_expired_and_hung_effect_boundary() {
+        let calls = AtomicUsize::new(0);
+        let result = retry_prepared_effect_boundary(tokio::time::Instant::now(), || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .await;
+        assert_eq!(result, Err(RUNTIME_ARTIFACT_BUSY.into()));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let result: WorkerResult<()> = retry_prepared_effect_boundary(
+            tokio::time::Instant::now() + Duration::from_millis(1),
+            std::future::pending,
+        )
+        .await;
+        assert_eq!(result, Err(RUNTIME_ARTIFACT_BUSY.into()));
+    }
+    #[tokio::test]
+    async fn ready_result_after_original_deadline_is_not_activation_permission() {
+        let result = retry_prepared_effect_boundary(
+            tokio::time::Instant::now() + Duration::from_millis(1),
+            || async {
+                std::thread::sleep(Duration::from_millis(2));
+                Ok(())
+            },
+        )
+        .await;
+        assert_eq!(result, Err(RUNTIME_ARTIFACT_BUSY.into()));
+    }
+}
+
+#[cfg(test)]
+mod native_source_admission_failure_tests {
+    use super::*;
+    use openpc_fleet_controller::runtime_artifact_source::SourceCustodyError;
+
+    #[test]
+    fn source_contention_uses_existing_no_effect_deferral_only() {
+        assert_eq!(
+            native_source_admission_failure(&SourceCustodyError::Busy),
+            RUNTIME_ARTIFACT_BUSY
+        );
+        for error in [
+            SourceCustodyError::ProtectedScopeLogin,
+            SourceCustodyError::PredecessorRollback,
+            SourceCustodyError::Runtime(pc_runtime_types::RuntimeError::Denied),
+            SourceCustodyError::Runtime(pc_runtime_types::RuntimeError::InvalidAuthorization),
+            SourceCustodyError::Runtime(pc_runtime_types::RuntimeError::RuntimeUnavailable),
+        ] {
+            assert_eq!(
+                native_source_admission_failure(&error),
+                "native source custody unavailable"
+            );
+        }
     }
 }

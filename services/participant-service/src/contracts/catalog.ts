@@ -1,3 +1,8 @@
+import {
+  onboardingActions,
+  onboardingOperations,
+} from '../../../../packages/security-kernel/src/onboarding-identifiers.js';
+
 export interface OperationContract {
   readonly id: string;
   readonly requestType: string;
@@ -48,13 +53,13 @@ export const participantOperations = [
       }) as const,
   ),
   {
-    id: 'ID-OP-PARTICIPANT-CREATE',
+    id: onboardingOperations.createParticipant,
     requestType: 'Participant',
     responseType: 'Participant',
     stateMachine: 'PARTICIPANT',
     allowedFromStates: [],
     successStates: ['PROVISIONING'],
-    actionIntentId: 'ACT-PARTICIPANTS_CREATE_RESOURCE-V1',
+    actionIntentId: onboardingActions.createParticipant,
     operationClass: 'CREATE',
     webauthnStepUpRequired: true,
     makerCheckerRequired: true,
@@ -113,7 +118,7 @@ export const participantOperations = [
     ...operationDefaults,
   },
   {
-    id: 'ID-OP-ASSIGNMENT-CREATE',
+    id: onboardingOperations.createAssignment,
     requestType: 'Assignment',
     responseType: 'Assignment',
     stateMachine: 'ASSIGNMENT',
@@ -126,7 +131,20 @@ export const participantOperations = [
     ...operationDefaults,
   },
   {
-    id: 'ID-OP-ASSIGNMENT-REVOKE',
+    id: onboardingOperations.narrowAssignmentScope,
+    requestType: 'Assignment',
+    responseType: 'Assignment',
+    stateMachine: 'ASSIGNMENT',
+    allowedFromStates: ['ACTIVE'],
+    successStates: ['ACTIVE'],
+    actionIntentId: onboardingActions.updateParticipant,
+    operationClass: 'UPDATE',
+    webauthnStepUpRequired: true,
+    makerCheckerRequired: true,
+    ...operationDefaults,
+  },
+  {
+    id: onboardingOperations.revokeAssignment,
     requestType: 'Assignment',
     responseType: 'RevocationRecord',
     stateMachine: 'ASSIGNMENT',

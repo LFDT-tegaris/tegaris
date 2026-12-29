@@ -16,6 +16,16 @@ mod contract;
 pub(crate) mod delivery;
 pub(crate) mod fleet_delivery;
 mod provider;
+mod ptv;
+mod ptv_admission;
+mod ptv_coverage;
+pub(crate) use ptv_coverage::CoverageObservation;
+mod ptv_binding;
+mod ptv_observation;
+mod ptv_queries;
+pub use ptv::AuthorizedPtvPublication;
+pub(crate) use ptv_admission::ObservedPtvAdmission;
+pub(crate) use ptv_observation::PreparedPtvObservation;
 pub(crate) mod reorg;
 pub mod retained;
 pub(crate) mod withdrawal;
@@ -36,11 +46,14 @@ pub enum SourceAuthorityError {
     Identity,
     #[error("FACT-SOURCE-CURRENT-BINDING")]
     Binding,
+    #[error("FACT-SOURCE-CHANGED-DURING-OBSERVATION")]
+    Changed,
     #[error("FACT-SOURCE-EXPIRED")]
     Expired,
 }
 type Result<T> = std::result::Result<T, SourceAuthorityError>;
 
+#[derive(Clone, PartialEq, Eq)]
 pub struct CurrentFactProvider {
     pub provider_id: String,
     pub artifact_digest: Digest,
@@ -63,6 +76,7 @@ pub struct CurrentFactSource {
     publication_digest: Vec<u8>,
     participant: Uuid,
     privacy: Uuid,
+    genesis_hash: String,
 }
 
 /// Keeps authenticated permission and current source custody together. The
@@ -102,6 +116,14 @@ impl FactSourceAuthority {
     }
 
     pub async fn acquire(
+        &self,
+        scope: &CandidateReadScope,
+        material: &CandidateSourceMaterial,
+    ) -> Result<CurrentFactSource> {
+        self.acquire_source(scope, material).await
+    }
+
+    async fn acquire_source(
         &self,
         scope: &CandidateReadScope,
         material: &CandidateSourceMaterial,
@@ -166,13 +188,11 @@ impl FactSourceAuthority {
         let configuration_digest = digest(row.try_get("active_configuration_digest")?)?;
         let configuration = decode_active_invocation_configuration(&bytes, &configuration_digest)
             .map_err(|_| SourceAuthorityError::Binding)?;
-        let workload = active_invocation_workload(
-            &bytes,
-            &configuration_digest,
-            &source.participant_id.to_string(),
-            &source.privacy_domain_id.to_string(),
-        )
-        .map_err(|_| SourceAuthorityError::Binding)?;
+        let participant = source.participant_id.to_string();
+        let privacy = source.privacy_domain_id.to_string();
+        let workload =
+            active_invocation_workload(&bytes, &configuration_digest, &participant, &privacy)
+                .map_err(|_| SourceAuthorityError::Binding)?;
         if workload != material.inputs.profile().workload_binding {
             return Err(SourceAuthorityError::Binding);
         }
@@ -268,6 +288,7 @@ impl FactSourceAuthority {
             publication_digest: material.inputs.published().publication_digest.clone(),
             participant: scope.participant,
             privacy: scope.privacy,
+            genesis_hash: format!("0x{}", digest(&profile.genesis_hash)?.as_str()),
         };
         lease.assert_fresh()?;
         Ok(lease)

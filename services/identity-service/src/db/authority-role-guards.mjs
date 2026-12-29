@@ -1,3 +1,4 @@
+import { runtimeRoleGuardsSql } from './runtime-role-guards.mjs';
 // Generated with the owning Drizzle migration; never patch migration SQL directly.
 export const authorityRoleUpgradeSql = `
 -- OPENPC GENERATED ROLE UPGRADE
@@ -60,6 +61,7 @@ CREATE TRIGGER authority_role_lifecycle BEFORE INSERT OR UPDATE OR DELETE ON con
 DROP TRIGGER IF EXISTS assignment_role_bound ON control.assignment;
 CREATE TRIGGER assignment_role_bound BEFORE INSERT OR UPDATE ON control.assignment
  FOR EACH ROW EXECUTE FUNCTION openpc.guard_assignment_role();
+${runtimeRoleGuardsSql}
 `;
 
 export const authorityRoleGrantsSql = `

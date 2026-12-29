@@ -1,9 +1,3 @@
-import {
-  assertHistoricalRecoveryRotationStep,
-  recoveryRotationSubject,
-  requireCurrentRecoveryRotationActor,
-  type RecoveryRotationContext,
-} from './identity-envelope-recovery-rotation-context.js';
 import { createHash } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { identityEnvelopeSigningTrustDigest } from '@openpc/security-kernel';
@@ -36,8 +30,8 @@ import {
 import { captureIdentityEnvelopeRotationSuccessorSource } from './identity-envelope-rotation-successor-source.js';
 import {
   commitIdentityEnvelopeRecoveryRotationPhase,
-  resolveIdentityEnvelopeRecoveryRotationPhase,
-  resolveIdentityEnvelopeRecoveryDistributedDescriptor,
+  publishIdentityEnvelopeRecoveryRotationPhase,
+  readIdentityEnvelopeRecoveryDistributedDescriptor,
 } from './identity-envelope-recovery-rotation-prepare.js';
 
 /** Actual consumer and confirmed effective proof, under the original custody.
@@ -51,27 +45,6 @@ export async function publishIdentityEnvelopeRecoveryObservation(
   localQaEnabled: boolean,
   signer: IdentityRuntimeEvidenceSigner,
 ): Promise<IdentityEnvelopeRecoveryRotationObservationResult | undefined> {
-  return resolveIdentityEnvelopeRecoveryObservation(
-    client,
-    { kind: 'CURRENT', actor },
-    enrollment,
-    lease,
-    operationId,
-    localQaEnabled,
-    signer,
-  );
-}
-
-export async function resolveIdentityEnvelopeRecoveryObservation(
-  client: PoolClient,
-  context: RecoveryRotationContext,
-  enrollment: IdentityEnvelopeRecoveryEnrollment,
-  lease: IdentityEnvelopeRecoveryLease,
-  operationId: string,
-  localQaEnabled: boolean,
-  signer: IdentityRuntimeEvidenceSigner,
-): Promise<IdentityEnvelopeRecoveryRotationObservationResult | undefined> {
-  const actor = recoveryRotationSubject(context, enrollment, lease);
   const selected = await client.query<{
     state: string;
     bound: boolean;
@@ -82,7 +55,7 @@ export async function resolveIdentityEnvelopeRecoveryObservation(
     digest: Buffer | null;
     cose: Buffer | null;
   }>(
-    `select s.state,openpc.identity_envelope_rotation_step_bound(s) as bound,case when s.state='COMMITTED' then false else openpc.identity_envelope_rotation_step_current(s) end as current,s.consumer_activation_operation_id::text as "consumerId",s.result,s.evidence_cbor as cbor,s.evidence_digest as digest,s.cose_sign1 as cose
+    `select s.state,openpc.identity_envelope_rotation_step_bound(s) as bound,openpc.identity_envelope_rotation_step_current(s) as current,s.consumer_activation_operation_id::text as "consumerId",s.result,s.evidence_cbor as cbor,s.evidence_digest as digest,s.cose_sign1 as cose
  from control.identity_envelope_rotation_step s where s.operation_id=$1 and s.participant_id=$2 and s.privacy_domain_id=$3 and s.rotation_id=$4 and s.recovery_id=$5 and s.principal_id=$6 and s.from_revision=6 and s.from_state='CUTOVER_FENCED' and s.to_state='OBSERVING' for update of s`,
     [
       operationId,
@@ -94,7 +67,6 @@ export async function resolveIdentityEnvelopeRecoveryObservation(
     ],
   );
   const step = selected.rows[0];
-  assertHistoricalRecoveryRotationStep(context, step);
   if (
     selected.rowCount !== 1 ||
     !step?.bound ||
@@ -144,9 +116,9 @@ export async function resolveIdentityEnvelopeRecoveryObservation(
     [actor.participantId, enrollment.privacyDomainId, lease.rotationId, lease.recoveryId],
   );
   if (prior.rowCount !== 1 || !prior.rows[0]) throw new PlatformRecoveryError();
-  const cutover = await resolveIdentityEnvelopeRecoveryRotationPhase(
+  const cutover = await publishIdentityEnvelopeRecoveryRotationPhase(
     client,
-    context,
+    actor,
     enrollment,
     lease,
     prior.rows[0].operationId,
@@ -154,9 +126,9 @@ export async function resolveIdentityEnvelopeRecoveryObservation(
     signer,
   );
   if (!cutover || cutover.state !== 'CUTOVER_FENCED') throw new PlatformRecoveryError();
-  const prepared = await resolveIdentityEnvelopeRecoveryDistributedDescriptor(
+  const prepared = await readIdentityEnvelopeRecoveryDistributedDescriptor(
     client,
-    context,
+    actor,
     enrollment,
     lease,
     localQaEnabled,
@@ -190,10 +162,7 @@ export async function resolveIdentityEnvelopeRecoveryObservation(
       issuer: lease.issuer,
       recordedAtNs: timestampNs(original!.completedAt),
     };
-  } else {
-    requireCurrentRecoveryRotationActor(context);
-    source = await captureIdentityEnvelopeRotationSuccessorSource(client, enrollment, lease);
-  }
+  } else source = await captureIdentityEnvelopeRotationSuccessorSource(client, enrollment, lease);
   const proof = authenticateIdentityEnvelopeRotationEffectiveProof(
     {
       request: enrollment.request,
@@ -303,10 +272,9 @@ export async function resolveIdentityEnvelopeRecoveryObservation(
       throw new PlatformRecoveryError();
     return result;
   }
-  requireCurrentRecoveryRotationActor(context);
   const signed = await signIdentityEnvelopeRecoveryEvidence(payload, signer);
   await commitIdentityEnvelopeRecoveryRotationPhase(client, {
-    actor: requireCurrentRecoveryRotationActor(context),
+    actor,
     enrollment,
     lease,
     result,

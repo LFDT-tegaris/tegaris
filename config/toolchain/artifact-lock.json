@@ -1,0 +1,476 @@
+{
+  "schemaVersion": "2.0-local-development-overlay",
+  "lockId": "OPENPC-I00-LOCAL-DEVELOPMENT-ARTIFACT-LOCK-20260828-01-PORTABLE-1",
+  "scope": "LOCAL_DEVELOPMENT_ONLY",
+  "baseline": {
+    "c17PackageId": "OPENPC-C17-RECEIVING-AUTHORITY-COHERENCE-20260827-01",
+    "c17ArchiveSha256": "36242402f8ace4b1cff124385b0be45e8e2a2c1fed9ceb980be2644052309ed5",
+    "c17PackageManifestSha256": "39800a6f39f3b989f9230844404099d44908c3bfa31d442964c9d947f7885609",
+    "c17StackLockPath": "SPECIFICATIONS/OPERATIONS/stack-and-toolchain-lock.yaml",
+    "c17StackLockSha256": "99a1e6ab07081f3bc4473333e3d1f111c5d33b99d4b91f8e290df9ff943001ac",
+    "c17AcquisitionSchemaPath": "SPECIFICATIONS/OPERATIONS/i00-toolchain-acquisition.schema.json",
+    "c17AcquisitionSchemaSha256": "9c8d40b032371e7b5ac8ba59b010f44f6ecf82c69d68d213121fcabe0fe376af",
+    "c17AcquisitionContractSha256": "a73b93306e5218020c915fe053d972c078f84dfaebfa295f36ef824b7f0c6027",
+    "livePnpmCorrection": "programme-control/receipts/I00_PNPM_COMPATIBILITY_CORRECTION_RECEIPT.json",
+    "correction": "Replace only the superseded npm 11.17.0 entry with pnpm 11.20.0 and use a truthful evidence union for local development; do not alter the archived C17 schema or stack lock.",
+    "historicalC17ReceiptStatus": "BLOCKED_BY_SCHEMA_CAUSAL_CONFLICT",
+    "archivedC17Mutation": false
+  },
+  "platform": {
+    "os": "linux",
+    "architecture": "amd64",
+    "localOrchestrator": "Minikube docker-driver profile",
+    "productionTopologyClaimed": false
+  },
+  "artifacts": [
+    {
+      "ordinal": 1,
+      "toolId": "nodejs",
+      "version": "24.19.0",
+      "purpose": "runtime/build for the control plane and Workbench",
+      "artifactKind": "official-release-archive",
+      "officialSource": "https://nodejs.org/dist/v24.19.0/",
+      "localIdentity": {
+        "artifactFilename": "node-v24.19.0-linux-x64.tar.xz",
+        "bytes": 31633904,
+        "sha256": "14b342e71204f811bde6153be8e04b62aef63c236fef92b55f9c83154b409647",
+        "observedVersion": "v24.19.0"
+      },
+      "sourceEvidence": {
+        "type": "OFFICIAL_CHECKSUM_AND_SIGNATURE_WITH_UNDEFINED_GPG_TRUST",
+        "checksumUrl": "https://nodejs.org/dist/v24.19.0/SHASUMS256.txt",
+        "checksumDocumentSha256": "be0629ee2bcd8e40bb856abdd3407f0762101b76bd60a36b8867f637733631c0",
+        "signatureUrl": "https://nodejs.org/dist/v24.19.0/SHASUMS256.txt.sig",
+        "signatureDocumentSha256": "801534e2d4c769c087e2e3eec89e879032872357e64e82336f86f03e72ece630",
+        "signingKeyFingerprint": "5BE8A3F6C8A5C01D106C0AD820B1A390B168D356",
+        "cryptographicResult": ["GOODSIG", "VALIDSIG"],
+        "gpgTrust": "UNDEFINED",
+        "publisherSignatureVerified": false,
+        "summary": "The archive matches the official checksum and the signature is cryptographically valid for the downloaded official release key, but GPG trust is undefined; no independently trusted publisher-signature claim is made."
+      },
+      "offlineDisposition": "ARCHIVE_PRESENT_AND_HASH_MATCHED",
+      "localStatus": "LOCAL_DEVELOPMENT_QUALIFIED",
+      "claimCeiling": "LOCAL_DEVELOPMENT_ONLY"
+    },
+    {
+      "ordinal": 2,
+      "toolId": "pnpm",
+      "version": "11.20.0",
+      "purpose": "JavaScript workspace and lockfile authority",
+      "artifactKind": "installed-npm-registry-cli",
+      "officialSource": "https://registry.npmjs.org/pnpm/-/pnpm-11.20.0.tgz",
+      "localIdentity": {
+        "packageJsonVersion": "11.20.0",
+        "installedFileCount": 891,
+        "installedBytes": 36725615,
+        "installedTreeSha256": "a18c861d973cbcb874dba367acb124c62abcae945f55c60a0e6990a561247f6e",
+        "observedVersion": "11.20.0",
+        "workspaceLockSha256": "8aa369bfc8741fb9863084aec54e9447e2c1539cfae9a707be66e16a8bdbfdac"
+      },
+      "sourceEvidence": {
+        "type": "EXACT_INSTALLED_PACKAGE_TREE_AND_WORKSPACE_PIN",
+        "publisherSignatureVerified": false,
+        "summary": "Exact local package version and installed tree are hashed; no third-party publisher signature is claimed."
+      },
+      "offlineDisposition": "EXACT_CLI_PRESENT_AND_OFFLINE_FROZEN_INSTALL_REQUIRED_BY_GATE",
+      "localStatus": "LOCAL_DEVELOPMENT_QUALIFIED",
+      "claimCeiling": "LOCAL_DEVELOPMENT_ONLY"
+    },
+    {
+      "ordinal": 3,
+      "toolId": "typescript",
+      "version": "6.0.3",
+      "purpose": "TypeScript compiler",
+      "artifactKind": "pnpm-registry-package",
+      "officialSource": "https://registry.npmjs.org/typescript/-/typescript-6.0.3.tgz",
+      "localIdentity": { "packageLocator": "typescript@6.0.3", "observedVersion": "6.0.3" },
+      "sourceEvidence": {
+        "type": "PNPM_LOCK_REGISTRY_INTEGRITY",
+        "integrity": "sha512-y2TvuxSZPDyQakkFRPZHKFm+KKVqIisdg9/CZwm9ftvKXLP8NRWj38/ODjNbr43SsoXqNuAisEf1GdCxqWcdBw==",
+        "publisherSignatureVerified": false,
+        "summary": "Exact registry integrity from pnpm-lock.yaml; no publisher signature is claimed."
+      },
+      "offlineDisposition": "PNPM_STORE_AND_FROZEN_LOCK",
+      "localStatus": "LOCAL_DEVELOPMENT_QUALIFIED",
+      "claimCeiling": "LOCAL_DEVELOPMENT_ONLY"
+    },
+    {
+      "ordinal": 4,
+      "toolId": "react",
+      "version": "19.2.7",
+      "purpose": "Workbench UI framework",
+      "artifactKind": "pnpm-registry-package",
+      "officialSource": "https://registry.npmjs.org/react/-/react-19.2.7.tgz",
+      "localIdentity": { "packageLocator": "react@19.2.7", "observedVersion": "19.2.7" },
+      "sourceEvidence": {
+        "type": "PNPM_LOCK_REGISTRY_INTEGRITY",
+        "integrity": "sha512-HNe9WslTbXmFK8o8cmwgAeJFSBvt1bPdHCVKtaaV+WlAN36mpT4hcRpwbf3fY56ar2oIXzsBpOAiIRHAdY0OlQ==",
+        "publisherSignatureVerified": false,
+        "summary": "Exact registry integrity from pnpm-lock.yaml; no publisher signature is claimed."
+      },
+      "offlineDisposition": "PNPM_STORE_AND_FROZEN_LOCK",
+      "localStatus": "LOCAL_DEVELOPMENT_QUALIFIED",
+      "claimCeiling": "LOCAL_DEVELOPMENT_ONLY"
+    },
+    {
+      "ordinal": 5,
+      "toolId": "react-dom",
+      "version": "19.2.7",
+      "purpose": "Workbench DOM renderer",
+      "artifactKind": "pnpm-registry-package",
+      "officialSource": "https://registry.npmjs.org/react-dom/-/react-dom-19.2.7.tgz",
+      "localIdentity": { "packageLocator": "react-dom@19.2.7", "observedVersion": "19.2.7" },
+      "sourceEvidence": {
+        "type": "PNPM_LOCK_REGISTRY_INTEGRITY",
+        "integrity": "sha512-t0BRVXvbiE/o20Hfw669rLbMCDWtYZLvmJigy2f0MxsXF+71pxhR3xOkspmsO8h3ZlNzyibAmtCa3l4lYKk6gQ==",
+        "publisherSignatureVerified": false,
+        "summary": "Exact registry integrity from pnpm-lock.yaml; no publisher signature is claimed."
+      },
+      "offlineDisposition": "PNPM_STORE_AND_FROZEN_LOCK",
+      "localStatus": "LOCAL_DEVELOPMENT_QUALIFIED",
+      "claimCeiling": "LOCAL_DEVELOPMENT_ONLY"
+    },
+    {
+      "ordinal": 6,
+      "toolId": "fastify",
+      "version": "5.10.0",
+      "purpose": "same-origin BFF/control HTTP server",
+      "artifactKind": "pnpm-registry-package",
+      "officialSource": "https://registry.npmjs.org/fastify/-/fastify-5.10.0.tgz",
+      "localIdentity": { "packageLocator": "fastify@5.10.0", "observedVersion": "5.10.0" },
+      "sourceEvidence": {
+        "type": "PNPM_LOCK_REGISTRY_INTEGRITY",
+        "integrity": "sha512-A9L0ziuWGQHgEEVgF3davQ9vbD93IuX+lo2IsxapQmu5b/Y/ynn9m9K5JHt9dvyJXOFc5iN0Zk5GHEOqnzhWjg==",
+        "publisherSignatureVerified": false,
+        "summary": "Exact registry integrity from pnpm-lock.yaml; no publisher signature is claimed."
+      },
+      "offlineDisposition": "PNPM_STORE_AND_FROZEN_LOCK",
+      "localStatus": "LOCAL_DEVELOPMENT_QUALIFIED",
+      "claimCeiling": "LOCAL_DEVELOPMENT_ONLY"
+    },
+    {
+      "ordinal": 7,
+      "toolId": "vite",
+      "version": "8.0.16",
+      "purpose": "Workbench build",
+      "artifactKind": "pnpm-registry-package",
+      "officialSource": "https://registry.npmjs.org/vite/-/vite-8.0.16.tgz",
+      "localIdentity": { "packageLocator": "vite@8.0.16", "observedVersion": "8.0.16" },
+      "sourceEvidence": {
+        "type": "PNPM_LOCK_REGISTRY_INTEGRITY",
+        "integrity": "sha512-h9bXPmJichP5fLmVQo3PyaGSDE2n3aPuomeAlVRm0JLmt4rY6zmPKd59HYI4LNW8oTK7tlTsuC7l/m7awx9Jcw==",
+        "publisherSignatureVerified": false,
+        "summary": "Exact registry integrity from pnpm-lock.yaml; no publisher signature is claimed."
+      },
+      "offlineDisposition": "PNPM_STORE_AND_FROZEN_LOCK",
+      "localStatus": "LOCAL_DEVELOPMENT_QUALIFIED",
+      "claimCeiling": "LOCAL_DEVELOPMENT_ONLY"
+    },
+    {
+      "ordinal": 8,
+      "toolId": "vitest",
+      "version": "4.1.10",
+      "purpose": "TypeScript unit and contract tests",
+      "artifactKind": "pnpm-registry-package",
+      "officialSource": "https://registry.npmjs.org/vitest/-/vitest-4.1.10.tgz",
+      "localIdentity": { "packageLocator": "vitest@4.1.10", "observedVersion": "4.1.10" },
+      "sourceEvidence": {
+        "type": "PNPM_LOCK_REGISTRY_INTEGRITY",
+        "integrity": "sha512-R9jUTe5S4Qb0HCd4TNqpC7oGcrMssMRGXLW80ubjWsW9VH5GF8y1Y0SFLY9AbqSk6nt0PnOx4H4WNJYZ13GUPw==",
+        "publisherSignatureVerified": false,
+        "summary": "Exact registry integrity from pnpm-lock.yaml; no publisher signature is claimed."
+      },
+      "offlineDisposition": "PNPM_STORE_AND_FROZEN_LOCK",
+      "localStatus": "LOCAL_DEVELOPMENT_QUALIFIED",
+      "claimCeiling": "LOCAL_DEVELOPMENT_ONLY"
+    },
+    {
+      "ordinal": 9,
+      "toolId": "playwright",
+      "version": "1.60.0",
+      "purpose": "UI complete-process E2E",
+      "artifactKind": "pnpm-registry-package",
+      "officialSource": "https://registry.npmjs.org/@playwright/test/-/test-1.60.0.tgz",
+      "localIdentity": {
+        "packageLocator": "@playwright/test@1.60.0",
+        "observedVersion": "1.60.0",
+        "browserDownloadRequiredForExecution": false
+      },
+      "sourceEvidence": {
+        "type": "PNPM_LOCK_REGISTRY_INTEGRITY",
+        "integrity": "sha512-O71yZIbAh/PxDMNGns37GHBIfrVkEVyn+AXyIa5dOTfb4/xNvRWV+Vv/NMbNCtODB/pO7vLlF2OTmMVLhmr7Ag==",
+        "publisherSignatureVerified": false,
+        "summary": "Exact registry integrity from pnpm-lock.yaml; no publisher signature is claimed."
+      },
+      "offlineDisposition": "PNPM_STORE_AND_FROZEN_LOCK; TEST_DISCOVERY_ONLY_AT_I00",
+      "localStatus": "LOCAL_DEVELOPMENT_QUALIFIED",
+      "claimCeiling": "LOCAL_DEVELOPMENT_ONLY"
+    },
+    {
+      "ordinal": 10,
+      "toolId": "rust",
+      "version": "1.98.0",
+      "purpose": "compiler for fleet, runtime, and Fact Bridge",
+      "artifactKind": "rustup-installed-toolchain-binary",
+      "officialSource": "https://static.rust-lang.org/dist/channel-rust-1.98.0.toml",
+      "localIdentity": {
+        "binary": "rustc",
+        "bytes": 645016,
+        "sha256": "3690cc576ede140504698405d5d8fa3826aaadbe71699c6c4ed0a565d6f493e2",
+        "commitHash": "88d9e12ae178fab0fb5cc050a94da85685d449ea",
+        "observedVersion": "1.98.0"
+      },
+      "sourceEvidence": {
+        "type": "LOCAL_TOOLCHAIN_BINARY_AND_VERSION_COMMIT",
+        "publisherSignatureVerified": false,
+        "summary": "Exact rustup-installed binary, release version, and compiler commit observed locally; no publisher signature is claimed."
+      },
+      "offlineDisposition": "TOOLCHAIN_PRESENT; CARGO_LOCK_OFFLINE_GATE_REQUIRED",
+      "localStatus": "LOCAL_DEVELOPMENT_QUALIFIED",
+      "claimCeiling": "LOCAL_DEVELOPMENT_ONLY"
+    },
+    {
+      "ordinal": 11,
+      "toolId": "cargo",
+      "version": "1.98.0",
+      "purpose": "Rust build and lockfile authority",
+      "artifactKind": "rustup-installed-toolchain-binary",
+      "officialSource": "https://static.rust-lang.org/dist/channel-rust-1.98.0.toml",
+      "localIdentity": {
+        "binary": "cargo",
+        "bytes": 40688400,
+        "sha256": "ff3022fcbd13b08434ea7afde9a0ef9d5b3f5c17b5fc7a40031be3ee000a6a24",
+        "commitHash": "797e8a9bca276c1c9f9f738d2a20f484fa4eea9d",
+        "cargoLockSha256": "30770e31c04eed5ffe93a10d7b0de7c792130df27de44d8154ef286663c36df2",
+        "observedVersion": "1.98.0"
+      },
+      "sourceEvidence": {
+        "type": "LOCAL_TOOLCHAIN_BINARY_AND_VERSION_COMMIT",
+        "publisherSignatureVerified": false,
+        "summary": "Exact rustup-installed binary, release version, Cargo commit, and repository lock observed locally; no publisher signature is claimed."
+      },
+      "offlineDisposition": "TOOLCHAIN_AND_CARGO_LOCK_PRESENT; OFFLINE_GATE_REQUIRED",
+      "localStatus": "LOCAL_DEVELOPMENT_QUALIFIED",
+      "claimCeiling": "LOCAL_DEVELOPMENT_ONLY"
+    },
+    {
+      "ordinal": 12,
+      "toolId": "postgresql",
+      "version": "18.6",
+      "purpose": "three isolated local PostgreSQL logical stores",
+      "artifactKind": "oci-platform-manifest",
+      "officialSource": "https://hub.docker.com/_/postgres",
+      "localIdentity": {
+        "repository": "docker.io/library/postgres",
+        "platform": "linux/amd64",
+        "platformManifestDigest": "sha256:7341002d2b8c7c5bdd7542a671a95b36196c0b5b888daf454ae4fc33ba5346d7",
+        "observedVersion": "18.6",
+        "instances": ["control-pg", "fact-pg", "candidate-index-pg"]
+      },
+      "sourceEvidence": {
+        "type": "OCI_REPOSITORY_DIGEST_AND_RUNNING_CONFIG_IMAGE",
+        "publisherSignatureVerified": false,
+        "summary": "Exact local platform digest and running container Config.Image identities match; no OCI publisher signature is claimed."
+      },
+      "offlineDisposition": "IMAGE_PRESENT_LOCALLY",
+      "localStatus": "LOCAL_DEVELOPMENT_QUALIFIED",
+      "claimCeiling": "LOCAL_DEVELOPMENT_ONLY"
+    },
+    {
+      "ordinal": 13,
+      "toolId": "valkey",
+      "version": "9.1.1",
+      "purpose": "non-authoritative disposable cache only",
+      "artifactKind": "oci-platform-manifest",
+      "officialSource": "https://hub.docker.com/r/valkey/valkey",
+      "localIdentity": {
+        "repository": "docker.io/valkey/valkey",
+        "platform": "linux/amd64",
+        "platformManifestDigest": "sha256:c7f03d95d897f97eef7ec2d4a6a1e2c0cbe62a36a56b00f304aa536cbe3ec9c1",
+        "observedVersion": "9.1.1",
+        "composeProfile": "cache",
+        "health": "healthy"
+      },
+      "sourceEvidence": {
+        "type": "OCI_REPOSITORY_DIGEST_AND_RUNNING_CONFIG_IMAGE",
+        "publisherSignatureVerified": false,
+        "summary": "Exact local platform digest and healthy profile-gated cache identity match; no OCI publisher signature is claimed."
+      },
+      "offlineDisposition": "IMAGE_PRESENT_LOCALLY",
+      "localStatus": "LOCAL_DEVELOPMENT_QUALIFIED",
+      "claimCeiling": "LOCAL_DEVELOPMENT_ONLY"
+    },
+    {
+      "ordinal": 14,
+      "toolId": "envoy",
+      "version": "1.39.0",
+      "purpose": "local data-plane enforcement host administration probe",
+      "artifactKind": "oci-platform-manifest",
+      "officialSource": "https://hub.docker.com/r/envoyproxy/envoy",
+      "localIdentity": {
+        "repository": "docker.io/envoyproxy/envoy",
+        "platform": "linux/amd64",
+        "platformManifestDigest": "sha256:f6e2f57b1bef8235083a2553b523508cf97d8991c893fd2aae3a94a6b21096a2",
+        "observedVersion": "1.39.0",
+        "adminState": "LIVE"
+      },
+      "sourceEvidence": {
+        "type": "OCI_REPOSITORY_DIGEST_RUNNING_CONFIG_IMAGE_AND_ADMIN_VERSION",
+        "publisherSignatureVerified": false,
+        "summary": "Exact local platform digest and LIVE admin-reported version match; no OCI publisher signature is claimed."
+      },
+      "offlineDisposition": "IMAGE_PRESENT_LOCALLY",
+      "localStatus": "LOCAL_DEVELOPMENT_QUALIFIED",
+      "claimCeiling": "LOCAL_DEVELOPMENT_ONLY"
+    },
+    {
+      "ordinal": 15,
+      "toolId": "kubernetes",
+      "version": "1.36.2",
+      "purpose": "local orchestration semantic validation substrate",
+      "artifactKind": "running-minikube-api-server",
+      "officialSource": "https://dl.k8s.io/release/v1.36.2/",
+      "localIdentity": {
+        "distribution": "Minikube",
+        "minikubeVersion": "1.38.1",
+        "driver": "docker",
+        "serverVersion": "v1.36.2",
+        "serverCommit": "24e2b02af5543d7910c2bb074c7264df5a8f0467",
+        "nodeReady": true,
+        "kubeletVersion": "v1.36.2",
+        "containerRuntime": "docker://29.2.1",
+        "readyz": "PASS"
+      },
+      "sourceEvidence": {
+        "type": "LOCAL_API_SERVER_RUNTIME_IDENTITY_AND_READINESS",
+        "publisherSignatureVerified": false,
+        "summary": "Exact API server/client commit, node, CRI, and readiness were observed; this is a local Minikube substrate, not a signed production distribution qualification."
+      },
+      "offlineDisposition": "RUNNING_LOCAL_PROFILE",
+      "localStatus": "LOCAL_DEVELOPMENT_QUALIFIED",
+      "claimCeiling": "LOCAL_DEVELOPMENT_ONLY"
+    },
+    {
+      "ordinal": 16,
+      "toolId": "kubectl",
+      "version": "1.36.2",
+      "purpose": "local deployment validation client",
+      "artifactKind": "standalone-binary",
+      "officialSource": "https://dl.k8s.io/release/v1.36.2/bin/linux/amd64/kubectl",
+      "localIdentity": {
+        "bytes": 59556002,
+        "sha256": "1e9045ec32bea85da43de85f0065358529ea7c7a152eca78154fba5b58c27d82",
+        "gitCommit": "24e2b02af5543d7910c2bb074c7264df5a8f0467",
+        "observedVersion": "v1.36.2"
+      },
+      "sourceEvidence": {
+        "type": "LOCAL_BINARY_SHA256_AND_VERSION_COMMIT",
+        "publisherSignatureVerified": false,
+        "summary": "Exact local binary hash and Kubernetes release commit observed; no publisher signature is claimed."
+      },
+      "offlineDisposition": "BINARY_PRESENT_LOCALLY",
+      "localStatus": "LOCAL_DEVELOPMENT_QUALIFIED",
+      "claimCeiling": "LOCAL_DEVELOPMENT_ONLY"
+    },
+    {
+      "ordinal": 17,
+      "toolId": "otel-collector",
+      "version": "0.159.0",
+      "purpose": "local telemetry collector artifact identity",
+      "artifactKind": "oci-platform-manifest",
+      "officialSource": "https://hub.docker.com/r/otel/opentelemetry-collector-contrib",
+      "localIdentity": {
+        "repository": "otel/opentelemetry-collector-contrib",
+        "variant": "contrib",
+        "platform": "linux/amd64",
+        "platformManifestDigest": "sha256:1f2c54a30e713fac6b3ae77a1ec84010c2007e29ced8ec666214fc2f6739c1cc",
+        "observedVersion": "0.159.0",
+        "deployed": false
+      },
+      "sourceEvidence": {
+        "type": "OCI_REPOSITORY_DIGEST_AND_EPHEMERAL_VERSION_PROBE",
+        "publisherSignatureVerified": false,
+        "summary": "Exact locally present contrib image digest and version were verified without network or sinks; it was not deployed, configured, or production-qualified, and no OCI publisher signature is claimed."
+      },
+      "offlineDisposition": "IMAGE_PRESENT_LOCALLY; NO_SINK_OR_RUNTIME_QUALIFICATION",
+      "localStatus": "LOCAL_DEVELOPMENT_IDENTITY_ONLY",
+      "claimCeiling": "LOCAL_DEVELOPMENT_ONLY"
+    },
+    {
+      "ordinal": 18,
+      "toolId": "protoc",
+      "version": "35.1",
+      "purpose": "Protocol Buffers compiler",
+      "artifactKind": "official-release-binary-extracted-from-zip",
+      "officialSource": "https://github.com/protocolbuffers/protobuf/releases/download/v35.1/protoc-35.1-linux-x86_64.zip",
+      "localIdentity": {
+        "binary": "protoc",
+        "bytes": 10488040,
+        "sha256": "d2c65c3ea5eeb59427f684ed3e0a0cd458386122fc9f1b98de946a7242b53d31",
+        "observedVersion": "libprotoc 35.1"
+      },
+      "sourceEvidence": {
+        "type": "REPOSITORY_INSTALLER_PIN_AND_LOCAL_BINARY_SHA256",
+        "publisherSignatureVerified": false,
+        "summary": "Repository installer pins the official HTTPS source and extracted binary hash; no publisher signature is claimed."
+      },
+      "offlineDisposition": "BINARY_PRESENT_LOCALLY",
+      "localStatus": "LOCAL_DEVELOPMENT_QUALIFIED",
+      "claimCeiling": "LOCAL_DEVELOPMENT_ONLY"
+    },
+    {
+      "ordinal": 19,
+      "toolId": "buf",
+      "version": "1.72.0",
+      "purpose": "Proto lint and breaking validation",
+      "artifactKind": "official-release-binary",
+      "officialSource": "https://github.com/bufbuild/buf/releases/download/v1.72.0/buf-Linux-x86_64",
+      "localIdentity": {
+        "binary": "buf",
+        "bytes": 54050978,
+        "sha256": "8720830e26a733da55bb89bcd3cb44849c0965fc0c44fb5d691cccdc64dca5af",
+        "observedVersion": "1.72.0"
+      },
+      "sourceEvidence": {
+        "type": "REPOSITORY_INSTALLER_PIN_AND_LOCAL_BINARY_SHA256",
+        "publisherSignatureVerified": false,
+        "summary": "Repository installer pins the official HTTPS source and binary hash; no publisher signature is claimed."
+      },
+      "offlineDisposition": "BINARY_PRESENT_LOCALLY",
+      "localStatus": "LOCAL_DEVELOPMENT_QUALIFIED",
+      "claimCeiling": "LOCAL_DEVELOPMENT_ONLY"
+    },
+    {
+      "ordinal": 20,
+      "toolId": "docker-buildx",
+      "version": "0.35.0",
+      "purpose": "local hermetic OCI build frontend",
+      "artifactKind": "docker-cli-plugin-binary",
+      "officialSource": "https://github.com/docker/buildx/releases/download/v0.35.0/buildx-v0.35.0.linux-amd64",
+      "localIdentity": {
+        "binary": "docker-buildx",
+        "bytes": 65265826,
+        "sha256": "d41ece72044243b4f58b343441ae37446d9c29a7d6b5e11c61847bbcf8f7dfda",
+        "commit": "a319e5b15052cf6557ceb666eb8ff6e32380b782",
+        "observedVersion": "0.35.0"
+      },
+      "sourceEvidence": {
+        "type": "LOCAL_BINARY_SHA256_AND_VERSION_COMMIT",
+        "publisherSignatureVerified": false,
+        "summary": "Exact configured CLI plugin binary, version, and commit observed; no publisher signature is claimed."
+      },
+      "offlineDisposition": "BINARY_PRESENT_LOCALLY",
+      "localStatus": "LOCAL_DEVELOPMENT_QUALIFIED",
+      "claimCeiling": "LOCAL_DEVELOPMENT_ONLY"
+    }
+  ],
+  "claimCeiling": "LOCAL_DEVELOPMENT_ONLY",
+  "disposition": {
+    "artifactCount": 20,
+    "localDevelopmentTechnicalClosure": "PASS",
+    "productionBusinessQualification": "NOT_PROVEN_OPEN",
+    "externalAcceptance": "NOT_REQUESTED_NOT_GRANTED",
+    "liveDeploymentOrMigration": false,
+    "archivedC17Mutation": false
+  }
+}

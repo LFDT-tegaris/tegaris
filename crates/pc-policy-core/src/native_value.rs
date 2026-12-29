@@ -1,4 +1,4 @@
-//! NativeValueAuthorizationV1 and the deployment amount intersection.
+//! C17 NativeValueAuthorizationV1 and the deployment amount intersection.
 //! These data and checks do not issue authority. The authenticated Native Value
 //! owner supplies the grant; durable handoff/journal custody owns its one use.
 use pc_runtime_types::{Digest, RuntimeError, RuntimeResult, canonical_bytes};
@@ -18,7 +18,7 @@ pub enum NativeValuePurpose {
     ContractCreationEndowment,
 }
 
-/// Exact public document. Privacy and target custody belong to the outer
+/// Exact public C17 document. Privacy and target custody belong to the outer
 /// authenticated owner and must not be injected as extra document properties.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -64,7 +64,7 @@ impl NativeValueAuthorizationV1 {
             .ok_or(RuntimeError::InvalidInput)?
             .remove("semanticDigest");
         // Sorted JSON object keys and exact integer serialization preserve the
-        // The uint64 epoch must remain exact through conversion.
+        // C17 uint64 epoch; no floating-point conversion may round its value.
         Ok(Digest::of(canonical_bytes(&value)?))
     }
 

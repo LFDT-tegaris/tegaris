@@ -5,6 +5,7 @@ import { rootExpiryPlatformRecoveryEnrollment } from '../contracts/platform-reco
 import { readRootExpiryPlatformAdministration } from './platform-recovery-enrollment.js';
 import { readCompletedRootExpiryRecoverySource } from './root-expiry-recovery-command.js';
 import { readCurrentPlatformScope } from './platform-envelope-scope.js';
+import { readCurrentPlatformRecoveryRootAncestry } from './root-expiry-recovery-ancestry.js';
 import { readDiscoveryCertificateRecoverySource } from './discovery-certificate-recovery-source.js';
 import { discoveryCertificateRecoveryEnrollment } from '../contracts/discovery-certificate-recovery.js';
 import {
@@ -17,6 +18,9 @@ vi.mock('./root-expiry-recovery-command.js', () => ({
   readCompletedRootExpiryRecoverySource: vi.fn(),
 }));
 vi.mock('./platform-envelope-scope.js', () => ({ readCurrentPlatformScope: vi.fn() }));
+vi.mock('./root-expiry-recovery-ancestry.js', () => ({
+  readCurrentPlatformRecoveryRootAncestry: vi.fn(),
+}));
 beforeEach(() => vi.clearAllMocks());
 
 function setup(failure?: string, discovery = false) {
@@ -267,7 +271,7 @@ it('fails before any read without an installed independent receipt verifier', as
   expect(v.queries).toEqual([]);
 });
 
-function lineageSetup(failure?: string) {
+function lineageSetup(failure?: string, ancestry = false) {
   const v = setup();
   const oldest = {
     ...v.receipt,
@@ -322,6 +326,11 @@ function lineageSetup(failure?: string) {
       },
     },
   };
+  if (ancestry)
+    Object.assign(newer.enrollment, {
+      schemaVersion: 3,
+      pending: { replacementId: '018f0000-0000-7000-8000-000000000913' },
+    });
   if (failure === 'gap') older.row.result.rootEpoch = '1';
   if (failure === 'revision link') older.row.result.rootRevision = '1';
   if (failure === 'digest link') older.row.result.rootDigest = `sha256:${'d'.repeat(64)}`;
@@ -416,4 +425,135 @@ it('keeps old V2 serialization unchanged and rejects duplicate or oversized ance
       source: { ...v.e.source, ancestorReceipts: Array.from({ length: 32 }, () => repeated) },
     }).success,
   ).toBe(false);
+});
+
+it('routes V3 source history through the independently authenticated Core owner without adding a fresh grant', async () => {
+  const v = lineageSetup(undefined, true);
+  const refs = [v.e.source, ...(v.e.source.ancestorReceipts ?? [])];
+  const bridge = {
+    pending: { replacementId: '018f0000-0000-7000-8000-000000000913' },
+    rootEpoch: v.e.rootEpoch,
+    rootRevision: v.e.rootRevision,
+    rootDigest: v.e.rootDigest,
+    rootAncestry: {
+      receipts: [...refs].reverse().map((r) => ({
+        enrollmentId: r.enrollmentId,
+        recoveryId: r.recoveryId,
+        activationOperationId: r.activationOperationId,
+        receiptDigest: r.receiptDigest,
+      })),
+    },
+  };
+  vi.mocked(readCurrentPlatformRecoveryRootAncestry).mockResolvedValue(bridge as never);
+  const result = await readRootExpiryPlatformAdministration(v.client, v.e, v.verifier);
+  expect(result.rootExpiryPendingBridge).toEqual(bridge);
+  expect(readCurrentPlatformRecoveryRootAncestry).toHaveBeenCalledWith(
+    v.client,
+    expect.objectContaining({
+      participantId: v.e.participantId,
+      privacyDomainId: v.e.privacyDomainId,
+      platformContextId: v.e.platformContextId,
+    }),
+    bridge.pending,
+    v.verifier,
+  );
+  expect(
+    v.queries.every((sql) => !/\b(?:insert|update|delete)\s+(?:into\s+)?control\./iu.test(sql)),
+  ).toBe(true);
+});
+it('keeps Core source denied when the authenticated historical owner rejects its native fence', async () => {
+  const v = lineageSetup(undefined, true);
+  vi.mocked(readCurrentPlatformRecoveryRootAncestry).mockRejectedValue(
+    new Error('Native bridge denied'),
+  );
+  await expect(readRootExpiryPlatformAdministration(v.client, v.e, v.verifier)).rejects.toThrow(
+    'Native bridge denied',
+  );
+});
+
+it('preserves authenticated older administrator receipts outside the exact pending-Root bridge prefix', async () => {
+  const v = lineageSetup(undefined, true);
+  const first = await readCompletedRootExpiryRecoverySource(
+    v.client,
+    {
+      participantId: v.e.participantId,
+      privacyDomainId: v.e.privacyDomainId,
+      enrollmentId: v.e.source.enrollmentId,
+      recoveryId: v.e.source.recoveryId,
+    },
+    v.verifier,
+  );
+  const second = await readCompletedRootExpiryRecoverySource(
+    v.client,
+    {
+      participantId: v.e.participantId,
+      privacyDomainId: v.e.privacyDomainId,
+      enrollmentId: v.e.source.ancestorReceipts![0]!.enrollmentId,
+      recoveryId: v.e.source.ancestorReceipts![0]!.recoveryId,
+    },
+    v.verifier,
+  );
+  const newRef = {
+    enrollmentId: '018f0000-0000-7000-8000-000000000920',
+    recoveryId: '018f0000-0000-7000-8000-000000000921',
+    activationOperationId: '018f0000-0000-7000-8000-000000000922',
+    receiptDigest: 'sha256:' + 'e'.repeat(64),
+  };
+  const head = {
+    ...first,
+    enrollment: {
+      ...first.enrollment,
+      rootEpoch: '3',
+      rootRevision: '3',
+      rootDigest: v.e.rootDigest,
+    },
+    row: {
+      ...first.row,
+      operation_id: newRef.activationOperationId,
+      evidence_digest: Buffer.from(newRef.receiptDigest.slice(7), 'hex'),
+      result: {
+        rootEpoch: '4',
+        rootRevision: '4',
+        rootDigest: 'sha256:' + 'f'.repeat(64),
+        operationId: newRef.activationOperationId,
+      },
+    },
+  };
+  const oldRef = {
+    enrollmentId: v.e.source.enrollmentId,
+    recoveryId: v.e.source.recoveryId,
+    activationOperationId: v.e.source.activationOperationId,
+    receiptDigest: v.e.source.receiptDigest,
+  };
+  v.e.source = {
+    ...v.e.source,
+    ...newRef,
+    ancestorReceipts: [oldRef, ...v.e.source.ancestorReceipts!],
+  };
+  v.e.rootEpoch = '4';
+  v.e.rootRevision = '4';
+  v.e.rootDigest = head.row.result.rootDigest;
+  vi.mocked(readCompletedRootExpiryRecoverySource)
+    .mockReset()
+    .mockResolvedValueOnce(head as never)
+    .mockResolvedValueOnce(first)
+    .mockResolvedValueOnce(second);
+  vi.mocked(readCurrentPlatformScope).mockResolvedValue({
+    ...v.source.root,
+    platformAuthorityEpoch: '4',
+    platformAuthorityDigest: v.e.rootDigest,
+  });
+  vi.mocked(readCurrentPlatformRecoveryRootAncestry).mockResolvedValue({
+    pending: { replacementId: '018f0000-0000-7000-8000-000000000913' },
+    rootEpoch: '4',
+    rootRevision: '4',
+    rootDigest: v.e.rootDigest,
+    rootAncestry: { receipts: [oldRef, newRef] },
+  } as never);
+  const result = await readRootExpiryPlatformAdministration(v.client, v.e, v.verifier);
+  expect(result.rootExpiryPendingBridge!.rootEpoch).toBe('4');
+  expect(readCompletedRootExpiryRecoverySource).toHaveBeenCalledTimes(3);
+  expect(
+    v.query.mock.calls.find((call) => call[0].startsWith('select p.principal_id'))?.[1]?.[5],
+  ).toBe('1');
 });

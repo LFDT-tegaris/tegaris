@@ -194,6 +194,39 @@ fn validate_resource_bindings(
             .iter()
             .find(|resource| resource.selector == policy.selector)
             .ok_or(RuntimeError::InvalidInput)?;
+        if matches!(policy.subject, VisibilitySubject::Role { .. }) {
+            if policy.effect == RpcEffect::Allow
+                && policy.fields.iter().collect::<BTreeSet<_>>()
+                    != resource.available_fields.iter().collect::<BTreeSet<_>>()
+            {
+                return Err(RuntimeError::InvalidInput);
+            }
+            let VisibilitySelector::Event {
+                event_signature, ..
+            } = &policy.selector
+            else {
+                return Err(RuntimeError::InvalidInput);
+            };
+            let binding = resource
+                .contract_binding
+                .as_ref()
+                .ok_or(RuntimeError::InvalidInput)?;
+            let positions = crate::contract_policy::event_indexed_positions(
+                &binding.canonical_abi,
+                event_signature,
+            )
+            .map_err(|_| RuntimeError::InvalidInput)?;
+            if policy.event_filter.as_ref().is_some_and(|filter| {
+                filter.indexed_topics.keys().any(|position| {
+                    !position
+                        .parse::<u8>()
+                        .ok()
+                        .is_some_and(|position| positions.contains(&position))
+                })
+            }) {
+                return Err(RuntimeError::InvalidInput);
+            }
+        }
         if !policy
             .fields
             .iter()

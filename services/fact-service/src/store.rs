@@ -2,7 +2,7 @@ use pc_facts_core::{
     AdmissionError, FactAdmissionCandidate, TrustedAdmissionContext, ValidatedAdmission,
     validate_admission,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use thiserror::Error;
 
@@ -24,7 +24,9 @@ mod feed;
 pub(crate) mod identity;
 mod occurrence;
 mod producer_delivery;
+mod ptv;
 mod publication;
+pub(crate) use ptv::RetainedPtvSource;
 mod relationship;
 mod reorg;
 mod replacement;
@@ -42,7 +44,7 @@ pub(crate) mod policy_read;
 pub use feed::{FactFeedBatch, FactFeedEvent, FactFeedPosition};
 pub use policy_read::{
     PolicyFactLease, PolicyFactReader, PolicyFactSnapshot, PreparedTargetFacts,
-    VerifiedPolicyFactValue,
+    PtvPublicationLease, VerifiedPolicyFactValue,
 };
 
 use crate::{
@@ -51,7 +53,7 @@ use crate::{
     signed_fact_digest,
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum DurableAdmissionOutcome {
     CheckpointAdvanced,
@@ -89,6 +91,12 @@ pub struct FactProjection {
 
 #[derive(Debug, Error)]
 pub enum FactStoreError {
+    #[error("authenticated PTV publication expired")]
+    PtvPublicationExpired,
+    #[error(transparent)]
+    PtvSource(#[from] crate::source_authority::SourceAuthorityError),
+    #[error("PTV refresh predecessor changed before admission")]
+    PtvPredecessorChanged,
     #[error(transparent)]
     Validation(#[from] AdmissionError),
     #[error(transparent)]

@@ -1,5 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { PoolClient } from 'pg';
+import { decodeIdentityAuthorityEnvelope } from '@openpc/security-kernel';
+import { envelopeSigningScope } from './identity-envelope-target-signing.js';
 import {
   identityEnvelopeProviderRequestDigest,
   identityEnvelopeProviderRequestSchema,
@@ -13,7 +15,11 @@ import {
   materializeInitialEnvelopeActivation,
   type EnvelopeActivationSources,
 } from './identity-envelope-activation-payload.js';
-import type { EnvelopeGovernanceScope } from './identity-envelope-proposal.js';
+import {
+  inEnvelopeParticipantScope,
+  findEnvelopeProposal,
+  type EnvelopeGovernanceScope,
+} from './identity-envelope-proposal.js';
 
 export interface StoredEnvelopeActivation {
   operationId: string;
@@ -51,12 +57,28 @@ export async function readInitialEnvelopeActivation(
     throw new AuthorityFenceError();
   const request = identityEnvelopeProviderRequestSchema.parse(row.request);
   if (
-    request.participantId !== scope.participantId ||
-    request.privacyDomainId !== scope.privacyDomainId ||
     request.attemptId !== row.attemptId ||
     request.operationId !== row.operationId ||
     request.payloadHex !== row.payload.toString('hex') ||
     identityEnvelopeProviderRequestDigest(request) !== `sha256:${row.requestDigest.toString('hex')}`
+  )
+    throw new AuthorityFenceError();
+  const artifact = decodeIdentityAuthorityEnvelope(row.payload);
+  const proposal = await findEnvelopeProposal(
+    client,
+    scope,
+    Buffer.from(artifact.proposalDigest.slice(7), 'hex'),
+  );
+  if (
+    !proposal ||
+    proposal.envelopeId !== identity.envelopeId ||
+    !artifact.proposalBytes.equals(proposal.bytes)
+  )
+    throw new AuthorityFenceError();
+  const signingScope = envelopeSigningScope(scope, proposal);
+  if (
+    request.participantId !== signingScope.participantId ||
+    request.privacyDomainId !== signingScope.privacyDomainId
   )
     throw new AuthorityFenceError();
   if (row.observation !== null)
@@ -80,8 +102,8 @@ export async function reserveInitialEnvelopeActivation(
   if (
     scope.actionIntentId !== 'ACT-PARTICIPANT_ACTIVATE_CONTEXT-V1' ||
     scope.operationId !== sources.activation.operationId ||
-    scope.participantId !== sources.trust.participantId ||
-    scope.privacyDomainId !== sources.trust.privacyDomainId ||
+    scope.participantId !== sources.proposal.issuerAuthority.binding.participantId ||
+    scope.privacyDomainId !== sources.proposal.issuerAuthority.durable.grant.privacyDomainId ||
     !isDeepStrictEqual(authorities.maker.binding, sources.activation.maker.authority) ||
     !isDeepStrictEqual(authorities.checker.binding, sources.activation.checker.authority)
   )
@@ -194,6 +216,27 @@ export async function commitInitialEnvelopeActivation(
   original: StoredEnvelopeActivation,
 ) {
   if (scope.operationId !== original.operationId) throw new AuthorityFenceError();
+  const current = await readInitialEnvelopeActivation(client, scope, original);
+  if (!current || current.attemptId !== original.attemptId) throw new AuthorityFenceError();
+  if (current.state === 'COMMITTED') return current;
+  if (current.state !== 'OBSERVED' || !current.observation) throw new AuthorityFenceError();
+  const captured = decodeIdentityAuthorityEnvelope(current.payload).activation.maker.authority;
+  await fenceInitialEnvelopeActivationDispatch(client, scope, current, {
+    principalId: captured.principalId,
+    participantEpoch: captured.participantEpoch,
+    principalEpoch: captured.principalEpoch,
+    assignmentId: captured.assignmentId,
+    assignmentRowVersion: captured.assignmentVersion,
+    authorityEnvelopeId: captured.authorityEnvelopeId,
+    authorityEpoch: captured.authorityEpoch,
+    delegationEpoch: captured.delegationEpoch,
+    sessionId: captured.sessionId,
+    sessionEpoch: captured.sessionEpoch,
+    privacyDomainId: scope.privacyDomainId,
+    actionIntentId: scope.actionIntentId,
+    resourceId: original.envelopeId,
+    catalogOperationId: 'ID-OP-ENVELOPE-ACTIVATE',
+  });
   const stored = await readInitialEnvelopeActivation(
     client,
     scope,
@@ -208,11 +251,29 @@ export async function commitInitialEnvelopeActivation(
   if (stored.state === 'COMMITTED') return stored;
   if (stored.state !== 'OBSERVED' || stored.observation === null) throw new AuthorityFenceError();
   const cose = Buffer.from(stored.observation.coseHex, 'hex');
-  const published = await client.query(
-    `update control.authority_envelope set state='ACTIVE',row_version=4,cose_sign1=$4,
+  const artifact = decodeIdentityAuthorityEnvelope(stored.payload);
+  const proposal = await findEnvelopeProposal(
+    client,
+    scope,
+    Buffer.from(artifact.proposalDigest.slice(7), 'hex'),
+  );
+  if (
+    !proposal ||
+    proposal.envelopeId !== stored.envelopeId ||
+    !artifact.proposalBytes.equals(proposal.bytes)
+  )
+    throw new AuthorityFenceError();
+  const published = await inEnvelopeParticipantScope(
+    client,
+    scope,
+    proposal.targetParticipantId,
+    () =>
+      client.query(
+        `update control.authority_envelope set state='ACTIVE',row_version=4,cose_sign1=$4,
        last_mutation_operation_id=$3,updated_at=clock_timestamp()
      where participant_id=$1 and authority_envelope_id=$2 and state='APPROVED' and row_version=3`,
-    [scope.participantId, stored.envelopeId, scope.operationId, cose],
+        [proposal.targetParticipantId, stored.envelopeId, scope.operationId, cose],
+      ),
   );
   if (published.rowCount !== 1) throw new AuthorityFenceError();
   const committed = await client.query(

@@ -1,50 +1,57 @@
-# Licensing
+# Provenance and notices
 
-Project code uses [Apache-2.0](../LICENSE). The Rust workspace and root Node.js package declare that license in their metadata.
+The starting point is [LFDT Tegaris at 582b232d](https://github.com/LFDT-tegaris/tegaris/tree/582b232d470f044d69440f2b99c722c736d08bc8).
+Its [licensing guide](https://github.com/LFDT-tegaris/tegaris/blob/582b232d470f044d69440f2b99c722c736d08bc8/LICENSES/README.md)
+identifies [Apache 2.0](../LICENSE) for project code and examples, and
+[CC BY 4.0](CC-BY-4.0.txt) for covered prose and community documents.
+File-specific notices continue to apply.
 
-The prose documentation listed in the [documentation index](../docs/README.md), together with the root community documents, uses [CC-BY-4.0](CC-BY-4.0.txt). Code examples use Apache-2.0. Files with a separate license notice retain their stated terms.
+Tegaris contributors authored the upstream material. Tegaris v0.10.0 retains
+their governance, maintainers, conduct and adoption documents, contribution
+templates, brand images and license texts. It replaces the implementation
+with the standalone application and revises the guides, release procedure and
+support information for local evaluation. The updated guides adapt the original diagrams, reference scenarios, examples and operational procedures. The [synthetic payments dataset](../docs/examples/demo-data.json) comes from that same source. The [change log](../CHANGELOG.md)
+describes the differences.
 
-The CC-BY-4.0 text comes from [Creative Commons](https://creativecommons.org/licenses/by/4.0/legalcode.txt). When redistributing documentation, retain attribution, link the license and identify your changes as required by that license.
+## Bundled material
 
-Third-party software and copied material retain their own copyright, license and notice requirements. A project's license declaration does not change the terms of its dependencies. Each release must include the notices required by the components it actually distributes; see the [release process](../RELEASE.md).
+- The [Manrope font](../apps/admin-web/public/brand/Manrope.ttf) comes with its [SIL Open Font License 1.1](../apps/admin-web/public/brand/Manrope-LICENSE.txt). Keep the font and notice together.
+- The generated [Control API client](../generated/typescript/openapi/) and [Privacy Explorer client](../packages/api-client/generated/privacy-explorer/) include Hey API client code. The [Hey API MIT notice](Hey-API-MIT.txt) accompanies both copies.
+- The [documentation artwork](../docs/assets/brand/) and [Admin Web artwork](../apps/admin-web/public/brand/) identify Tegaris. Check the project’s brand usage terms before reusing the marks.
 
-## Bundled font
-
-The console includes the unmodified Manrope variable font used on [tegaris.io](https://tegaris.io). It is distributed under the SIL Open Font License 1.1; its [copyright and license notice](../apps/admin-web/public/brand/Manrope-LICENSE.txt) accompanies the font. These font terms apply separately from the code and documentation licenses.
+See [Tegaris licensing](../LICENSING.md) for the scope of the project licenses. Review source archives, binaries and container images separately.
 
 ## Collect dependency information
 
 Use the pinned toolchain and install dependencies from the lockfile as described in
-[local setup](../docs/getting-started.md). From the repository root, run:
+[contributor setup](../CONTRIBUTING.md). From the repository root, run the inventory commands.
 
 ```sh
 pnpm run licenses
 pnpm run sbom
 ```
 
-Use the explicit `run` form: [pnpm built-in commands](https://pnpm.io/cli/run) take
-precedence over same-named package scripts when `run` is omitted.
+Use the explicit `run` form because [pnpm built-in commands](https://pnpm.io/cli/run) take precedence over same-named package scripts.
 
-The commands use the repository's bounded runner. On a shared machine, reserve
-memory for other running services using the options described in the
-[testing guide](../docs/development/testing.md).
+Use the [project wrapper](../scripts/maintenance/run-project.sh) and the pinned build tools described in [contributor setup](../CONTRIBUTING.md). Keep the resulting reports in private storage pending review.
 
 `pnpm run licenses` writes the resolved Node.js license inventory to
 `artifacts/i01/licenses-pnpm.json` and Cargo package metadata to
 `artifacts/i01/cargo-metadata.json`. Review the package versions, declared license
-expressions and missing metadata. Cargo metadata identifies resolved packages; it
+expressions and missing metadata. Cargo metadata identifies resolved packages. It
 does not collect every package's license text or notice file. The outputs can
 contain local filesystem paths, so review them before sharing. Generated inventory
 files are ignored by Git.
 
 `pnpm run sbom` writes `artifacts/i01/sbom-input-index.json`. This file records SHA-256
-digests of the two dependency lockfiles, the root package manifest and the contract
-manifest. It identifies inputs for later inventory work. It is not a release SBOM
+digests of the workspace Cargo and pnpm lockfiles, the root package manifest and the contract manifest. It identifies inputs for later inventory work. It is not a release SBOM
 and does not enumerate the components included in a binary or container image.
+
+The [AsyncAPI validator](../scripts/contracts/asyncapi-cli/package.json) and [Event reader](../scripts/operations/event-reader/package.json) have separate lockfiles. Check their dependencies separately if distributing either tool with its installed packages.
 
 For a source-only release, review the exact tracked files, copied source and
 assets, and include their required license and notice files. Dependency lockfiles
-identify build inputs; they do not make downloaded dependencies part of the source
+identify build inputs. They do not make downloaded dependencies part of the source
 archive. Record any vendored dependencies as distributed source.
 
 For official binaries or container images, generate the SPDX or CycloneDX SBOM
@@ -53,85 +60,4 @@ base images, copied source, fonts and other assets as applicable. Collect their
 required license and notice files and link the resulting inventory to the source
 revision and artifact digest.
 Keep contribution-rights and redistribution review separate from the automated
-inventory: a declared license or successful command does not establish that those
-reviews have been completed.
-
-## Evaluate declared license expressions
-
-The reusable evaluator in `scripts/evidence/license-policy.mjs` compares a declared
-expression with a supplied policy. It does not contain an approved release policy
-or provide legal clearance. Its regression tests run in the public unit-test job.
-
-Policy lists distinguish allowed identifiers, identifiers requiring review and
-identifiers whose qualification remains open. A declaration outside those lists
-is denied. First-party packages receive the same checks as dependencies; missing
-declarations and `UNLICENSED` metadata are denied.
-
-The evaluator preserves parentheses and the [SPDX 2.3 operator
-precedence](https://spdx.github.io/spdx-spec/v2.3.1/SPDX-license-expressions/).
-An `AND` expression carries the most restrictive disposition of its operands;
-an `OR` expression can use the least restrictive valid alternative. A `WITH`
-exception is evaluated as a complete license-and-exception pair, which must be
-listed explicitly in policy. Identifiers are matched without case sensitivity;
-operators use uppercase. Malformed expressions and inputs exceeding the parser's
-length or nesting limits are denied. This is policy evaluation, not validation
-against the complete SPDX license registry.
-
-Older Cargo dependencies can declare simple alternatives such as `MIT/Apache-2.0`.
-An inventory caller may explicitly enable `legacySlash` to normalize a two-license
-declaration to `OR`; ordinary expression evaluation rejects that spelling. This
-compatibility handling does not approve a license or change dependency metadata.
-
-Use the result to identify required review work. A technical pass may still include
-review or unqualified findings; only an entirely allowed inventory is locally
-eligible under the supplied policy. Neither result proves contribution rights,
-notice completeness, license-text collection or permission to distribute a
-particular artifact. The release owner must review those matters for the exact
-release contents. An empty inventory fails the technical check; entries missing
-package names or versions are rejected rather than counted as covered components.
-
-## Node.js dependency SBOM
-
-pnpm also provides a separate [built-in SBOM command](https://pnpm.io/cli/sbom).
-To generate a CycloneDX inventory of production Node.js dependencies, run:
-
-```sh
-mkdir -p artifacts/dependencies
-bash scripts/maintenance/run-bounded.sh --profile focused -- \
-  pnpm sbom --sbom-format cyclonedx --prod \
-  --out artifacts/dependencies/node.cdx.json
-```
-
-Account for other workloads when selecting the runner reservation. This inventory
-covers the selected Node.js dependency graph. It does not include Rust crates,
-container base images, operating-system packages or all files bundled into a
-release. Review its root package, component versions and license metadata, and
-retain the corresponding lockfile and source revision. Complete the artifact-level
-inventory before treating it as the SBOM for a distributed application.
-
-### Review optional platform components
-
-A dependency-graph SBOM can include optional packages for platforms other than the
-build machine. A Linux inventory may therefore list macOS or Windows variants of a
-compiler or image-processing library. Some of those entries may have no license
-metadata in the generated report because the corresponding package was not
-installed. Confirm the cause for each entry; an empty license field is neither a
-license grant nor proof that the component is absent from the distribution.
-
-Reconcile the report with the actual release contents:
-
-1. Identify the artifact's operating system, architecture and source revision.
-2. Inspect the packaged dependency tree and bundled files, including native
-   libraries. A package name or a successful build does not establish its presence
-   or absence in the artifact.
-3. For each included component, retain its version, origin, declared license and
-   required license or notice files. Resolve missing metadata from the component's
-   own distribution and license texts before publishing it.
-4. Record excluded platform variants and the evidence for their exclusion in the
-   artifact review. Preserve the original dependency-graph report separately so
-   readers can distinguish dependency resolution from distribution contents.
-
-Keep unresolved entries visible. Do not fill them with the project's Apache-2.0
-license or drop them solely to produce a clean report. Source releases, Linux
-images and packages for other platforms can have different distribution contents
-and need inventories matching their respective scope.
+inventory. The release record should identify who reviewed the contributions and the contents of the archive.

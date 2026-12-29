@@ -9,7 +9,6 @@ struct Owner(Arc<AtomicUsize>);
 enum PendingResponse {
     Local(Vec<u8>),
     Write(Vec<u8>),
-    Release(Arc<tokio::sync::Notify>, Vec<u8>),
 }
 struct Context(Arc<AtomicUsize>, Option<String>, Option<PendingResponse>);
 impl LocalDecisionOwner for Context {
@@ -103,70 +102,6 @@ impl ProtectedRequest for Context {
     fn release_response(&mut self, _: &[u8]) -> RuntimeResult<Vec<u8>> {
         Err(RuntimeError::ResponseWithheld)
     }
-    fn prepare_release_response<'a>(
-        &'a mut self,
-        body: &'a [u8],
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = RuntimeResult<Vec<u8>>> + Send + 'a>>
-    {
-        Box::pin(async move {
-            match self.2.take() {
-                Some(PendingResponse::Release(resume, expected)) => {
-                    assert_eq!(body, expected);
-                    resume.notified().await;
-                    self.0.fetch_add(1, Ordering::Relaxed);
-                    Ok(expected)
-                }
-                other => {
-                    self.2 = other;
-                    self.release_response(body)
-                }
-            }
-        })
-    }
-}
-
-#[tokio::test]
-async fn final_response_waits_for_its_owner_without_another_provider_handoff() {
-    let (service, released) = service();
-    let resume = Arc::new(tokio::sync::Notify::new());
-    let body = br#"{"jsonrpc":"2.0","id":1,"result":"0x1234"}"#.to_vec();
-    let mut context: Option<Box<dyn ProtectedRequest>> = Some(Box::new(Context(
-        released.clone(),
-        Some("1".into()),
-        Some(PendingResponse::Release(resume.clone(), body.clone())),
-    )));
-    let mut stage = 3;
-    let generation = generation();
-    let trace = RequestTraceId::new();
-    let mut pending = Box::pin(service.process(
-        request(RequestBody::ResponseBody(HttpBody {
-            body: body.clone(),
-            end_of_stream: true,
-        })),
-        &mut stage,
-        &mut context,
-        &generation,
-        &trace,
-    ));
-    assert!(futures::poll!(&mut pending).is_pending());
-    assert_eq!(released.load(Ordering::Relaxed), 0);
-    resume.notify_one();
-    let response = pending.await.unwrap();
-    let Some(ResponseBody::ResponseBody(response)) = response.response else {
-        panic!("final body must pass through its asynchronous owner")
-    };
-    assert_eq!(
-        response
-            .response
-            .unwrap()
-            .body_mutation
-            .unwrap()
-            .body
-            .unwrap(),
-        body
-    );
-    assert_eq!(stage, 4);
-    assert_eq!(released.load(Ordering::Relaxed), 1);
 }
 fn service() -> (ExtProcService, Arc<AtomicUsize>) {
     let owner = Arc::new(Owner::default());
@@ -450,10 +385,15 @@ async fn actual_unix_grpc_stream_checks_peer_and_ends_on_pds_denial() {
     use std::{
         fs,
         os::unix::fs::{DirBuilderExt, MetadataExt},
+        path::PathBuf,
     };
     use tokio::net::UnixStream;
-    let root =
-        std::env::temp_dir().join(format!("ep-{:016x}", uuid::Uuid::now_v7().as_u128() as u64));
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .unwrap()
+        .join("Agents/tmp")
+        .join(format!("ep-{}", std::process::id()));
     fs::DirBuilder::new().mode(0o750).create(&root).unwrap();
     let metadata = fs::metadata(&root).unwrap();
     let socket = root.join("p.sock");
@@ -747,8 +687,17 @@ struct DrainDirectory(std::path::PathBuf);
 impl DrainDirectory {
     fn new() -> Self {
         use std::os::unix::fs::DirBuilderExt;
-        let root =
-            std::env::temp_dir().join(format!("dr-{:016x}", uuid::Uuid::now_v7().as_u128() as u64));
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("Agents/tmp")
+            .join(format!(
+                "drain-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
         std::fs::DirBuilder::new()
             .mode(0o750)
             .create(&root)
@@ -985,86 +934,5 @@ async fn both_servers_drain_held_grpc_and_release_journal_on_shutdown_failure_or
         );
         drop(worker);
         drop(held);
-    }
-}
-
-struct RefreshingOwner {
-    resumed: Arc<tokio::sync::Notify>,
-    captured: Arc<AtomicUsize>,
-    failure: Option<RuntimeError>,
-}
-impl ExtProcRequestOwner for RefreshingOwner {
-    fn begin(
-        &self,
-        _: &crate::WorkloadPeer,
-        _: &EnvoyGeneration,
-        _: &[(String, Vec<u8>)],
-        _: &RequestTraceId,
-    ) -> RuntimeResult<Box<dyn ProtectedRequest>> {
-        panic!("transport must use the coordinated capture")
-    }
-    fn prepare_begin<'a>(
-        &'a self,
-        _: &'a crate::WorkloadPeer,
-        generation: &'a EnvoyGeneration,
-        _: &'a [(String, Vec<u8>)],
-        _: &'a RequestTraceId,
-    ) -> crate::ext_proc::RequestBeginFuture<'a> {
-        Box::pin(async move {
-            self.resumed.notified().await;
-            assert_eq!(generation.capsule_id(), "capsule-1");
-            if let Some(error) = &self.failure {
-                return Err(error.clone());
-            }
-            self.captured.fetch_add(1, Ordering::Relaxed);
-            Ok(Box::new(Context(self.captured.clone(), None, None)) as Box<dyn ProtectedRequest>)
-        })
-    }
-    fn record_transport_denial(&self, _: &RuntimeError, _: &RequestTraceId) -> RuntimeResult<()> {
-        Ok(())
-    }
-}
-
-#[tokio::test]
-async fn request_headers_wait_for_refresh_and_preserve_failed_admission() {
-    for failure in [
-        None,
-        Some(RuntimeError::ExpiredAuthorization),
-        Some(RuntimeError::RuntimeUnavailable),
-    ] {
-        let (mut service, _) = service();
-        let resumed = Arc::new(tokio::sync::Notify::new());
-        let captured = Arc::new(AtomicUsize::new(0));
-        service.owner = Arc::new(RefreshingOwner {
-            resumed: resumed.clone(),
-            captured: captured.clone(),
-            failure: failure.clone(),
-        });
-        let mut stage = 0;
-        let mut context = None;
-        let generation = generation();
-        let trace = RequestTraceId::new();
-        let mut pending = Box::pin(service.process(
-            request(RequestBody::RequestHeaders(headers())),
-            &mut stage,
-            &mut context,
-            &generation,
-            &trace,
-        ));
-        assert!(futures::poll!(&mut pending).is_pending());
-        assert_eq!(captured.load(Ordering::Relaxed), 0);
-        resumed.notify_one();
-        let result = pending.await;
-        if let Some(error) = failure {
-            assert!(matches!(result, Err(actual) if actual == error));
-            assert!(context.is_none());
-            assert_eq!(stage, 0);
-            assert_eq!(captured.load(Ordering::Relaxed), 0);
-        } else {
-            assert!(result.is_ok());
-            assert!(context.is_some());
-            assert_eq!(stage, 1);
-            assert_eq!(captured.load(Ordering::Relaxed), 1);
-        }
     }
 }

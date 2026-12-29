@@ -1,8 +1,15 @@
 import { randomBytes } from 'node:crypto';
+import { platformContractCatalogueRead } from '../../../../../packages/security-kernel/src/platform-contract-catalogue-operations.js';
 import { setTimeout as retryDelay } from 'node:timers/promises';
 
 import type { Pool, PoolClient } from 'pg';
-import { policyAuthoritySelectionSql } from '../../../../identity-service/src/db/policy-authority-selection.js';
+import {
+  participantPolicyAuthoritySelectionSql,
+  platformPolicyAuthoritySelectionSql,
+  policyAuthoritySelectionSql,
+} from '../../../../identity-service/src/db/policy-authority-selection.js';
+import { participantSuperAdminFenceEligible } from '../../../../identity-service/src/db/participant-super-admin-fence.js';
+import { platformSuperAdminFenceEligible } from '../../../../identity-service/src/db/platform-super-admin-fence.js';
 
 import type { MutationAuthorization } from './types.js';
 import { ConfigurationRepositoryError, isRuntimeSourceProducerContention } from './types.js';
@@ -12,26 +19,10 @@ import {
   type BoundAuthority,
 } from '../../../../identity-service/src/db/authority-fence.js';
 
-export type ConfigurationReadAuthorization = Pick<
-  MutationAuthorization,
-  | 'participantId'
-  | 'privacyDomainId'
-  | 'principalId'
-  | 'sessionId'
-  | 'sessionEpoch'
-  | 'participantEpoch'
-  | 'principalEpoch'
-  | 'assignmentId'
-  | 'assignmentEpoch'
-  | 'authorityEnvelopeId'
-  | 'authorityEpoch'
-  | 'delegationEpoch'
->;
-
 export interface ReadContext {
-  // Reads revalidate Identity's scope and epochs in the database. They do not
-  // manufacture mutation evidence when the public authorizer returns a read actor.
-  readonly authorization: ConfigurationReadAuthorization | MutationAuthorization;
+  readonly catalogOperationId?: string;
+  readonly platformContextId?: string;
+  readonly authorization: MutationAuthorization;
   readonly actionIntentId: string;
   readonly resourceType: string;
   readonly resourceId: string;
@@ -57,6 +48,14 @@ export class ScopedConfigurationRead {
     return this.executeScoped(context, read, false);
   }
 
+  /** The module admission lock is acquired during the read; use fresh statement snapshots. */
+  async executeModuleRead<T>(
+    context: ReadContext,
+    read: (client: PoolClient) => Promise<T>,
+  ): Promise<T> {
+    return this.executeScoped(context, read, false, true);
+  }
+
   /** Current custody plans take real authority and producer row fences. This
    * grants no mutation authority and never relaxes the ordinary read method. */
   async executeCurrent<T>(
@@ -72,7 +71,10 @@ export class ScopedConfigurationRead {
     const runtimeCustodyRead =
       context.resourceType === 'runtime-targets' &&
       context.actionIntentId === 'ACT-RUNTIME_TARGETS_READ_RESOURCE-V1';
-    if (!evidenceCustodyRead && !runtimeCustodyRead)
+    const runtimeCeilingSourceRead =
+      context.resourceType === 'participant' &&
+      context.actionIntentId === 'ACT-PARTICIPANTS_READ_RESOURCE-V1';
+    if (!evidenceCustodyRead && !runtimeCustodyRead && !runtimeCeilingSourceRead)
       throw new ConfigurationRepositoryError('PC-AUTH-0005');
     return this.executeScoped(context, read, true);
   }
@@ -81,14 +83,17 @@ export class ScopedConfigurationRead {
     context: ReadContext,
     read: (client: PoolClient) => Promise<T>,
     current: boolean,
+    moduleRead = false,
   ): Promise<T> {
+    const catalogue = platformContractCatalogueRead(context.catalogOperationId);
+    if (
+      catalogue &&
+      (!context.platformContextId || catalogue.actionIntentId !== context.actionIntentId)
+    )
+      throw new ConfigurationRepositoryError('PC-AUTH-0005');
+    const permissionResource = catalogue ? context.platformContextId! : context.resourceId;
     const operationId = uuidv7();
-    const queuedRuntimeRead =
-      current &&
-      context.resourceType === 'runtime-targets' &&
-      context.actionIntentId === 'ACT-RUNTIME_TARGETS_READ_RESOURCE-V1';
-    const attemptLimit = queuedRuntimeRead ? 1 : current ? 3 : 1;
-    for (let attempt = 0; attempt < attemptLimit; attempt += 1) {
+    for (let attempt = 0; attempt < (current ? 3 : 1); attempt += 1) {
       const client = await this.pool.connect();
       let producerGateComplete = !current;
       let discardClient = false;
@@ -97,7 +102,9 @@ export class ScopedConfigurationRead {
         await client.query(
           current
             ? 'begin isolation level read committed'
-            : 'begin isolation level repeatable read read only',
+            : moduleRead
+              ? 'begin isolation level read committed read only'
+              : 'begin isolation level repeatable read read only',
         );
         await client.query('set local row_security=on');
         await client.query(
@@ -109,6 +116,41 @@ export class ScopedConfigurationRead {
             context.actionIntentId,
           ],
         );
+        const proof = context.authorization;
+        const readAuthority =
+          proof.sessionEpoch === undefined
+            ? undefined
+            : {
+                principalId: proof.principalId,
+                sessionId: proof.sessionId,
+                sessionEpoch: proof.sessionEpoch,
+                participantEpoch: proof.participantEpoch,
+                principalEpoch: proof.principalEpoch,
+                assignmentId: proof.assignmentId,
+                assignmentRowVersion: proof.assignmentEpoch,
+                authorityEnvelopeId: proof.authorityEnvelopeId,
+                authorityEpoch: proof.authorityEpoch,
+                delegationEpoch: proof.delegationEpoch,
+                privacyDomainId: proof.privacyDomainId,
+                actionIntentId: context.actionIntentId,
+                resourceId: context.resourceId,
+                ...(catalogue
+                  ? {
+                      catalogOperationId: catalogue.catalogOperationId,
+                      proposedMutation: {
+                        candidate: { platformContextId: context.platformContextId },
+                        expectedRevision: '0',
+                      },
+                    }
+                  : {}),
+              };
+        const classAuthority = readAuthority
+          ? await participantSuperAdminFenceEligible(client, proof.participantId, readAuthority)
+          : false;
+        const platformClass = readAuthority
+          ? await platformSuperAdminFenceEligible(client, proof.participantId, readAuthority)
+          : false;
+        const classReadAuthority = classAuthority || platformClass;
         if (current) {
           if (context.resourceType === 'evidence-deletions') {
             // Disposition plans require their complete producer fence sequence.
@@ -116,37 +158,6 @@ export class ScopedConfigurationRead {
             // runtime_configuration_input_current_metadata; this disposition
             // function intentionally does not authorize runtime-target reads.
             await client.query('select openpc.lock_runtime_artifact_disposition()');
-          }
-          if (queuedRuntimeRead) {
-            // Join the producer queue before authority rows. Keep the wait
-            // finite and never lengthen a tighter caller lock timeout.
-            const settings = await client.query<{ timeoutMs: string }>(
-              'select setting as "timeoutMs" from pg_settings where name=\'lock_timeout\'',
-            );
-            const priorTimeout = Number(settings.rows[0]?.timeoutMs);
-            if (!Number.isSafeInteger(priorTimeout) || priorTimeout < 0)
-              throw new ConfigurationRepositoryError('PC-DATA-6007');
-            const admissionTimeout = priorTimeout > 0 ? Math.min(priorTimeout, 3750) : 3750;
-            await client.query("select set_config('lock_timeout',$1,true)", [
-              `${admissionTimeout}ms`,
-            ]);
-            try {
-              // Derive the key from the typed SQL context, matching the actual
-              // producer even for an alternate textual UUID spelling.
-              await client.query(
-                "select pg_advisory_xact_lock(hashtextextended('evidence-lifecycle:'||openpc.current_participant_id()::text,0))",
-              );
-            } catch (error) {
-              if (
-                typeof error === 'object' &&
-                error !== null &&
-                'code' in error &&
-                error.code === '55P03'
-              )
-                throw new ConfigurationRepositoryError('PC-DATA-6007');
-              throw error;
-            }
-            await client.query("select set_config('lock_timeout',$1,true)", [`${priorTimeout}ms`]);
           }
           producerGateComplete = true;
           const proof = context.authorization;
@@ -181,23 +192,31 @@ export class ScopedConfigurationRead {
             authorityEpoch: string;
             delegationEpoch: string;
             sessionEpoch: string;
-          }>(policyAuthoritySelectionSql, [
-            context.authorization.participantId,
-            context.authorization.privacyDomainId,
-            context.actionIntentId,
-            context.resourceId,
-            context.authorization.principalId,
-            context.authorization.sessionId,
-            false,
-            false,
-            false,
-            null,
-            null,
-          ]);
-          const live = selected.rows[0],
-            bound = context.authorization;
+          }>(
+            platformClass
+              ? platformPolicyAuthoritySelectionSql
+              : classAuthority
+                ? participantPolicyAuthoritySelectionSql
+                : policyAuthoritySelectionSql,
+            [
+              context.authorization.participantId,
+              context.authorization.privacyDomainId,
+              context.actionIntentId,
+              permissionResource,
+              context.authorization.principalId,
+              context.authorization.sessionId,
+              false,
+              false,
+              platformClass,
+              null,
+              null,
+            ],
+          );
+          const bound = context.authorization;
+          const matching = selected.rows.filter((row) => row.assignmentId === bound.assignmentId);
+          const live = matching[0];
           if (
-            selected.rowCount !== 1 ||
+            matching.length !== 1 ||
             !live ||
             live.participantEpoch !== bound.participantEpoch ||
             live.principalEpoch !== bound.principalEpoch ||
@@ -217,8 +236,9 @@ export class ScopedConfigurationRead {
            and s.absolute_expires_at>clock_timestamp()
           join control.assignment a on a.participant_id=s.participant_id and a.assignment_id=$4
            and a.principal_id=s.principal_id and a.state='ACTIVE' and a.valid_during @> clock_timestamp()
-           and ai.action_intent_id=any(a.action_intent_ids) and $5::text=any(a.privacy_domain_ids)
-           and ($6::text=any(a.resource_ids) or '*'=any(a.resource_ids))
+           and (ai.action_intent_id=any(a.action_intent_ids) or ${classReadAuthority}) and $5::text=any(a.privacy_domain_ids)
+           and (openpc.administration_resource_permits(a.resource_ids,$6::text,ai.action_intent_id,
+             s.participant_id,s.principal_id,s.session_id,a.authority_envelope_id) or ${classReadAuthority})
          where ai.action_intent_id=$7 and ai.resource_type=$8 and ai.operation_class='READ'
            and ai.idempotency_required=false`,
           [
@@ -227,12 +247,25 @@ export class ScopedConfigurationRead {
             context.authorization.principalId,
             context.authorization.assignmentId,
             context.authorization.privacyDomainId,
-            context.resourceId,
+            permissionResource,
             context.actionIntentId,
             context.resourceType,
           ],
         );
-        if (admitted.rowCount !== 1) throw new ConfigurationRepositoryError('PC-AUTH-0005');
+        if (admitted.rowCount !== 1) {
+          process.stderr.write(
+            JSON.stringify({
+              boundary: 'configuration_scoped_read',
+              stage: 'action_scope',
+              actionIntentId: context.actionIntentId,
+              resourceType: context.resourceType,
+              platformClass,
+              participantClass: classAuthority,
+              disposition: 'DENIED',
+            }) + '\n',
+          );
+          throw new ConfigurationRepositoryError('PC-AUTH-0005');
+        }
         const result = await read(client);
         // Row locks serialize revocation; elapsed validity must also remain live
         // when releasing the observation to the caller.
@@ -254,7 +287,7 @@ export class ScopedConfigurationRead {
           rolledBack &&
           isRuntimeSourceProducerContention(error)
         ) {
-          if (attempt === attemptLimit - 1) throw new ConfigurationRepositoryError('PC-DATA-6007');
+          if (attempt === 2) throw new ConfigurationRepositoryError('PC-DATA-6007');
         } else {
           if (error instanceof AuthorityFenceError)
             throw new ConfigurationRepositoryError('PC-AUTH-0005');
@@ -265,7 +298,6 @@ export class ScopedConfigurationRead {
       }
       // The connection and partial producer fences are released before backoff.
       // Every admitted attempt rechecks the original current authority unchanged.
-      // Runtime-target reads admit once through the bounded producer queue.
       await retryDelay(25 * 2 ** attempt);
     }
     throw new ConfigurationRepositoryError('PC-DATA-6007');

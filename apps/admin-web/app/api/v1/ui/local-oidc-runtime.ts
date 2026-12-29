@@ -1,11 +1,16 @@
+import { oidcCallbackPath } from '../../../../../../packages/security-kernel/src/explorer-login-steps';
+import { configuredDurationMs } from '../../../../../../packages/security-kernel/src/test-ttl-policy';
 import { NextResponse, type NextRequest } from 'next/server';
 import { z } from 'zod';
-import { isWorkspaceReturnPath, signInHref } from '../../../../lib/workspace-navigation';
-import {
-  oidcProviderTransportMatches,
-  validOidcProviderResponse,
-} from '../../../../lib/oidc-provider-response';
 import { completeInvitationProof, isInvitationProofCallback } from './local-invitation-proof';
+import { parseOidcCallbackParameters } from './oidc-callback-parameters';
+import {
+  clearOidcContexts,
+  contextSelectionSchema,
+  readOidcContexts,
+  setOidcContexts,
+} from './oidc-contexts';
+import { initialPlatformOidcResponse, setInitialPlatformCustody } from './local-initial-platform';
 
 import {
   encodeBffSession,
@@ -17,18 +22,43 @@ import {
   localOwnerFetch,
   safeProblem,
   sameOrigin,
+  sessionCookie,
+  sessionCookieExpiry,
   sealBffPayload,
   type IdentitySession,
   type LocalConfig,
 } from './local-runtime';
 
 const oidcCustodyCookie = 'openpc_oidc_custody';
-const bffSessionCookie = 'openpc_local_runtime_session';
-const oidcCallbackPath = '/api/v1/ui/oidc-session/callback';
-const oidcFailurePath = '/signin';
+const oidcFailurePath = '/session';
 const maximumOidcAgeMs = 5 * 60 * 1000;
 const noStoreHeaders = { 'Cache-Control': 'no-store' } as const;
-const returnPathSchema = z.string().refine(isWorkspaceReturnPath);
+const returnPathSchema = z
+  .string()
+  .max(2048)
+  .refine((value) => {
+    if (
+      !value.startsWith('/') ||
+      value.startsWith('//') ||
+      // eslint-disable-next-line no-control-regex -- Navigation must reject literal URL control characters.
+      /[\\\u0000-\u001f\u007f#]/u.test(value) ||
+      /%(?![\da-f]{2})/iu.test(value)
+    )
+      return false;
+    try {
+      const parsed = new URL(value, 'https://openpc.invalid');
+      const path = decodeURIComponent(parsed.pathname);
+      return (
+        parsed.origin === 'https://openpc.invalid' &&
+        !path.startsWith('//') &&
+        // eslint-disable-next-line no-control-regex -- Also reject control characters after decoding.
+        !/[\\\u0000-\u001f\u007f]/u.test(path) &&
+        !path.startsWith(oidcCallbackPath)
+      );
+    } catch {
+      return false;
+    }
+  });
 
 const beginRequestSchema = z
   .object({
@@ -36,11 +66,12 @@ const beginRequestSchema = z
     freshAuthentication: z.boolean().optional(),
     loginHint: z.string().trim().min(1).max(256).optional(),
     participantId: z.uuid().optional(),
+    contextSelection: z.boolean().optional(),
   })
   .strict();
 const identityAuthorizationSchema = z
   .object({
-    durationProfile: z.literal('LOCAL_QA_10X').optional(),
+    durationProfile: z.enum(['LOCAL_QA_10X', 'LOCAL_TEST']).optional(),
     expiresAt: z.iso.datetime({ offset: true }).optional(),
     transactionId: z.uuid(),
     state: z.string().min(32).max(256),
@@ -55,13 +86,13 @@ const custodySchema = z
   .object({
     transactionId: z.uuid(),
     identityCookie: z.string().regex(/^__Host-openpc_oidc=[A-Za-z0-9._-]+$/u),
+    issuer: z.url(),
     origin: z.url(),
     returnPath: returnPathSchema,
     issuedAt: z.number().int().nonnegative(),
     expiresAt: z.number().int().positive().optional(),
-    durationProfile: z.literal('LOCAL_QA_10X').optional(),
+    durationProfile: z.enum(['LOCAL_QA_10X', 'LOCAL_TEST']).optional(),
     participantId: z.uuid().optional(),
-    issuer: z.url().optional(),
   })
   .strict();
 const identitySessionSchema = z
@@ -74,6 +105,7 @@ const identitySessionSchema = z
     privacyDomainId: z.uuid().optional(),
     contextEpoch: z.string().regex(/^[1-9][0-9]*$/u),
     stepUpVerifiedAt: z.string().datetime().nullable(),
+    absoluteExpiresAt: z.iso.datetime({ offset: true }).optional(),
   })
   .strip();
 
@@ -84,10 +116,9 @@ function cookieValue(headers: Headers, name: string): string | undefined {
   return match?.[1];
 }
 
-function clearOidcCustody(response: NextResponse, request: NextRequest) {
+function clearOidcCustody(response: NextResponse) {
   response.cookies.set(oidcCustodyCookie, '', {
     httpOnly: true,
-    secure: request.nextUrl.protocol === 'https:',
     sameSite: 'lax',
     path: oidcCallbackPath,
     maxAge: 0,
@@ -95,13 +126,24 @@ function clearOidcCustody(response: NextResponse, request: NextRequest) {
 }
 
 function oidcFailure(request: NextRequest, custody?: z.infer<typeof custodySchema>) {
+  if (!custody) {
+    const response = new NextResponse(null, {
+      status: 303,
+      headers: { Location: `${oidcFailurePath}?oidcError=authentication_failed` },
+    });
+    clearOidcCustody(response);
+    return response;
+  }
   let destination = new URL(oidcFailurePath, request.nextUrl.origin);
   if (custody) {
-    destination = new URL(signInHref(custody.returnPath), custody.origin);
+    const requested = new URL(custody.returnPath, custody.origin);
+    if (requested.origin === custody.origin && !requested.pathname.startsWith(oidcCallbackPath)) {
+      destination = requested;
+    }
   }
   destination.searchParams.set('oidcError', 'authentication_failed');
-  const response = NextResponse.redirect(destination, { headers: noStoreHeaders });
-  clearOidcCustody(response, request);
+  const response = NextResponse.redirect(destination);
+  clearOidcCustody(response);
   return response;
 }
 
@@ -138,23 +180,29 @@ export async function beginLocalOidc(request: NextRequest) {
   }
   const body = beginRequestSchema.safeParse(parsePublicCommand(await request.text()));
   if (!body.success) return safeProblem('PC-DATA-6004', request);
-  const participantId = body.data.participantId ?? runtime.oidcParticipantId;
+  const selection = body.data.contextSelection ? readOidcContexts(request, runtime) : undefined;
+  if (
+    body.data.contextSelection &&
+    (!selection ||
+      !body.data.participantId ||
+      !selection.contexts.some((context) => context.participantId === body.data.participantId))
+  )
+    return safeProblem('PC-AUTH-0002', request);
   const identityResponse = await localOwnerFetch(`${runtime.identityUrl}/v1/identity/oidc/begin`, {
     method: 'POST',
     cache: 'no-store',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(participantId === undefined ? {} : { participantId }),
+    body: JSON.stringify({
+      ...(body.data.participantId === undefined ? {} : { participantId: body.data.participantId }),
+      ...(selection ? { expectedIdentityDigest: selection.identityDigest } : {}),
+    }),
   }).catch(() => undefined);
   if (!identityResponse?.ok || !hasJsonContentType(identityResponse.headers.get('content-type'))) {
     return safeProblem('PC-INTEGRATION-5001', request);
   }
   const authorization = identityAuthorizationSchema.safeParse(await identityResponse.json());
   const identityCookie = cookieValue(identityResponse.headers, '__Host-openpc_oidc');
-  if (
-    !authorization.success ||
-    !identityCookie ||
-    !oidcProviderTransportMatches(runtime.oidcAuthorizationUrl, authorization.data.issuer)
-  ) {
+  if (!authorization.success || !identityCookie) {
     return safeProblem('PC-INTEGRATION-5001', request);
   }
   const issuedAt = Date.now();
@@ -168,7 +216,12 @@ export async function beginLocalOidc(request: NextRequest) {
     !Number.isFinite(expiresAt) ||
     expiresAt <= issuedAt ||
     expiresAt >
-      issuedAt + (authorization.data.durationProfile ? maximumOidcAgeMs * 10 : maximumOidcAgeMs)
+      issuedAt +
+        (authorization.data.durationProfile === 'LOCAL_TEST'
+          ? configuredDurationMs('oidcTransactionMs', maximumOidcAgeMs)
+          : authorization.data.durationProfile
+            ? maximumOidcAgeMs * 10
+            : maximumOidcAgeMs)
   )
     return safeProblem('PC-INTEGRATION-5001', request);
   const authorizationUri = new URL(runtime.oidcAuthorizationUrl);
@@ -192,28 +245,30 @@ export async function beginLocalOidc(request: NextRequest) {
     },
     { headers: noStoreHeaders },
   );
+  clearOidcContexts(response);
   response.cookies.set(
     oidcCustodyCookie,
     sealBffPayload(
       {
         transactionId: authorization.data.transactionId,
         identityCookie,
+        issuer: authorization.data.issuer,
         origin: request.headers.get('origin'),
         returnPath: body.data.returnPath,
         issuedAt,
-        issuer: authorization.data.issuer,
         ...(authorization.data.expiresAt !== undefined ? { expiresAt } : {}),
         ...(authorization.data.durationProfile
           ? { durationProfile: authorization.data.durationProfile }
           : {}),
-        ...(participantId === undefined ? {} : { participantId }),
+        ...(body.data.participantId === undefined
+          ? {}
+          : { participantId: body.data.participantId }),
       },
       runtime.cookieKey,
       'oidc-custody',
     ),
     {
       httpOnly: true,
-      secure: request.nextUrl.protocol === 'https:',
       sameSite: 'lax',
       path: oidcCallbackPath,
       maxAge: Math.floor((expiresAt - issuedAt) / 1000),
@@ -226,8 +281,6 @@ export async function completeLocalOidc(request: NextRequest) {
   const runtime = await localRuntimeConfig().catch(() => undefined);
   if (!runtime) return oidcFailure(request);
   if (isInvitationProofCallback(request, runtime)) return completeInvitationProof(request, runtime);
-  const code = request.nextUrl.searchParams.get('code');
-  const state = request.nextUrl.searchParams.get('state');
   const custody = custodySchema.safeParse(
     openBffPayload(
       request.cookies.get(oidcCustodyCookie)?.value,
@@ -235,25 +288,23 @@ export async function completeLocalOidc(request: NextRequest) {
       'oidc-custody',
     ),
   );
+  const parameters = custody.success
+    ? parseOidcCallbackParameters(request.nextUrl.searchParams, custody.data.issuer, 4096)
+    : undefined;
   if (
     request.nextUrl.pathname !== oidcCallbackPath ||
-    !validOidcProviderResponse(
-      request.nextUrl.searchParams,
-      custody.success ? custody.data.issuer : undefined,
-      4096,
-    ) ||
-    !code ||
-    code.length > 4096 ||
-    !state ||
-    state.length < 32 ||
-    state.length > 256 ||
+    !parameters ||
     !custody.success ||
     custody.data.issuedAt > Date.now() ||
     Date.now() >= (custody.data.expiresAt ?? custody.data.issuedAt + maximumOidcAgeMs) ||
     (custody.data.durationProfile !== undefined && custody.data.expiresAt === undefined) ||
     (custody.data.expiresAt ?? 0) >
       custody.data.issuedAt +
-        (custody.data.durationProfile ? maximumOidcAgeMs * 10 : maximumOidcAgeMs)
+        (custody.data.durationProfile === 'LOCAL_TEST'
+          ? configuredDurationMs('oidcTransactionMs', maximumOidcAgeMs)
+          : custody.data.durationProfile
+            ? maximumOidcAgeMs * 10
+            : maximumOidcAgeMs)
   ) {
     return oidcFailure(request, custody.success ? custody.data : undefined);
   }
@@ -268,11 +319,41 @@ export async function completeLocalOidc(request: NextRequest) {
       },
       body: JSON.stringify({
         transactionId: custody.data.transactionId,
-        state,
-        authorizationCode: code,
+        state: parameters.state,
+        authorizationCode: parameters.code,
       }),
     },
   ).catch(() => undefined);
+  if (
+    identityResponse?.status === 202 &&
+    hasJsonContentType(identityResponse.headers.get('content-type'))
+  ) {
+    const body: unknown = await identityResponse.json().catch(() => undefined);
+    const initial = initialPlatformOidcResponse.safeParse(body);
+    if (initial.success && custody.data.participantId === undefined) {
+      if (!initial.data.sessionToken.startsWith(`${initial.data.participantId}.`))
+        return oidcFailure(request, custody.data);
+      const destination = new URL(custody.data.returnPath, custody.data.origin);
+      if (destination.origin !== custody.data.origin) return oidcFailure(request, custody.data);
+      const response = NextResponse.redirect(destination);
+      setInitialPlatformCustody(response, initial.data.sessionToken, runtime);
+      clearOidcCustody(response);
+      return response;
+    }
+    const selection = contextSelectionSchema.safeParse(body);
+    if (!selection.success || custody.data.participantId !== undefined)
+      return oidcFailure(request, custody.data);
+    const destination = new URL(custody.data.returnPath, custody.data.origin);
+    if (destination.origin !== custody.data.origin) return oidcFailure(request, custody.data);
+    const response = NextResponse.redirect(destination);
+    try {
+      setOidcContexts(response, selection.data, custody.data.origin, runtime);
+    } catch {
+      return oidcFailure(request, custody.data);
+    }
+    clearOidcCustody(response);
+    return response;
+  }
   const rawSessionCookie = identityResponse
     ? cookieValue(identityResponse.headers, '__Host-openpc_session')
     : undefined;
@@ -291,14 +372,14 @@ export async function completeLocalOidc(request: NextRequest) {
   }
   const destination = new URL(custody.data.returnPath, custody.data.origin);
   if (destination.origin !== custody.data.origin) return oidcFailure(request, custody.data);
-  const response = NextResponse.redirect(destination, { headers: noStoreHeaders });
-  response.cookies.set(bffSessionCookie, encodeBffSession(session, runtime.cookieKey), {
+  const response = NextResponse.redirect(destination);
+  response.cookies.set(sessionCookie, encodeBffSession(session, runtime.cookieKey), {
     httpOnly: true,
-    secure: request.nextUrl.protocol === 'https:',
+    secure: true,
     sameSite: 'strict',
     path: '/',
-    maxAge: 12 * 60 * 60,
+    ...sessionCookieExpiry(session),
   });
-  clearOidcCustody(response, request);
+  clearOidcCustody(response);
   return response;
 }

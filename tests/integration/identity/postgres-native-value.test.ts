@@ -34,7 +34,7 @@ integration(
       const fields = {
         walletBindingId: `urn:openpc:resource:${wallet.walletBindingId}`,
         chainId: '92870',
-        networkId: 'devnet',
+        networkId: 'watr-testnet',
         genesisDigest: sha256('controlled local native value chain'),
         amountMode: 'EXACT',
         maxAmountWei: '1000000000000000',
@@ -104,10 +104,7 @@ integration(
           .rows[0].n,
       ).toBe(0);
       await fixture.restartConfiguration();
-      const restarted = await fixture.read(path);
-      expect(restarted.status).toBe(read.status);
-      expect(restarted.body).toEqual(read.body);
-      expect(restarted.headers.get('etag')).toBe(read.headers.get('etag'));
+      expect(await fixture.read(path)).toEqual(read);
       expect(await prepared.commit()).toEqual(committed);
 
       // A correctly encoded document and runtime SQL role cannot substitute for
@@ -192,10 +189,7 @@ integration(
         0,
       );
       await fixture.restartConfiguration();
-      const revokedAfterRestart = await fixture.read(path);
-      expect(revokedAfterRestart.status).toBe(revoked.status);
-      expect(revokedAfterRestart.body).toEqual(revoked.body);
-      expect(revokedAfterRestart.headers.get('etag')).toBe(revoked.headers.get('etag'));
+      expect(await fixture.read(path)).toEqual(revoked);
     } finally {
       await other?.close();
       await fixture.close();
@@ -288,10 +282,7 @@ integration(
         principalId,
       );
       await fixture.restartConfiguration();
-      const restarted = await fixture.read(path);
-      expect(restarted.status).toBe(read.status);
-      expect(restarted.body).toEqual(read.body);
-      expect(restarted.headers.get('etag')).toBe(read.headers.get('etag'));
+      expect(await fixture.read(path)).toEqual(read);
       await wallet.revoke();
       await fixture.refresh();
       expect((await fixture.read(path)).body.state).toBe('INVALIDATED');

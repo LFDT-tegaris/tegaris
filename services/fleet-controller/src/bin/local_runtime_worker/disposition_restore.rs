@@ -24,6 +24,9 @@ impl FactCustody {
             verifier,
         })
     }
+    pub(super) fn verifier(&self) -> &FactSignatureVerifier {
+        &self.verifier
+    }
     pub(super) fn reader(&self) -> &PolicyFactReader {
         &self.reader
     }
@@ -41,97 +44,6 @@ pub(super) enum ConfirmationMode {
     ReconcileOriginal,
 }
 pub(super) const EXPIRED_OBSERVED_ACTIVATION: &str = "observed activation custody expired";
-
-pub(super) struct HistoricalCompletionCandidate {
-    work_id: String,
-    execution_attempt_id: String,
-    occurrence_id: String,
-    capsule_digest: Digest,
-    receipt_digest: Digest,
-}
-impl HistoricalCompletionCandidate {
-    pub(super) fn new(
-        work: &ClaimedWork,
-        capsule: &Digest,
-        receipt: &Digest,
-    ) -> WorkerResult<Self> {
-        if !work.reconcile_only
-            || work.work_kind != "RUNTIME_ACTIVATION"
-            || work.predecessor_digest.is_some()
-        {
-            return Err(EXPIRED_OBSERVED_ACTIVATION.into());
-        }
-        Ok(Self {
-            work_id: work.work_id.clone(),
-            execution_attempt_id: work
-                .execution_attempt_id
-                .clone()
-                .ok_or("historical attempt missing")?,
-            occurrence_id: work
-                .occurrence_id
-                .clone()
-                .ok_or("historical occurrence missing")?,
-            capsule_digest: capsule.clone(),
-            receipt_digest: receipt.clone(),
-        })
-    }
-    pub(super) async fn verify_in(
-        &self,
-        tx: &mut Transaction<'_, Postgres>,
-        config: &Config,
-        plane: &RuntimePlane,
-        work: &ClaimedWork,
-    ) -> WorkerResult<openpc_fleet_controller::target_disposition::VerifiedHistoricalActivation>
-    {
-        if self.work_id != work.work_id
-            || work.execution_attempt_id.as_deref() != Some(self.execution_attempt_id.as_str())
-            || work.occurrence_id.as_deref() != Some(self.occurrence_id.as_str())
-        {
-            return Err("historical completion original claim changed".into());
-        }
-        let target = work
-            .target_id
-            .as_deref()
-            .ok_or("historical target missing")?;
-        let retained = retained_target::read_installed(config, target)
-            .map_err(|_| "historical original journal unavailable")?;
-        let peer = plane.target_identity(target)?;
-        plane
-            .disposition
-            .as_ref()
-            .ok_or("historical disposition owner missing")?
-            .verify_original_activation_completion_in(
-                tx,
-                original(&peer, &retained),
-                openpc_fleet_controller::target_disposition::HistoricalActivationCandidate {
-                    work_id: &work.work_id,
-                    operation_id: &work.operation_id,
-                    execution_attempt_id: &self.execution_attempt_id,
-                    occurrence_id: &self.occurrence_id,
-                    generation_id: work
-                        .generation_id
-                        .as_deref()
-                        .ok_or("historical generation missing")?,
-                    generation_digest: work
-                        .generation_digest
-                        .as_ref()
-                        .ok_or("historical generation digest missing")?,
-                    configuration_digest: &work.configuration_digest,
-                    xds_version_digest: work
-                        .xds_version_digest
-                        .as_ref()
-                        .ok_or("historical xds missing")?,
-                    capsule_digest: &self.capsule_digest,
-                    receipt_digest: &self.receipt_digest,
-                    claim: openpc_fleet_controller::target_disposition::HistoricalCompletionClaim::Leased {
-                        owner: &config.worker_id,
-                        count: work.attempt_count,
-                    },
-                },
-            )
-            .await
-    }
-}
 
 fn historical_observation_expired(
     not_before_ns: u64,
@@ -183,6 +95,7 @@ fn original<'a>(
     retained: &'a retained_target::RetainedTarget,
 ) -> OriginalTargetActivation<'a> {
     OriginalTargetActivation {
+        policy_lineage: retained.manifest.data_refresh.as_ref(),
         peer,
         capsule: &retained.capsule,
         signed_token: &retained.activation_token,
@@ -259,37 +172,23 @@ async fn reconcile(pool: &PgPool, config: &Config, plane: &RuntimePlane) -> Work
     };
     let original = retained_target::read_installed(config, &peer.target_id)
         .map_err(|_| "target restoration custody rejected")?;
-    let acknowledged = if fact_bound(&original.capsule) {
-        store
-            .lookup_fact_unstarted_restore(
-                self::original(&peer, &original),
-                plane.facts.reader(),
-                plane.facts.trust(config),
-            )
-            .await?
-    } else {
-        store
-            .publish_unstarted_restore(
-                &peer,
-                &original.capsule,
-                &original.activation_token,
-                &original.activation_receipt,
-                &original.artifacts,
-                &config.worker_id,
-            )
-            .await?
-    };
-    if !acknowledged {
-        return Ok(());
-    }
-    // Clearing this signed local hint grants no serving capability. The target
-    // must independently obtain fresh Control currentness and verify exact ACK.
     let mut manifest = prior_target_manifest(
         config,
         &peer.target_id,
         Some(&original.manifest.capsule_digest),
     )?
     .ok_or("target restoration bootstrap unavailable")?;
+    if manifest.suspended_for_work.is_none() {
+        return Ok(());
+    }
+    let acknowledged = store
+        .lookup_unstarted_restore(self::original(&peer, &original))
+        .await?;
+    if !acknowledged {
+        return Ok(());
+    }
+    // Clearing this signed local hint grants no serving capability. The target
+    // must independently obtain fresh Control currentness and verify exact ACK.
     match manifest.suspended_for_work.as_deref() {
         None => Ok(()),
         Some(work) if work == cause => {
@@ -355,6 +254,10 @@ pub(super) async fn newly_failed(config: &Config, plane: &RuntimePlane, work: &C
                     plane.facts.reader(),
                     plane.facts.trust(config),
                 )
+                .await?;
+        } else {
+            store
+                .publish_original_unstarted_restore(original(&peer, &retained), &config.worker_id)
                 .await?;
         }
         Ok::<(), String>(())

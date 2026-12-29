@@ -23,7 +23,7 @@ it('constructs with independent B only and rejects A, copied certificates and mi
   const { runtimeSnapshotTlsFixture } =
     await import('../../../../tests/integration/identity/runtime-snapshot-tls-fixture.js');
   const { qualificationSigningWireFixture } =
-    await import('../../../../tests/integration/local-runtime/qualification-signing-cases.js');
+    await import('../../../../tests/integration/runtime-fixtures/qualification-signing-cases.js');
   const { qualificationDigest: hash } =
     await import('../../../../packages/security-kernel/src/operations-configuration/provider-retry-qualification.js');
   const f = qualificationSigningWireFixture();

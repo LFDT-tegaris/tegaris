@@ -4,7 +4,7 @@ use crate::{
     FleetController, REQUIRED_XDS_TYPES, TargetIdentity, XdsSnapshot,
     ads_wire::{DiscoveryRequest, DiscoveryResponse, ResourceName},
 };
-use pc_runtime_types::{Digest, RuntimeError, RuntimeResult, TargetState, canonical_bytes};
+use pc_runtime_types::{Digest, RuntimeError, RuntimeResult, canonical_bytes};
 use prost::Message;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{
@@ -20,7 +20,6 @@ struct Published {
     version: Digest,
     resources: BTreeMap<String, Vec<prost_types::Any>>,
     nonces: BTreeMap<String, String>,
-    resource_names: BTreeMap<String, Vec<String>>,
 }
 #[derive(Clone)]
 pub struct AdsService {
@@ -137,7 +136,7 @@ impl AdsService {
         let nonces = self.fleet.publish_snapshot(XdsSnapshot {
             target_id: target_id.to_owned(),
             version_digest: version.clone(),
-            resources_by_type: names.clone(),
+            resources_by_type: names,
         })?;
         published.insert(
             target_id.to_owned(),
@@ -145,7 +144,6 @@ impl AdsService {
                 version: version.clone(),
                 resources,
                 nonces,
-                resource_names: names,
             },
         );
         self.changed
@@ -153,41 +151,12 @@ impl AdsService {
         Ok(())
     }
     fn snapshot(&self, identity: &TargetIdentity) -> Result<Option<Published>, Status> {
-        // Match publication's lock order. A re-registered target may have lost
-        // its Fleet snapshot while ADS still retains the previous resource bytes.
-        let published = self
+        self.fleet.check_current_peer(identity).map_err(status)?;
+        Ok(self
             .published
             .lock()
-            .map_err(|_| Status::unavailable("ADS owner unavailable"))?;
-        let targets = self
-            .fleet
-            .targets
-            .lock()
-            .map_err(|_| Status::unavailable("Fleet owner unavailable"))?;
-        let target = targets
+            .map_err(|_| Status::unavailable("ADS owner unavailable"))?
             .get(&identity.target_id)
-            .filter(|target| target.identity == *identity)
-            .ok_or_else(|| status(RuntimeError::TargetIdentity))?;
-        Ok(published
-            .get(&identity.target_id)
-            .filter(|publication| {
-                matches!(
-                    target.state,
-                    TargetState::XdsPending
-                        | TargetState::XdsAckedNotActive
-                        | TargetState::Activating
-                        | TargetState::ActiveMatched
-                ) && target
-                    .desired
-                    .as_ref()
-                    .is_some_and(|desired| desired.xds_snapshot_digest == publication.version)
-                    && target.snapshot.as_ref().is_some_and(|snapshot| {
-                        snapshot.version_digest == publication.version
-                            && snapshot.resources_by_type == publication.resource_names
-                    })
-                    && target.nonce_by_type == publication.nonces
-                    && !target.quarantined_versions.contains(&publication.version)
-            })
             .cloned())
     }
     pub(crate) async fn stream(
@@ -204,11 +173,12 @@ impl AdsService {
             let mut subscriptions = BTreeMap::<String, Vec<String>>::new();
             let mut sent = BTreeMap::<String, (Digest, String, bool)>::new();
             let mut first = true;
-            let mut connection = None;
+            let mut connection: Option<crate::ads_discovery::ConnectionGuard> = None;
             let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
             heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 let result:Result<(),Status>=async {
+                    let mut renew_discovery = false;
                     tokio::select! {
                         message=incoming.message()=>{
                             let message=message?.ok_or_else(||Status::cancelled("ADS stream closed"))?;
@@ -216,6 +186,9 @@ impl AdsService {
                                 || !message.resource_locators.is_empty() || !REQUIRED_XDS_TYPES.contains(&message.type_url.as_str())
                             {return Err(Status::permission_denied("ADS target or resource rejected"));}
                             owner.fleet.check_current_peer(&identity).map_err(status)?;
+                            if let Some(connection) = &connection {
+                                owner.connections.with_current(&identity.target_id, &connection.id, || ())?;
+                            }
                             if !message.response_nonce.is_empty(){
                                 let (version,nonce,acked)=sent.get_mut(&message.type_url).ok_or_else(||Status::failed_precondition("unsolicited ADS acknowledgement"))?;
                                 if *nonce!=message.response_nonce{return Err(Status::failed_precondition("stale ADS nonce"));}
@@ -232,32 +205,40 @@ impl AdsService {
                             if first {
                                 connection = Some(owner.connections.open(&identity.target_id)?);
                                 first = false;
+                                renew_discovery = true;
                             }
                             subscriptions.insert(message.type_url,message.resource_names);
                         }
                         update=changed.changed()=>{update.map_err(|_|Status::unavailable("ADS owner closed"))?;}
-                        _=heartbeat.tick()=>{}
+                        _=heartbeat.tick()=>{renew_discovery = true;}
                         _=sender.closed()=>{return Err(Status::cancelled("ADS receiver closed"));}
                     }
                     if let Some(connection) = &connection {
-                        let now_ms = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)
-                            .map_err(|_| Status::unavailable("ADS clock unavailable"))?.as_millis())
-                            .map_err(|_| Status::unavailable("ADS clock unavailable"))?;
-                        let remaining = certificate_until_ms.checked_sub(now_ms).filter(|v| *v > 0)
-                            .ok_or_else(|| Status::unauthenticated("ADS certificate expired"))?;
-                        if let Some(discovery) = &owner.discovery {
-                            discovery.observe(&identity, &connection.id, certificate_until_ms).await?;
+                        // Admission is renewed at connection establishment and
+                        // the existing heartbeat, not for every resource/ACK.
+                        // Packets cannot extend the bounded stream lease.
+                        if renew_discovery {
+                            if let Some(discovery) = &owner.discovery {
+                                discovery.observe(&identity, &connection.id, certificate_until_ms).await?;
+                            }
+                            let now_ms = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)
+                                .map_err(|_| Status::unavailable("ADS clock unavailable"))?.as_millis())
+                                .map_err(|_| Status::unavailable("ADS clock unavailable"))?;
+                            let remaining = certificate_until_ms.checked_sub(now_ms).filter(|v| *v > 0)
+                                .ok_or_else(|| Status::unauthenticated("ADS certificate expired"))?;
+                            connection.renew(Duration::from_millis(remaining))?;
+                        } else {
+                            owner.connections.with_current(&identity.target_id, &connection.id, || ())?;
                         }
-                        connection.renew(Duration::from_millis(remaining))?;
                     }
                     if let Some(snapshot)=owner.snapshot(&identity)? {
                         for (kind,wanted) in &subscriptions {
-                            if sent.get(kind).is_some_and(|(v,_,_)|*v==snapshot.version){continue;}
+                            let nonce=snapshot.nonces.get(kind).ok_or_else(||Status::internal("missing nonce"))?.clone();
+                            if sent.get(kind).is_some_and(|(v,n,_)|*v==snapshot.version && *n==nonce){continue;}
                             let resources=snapshot.resources.get(kind).ok_or_else(||Status::failed_precondition("incomplete snapshot"))?;
                             let available:BTreeSet<_>=resources.iter().map(|a|ResourceName::decode(a.value.as_slice()).map(|r|r.name)).collect::<Result<_,_>>()
                                 .map_err(|_|Status::internal("invalid admitted resource"))?;
                             if !wanted.is_empty() && wanted.iter().cloned().collect::<BTreeSet<_>>()!=available{return Err(Status::permission_denied("resource subscription outside target snapshot"));}
-                            let nonce=snapshot.nonces.get(kind).ok_or_else(||Status::internal("missing nonce"))?.clone();
                             sender.send(Ok(DiscoveryResponse{version_info:snapshot.version.as_str().into(),resources:resources.clone(),type_url:kind.clone(),nonce:nonce.clone()}))
                                 .await.map_err(|_|Status::cancelled("ADS receiver closed"))?;
                             sent.insert(kind.clone(),(snapshot.version.clone(),nonce,false));

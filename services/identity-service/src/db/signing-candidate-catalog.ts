@@ -1,5 +1,4 @@
 import { signingRotationCandidateOperations } from '../../../../packages/security-kernel/src/signing-operations.js';
-import { workloadSigningHandoverAdmissionOperation } from '../../../../packages/security-kernel/src/workload-signing-handover-operations.js';
 import { participantMutationOperations } from '../../../../packages/security-kernel/src/participant-mutation-operations.js';
 import { identityMutationOperations } from '../../../../packages/security-kernel/src/identity-mutation-operations.js';
 import { workloadRenewalPolicyOperations } from '../../../../packages/security-kernel/src/workload-renewal-operations.js';
@@ -24,7 +23,6 @@ export function signingCandidateCatalogSql(columns: CandidateColumns): string {
     moduleRegistrationOperation,
     ...moduleLifecycleOperations,
     ...signingRotationCandidateOperations,
-    workloadSigningHandoverAdmissionOperation,
   ]
     .map(
       (operation) =>
@@ -33,7 +31,7 @@ export function signingCandidateCatalogSql(columns: CandidateColumns): string {
           .join(' AND ')})`,
     )
     .join(' OR ');
-  return `((${columns.resourceType} NOT IN ('signing-key-rotation','workload-signing-handover') AND ${columns.catalogOperationId} ~ '^CFG-OP-[A-Z0-9-]+$') OR ${sealed})`;
+  return `((${columns.resourceType}<>'signing-key-rotation' AND ${columns.catalogOperationId} ~ '^CFG-OP-[A-Z0-9-]+$') OR ${sealed})`;
 }
 export const signingCandidateConstraintSql = signingCandidateCatalogSql({
   catalogOperationId: 'catalog_operation_id',

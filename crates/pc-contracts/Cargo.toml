@@ -21,9 +21,6 @@ regress.workspace = true
 tonic-build = "=0.14.6"
 tonic-prost-build = "=0.14.6"
 
-[dev-dependencies]
-pc-test-support = { path = "../pc-test-support" }
-
 [[bin]]
 name = "generate-rust-contracts"
 path = "src/bin/generate_rust_contracts.rs"

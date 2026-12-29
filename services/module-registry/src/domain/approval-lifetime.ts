@@ -1,7 +1,13 @@
 import { localQaDurationMultiplier } from '../../../../packages/security-kernel/src/local-qa-duration-profile.js';
+import {
+  resolveTestTtlPolicy,
+  runtimeTestTtlPolicy,
+} from '../../../../packages/security-kernel/src/test-ttl-policy.js';
 
-/** Approval expiry range: PT5M through P30D. Applies only when an approval is created. */
+/** C17 approval.default_expiry: PT5M through P30D. Applies only at creation. */
 export function policyApprovalTtlMs(env: Readonly<Record<string, string | undefined>>): number {
+  const policy = env === process.env ? runtimeTestTtlPolicy() : resolveTestTtlPolicy(env);
+  if (policy) return policy.durations.approvalMs;
   const raw = env.POLICY_APPROVAL_TTL_MS ?? '1800000';
   const value = Number(raw);
   if (

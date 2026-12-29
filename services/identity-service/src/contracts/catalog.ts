@@ -1,3 +1,5 @@
+import { onboardingErrors } from '../../../../packages/security-kernel/src/onboarding-identifiers.js';
+
 export interface OperationContract {
   readonly id: string;
   readonly requestType: string;
@@ -234,17 +236,21 @@ export const identityStates = {
 
 export const identityErrors = [
   ['PC-AUTH-0001', 401, 'Authentication failed'],
-  ['PC-AUTH-0002', 401, 'OIDC state, nonce or PKCE invalid'],
-  ['PC-AUTH-0003', 401, 'Session expired or revoked'],
+  [onboardingErrors.invalidAuthentication, 401, 'OIDC state, nonce or PKCE invalid'],
+  [onboardingErrors.invalidSession, 401, 'Session expired or revoked'],
   ['PC-AUTH-0004', 401, 'Refresh token reuse detected; family revoked'],
   ['PC-AUTH-0005', 403, 'Fresh WebAuthn step-up required'],
   ['PC-AUTH-0006', 401, 'WebAuthn assertion invalid or replayed'],
   ['PC-IDENTITY-1000', 403, 'Participant context missing or multiple'],
-  ['PC-IDENTITY-1001', 409, 'Participant or authority epoch stale'],
-  ['PC-IDENTITY-1002', 403, 'Assignment invalid, expired or revoked'],
+  [onboardingErrors.staleAuthority, 409, 'Participant or authority epoch stale'],
+  [onboardingErrors.invalidAssignment, 403, 'Assignment invalid, expired or revoked'],
   ['PC-IDENTITY-1003', 422, 'Delegation is not a strict downward subset'],
-  ['PC-IDENTITY-1004', 403, 'Authority input unknown, unavailable, conflicting or tampered'],
-  ['PC-IDENTITY-1005', 409, 'Maker-checker separation failed'],
+  [
+    onboardingErrors.unavailableAuthority,
+    403,
+    'Authority input unknown, unavailable, conflicting or tampered',
+  ],
+  [onboardingErrors.makerCheckerSeparationFailed, 409, 'Maker-checker separation failed'],
   ['PC-IDENTITY-1006', 401, 'Workload certificate URI SAN or epoch invalid'],
   ['PC-IDENTITY-1007', 403, 'Recovery custodian or lease invalid'],
   ['PC-IDENTITY-1008', 404, 'Hidden or denied resource'],

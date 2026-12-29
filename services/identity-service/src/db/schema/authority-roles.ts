@@ -14,8 +14,10 @@ import { control, participantIsolationPolicy } from './common.js';
 import { participants, principals } from './participants.js';
 import { participantBootstrapCustody } from './participant-bootstrap.js';
 import { platformRecoveryInstallationSourcePolicies } from './platform-recovery-source.js';
+import { authorityRoleClasses } from '../../../../../packages/security-kernel/src/authority-role-classes.js';
 
-/** Administrative capabilities only; a role never supplies runtime invocation capabilities. */
+/** Disjoint administrative/runtime limiting templates. Authority is supplied
+ * only by a current governed assignment under its effective envelope/policy. */
 export const authorityRoles = control
   .table(
     'authority_role',
@@ -28,7 +30,16 @@ export const authorityRoles = control
         .references(() => participants.participantId, { onDelete: 'restrict' }),
       roleId: varchar('role_id', { length: 256 }).notNull(),
       displayName: varchar('display_name', { length: 160 }).notNull(),
+      roleClass: text('role_class').notNull().default(authorityRoleClasses.administrative),
+      runtimeCapabilityIds: text('runtime_capability_ids')
+        .array()
+        .notNull()
+        .default(sql`'{}'::text[]`),
       actionIntentIds: text('action_intent_ids').array().notNull(),
+      permissionOperationIds: text('permission_operation_ids')
+        .array()
+        .notNull()
+        .default(sql`'{}'::text[]`),
       state: varchar('state', { length: 16 }).notNull().default('ACTIVE'),
       origin: varchar('origin', { length: 32 }).notNull().default('GOVERNED'),
       createdByPrincipalId: uuid('created_by_principal_id').notNull(),
@@ -86,7 +97,18 @@ export const authorityRoles = control
         'authority_role_actions_ck',
         sql`cardinality(${table.actionIntentIds}) <= 256 and array_position(${table.actionIntentIds},NULL) is null`,
       ),
+      check(
+        'authority_role_permission_operations_ck',
+        sql`cardinality(${table.permissionOperationIds}) <= 256 and array_position(${table.permissionOperationIds},NULL) is null`,
+      ),
       check('authority_role_version_ck', sql`${table.rowVersion} > 0`),
+      check(
+        'authority_role_class_scope_ck',
+        sql`(${table.roleClass}='ADMINISTRATIVE' and cardinality(${table.runtimeCapabilityIds})=0)
+        or (${table.roleClass}='RUNTIME' and cardinality(${table.actionIntentIds})=0 and cardinality(${table.permissionOperationIds})=0
+          and ${table.origin}='GOVERNED' and ${table.bootstrapMandateId} is null and cardinality(${table.runtimeCapabilityIds})<=7
+          and array_position(${table.runtimeCapabilityIds},NULL) is null)`,
+      ),
       participantIsolationPolicy(table.participantId),
       ...platformRecoveryInstallationSourcePolicies(
         table.participantId,

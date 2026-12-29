@@ -575,7 +575,7 @@ async function validateActivation(
       approval.action_intent_id approval_action_intent_id, approval.subject_id,
       approval.subject_digest, approval.subject_version, approval.maker_principal_id,
       approval.state approval_state, approval.created_at approval_created_at,
-      approval.expires_at approval_expires_at,
+      approval.expires_at approval_expires_at, approval.duration_policy_digest approval_duration_policy_digest,
       decision.approver_principal_epoch, decision.approver_envelope_epoch,
       decision.approver_authority_envelope_id, decision.approver_assignment_id,
       decision.signer_credential_id, decision.privacy_domain_id decision_privacy_domain_id,
@@ -588,7 +588,7 @@ async function validateActivation(
       challenge.resource_digest challenge_resource_digest,
       challenge.challenge_digest, challenge.rp_id_hash, challenge.created_at challenge_created_at,
       challenge.expires_at challenge_expires_at, challenge.consumed_at, challenge.used_at,
-      challenge.used_operation_id,
+      challenge.used_operation_id, challenge.verified_proof_max_age_ms,
       session.principal_id session_principal_id, session.participant_id session_participant_id,
       session.state session_state, session.authority_epoch session_authority_epoch,
       session.participant_epoch session_participant_epoch,
@@ -756,10 +756,12 @@ async function validateActivation(
     !includes('assignment_resource_ids', String(row.policy_version_id)) ||
     new Date(String(row.approval_expires_at)) <= current ||
     new Date(String(row.decided_at)) < new Date(String(row.approval_created_at)) ||
-    current.getTime() - new Date(String(row.decided_at)).getTime() > 30 * 60 * 1000 ||
+    (row.approval_duration_policy_digest === null &&
+      current.getTime() - new Date(String(row.decided_at)).getTime() > 30 * 60 * 1000) ||
     new Date(String(row.challenge_expires_at)) <= current ||
     new Date(String(row.consumed_at)) < new Date(String(row.challenge_created_at)) ||
-    current.getTime() - new Date(String(row.consumed_at)).getTime() > 5 * 60 * 1000 ||
+    current.getTime() - new Date(String(row.consumed_at)).getTime() >=
+      Number(row.verified_proof_max_age_ms) ||
     new Date(String(row.session_idle_expires_at)) <= current ||
     new Date(String(row.session_absolute_expires_at)) <= current ||
     new Date(String(row.valid_from)) > current ||
@@ -793,7 +795,7 @@ async function validateActivation(
         and evidence.aggregate_id=$5
         and evidence.webauthn_assertion_binding_digest=$6
         and outbox.event_type='openpc.identity.webauthn-verification.mutation.committed.v1'
-        and evidence.occurred_at>=clock_timestamp()-interval '5 minutes'`,
+        and evidence.occurred_at>=clock_timestamp()-$7::bigint*interval '1 millisecond'`,
     [
       input.participantId,
       input.privacyDomainId,
@@ -801,6 +803,7 @@ async function validateActivation(
       input.mfaChallengeId,
       row.challenge_session_id,
       input.webauthnAssertionBindingDigest,
+      row.verified_proof_max_age_ms,
     ],
   );
   if (linkedVerification.rowCount !== 1) throw new Error('PC-POLICY-2005');

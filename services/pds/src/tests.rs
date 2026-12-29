@@ -517,6 +517,7 @@ fn active_artifact_loader_rejects_digest_identity_and_topology_ambiguity() {
         payload_cbor: provider_payload.clone(),
     };
     let configuration = ActiveInvocationConfigurationV1 {
+        participant_scope: None,
         workload_scope: None,
         visibility_resources: Vec::new(),
         deployment_policies: Vec::new(),
@@ -646,6 +647,7 @@ fn active_artifact_loader_rejects_digest_identity_and_topology_ambiguity() {
     );
 
     let duplicate_configuration = ActiveInvocationConfigurationV1 {
+        participant_scope: None,
         workload_scope: None,
         visibility_resources: Vec::new(),
         deployment_policies: Vec::new(),

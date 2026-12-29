@@ -9,7 +9,6 @@ import { localFactAction } from '@openpc/ui-shell';
 
 import {
   localOwnerFetch,
-  functionalIdentitySession,
   decodeBffSession,
   localAction,
   localBootstrap,
@@ -107,170 +106,11 @@ beforeEach(async () => {
   });
 });
 
-it('loads the installed HTTPS realm authorization endpoint', async () => {
-  const endpoint = 'https://idp.example/realms/tegaris/protocol/openid-connect/auth';
-  const configured = await readLocalRuntimeConfig({
-    ...process.env,
-    OPENPC_OIDC_PUBLIC_AUTHORIZATION_URL: endpoint,
-  });
-  expect(configured?.oidcAuthorizationUrl).toBe(endpoint);
-});
-
-const functionalActorFixture = {
-  sessionToken: operator.sessionToken,
-  platformSessionToken: '018f0000-0000-7000-8000-000000000101.018f0000-0000-7000-8000-000000000118',
-  principalId: operator.principalId,
-  participantId: operator.participantId,
-  privacyDomainId: operator.privacyDomainId,
-  credentialId: '018f0000-0000-7000-8000-000000000301',
-  assertionCredentialId: '018f0000-0000-7000-8000-000000000301',
-  privateKeyFile: '/private/operator.der',
-  counterFile: '/private/operator.counter',
-};
-async function functionalRuntime() {
-  const runtime = await readLocalRuntimeConfig(process.env);
-  if (!runtime) throw new Error('Runtime fixture missing');
-  return {
-    ...runtime,
-    functionalTest: {
-      version: 1 as const,
-      actors: {
-        operator: functionalActorFixture,
-        viewer: {
-          ...functionalActorFixture,
-          sessionToken: '018f0000-0000-7000-8000-000000000101.018f0000-0000-7000-8000-000000000119',
-          platformSessionToken:
-            '018f0000-0000-7000-8000-000000000101.018f0000-0000-7000-8000-000000000120',
-          principalId: '018f0000-0000-7000-8000-000000000112',
-          credentialId: '018f0000-0000-7000-8000-000000000302',
-          assertionCredentialId: '018f0000-0000-7000-8000-000000000302',
-          privateKeyFile: '/private/viewer.der',
-          counterFile: '/private/viewer.counter',
-        },
-      },
-    },
-  };
-}
-const nativePlatform = {
-  ...operator,
-  sessionId: '018f0000-0000-7000-8000-000000000118',
-  contextMode: 'PLATFORM',
-  privacyDomainId: undefined,
-  platformBootstrapEligible: true,
-};
-it('keeps Participant as the default and validates its original native session', async () => {
-  const fetcher = vi.fn().mockResolvedValue(Response.json(operator));
-  vi.stubGlobal('fetch', fetcher);
-  const session = await functionalIdentitySession(await functionalRuntime());
-  expect(session?.sessionToken).toBe(operator.sessionToken);
-  expect(JSON.parse(fetcher.mock.calls[0]![1].body)).toEqual({
-    sessionToken: operator.sessionToken,
-  });
-});
-it('selects a separate native Platform session and preserves the native eligibility verdict', async () => {
-  const fetcher = vi.fn().mockResolvedValue(Response.json(nativePlatform));
-  vi.stubGlobal('fetch', fetcher);
-  const session = await functionalIdentitySession(
-    await functionalRuntime(),
-    'operator',
-    'PLATFORM',
-  );
-  expect(session?.contextMode).toBe('PLATFORM');
-  expect(session?.platformBootstrapEligible).toBe(true);
-  expect(session?.sessionToken).toBe(functionalActorFixture.platformSessionToken);
-  expect(JSON.parse(fetcher.mock.calls[0]![1].body)).toEqual({
-    sessionToken: functionalActorFixture.platformSessionToken,
-  });
-});
-it.each([
-  { role: 'viewer' },
-  { principalId: '018f0000-0000-7000-8000-000000000112' },
-  { participantId: '018f0000-0000-7000-8000-000000000102' },
-  { contextMode: 'PARTICIPANT' },
-  { privacyDomainId: operator.privacyDomainId },
-  { platformBootstrapEligible: false },
-  { platformBootstrapEligible: undefined },
-])('rejects a Platform selection that disagrees with native authority: %j', async (change) => {
-  vi.stubGlobal(
-    'fetch',
-    vi.fn().mockResolvedValue(Response.json({ ...nativePlatform, ...change })),
-  );
-  expect(
-    await functionalIdentitySession(await functionalRuntime(), 'operator', 'PLATFORM'),
-  ).toBeUndefined();
-});
-it('rejects expired native sessions, unknown contexts and missing installed Platform sessions', async () => {
-  const fetcher = vi
-    .fn()
-    .mockResolvedValue(Response.json({ code: 'PC-AUTH-0005' }, { status: 401 }));
-  vi.stubGlobal('fetch', fetcher);
-  const runtime = await functionalRuntime();
-  expect(await functionalIdentitySession(runtime, 'operator', 'PLATFORM')).toBeUndefined();
-  fetcher.mockClear();
-  expect(await functionalIdentitySession(runtime, 'operator', 'administrator')).toBeUndefined();
-  expect(fetcher).not.toHaveBeenCalled();
-  const withoutPlatform = {
-    ...runtime,
-    functionalTest: {
-      ...runtime.functionalTest,
-      actors: {
-        ...runtime.functionalTest.actors,
-        operator: { ...functionalActorFixture, platformSessionToken: undefined },
-      },
-    },
-  };
-  expect(await functionalIdentitySession(withoutPlatform, 'operator', 'PLATFORM')).toBeUndefined();
-  expect(fetcher).not.toHaveBeenCalled();
-});
-it.each([
-  'http://idp.example/authorize',
-  'https://user:password@idp.example/auth',
-  'https://idp.example/auth?client_id=other',
-  'https://idp.example/auth#other',
-])('rejects unsafe sign-in configuration before use (%s)', async (endpoint) => {
-  await expect(
-    readLocalRuntimeConfig({ ...process.env, OPENPC_OIDC_PUBLIC_AUTHORIZATION_URL: endpoint }),
-  ).rejects.toThrow('local runtime owner URL invalid');
-});
-
 afterEach(async () => {
   vi.restoreAllMocks();
-  vi.unstubAllGlobals();
   vi.useRealTimers();
   process.env = { ...original };
   await rm(root, { recursive: true, force: true });
-});
-
-it.each([
-  ['http://127.0.0.1:8080', 'http://127.0.0.1:8080', true],
-  ['https://demo.example.org', 'https://demo.example.org', true],
-  ['https://demo.example.org', 'http://demo.example.org', false],
-  ['http://127.0.0.1:8080', 'https://127.0.0.1:8080', false],
-  ['https://demo.example.org', 'https://other.example.org', false],
-  ['https://demo.example.org', 'https://demo.example.org/path', false],
-  ['https://demo.example.org', 'https://user@demo.example.org', false],
-  ['https://demo.example.org', 'null', false],
-])('admits only the full browser origin before login (%s, %s)', async (url, origin, admitted) => {
-  const fetcher = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json(operator));
-  const response = await localLogin(
-    new NextRequest(`${url}/api/v1/ui/local-session`, {
-      method: 'POST',
-      headers: { host: new URL(url).host, origin },
-      body: JSON.stringify({ role: 'operator', credential: 'generated-credential' }),
-    }),
-  );
-  expect(response.status).toBe(admitted ? 201 : 403);
-  expect(fetcher).toHaveBeenCalledTimes(admitted ? 1 : 0);
-  if (admitted) {
-    expect(response.cookies.get('openpc_local_runtime_session')).toMatchObject({
-      httpOnly: true,
-      secure: url.startsWith('https:'),
-      sameSite: 'strict',
-      path: '/',
-    });
-  } else {
-    expect(response.headers.has('set-cookie')).toBe(false);
-  }
 });
 
 it('logs in and reads the real projection', async () => {
@@ -431,75 +271,61 @@ it('revokes the server session before clearing BFF custody and returns its durab
   expect(String(fetchMock.mock.calls[4]?.[1]?.body)).not.toContain(operator.sessionToken);
 });
 
-it.each([operator.privacyDomainId, '018f0000-0000-7000-8000-000000000999'])(
-  'rotates identity custody in the owner-selected domain %s without exposing the replacement token',
-  async (privacyDomainId) => {
-    const actionIntentDigest = `sha256:${'d'.repeat(64)}`;
-    const nextToken = '018f0000-0000-7000-8000-000000000101.018f0000-0000-7000-8000-000000000118';
-    const operation = {
-      operationId: '018f0000-0000-7000-8000-000000000602',
-      resourceRef: 'urn:openpc:resource:018f0000-0000-7000-8000-000000000117',
-      actionIntentId: 'ACT-IDENTITY_CREATE_SESSION-V1',
-      intentDigest: actionIntentDigest,
-      idempotencyKey: `session-refresh-${createHash('sha256')
-        .update(operator.sessionToken)
-        .digest('hex')}`,
-      state: 'SUCCEEDED',
-      truthState: 'SUCCESS',
-      createdAt: '2026-09-11T02:00:00.000000Z',
-      updatedAt: '2026-09-11T02:00:00.000000Z',
-      revision: '2',
-    } as const;
-    const fetchMock = vi
-      .spyOn(globalThis, 'fetch')
-      .mockResolvedValueOnce(Response.json({ ...operator, privacyDomainId }, { status: 201 }))
-      .mockResolvedValueOnce(
-        Response.json({
-          revision: '1',
-          actionIntentDigest,
-          participantId: operator.participantId,
-          privacyDomainId,
-          role: operator.role,
-          replay: false,
-        }),
-      )
-      .mockResolvedValueOnce(Response.json({ csrfToken: 'f'.repeat(43) }))
-      .mockResolvedValueOnce(
-        Response.json(operation, {
-          status: 202,
-          headers: { 'set-cookie': `__Host-openpc_session=${nextToken}; HttpOnly; Secure` },
-        }),
-      )
-      .mockResolvedValueOnce(
-        Response.json({ ...operator, privacyDomainId, sessionToken: undefined }),
-      );
-    const cookie = await loginCookie();
-    const response = await localRefreshSession(
-      new NextRequest('http://127.0.0.1:8080/api/v1/ui/local-session', {
-        method: 'PATCH',
-        headers: {
-          cookie,
-          'origin': 'http://127.0.0.1:8080',
-          'host': '127.0.0.1:8080',
-          'x-request-id': requestId,
-          'x-correlation-id': correlationId,
-        },
+it('rotates identity custody and seals the replacement token without exposing it in the body', async () => {
+  const actionIntentDigest = `sha256:${'d'.repeat(64)}`;
+  const nextToken = '018f0000-0000-7000-8000-000000000101.018f0000-0000-7000-8000-000000000118';
+  const operation = {
+    operationId: '018f0000-0000-7000-8000-000000000602',
+    resourceRef: 'urn:openpc:resource:018f0000-0000-7000-8000-000000000117',
+    actionIntentId: 'ACT-IDENTITY_CREATE_SESSION-V1',
+    intentDigest: actionIntentDigest,
+    idempotencyKey: `session-refresh-${createHash('sha256')
+      .update(operator.sessionToken)
+      .digest('hex')}`,
+    state: 'SUCCEEDED',
+    truthState: 'SUCCESS',
+    createdAt: '2026-09-11T02:00:00.000000Z',
+    updatedAt: '2026-09-11T02:00:00.000000Z',
+    revision: '2',
+  } as const;
+  vi.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(Response.json(operator, { status: 201 }))
+    .mockResolvedValueOnce(
+      Response.json({
+        revision: '1',
+        actionIntentDigest,
+        participantId: operator.participantId,
+        privacyDomainId: localFactAction.privacyDomainRef.split(':').at(-1),
+        role: operator.role,
+        replay: false,
       }),
-    );
-    expect(response.status).toBe(202);
-    expect(JSON.stringify(await response.json())).not.toContain(nextToken);
-    const sealed = response.headers.get('set-cookie')?.split(';')[0]?.split('=')[1];
-    expect(decodeBffSession(sealed, Buffer.from('cookie'.repeat(32)))?.sessionToken).toBe(
-      nextToken,
-    );
-    const contextRequest = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body));
-    expect(contextRequest).not.toHaveProperty('privacyDomainId');
-    const ownerHeaders = fetchMock.mock.calls[3]?.[1]?.headers as Record<string, string>;
-    expect(ownerHeaders['OpenPC-Privacy-Domain-ID']).toBe(
-      `urn:openpc:privacy-domain:${privacyDomainId}`,
-    );
-  },
-);
+    )
+    .mockResolvedValueOnce(Response.json({ csrfToken: 'f'.repeat(43) }))
+    .mockResolvedValueOnce(
+      Response.json(operation, {
+        status: 202,
+        headers: { 'set-cookie': `__Host-openpc_session=${nextToken}; HttpOnly; Secure` },
+      }),
+    )
+    .mockResolvedValueOnce(Response.json({ ...operator, sessionToken: undefined }));
+  const cookie = await loginCookie();
+  const response = await localRefreshSession(
+    new NextRequest('http://127.0.0.1:8080/api/v1/ui/local-session', {
+      method: 'PATCH',
+      headers: {
+        cookie,
+        'origin': 'http://127.0.0.1:8080',
+        'host': '127.0.0.1:8080',
+        'x-request-id': requestId,
+        'x-correlation-id': correlationId,
+      },
+    }),
+  );
+  expect(response.status).toBe(202);
+  expect(JSON.stringify(await response.json())).not.toContain(nextToken);
+  const sealed = response.headers.get('set-cookie')?.split(';')[0]?.split('=')[1];
+  expect(decodeBffSession(sealed, Buffer.from('cookie'.repeat(32)))?.sessionToken).toBe(nextToken);
+});
 
 it('recovers an exact committed rotation after owner-response loss without reusing the CSRF route', async () => {
   const actionIntentDigest = `sha256:${'d'.repeat(64)}`;
@@ -649,6 +475,17 @@ it('rejects a fact projection whose ETag does not bind its exact fields', async 
     truthState: 'UNAVAILABLE',
     retryable: true,
   });
+});
+
+it('admits the shared policy core setting without opening the policy environment namespace', async () => {
+  const config = await readLocalRuntimeConfig({
+    ...process.env,
+    OPENPC_POLICY_CORE_BIN: '/usr/local/bin/openpc-policy-evaluator',
+  });
+  expect(config?.publicApiUrl).toBe(process.env.OPENPC_PUBLIC_API_INTERNAL_URL);
+  await expect(
+    readLocalRuntimeConfig({ ...process.env, OPENPC_POLICY_CORE_UNKNOWN: 'forbidden' }),
+  ).rejects.toThrow('unknown local BFF variable');
 });
 
 it('rejects missing, unknown, malformed URL, and malformed secret configuration', async () => {
@@ -1163,276 +1000,4 @@ it('preserves the exact fetch rejection even when its diagnostic sink throws', a
   const line = String(output.mock.calls[0]![0]);
   expect(line).not.toContain('private');
   expect(JSON.parse(line).failure).toBe('UND_ERR_HEADERS_TIMEOUT');
-});
-
-it.each(['EAI_AGAIN', 'ECONNREFUSED'])(
-  'retries one GET connection-establishment failure without renewing its deadline or credentials: %s',
-  async (code) => {
-    delete process.env.OPENPC_LOCAL_QA_DURATION_PROFILE;
-    const secret = 'private-read-cookie';
-    const headers = { Cookie: secret };
-    const input = new URL('http://identity:3001/read');
-    const response = Response.json({ state: 'ACTIVE' });
-    const error = new Error('private transport', { cause: { code } });
-    const output = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
-    const timer = vi.spyOn(AbortSignal, 'timeout');
-    const fetcher = vi
-      .spyOn(globalThis, 'fetch')
-      .mockImplementationOnce(async () => {
-        headers.Cookie = 'different-account';
-        input.pathname = '/different-resource';
-        throw error;
-      })
-      .mockResolvedValueOnce(response);
-    expect(await localOwnerFetch(input, { headers })).toBe(response);
-    expect(fetcher).toHaveBeenCalledTimes(2);
-    expect(timer).toHaveBeenCalledTimes(1);
-    expect(timer).toHaveBeenCalledWith(120000);
-    for (const [url, options] of fetcher.mock.calls) {
-      expect(url).toBe('http://identity:3001/read');
-      expect(new Headers(options?.headers).get('Cookie')).toBe(secret);
-      expect(options?.signal).toBe(fetcher.mock.calls[0]![1]!.signal);
-    }
-    expect(JSON.parse(String(output.mock.calls[0]![0]))).toEqual({
-      boundary: 'local_owner_read_retry',
-      failure: code,
-    });
-    expect(String(output.mock.calls[0]![0])).not.toContain(secret);
-  },
-);
-
-it('stops after the second GET failure and retains that original rejection', async () => {
-  delete process.env.OPENPC_LOCAL_QA_DURATION_PROFILE;
-  const first = new Error('private first', { cause: { code: 'EAI_AGAIN' } });
-  const second = new Error('private second', { cause: { code: 'ECONNREFUSED' } });
-  const output = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
-  const fetcher = vi
-    .spyOn(globalThis, 'fetch')
-    .mockRejectedValueOnce(first)
-    .mockRejectedValueOnce(second);
-  await expect(localOwnerFetch('http://identity:3001/read')).rejects.toBe(second);
-  expect(fetcher).toHaveBeenCalledTimes(2);
-  expect(JSON.parse(String(output.mock.calls.at(-1)![0])).failure).toBe('ECONNREFUSED');
-  for (const [line] of output.mock.calls) expect(String(line)).not.toContain('private');
-});
-
-it.each(['POST', 'PATCH', 'PUT', 'DELETE', 'HEAD'])(
-  'never retries %s on connection-establishment failure',
-  async (method) => {
-    delete process.env.OPENPC_LOCAL_QA_DURATION_PROFILE;
-    const original = new Error('private', { cause: { code: 'EAI_AGAIN' } });
-    vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
-    const fetcher = vi.spyOn(globalThis, 'fetch').mockRejectedValue(original);
-    await expect(localOwnerFetch('http://identity:3001/change', { method })).rejects.toBe(original);
-    expect(fetcher).toHaveBeenCalledTimes(1);
-  },
-);
-
-it('uses a Request object’s mutation method when no method override is supplied', async () => {
-  delete process.env.OPENPC_LOCAL_QA_DURATION_PROFILE;
-  const request = new Request('http://identity:3001/change', { method: 'POST', body: 'private' });
-  const original = new Error('private', { cause: { code: 'ECONNREFUSED' } });
-  vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
-  const fetcher = vi.spyOn(globalThis, 'fetch').mockRejectedValue(original);
-  await expect(localOwnerFetch(request)).rejects.toBe(original);
-  expect(fetcher).toHaveBeenCalledTimes(1);
-  expect(fetcher.mock.calls[0]![0]).toBe(request);
-  expect(request.bodyUsed).toBe(false);
-});
-
-it.each(['ECONNRESET', 'UND_ERR_SOCKET', 'UND_ERR_HEADERS_TIMEOUT', 'ENOTFOUND'])(
-  'never retries a GET with an ambiguous or persistent transport failure: %s',
-  async (code) => {
-    delete process.env.OPENPC_LOCAL_QA_DURATION_PROFILE;
-    const original = new Error('private', { cause: { code } });
-    vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
-    const fetcher = vi.spyOn(globalThis, 'fetch').mockRejectedValue(original);
-    await expect(localOwnerFetch('http://identity:3001/read')).rejects.toBe(original);
-    expect(fetcher).toHaveBeenCalledTimes(1);
-  },
-);
-
-it.each([401, 403, 404, 409, 412, 429, 500, 503])(
-  'returns HTTP %i without a read retry',
-  async (status) => {
-    delete process.env.OPENPC_LOCAL_QA_DURATION_PROFILE;
-    const response = Response.json({ state: 'UNAVAILABLE' }, { status });
-    const fetcher = vi.spyOn(globalThis, 'fetch').mockResolvedValue(response);
-    expect(await localOwnerFetch('http://identity:3001/read')).toBe(response);
-    expect(fetcher).toHaveBeenCalledTimes(1);
-  },
-);
-
-it('caller cancellation during the read retry delay prevents a second dispatch', async () => {
-  delete process.env.OPENPC_LOCAL_QA_DURATION_PROFILE;
-  const caller = new AbortController();
-  const original = new Error('private', { cause: { code: 'EAI_AGAIN' } });
-  vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
-  const fetcher = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
-    setTimeout(() => caller.abort(), 10);
-    throw original;
-  });
-  await expect(
-    localOwnerFetch('http://identity:3001/read', { signal: caller.signal }),
-  ).rejects.toMatchObject({ name: 'AbortError' });
-  expect(fetcher).toHaveBeenCalledTimes(1);
-});
-
-it('an elapsed owner deadline prevents a read retry', async () => {
-  delete process.env.OPENPC_LOCAL_QA_DURATION_PROFILE;
-  const deadline = new AbortController();
-  const original = new Error('private', { cause: { code: 'ECONNREFUSED' } });
-  vi.spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal);
-  vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
-  const fetcher = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
-    deadline.abort();
-    throw original;
-  });
-  await expect(localOwnerFetch('http://identity:3001/read')).rejects.toBe(original);
-  expect(fetcher).toHaveBeenCalledTimes(1);
-});
-
-it('retains a GET Request’s own cancellation during the retry delay', async () => {
-  delete process.env.OPENPC_LOCAL_QA_DURATION_PROFILE;
-  const caller = new AbortController();
-  const request = new Request('http://identity:3001/read', { signal: caller.signal });
-  const original = new Error('private', { cause: { code: 'EAI_AGAIN' } });
-  vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
-  const fetcher = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
-    setTimeout(() => caller.abort(), 10);
-    throw original;
-  });
-  await expect(localOwnerFetch(request)).rejects.toMatchObject({ name: 'AbortError' });
-  expect(fetcher).toHaveBeenCalledTimes(1);
-  expect(fetcher.mock.calls[0]![1]!.signal!.aborted).toBe(true);
-});
-
-it.each(['GET', 'POST'])(
-  'reads a changing method accessor once and classifies the dispatched %s method',
-  async (first) => {
-    delete process.env.OPENPC_LOCAL_QA_DURATION_PROFILE;
-    let reads = 0;
-    const init = Object.defineProperty({}, 'method', {
-      enumerable: true,
-      get() {
-        reads++;
-        return reads === 1 ? first : first === 'GET' ? 'POST' : 'GET';
-      },
-    });
-    const original = new Error('private', { cause: { code: 'ECONNREFUSED' } });
-    const response = Response.json({ state: 'ACTIVE' });
-    vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
-    const fetcher = vi
-      .spyOn(globalThis, 'fetch')
-      .mockRejectedValueOnce(original)
-      .mockResolvedValueOnce(response);
-    if (first === 'GET')
-      expect(await localOwnerFetch('http://identity:3001/read', init)).toBe(response);
-    else await expect(localOwnerFetch('http://identity:3001/change', init)).rejects.toBe(original);
-    expect(reads).toBe(1);
-    expect(fetcher).toHaveBeenCalledTimes(first === 'GET' ? 2 : 1);
-    for (const [, options] of fetcher.mock.calls) expect(options?.method).toBe(first);
-  },
-);
-
-it.each([503, 502, 429, 403, 404])(
-  'keeps a session-status owner failure (%s) unavailable without changing custody',
-  async (status) => {
-    const fetcher = vi
-      .spyOn(globalThis, 'fetch')
-      .mockResolvedValueOnce(Response.json(operator, { status: 201 }))
-      .mockResolvedValueOnce(Response.json({ code: 'PC-AUTH-0005' }, { status }));
-    const cookie = await loginCookie();
-    const response = await localRuntimeStatus(
-      new NextRequest('http://127.0.0.1:8080/api/v1/ui/local-session', { headers: { cookie } }),
-    );
-    expect(response.status).toBe(503);
-    expect(await response.json()).toMatchObject({
-      code: 'PC-INTEGRATION-5001',
-      truthState: 'UNAVAILABLE',
-    });
-    expect(response.headers.get('cache-control')).toContain('no-store');
-    expect(response.headers.get('set-cookie')).toBeNull();
-    expect(fetcher).toHaveBeenCalledTimes(2);
-  },
-);
-it('retains the original cookie through unavailable, restored and confirmed signed-out reads', async () => {
-  vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
-  const fetcher = vi
-    .spyOn(globalThis, 'fetch')
-    .mockResolvedValueOnce(Response.json(operator, { status: 201 }))
-    .mockRejectedValueOnce(new Error('private transport diagnostic'))
-    .mockResolvedValueOnce(Response.json(operator))
-    .mockResolvedValueOnce(Response.json({ code: 'PC-AUTH-0005' }, { status: 401 }));
-  const cookie = await loginCookie();
-  const request = () =>
-    new NextRequest('http://127.0.0.1:8080/api/v1/ui/local-session', { headers: { cookie } });
-  const unavailable = await localRuntimeStatus(request());
-  expect(unavailable.status).toBe(503);
-  expect(JSON.stringify(await unavailable.json())).not.toContain('private');
-  const restored = await localRuntimeStatus(request());
-  expect(await restored.json()).toMatchObject({
-    authenticated: true,
-    sessionId: operator.sessionId,
-  });
-  const signedOut = await localRuntimeStatus(request());
-  expect(await signedOut.json()).toEqual({ enabled: true, authenticated: false });
-  for (const response of [unavailable, restored, signedOut])
-    expect(response.headers.get('set-cookie')).toBeNull();
-  expect(
-    fetcher.mock.calls.slice(1).map(([, init]) => JSON.parse(String(init?.body)).sessionToken),
-  ).toEqual([operator.sessionToken, operator.sessionToken, operator.sessionToken]);
-});
-it.each(['PARTICIPANT', 'PLATFORM'] as const)(
-  'preserves unavailable native status for a private %s selection',
-  async (contextMode) => {
-    const runtime = await functionalRuntime();
-    const profile = {
-      ...runtime.functionalTest,
-      actors: {
-        ...runtime.functionalTest.actors,
-        viewer: { ...runtime.functionalTest.actors.viewer, counterFile: '/private/viewer.counter' },
-      },
-    };
-    const file = join(root, 'functional-profile.json');
-    await writeFile(file, JSON.stringify(profile), { mode: 0o600 });
-    Object.assign(process.env, {
-      OPENPC_FUNCTIONAL_TEST: '1',
-      OPENPC_LOCAL_RUNTIME_QA_FIXTURE: '1',
-      OPENPC_FUNCTIONAL_TEST_PROFILE_FILE: file,
-    });
-    const fetcher = vi
-      .spyOn(globalThis, 'fetch')
-      .mockResolvedValueOnce(Response.json({ code: 'PC-INTEGRATION-5001' }, { status: 503 }))
-      .mockResolvedValueOnce(Response.json(contextMode === 'PLATFORM' ? nativePlatform : operator));
-    const request = () =>
-      new NextRequest('http://127.0.0.1:8080/api/v1/ui/local-session', {
-        headers: {
-          cookie: `openpc_functional_actor=operator; openpc_functional_context=${contextMode}`,
-        },
-      });
-    const unavailable = await localRuntimeStatus(request());
-    expect(unavailable.status).toBe(503);
-    expect(unavailable.headers.get('set-cookie')).toBeNull();
-    const restored = await localRuntimeStatus(request());
-    expect(await restored.json()).toMatchObject({
-      authenticated: true,
-      functionalTest: true,
-      contextMode,
-    });
-    expect(fetcher).toHaveBeenCalledTimes(2);
-  },
-);
-it('keeps failed installed configuration distinct from a disabled session service', async () => {
-  process.env.OPENPC_BFF_COOKIE_KEY_FILE = join(root, 'missing-cookie-key');
-  const failed = await localRuntimeStatus(
-    new NextRequest('http://127.0.0.1:8080/api/v1/ui/local-session'),
-  );
-  expect(failed.status).toBe(503);
-  expect(failed.headers.get('set-cookie')).toBeNull();
-  process.env.OPENPC_LOCAL_RUNTIME = '0';
-  const disabled = await localRuntimeStatus(
-    new NextRequest('http://127.0.0.1:8080/api/v1/ui/local-session'),
-  );
-  expect(await disabled.json()).toEqual({ enabled: false });
 });

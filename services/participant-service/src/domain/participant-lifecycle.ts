@@ -1,5 +1,6 @@
-import { transferContractAdministration } from '../../../control-api/src/configuration/repositories/contract-administration.js';
 import type { PoolClient } from 'pg';
+import { onboardingErrors } from '../../../../packages/security-kernel/src/onboarding-identifiers.js';
+import { isProtectedAdministratorEnvelope } from '../../../identity-service/src/domain/protected-administrators.js';
 import type { AuthenticatedActor } from './participant-kernel.js';
 import { ParticipantKernelError } from './participant-errors.js';
 import type {
@@ -58,6 +59,8 @@ export async function changeParticipantLifecycle(
 ) {
   const proof = actor.mutationAuthorization;
   if (!actor.platform || !proof || actor.participantId === candidate.participantId) throw denied();
+  if (candidate.mutation === 'TRANSFER')
+    throw new ParticipantKernelError(onboardingErrors.unavailableAuthority);
   await client.query(`select openpc.set_request_context('PARTICIPANT',$1,$2,$3,$4,true)`, [
     candidate.participantId,
     candidate.privacyDomainId,
@@ -83,10 +86,19 @@ export async function changeParticipantLifecycle(
     BigInt(current.epoch) >= 18446744073709551615n
   )
     throw new ParticipantKernelError('PC-IDENTITY-1009');
-  const transfer =
-    candidate.mutation === 'TRANSFER'
-      ? await transferContractAdministration(client, candidate, operationId, proof)
-      : undefined;
+  // These legacy transitions advance the Participant-wide epoch without
+  // renewing the signed bootstrap grants. Archiving is also unavailable
+  // until the corresponding restore can safely re-establish that authority.
+  const protectedPair = await client.query(
+    `select 1 from control.participant_bootstrap_invitee invitee
+       join control.participant_bootstrap_custody custody
+         on custody.participant_id=invitee.participant_id and custody.mandate_id=invitee.mandate_id
+       where invitee.participant_id=$1 and invitee.state='ACTIVE' and custody.state='ACCEPTED'
+       limit 1`,
+    [candidate.participantId],
+  );
+  if (protectedPair.rowCount)
+    throw new ParticipantKernelError(onboardingErrors.unavailableAuthority);
   if (candidate.mutation === 'SHRINK') {
     // Retire only the selected envelope bounds; keep unrelated envelopes and their grants.
     const selected = await client.query(
@@ -96,6 +108,10 @@ export async function changeParticipantLifecycle(
     );
     if (selected.rowCount !== candidate.envelopeIds.length)
       throw new ParticipantKernelError('PC-IDENTITY-1009');
+    for (const envelopeId of candidate.envelopeIds) {
+      if (await isProtectedAdministratorEnvelope(client, candidate.participantId, envelopeId))
+        throw new ParticipantKernelError(onboardingErrors.unavailableAuthority);
+    }
     await client.query(
       `with recursive descendants as (
       select d.delegation_id from control.delegation d join control.assignment a on a.participant_id=d.participant_id
@@ -116,12 +132,6 @@ export async function changeParticipantLifecycle(
     await client.query(
       `update control.session set state='REVOKED',revoked_at=clock_timestamp(),revoked_reason='PARTICIPANT_AUTHORITY_SHRUNK',
       session_epoch=session_epoch+1,row_version=row_version+1,updated_at=clock_timestamp() where participant_id=$1 and state='ACTIVE'`,
-      [candidate.participantId],
-    );
-  }
-  if (candidate.mutation === 'TRANSFER') {
-    await client.query(
-      `update control.session set state='REVOKED',revoked_at=clock_timestamp(),revoked_reason='CONTRACT_ADMINISTRATION_TRANSFER',session_epoch=session_epoch+1,row_version=row_version+1,updated_at=clock_timestamp() where participant_id=$1 and state='ACTIVE'`,
       [candidate.participantId],
     );
   }
@@ -197,7 +207,6 @@ export async function changeParticipantLifecycle(
         candidate.participantId,
         candidate.privacyDomainId,
       )),
-      ...(transfer ? { transfer } : {}),
     },
   };
 }

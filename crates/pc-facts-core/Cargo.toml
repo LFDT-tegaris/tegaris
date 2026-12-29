@@ -7,6 +7,8 @@ license.workspace = true
 publish = false
 
 [dependencies]
+serde_json.workspace = true
+pc-runtime-types = { path = "../pc-runtime-types" }
 ciborium.workspace = true
 pc-contracts = { path = "../pc-contracts" }
 pc-policy-core = { path = "../pc-policy-core" }

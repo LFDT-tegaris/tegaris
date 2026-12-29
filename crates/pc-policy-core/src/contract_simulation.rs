@@ -6,10 +6,7 @@ use pc_runtime_types::{ContractInvocation, Digest};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    contract_policy::{
-        AdmittedContractPolicy, CompiledContractPolicyBundle,
-        compile_admitted_contract_policies_with_facts,
-    },
+    contract_policy::{AdmittedContractPolicy, CompiledContractPolicyBundle},
     invocation::{
         InvocationAuthorization, InvocationEvaluation, ValidatedInvocationAuthorization,
         evaluate_invocation,
@@ -22,6 +19,12 @@ use crate::{
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ContractSimulationRequest {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub private_for: Vec<pc_runtime_types::ActorSubject>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsigned_transaction: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wallet_binding_id: Option<String>,
     pub contract_method_policy_id: String,
     pub method: String,
     pub calldata: String,
@@ -30,6 +33,8 @@ pub struct ContractSimulationRequest {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SimulationActor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_identity_subject_id: Option<String>,
     pub participant_id: String,
     pub privacy_domain_id: String,
     pub principal_id: String,
@@ -123,12 +128,153 @@ pub fn compile_document_with_visibility(
     workload_id: &str,
     generation_digest: &Digest,
 ) -> Result<CompiledContractPolicyBundle, String> {
+    compile_document_with_actor_scope(
+        document,
+        admitted,
+        deployments,
+        indexer_inputs,
+        visibility_inputs,
+        workload_id,
+        generation_digest,
+        None,
+    )
+}
+/// Resolve approved visibility metadata without introducing a second executable selector.
+/// Compare all execution inputs, including limits, before accepting the attachment.
+pub(crate) fn execution_methods<'a>(
+    document: &PolicySemanticDocument,
+    admitted: &'a [AdmittedContractPolicy],
+) -> Result<std::borrow::Cow<'a, [AdmittedContractPolicy]>, String> {
+    let sources = document
+        .contract_policies
+        .iter()
+        .filter_map(|r| r.ptv_source.as_ref())
+        .collect::<Vec<_>>();
+    if sources.is_empty() {
+        return Ok(std::borrow::Cow::Borrowed(admitted));
+    }
+    let mut methods = admitted
+        .iter()
+        .filter(|m| {
+            !sources
+                .iter()
+                .any(|s| s.contract_method_policy_id == m.asset_id)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    if methods.len() + sources.len() != admitted.len() {
+        return Err("ambiguous PTV sources".into());
+    }
+    for reference in &document.contract_policies {
+        let Some(source) = &reference.ptv_source else {
+            continue;
+        };
+        let method = methods
+            .iter_mut()
+            .find(|m| m.asset_id == reference.contract_method_policy_id)
+            .ok_or("PTV execution method missing")?;
+        let row = admitted
+            .iter()
+            .find(|m| {
+                m.asset_id == source.contract_method_policy_id
+                    && m.policy_version == source.revision
+            })
+            .ok_or("PTV source missing")?;
+        let mut expected = method.clone();
+        if expected.effect != "WRITE"
+            || expected.ptv_recipient_policy.is_some()
+            || expected.ptv_fact_admission_profile.is_some()
+            || row.ptv_recipient_policy.is_none()
+            || row.ptv_fact_admission_profile.is_none()
+            || expected.transaction_policy.is_none()
+        {
+            return Err("invalid PTV attachment".into());
+        }
+        expected.asset_id.clone_from(&row.asset_id);
+        expected.policy_version.clone_from(&row.policy_version);
+        expected
+            .ptv_recipient_policy
+            .clone_from(&row.ptv_recipient_policy);
+        expected
+            .ptv_fact_admission_profile
+            .clone_from(&row.ptv_fact_admission_profile);
+        if &expected != row {
+            return Err("PTV source differs from execution authority".into());
+        }
+        method.ptv_source = Some(source.clone());
+        method.ptv_recipient_policy = expected.ptv_recipient_policy;
+        method.ptv_fact_admission_profile = expected.ptv_fact_admission_profile;
+    }
+    Ok(std::borrow::Cow::Owned(methods))
+}
+
+pub fn compile_document_with_actor_scope(
+    document: &PolicySemanticDocument,
+    admitted: &[AdmittedContractPolicy],
+    deployments: &[crate::deployment_policy::AdmittedDeploymentPolicy],
+    indexer_inputs: &[crate::indexer_policy::IndexerCompilationInput],
+    visibility_inputs: &[crate::visibility_policy::AdmittedVisibilityResource],
+    workload_id: &str,
+    generation_digest: &Digest,
+    actor_scope: Option<&crate::invocation::InvocationActorScope>,
+) -> Result<CompiledContractPolicyBundle, String> {
+    let resolved = execution_methods(document, admitted)?;
+    let admitted = resolved.as_ref();
+    // PTV methods and role-based events serve real role holders within their
+    // owning Participant/privacy context; never invent a per-human workload.
+    let derived_scope = if actor_scope.is_none()
+        && (document.schema_version == crate::semantics::EVENT_LIFECYCLE_SEMANTIC_SCHEMA_VERSION
+            || document.visibility_policies.iter().any(|policy| {
+            matches!(
+                policy.subject,
+                crate::visibility_policy::VisibilitySubject::Role { .. }
+            )
+        }) || admitted
+            .iter()
+            .any(|policy| policy.ptv_recipient_policy.is_some()))
+    {
+        Some(crate::invocation::InvocationActorScope::Participant {
+            participant_id: document.participant_id.clone(),
+            privacy_domain_id: document.privacy_domain_id.clone(),
+        })
+    } else {
+        None
+    };
+    let actor_scope = actor_scope.or(derived_scope.as_ref());
+    let workload_id = if derived_scope.is_some() {
+        ""
+    } else {
+        workload_id
+    };
+    if actor_scope.is_some() != workload_id.is_empty() {
+        return Err("Ambiguous compilation actor scope".into());
+    }
+    if let Some(scope) = actor_scope {
+        scope
+            .validate_context(&document.participant_id, &document.privacy_domain_id)
+            .map_err(|_| "Compilation Participant scope rejected".to_owned())?;
+        if !deployments.is_empty() || !document.indexer_policies.is_empty() {
+            return Err("Service-workload policy requires its own credential scope".into());
+        }
+    }
     document.validate()?;
     let visibility_resources =
         crate::visibility_policy::compile_resources(document, admitted, visibility_inputs)?;
+    // Method-owned PTV configuration is effective only in a policy generation
+    // that explicitly binds the PTV capability and its normal dependency graph.
+    if admitted
+        .iter()
+        .any(|policy| policy.ptv_recipient_policy.is_some())
+        && !document
+            .module_bindings
+            .iter()
+            .any(|binding| binding.module_id == "pc.policy.ptv")
+    {
+        return Err("PTV module binding required for private method admission".into());
+    }
     let indexer_artifacts =
         crate::indexer_policy::compile_indexer_sources(&document.indexer_policies, indexer_inputs)?;
-    if workload_id.is_empty()
+    if (actor_scope.is_none() && workload_id.is_empty())
         || admitted.len() != document.contract_policies.len()
         || document.contract_policies.iter().any(|reference| {
             admitted
@@ -161,16 +307,18 @@ pub fn compile_document_with_visibility(
     {
         return Err("policy deployment references rejected".into());
     }
-    let contract = compile_admitted_contract_policies_with_facts(
+    let contract = crate::contract_policy::compile_admitted_contract_policies_for_scope(
         admitted,
         &document.rpc_policies,
         generation_digest,
         workload_id,
         &document.required_facts,
+        actor_scope,
     )?;
     let base = if deployments.is_empty()
         && document.fact_conditions.is_empty()
         && document.visibility_policies.is_empty()
+        && document.schema_version != crate::semantics::EVENT_LIFECYCLE_SEMANTIC_SCHEMA_VERSION
     {
         contract
     } else {
@@ -181,6 +329,7 @@ pub fn compile_document_with_visibility(
             visibility_resources,
             workload_id,
             generation_digest,
+            actor_scope,
         )?)
     };
     // Preserve the exact established bytes when no source contribution exists.
@@ -203,6 +352,7 @@ fn compile_deployment_assets(
     visibility_resources: Vec<crate::visibility_policy::AdmittedVisibilityResource>,
     workload_id: &str,
     generation_digest: &Digest,
+    actor_scope: Option<&crate::invocation::InvocationActorScope>,
 ) -> Result<CompiledContractPolicyBundle, String> {
     use crate::deployment_policy::{ConfiguredDeploymentPolicy, ValidatedDeploymentPolicy};
     use crate::invocation::{
@@ -228,6 +378,7 @@ fn compile_deployment_assets(
     } else {
         (
             ActiveInvocationConfigurationV1 {
+                participant_scope: None,
                 workload_scope: None,
                 visibility_resources: Vec::new(),
                 schema_version: "1.0".into(),
@@ -263,8 +414,26 @@ fn compile_deployment_assets(
     generation.deployment_policies = document.deployment_policies.clone();
     generation.fact_conditions = document.fact_conditions.clone();
     generation.visibility_policies = document.visibility_policies.clone();
+    generation.schema_version = if document.schema_version == crate::semantics::EVENT_LIFECYCLE_SEMANTIC_SCHEMA_VERSION {
+        crate::invocation::EVENT_LIFECYCLE_GENERATION_SCHEMA
+    } else { crate::invocation::generation_schema_for(
+        &generation.rpc_policies,
+        &generation.visibility_policies,
+    ) }
+    .into();
     configuration.visibility_resources = visibility_resources;
-    if !document.visibility_policies.is_empty() {
+    if crate::invocation::is_deny_all_generation(&generation) {
+        if let Some(scope) = actor_scope {
+            configuration.schema_version = crate::invocation::PARTICIPANT_EMPTY_CONFIGURATION_SCHEMA.into();
+            configuration.participant_scope = Some(scope.clone());
+        } else {
+            configuration.workload_scope = Some(crate::invocation::InvocationConfigurationScope {
+                participant_id: document.participant_id.clone(), privacy_domain_id: document.privacy_domain_id.clone(),
+                workload_id: workload_id.to_owned(),
+            });
+        }
+    }
+    if !document.visibility_policies.is_empty() && actor_scope.is_none() {
         configuration.workload_scope = Some(crate::invocation::InvocationConfigurationScope {
             participant_id: document.participant_id.clone(),
             privacy_domain_id: document.privacy_domain_id.clone(),
@@ -311,6 +480,12 @@ fn compile_deployment_assets(
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ContractSimulationInput {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ptv_recipient_predictions: Vec<crate::identity_human_prediction::HumanPolicyPrediction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_prediction: Option<crate::identity_human_prediction::HumanPolicyPrediction>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub visibility_inputs: Vec<crate::visibility_policy::AdmittedVisibilityResource>,
     pub document: PolicySemanticDocument,
     pub admitted: Vec<AdmittedContractPolicy>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -382,7 +557,10 @@ pub fn complete_simulation(
         document,
         facts,
         outcome,
-        simulation_workload(document, actor),
+        actor
+            .human_identity_subject_id
+            .as_deref()
+            .unwrap_or_else(|| simulation_workload(document, actor)),
     )
 }
 
@@ -579,23 +757,39 @@ fn simulate_contract_outcome(input: &ContractSimulationInput) -> Result<(bool, b
     {
         return Err("simulation actor scope rejected".into());
     }
-    let workload = simulation_workload(&input.document, &input.actor);
-    let compiled = compile_document_with_indexers(
+    let human_subject = input.actor.human_identity_subject_id.as_deref();
+    if human_subject.is_some() != input.human_prediction.is_some()
+        || (human_subject.is_some() && input.actor.workload_id.is_some())
+    {
+        return Err("Ambiguous simulation subject".into());
+    }
+    let actor_scope = human_subject.map(|_| crate::invocation::InvocationActorScope::Participant {
+        participant_id: input.document.participant_id.clone(),
+        privacy_domain_id: input.document.privacy_domain_id.clone(),
+    });
+    let workload = if human_subject.is_some() {
+        ""
+    } else {
+        simulation_workload(&input.document, &input.actor)
+    };
+    let compiled = compile_document_with_actor_scope(
         &input.document,
         &input.admitted,
         &input.deployments,
         &input.indexer_inputs,
+        &input.visibility_inputs,
         workload,
         &Digest::of(pc_cbor_1(&input.document)),
+        actor_scope.as_ref(),
     )?;
-    let index = input
-        .admitted
-        .iter()
-        .position(|policy| policy.asset_id == input.request.contract_method_policy_id)
-        .ok_or_else(|| "simulation contract reference rejected".to_owned())?;
     let policy = compiled
         .policies
-        .get(index)
+        .iter()
+        .find(|policy| {
+            policy.configured_identity().is_ok_and(|id| {
+                id.contract_method_policy_id() == input.request.contract_method_policy_id
+            })
+        })
         .ok_or_else(|| "compiled policy missing".to_owned())?;
     let artifact = policy.artifact();
     // The shared loader preserves the root asset ordering from the compiler.
@@ -621,7 +815,50 @@ fn simulate_contract_outcome(input: &ContractSimulationInput) -> Result<(bool, b
         .collect::<Result<Vec<_>, _>>()?;
     let class = request_class(&input.request.method)
         .ok_or_else(|| "simulation RPC method rejected".to_owned())?;
-    if input.actor.roles.is_empty() {
+    let (roles, actor_subject) = if let (Some(subject), Some(prediction)) =
+        (human_subject, input.human_prediction.as_ref())
+    {
+        let capability =
+            crate::invocation_capability::InvocationCapability::for_method(&input.request.method)
+                .ok_or("Simulation capability rejected")?;
+        let (principal, selected) = prediction
+            .runtime_roles_for(
+                crate::identity_human_prediction::HumanRuntimeAuthorityRequest {
+                    participant: &input.document.participant_id,
+                    privacy: &input.document.privacy_domain_id,
+                    identity_subject: subject,
+                    assignment: Some(&input.actor.assignment_id),
+                    selection:
+                        crate::identity_human_prediction::HumanAuthoritySelection::Invocation(
+                            capability,
+                        ),
+                    resource: policy
+                        .configured_identity()
+                        .map_err(|_| "Simulation binding source unavailable")?
+                        .runtime_binding_id(),
+                    risk: if class == pc_runtime_types::RequestClass::Write {
+                        "HIGH"
+                    } else {
+                        "LOW"
+                    },
+                },
+            )
+            .map_err(|_| "Simulation human authority rejected".to_owned())?;
+        if principal.id != input.actor.principal_id
+            || prediction.source_digest != input.actor.authority_digest
+        {
+            return Err("Simulation human source changed".into());
+        }
+        (
+            selected.roles.into_iter().collect::<Vec<_>>(),
+            Some(crate::ptv::PtvSubject::Human {
+                identity_subject_id: subject.into(),
+            }),
+        )
+    } else {
+        (input.actor.roles.clone(), None)
+    };
+    if roles.is_empty() {
         return Ok((false, false));
     }
     let invocation = ContractInvocation {
@@ -638,15 +875,17 @@ fn simulate_contract_outcome(input: &ContractSimulationInput) -> Result<(bool, b
         nested_calls: Vec::new(),
     };
     let authorization = ValidatedInvocationAuthorization::try_new(InvocationAuthorization {
+        actor_subject,
         participant_id: input.actor.participant_id.clone(),
         privacy_domain_id: input.actor.privacy_domain_id.clone(),
         workload_id: workload.into(),
         actor_principal_id: input.actor.principal_id.clone(),
-        roles: input.actor.roles.clone(),
+        roles,
         approval: None,
         webauthn: None,
     })
     .map_err(|_| "simulation authorization rejected".to_owned())?;
+    validate_simulation_recipients(input, policy, class)?;
     let evaluation = InvocationEvaluation {
         request_method: &input.request.method,
         request_class: class,
@@ -665,6 +904,42 @@ fn simulate_contract_outcome(input: &ContractSimulationInput) -> Result<(bool, b
             &evaluation,
         ),
     ))
+}
+
+fn validate_simulation_recipients(
+    input: &ContractSimulationInput,
+    policy: &crate::invocation::ValidatedInvocationPolicy,
+    class: pc_runtime_types::RequestClass,
+) -> Result<(), String> {
+    if input.actor.human_identity_subject_id.is_some()
+        && class == pc_runtime_types::RequestClass::Write
+    {
+        let identity = policy
+            .configured_identity()
+            .map_err(|_| "Simulation method source unavailable")?;
+        if let Some(recipient_policy) = identity.ptv_recipient_policy() {
+            return crate::ptv::evaluate_human_default_recipients(
+                crate::ptv::HumanRecipientEvaluation {
+                    participant: &input.document.participant_id,
+                    privacy: &input.document.privacy_domain_id,
+                    resource: identity.runtime_binding_id(),
+                    requested: &input.request.private_for,
+                    policy: recipient_policy,
+                    sender: input
+                        .human_prediction
+                        .as_ref()
+                        .ok_or("Human source required")?,
+                    additional_sources: &input.ptv_recipient_predictions,
+                },
+            )
+            .map(|_| ())
+            .map_err(|_| "Simulation recipient authority rejected".into());
+        }
+    }
+    if !input.ptv_recipient_predictions.is_empty() || !input.request.private_for.is_empty() {
+        return Err("Unexpected simulation recipient source".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

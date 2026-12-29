@@ -33,6 +33,7 @@ struct Observer<'a> {
     deadline: Instant,
     revalidate: &'a (dyn Fn() -> RuntimeResult<()> + Sync),
     exchanges: Vec<(Digest, Digest)>,
+    remaining_constructor_trace_bytes: usize,
 }
 impl Observer<'_> {
     async fn rpc(&mut self, method: &str, params: Value) -> RuntimeResult<Value> {
@@ -51,13 +52,61 @@ impl Observer<'_> {
         )
         .map_err(|_| RuntimeError::InvalidInput)?;
         let request_digest = Digest::of(&body);
+        let started = Instant::now();
+        let constructor = self.target.admission.constructor_cigl.as_ref();
+        let response_limit = if method == "debug_traceTransaction" {
+            constructor
+                .map_or(4 * 1024 * 1024, |expected| {
+                    expected.limits().max_response_bytes as usize
+                })
+                .min(self.remaining_constructor_trace_bytes)
+        } else {
+            4 * 1024 * 1024
+        };
+        if response_limit == 0 {
+            return Err(RuntimeError::BudgetExhausted);
+        }
+        let record = self
+            .connection
+            .record()
+            .map_err(|_| RuntimeError::GenerationMismatch)?;
+        eprintln!(
+            "{}",
+            json!({"event":"provider_dispatch_started", "boundary":"internal_observation",
+            "method":method, "purpose":"submission_reconciliation",
+            "operationId":self.target.command.command_id,
+            "transaction_hash":self.target.command.request_or_transaction_hash,
+            "exchange_digest":request_digest.as_str(), "exchange_index":self.exchanges.len(),
+            "provider_id":record.provider_id, "endpoint_id":record.endpoint_id,
+            "remaining_ms":self.deadline.saturating_duration_since(started).as_millis()})
+        );
         let response = self
             .connection
             .connection()
             .map_err(|_| RuntimeError::GenerationMismatch)?
-            .post_json(body, self.deadline)
+            .post_json_with_response_limit(body, self.deadline, response_limit)
             .await
-            .map_err(|_| RuntimeError::RuntimeUnavailable)?;
+            .map_err(|error| {
+                // ConnectionError is a closed fieldless enum. Never disclose
+                // endpoint URLs, assertion material or signed transaction bytes.
+                eprintln!(
+                    "{}",
+                    json!({"event":"submission_observation_transport_failed",
+                    "operationId":self.target.command.command_id,
+                    "transaction_hash":self.target.command.request_or_transaction_hash,
+                    "method":method, "exchange_index":self.exchanges.len(),
+                    "transport_error":format!("{error:?}"),
+                    "elapsed_ms":started.elapsed().as_millis(),
+                    "deadline_exhausted":Instant::now() >= self.deadline})
+                );
+                RuntimeError::RuntimeUnavailable
+            })?;
+        if method == "debug_traceTransaction" && constructor.is_some() {
+            self.remaining_constructor_trace_bytes = self
+                .remaining_constructor_trace_bytes
+                .checked_sub(response.len())
+                .ok_or(RuntimeError::BudgetExhausted)?;
+        }
         let trace_limits = (method == "debug_traceTransaction")
             .then(|| {
                 self.target
@@ -65,6 +114,13 @@ impl Observer<'_> {
                     .cigl_post_mine
                     .as_ref()
                     .map(|expected| expected.limits())
+                    .or_else(|| {
+                        self.target
+                            .admission
+                            .constructor_cigl
+                            .as_ref()
+                            .map(|expected| expected.limits())
+                    })
             })
             .flatten();
         let byte_limit =
@@ -170,7 +226,9 @@ impl Observer<'_> {
                     return Ok(None);
                 }
                 Ok(Some(ObservationState {
+                    transaction_index: None,
                     cigl_post_mine: None,
+                    constructor_cigl: None,
                     creation: None,
                     observation: ChainObservation::MempoolObserved,
                     execution: ExecutionOutcome::Unknown,
@@ -250,13 +308,15 @@ impl Observer<'_> {
             return Ok(Some(reorged(previous.clone())));
         }
         let mut creation = None;
+        let mut constructor_cigl = None;
         if execution == ExecutionOutcome::Success
             && let Some(deployment) = &self.target.admission.deployment
         {
             let expected_hash = deployment.constraints.artifact.runtime_code_hash;
             let helper = deployment_helper(&deployment.constraints);
             let address = if deployment.transaction.is_some() {
-                let inspected = self.mined_creation().await?;
+                let (inspected, comparison) = self.mined_creation(&block).await?;
+                constructor_cigl = comparison;
                 let address = json!(hex(&inspected.address));
                 creation = Some(inspected);
                 address
@@ -319,7 +379,9 @@ impl Observer<'_> {
             return Ok(Some(reorged(block)));
         }
         Ok(Some(ObservationState {
+            transaction_index: Some(index as u64),
             cigl_post_mine,
+            constructor_cigl,
             creation,
             observation,
             execution,
@@ -427,7 +489,9 @@ impl Observer<'_> {
             .runtime_code_hash;
         if code.is_empty() || crate::deployment::keccak(&code) != expected || !helper_matches {
             Ok(Some(ObservationState {
+                transaction_index: None,
                 cigl_post_mine: None,
+                constructor_cigl: None,
                 observation: ChainObservation::Invalidated,
                 execution: ExecutionOutcome::Unknown,
                 block: Some(block),
@@ -458,7 +522,27 @@ impl Observer<'_> {
             == pc_policy_core::deployment_policy::CREATE3_HELPER_RUNTIME_CODE)
     }
 
-    async fn mined_creation(&mut self) -> RuntimeResult<crate::deployment::MinedCreationEvidence> {
+    fn creation_trace_timeout(&self) -> RuntimeResult<String> {
+        if self.target.admission.constructor_cigl.is_none() {
+            return Ok("5s".into());
+        }
+        let millis = self
+            .deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(RuntimeError::BudgetExhausted)?
+            .as_millis();
+        if millis == 0 {
+            return Err(RuntimeError::BudgetExhausted);
+        }
+        Ok(format!("{millis}ms"))
+    }
+    async fn mined_creation(
+        &mut self,
+        block: &ObservedBlock,
+    ) -> RuntimeResult<(
+        crate::deployment::MinedCreationEvidence,
+        Option<crate::deployment::constructor_cigl::ConstructorCiglComparisonV1>,
+    )> {
         use crate::deployment::{BoundDeployment, DeploymentRoute, MinedCreationEvidence};
         let deployment = self
             .target
@@ -480,23 +564,39 @@ impl Observer<'_> {
                 .ok_or(RuntimeError::InvalidAuthorization)?,
         )?;
         let constraints = deployment.constraints.clone();
+        let constructor = self.target.admission.constructor_cigl.clone();
         let nonce = match &constraints.route {
             DeploymentRoute::DirectCreate { .. } => None,
             DeploymentRoute::Factory(factory) => self.factory_prestate_nonce(factory).await?,
         };
         let transaction_hash = self.target.command.request_or_transaction_hash.clone();
         let call = self.rpc("debug_traceTransaction", json!([transaction_hash, {
-            "tracer":"callTracer", "timeout":"5s", "tracerConfig":{"onlyTopCall":false,"withLog":false}
+            "tracer":"callTracer", "timeout":self.creation_trace_timeout()?, "tracerConfig":{"onlyTopCall":false,"withLog":false}
         }])).await?;
         let opcodes = self.rpc("debug_traceTransaction", json!([transaction_hash, {
-            "timeout":"5s", "enableMemory":false,"disableStack":true,"disableStorage":true,"enableReturnData":false,"limit":0
+            "timeout":self.creation_trace_timeout()?, "enableMemory":false,"disableStack":true,"disableStorage":true,"enableReturnData":false,"limit":0
         }])).await?;
         let call =
             crate::rfc8785_canonical_bytes(&call).map_err(|_| RuntimeError::ResponseWithheld)?;
         let opcodes =
             crate::rfc8785_canonical_bytes(&opcodes).map_err(|_| RuntimeError::ResponseWithheld)?;
         let inspection = bound.inspect_single_creation(&call, &opcodes, nonce)?;
-        MinedCreationEvidence::from_inspection(&inspection, &constraints, nonce)
+        let comparison = constructor
+            .map(|expected| {
+                expected.compare_mined(
+                    &bound,
+                    &inspection,
+                    &call,
+                    &opcodes,
+                    &block.hash,
+                    block.number,
+                )
+            })
+            .transpose()?;
+        Ok((
+            MinedCreationEvidence::from_inspection(&inspection, &constraints, nonce)?,
+            comparison,
+        ))
     }
 
     async fn factory_prestate_nonce(
@@ -576,6 +676,22 @@ impl Observer<'_> {
     }
 }
 
+// Keep the protocol owner's cap coherent with the runtime owner's 10X
+// observation budget. Caller and signed route/anchor/connection limits remain
+// authoritative; original objects and per-exchange fences are unchanged.
+fn observation_expiry_ms(now: u64, parents: &[u64]) -> RuntimeResult<u64> {
+    let until = parents
+        .iter()
+        .copied()
+        .min()
+        .ok_or(RuntimeError::InvalidAuthorization)?
+        .min(now.saturating_add(50_000));
+    if now >= until {
+        return Err(RuntimeError::BudgetExhausted);
+    }
+    Ok(until)
+}
+
 /// The target's recovery owner validates the signature trust, installed
 /// observation-only provider profile and current route/fact fences. The signed
 /// witness must bind this exact operation and its persisted chain identity.
@@ -597,6 +713,7 @@ pub async fn observe_submission(
         .map_err(|_| RuntimeError::GenerationMismatch)?
         .clone();
     let route = witness.witness();
+    let sampled = Instant::now();
     let now_ms =
         crate::provider_connection::now_ms().map_err(|_| RuntimeError::RuntimeUnavailable)?;
     if route.purpose != 4
@@ -611,21 +728,37 @@ pub async fn observe_submission(
         return Err(RuntimeError::InvalidAuthorization);
     }
     anchor.revalidate_time(now_ms * 1_000_000)?;
-    let valid_until_ms = (route.selection_deadline_ns / 1_000_000)
-        .min(anchor.valid_until_ns() / 1_000_000)
-        .min(record.valid_until_ms)
-        .min(now_ms.saturating_add(5_000));
+    let mut valid_until_ms = observation_expiry_ms(
+        now_ms,
+        &[
+            route.selection_deadline_ns / 1_000_000,
+            anchor.valid_until_ns() / 1_000_000,
+            record.valid_until_ms,
+        ],
+    )?;
+    if let Some(expected) = &target.admission.constructor_cigl {
+        expected.validate()?;
+        valid_until_ms =
+            valid_until_ms.min(now_ms.saturating_add(u64::from(expected.limits().timeout_ms)));
+    }
     if now_ms >= valid_until_ms || deadline <= Instant::now() {
         return Err(RuntimeError::BudgetExhausted);
     }
     let deadline =
-        deadline.min(Instant::now() + std::time::Duration::from_millis(valid_until_ms - now_ms));
+        deadline.min(sampled + std::time::Duration::from_millis(valid_until_ms - now_ms));
     let mut observer = Observer {
         target,
         connection,
         deadline,
         revalidate,
         exchanges: Vec::with_capacity(MAX_CALLS),
+        remaining_constructor_trace_bytes: target
+            .admission
+            .constructor_cigl
+            .as_ref()
+            .map_or(usize::MAX, |expected| {
+                expected.limits().max_response_bytes as usize
+            }),
     };
     let state = observer.classify().await?;
     if let Some(state) = &state {
@@ -638,7 +771,11 @@ pub async fn observe_submission(
         crate::provider_connection::now_ms().map_err(|_| RuntimeError::RuntimeUnavailable)?;
     let proof = VerifiedObservation {
         evidence: ObservationEvidence {
-            version: Some(2),
+            version: Some(if target.admission.constructor_cigl.is_some() {
+                3
+            } else {
+                2
+            }),
             target_head: target.head.clone(),
             operation_id: target.command.command_id.clone(),
             attempt_id: target.command.attempt_id.clone(),
@@ -664,7 +801,9 @@ pub async fn observe_submission(
 
 fn reorged(block: ObservedBlock) -> ObservationState {
     ObservationState {
+        transaction_index: None,
         cigl_post_mine: None,
+        constructor_cigl: None,
         creation: None,
         observation: ChainObservation::Reorged,
         execution: ExecutionOutcome::Unknown,
@@ -706,4 +845,31 @@ fn hex(bytes: &[u8]) -> String {
         "0x{}",
         bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
     )
+}
+
+#[cfg(test)]
+mod observation_budget_tests {
+    use super::*;
+    #[test]
+    fn final_canonical_exchange_fits_only_with_live_signed_parents() {
+        assert_eq!(observation_expiry_ms(1_000, &[100_000]), Ok(51_000));
+        assert_eq!(
+            observation_expiry_ms(1_000, &[31_000, 21_000, 100_000]),
+            Ok(21_000)
+        );
+        assert!(1_000 + 9 * 650 < observation_expiry_ms(1_000, &[21_000]).unwrap());
+        assert_eq!(observation_expiry_ms(1_000, &[1_100, 100_000]), Ok(1_100));
+        assert!(matches!(
+            observation_expiry_ms(1_100, &[1_100]),
+            Err(RuntimeError::BudgetExhausted)
+        ));
+        assert!(matches!(
+            observation_expiry_ms(1_101, &[1_100]),
+            Err(RuntimeError::BudgetExhausted)
+        ));
+        assert!(matches!(
+            observation_expiry_ms(1_000, &[]),
+            Err(RuntimeError::InvalidAuthorization)
+        ));
+    }
 }

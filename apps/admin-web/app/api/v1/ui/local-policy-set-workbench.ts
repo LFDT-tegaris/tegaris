@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { NextResponse, type NextRequest } from 'next/server';
 import { z } from 'zod';
+import { policySetDraftOperation } from '../../../../../../packages/security-kernel/src/configuration-operations';
 import { policySetResponseSchema } from '../../../../../../services/module-registry/src/policy-set-contract';
 import {
   collectionResponseSchema,
@@ -25,9 +26,21 @@ import {
 } from './local-governance-api';
 
 const noStore = { 'Cache-Control': 'no-store' };
+const policySetCreateActionFields = [
+  policySetDraftOperation.actionIntentId,
+  'policy-sets',
+  'CREATE',
+  'STANDARD',
+  'false',
+  'false',
+  'true',
+  'AUTHORIZED_TYPE_ONLY',
+  'AUTHORIZED_MINIMAL',
+  'CREATE_POLICY_SETS',
+];
 export const policySetCreateAction = {
-  id: 'ACT-POLICY_SETS_CREATE_RESOURCE-V1',
-  digest: `sha256:${createHash('sha256').update(['ACT-POLICY_SETS_CREATE_RESOURCE-V1', 'policy-sets', 'CREATE', 'STANDARD', 'false', 'false', 'true', 'AUTHORIZED_TYPE_ONLY', 'AUTHORIZED_MINIMAL', 'CREATE_POLICY_SETS'].join('\0')).digest('hex')}`,
+  id: policySetDraftOperation.actionIntentId,
+  digest: `sha256:${createHash('sha256').update(policySetCreateActionFields.join('\0')).digest('hex')}`,
 };
 const create = z.strictObject({
   requestKey: z.uuid(),

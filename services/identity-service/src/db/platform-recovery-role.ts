@@ -23,29 +23,7 @@ export async function assertPlatformRecoveryRoles(
   ]) {
     if (!(actions as readonly string[]).includes(required)) throw new PlatformRecoveryError();
   }
-  // The action catalogue is immutable; runtime identities only have SELECT access.
-  const registered = await client.query<{ action_intent_id: string; risk_class: string }>(
-    `select action_intent_id,risk_class from control.action_intent
-      where action_intent_id=any($1::text[])`,
-    [actions],
-  );
-  if (
-    registered.rowCount !== actions.length ||
-    new Set(registered.rows.map((row) => row.action_intent_id)).size !== actions.length ||
-    registered.rows.some((row) => !(actions as readonly string[]).includes(row.action_intent_id))
-  )
-    throw new PlatformRecoveryError();
   for (const administrator of preparation.administrators) {
-    // Activation checks the registered action risk against both grants. Catch
-    // an incompatible declaration before recovery revokes the old sessions.
-    if (
-      [administrator.usable, administrator.grantable].some((scope) =>
-        registered.rows.some(
-          (row) => !scope.administration.riskClasses.some((risk) => risk === row.risk_class),
-        ),
-      )
-    )
-      throw new PlatformRecoveryError();
     const selected = await client.query<{
       role: { roleId: string; version: string; actions: string[] };
     }>(

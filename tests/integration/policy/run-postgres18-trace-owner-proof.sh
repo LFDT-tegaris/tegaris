@@ -3,15 +3,9 @@ set -euo pipefail
 trap 'status=$?; printf "OPENPC_POLICY_DATABASE_FAILURE|line=%s|status=%s\n" "$LINENO" "$status" >&2' ERR
 
 readonly repository_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
-source "$repository_root/scripts/maintenance/local-runtime-images.sh"
+source "$repository_root/scripts/maintenance/integration-resources.sh"
 openpc_require_execution database
-# Historical prefixes live only in a separate, authenticated test source view.
-if [ -f "$repository_root/migrations/postgres/baseline-v1/install.sql" ]; then
-  legacy_parent="$(mktemp -d "${OPENPC_LOCAL_RUNTIME_TMP_ROOT:?}/tegaris-legacy-proof.XXXXXX")"
-  exec python3 "$repository_root/scripts/migrations/legacy-test-view.py" \
-    --directory "$legacy_parent/source" --command bash "tests/integration/policy/run-postgres18-trace-owner-proof.sh" "$@"
-fi
-
+. "$repository_root/tests/fixtures/installation/require-migrations.sh"
 renewal_only=false
 module_preflight_only=false
 conflict_only=false
@@ -54,8 +48,8 @@ docker run --detach --name "${container_name}" \
   --label "io.openpc.test-runner=postgres18-trace-owner-proof" \
   --memory 1g --memory-swap 1g --cpus 1 --pids-limit 256 \
   --publish 127.0.0.1::5432 \
-  --volume "${repository_root}/migrations:/migrations:ro" \
-  --volume "${repository_root}/deploy/compose/local/migrate.sh:/openpc-migrate.sh:ro" \
+  --volume "$OPENPC_TEST_MIGRATION_ROOT/migrations:/migrations:ro" \
+  --volume "${repository_root}/tests/fixtures/installation/migrate.sh:/openpc-migrate.sh:ro" \
   --env "POSTGRES_PASSWORD=${postgres_password}" \
   --env "POSTGRES_DB=${database_name}" \
   docker.io/library/postgres:18.6@sha256:7341002d2b8c7c5bdd7542a671a95b36196c0b5b888daf454ae4fc33ba5346d7 >/dev/null

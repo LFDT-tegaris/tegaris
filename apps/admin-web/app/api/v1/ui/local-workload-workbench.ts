@@ -1,7 +1,14 @@
 import { approvalCandidateResponseSchema } from '../../../../../../services/module-registry/src/approval-candidate-contract';
 import { createHash, createPublicKey, randomUUID, X509Certificate } from 'node:crypto';
 import { NextResponse, type NextRequest } from 'next/server';
+import { configuredDurationMs } from '../../../../../../packages/security-kernel/src/test-ttl-policy';
 import { z } from 'zod';
+import {
+  workloadRenewalPolicyDefinitionDigest,
+  workloadRenewalPolicyProposalSchema,
+  workloadRenewalPolicyStopSchema,
+  workloadRenewalPolicyRecordSchema,
+} from '../../../../../../services/identity-service/src/contracts/workload-renewal-policy';
 import {
   workloadCandidate,
   workloadCandidates,
@@ -9,14 +16,16 @@ import {
   workloadId,
   workloadProposal,
   workloadReview,
-} from '../../../../lib/workload-workflow';
-import { recoveryActor } from '../../../../lib/recovery-workflow';
+} from '../../../../lib/workbench-shared/lib/workload-workflow';
+import { recoveryActor } from '../../../../lib/workbench-shared/lib/recovery-workflow';
 import {
   discoveryApprovalResume,
   discoveryApprovalResumeReason,
   discoveryCertificateRecoveryReceiptView,
   discoveryCertificateRotationCandidate,
 } from '../../../../../../services/identity-service/src/contracts/discovery-certificate-recovery';
+import { operationResponseSchema } from '../../../../../../services/control-api/src/configuration/resource-contracts';
+import { workloadRenewalPolicyOperations } from '../../../../../../packages/security-kernel/src/workload-renewal-operations';
 import { actorBinding } from './local-recovery-model';
 import {
   approval,
@@ -28,6 +37,7 @@ import {
   csrf,
   digest,
   isResponse,
+  logOwnerFailure,
   ownerFailure,
   ownerJson,
   participantAction,
@@ -36,6 +46,7 @@ import {
 } from './local-governance-api';
 import {
   authenticated,
+  responseIds,
   hasJsonContentType,
   localRuntimeConfig,
   identityCsrf,
@@ -499,7 +510,16 @@ export async function mutateWorkloadWorkbench(request: NextRequest) {
     return safeProblem('PC-AUTH-0002', request);
   let session = await authenticated(request, runtime);
   if (!session) return safeProblem('PC-AUTH-0005', request);
-  const parsed = commands.safeParse(parsePublicCommand(await request.text()));
+  const document = parsePublicCommand(await request.text());
+  if (
+    document &&
+    typeof document === 'object' &&
+    'command' in document &&
+    typeof document.command === 'string' &&
+    document.command.startsWith('POLICY_')
+  )
+    return policyWorkbench(request, runtime, session, document);
+  const parsed = commands.safeParse(document);
   if (!parsed.success) return safeProblem('PC-DATA-6004', request);
   const input = parsed.data,
     origin = request.headers.get('origin')!;
@@ -749,6 +769,8 @@ export async function mutateWorkloadWorkbench(request: NextRequest) {
             resumeDraft: {
               approvalRequestId: input.originalApprovalRequestId!,
               expectedAttempt: resumeAttempt!,
+              expectedRevision: resumeRequest.expectedRevision,
+              predecessorCandidateId: resumeRequest.predecessorCandidateId,
             },
           }
         : {}),
@@ -763,7 +785,8 @@ export async function mutateWorkloadWorkbench(request: NextRequest) {
       checkerPrincipalId: input.checkerPrincipalId,
       reason: input.reason,
       expiresAt:
-        recoveryReceipt?.intent.validUntil ?? new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+        recoveryReceipt?.intent.validUntil ??
+        new Date(Date.now() + configuredDurationMs('reviewMs', 900_000)).toISOString(),
       idempotencyKey,
       stepUp: resumeRequest
         ? {
@@ -794,11 +817,6 @@ export async function mutateWorkloadWorkbench(request: NextRequest) {
       return safeProblem('PC-AUTH-0005', request);
     const current = await approval(runtime, session, input.approvalRequestId, request);
     if (isResponse(current)) return current;
-    if (
-      current.checkerSubjectRef !== `urn:openpc:resource:${actor.principalId}` ||
-      current.makerSubjectRef === current.checkerSubjectRef
-    )
-      return safeProblem('PC-AUTH-0005', request);
     if (
       current.candidateDigest !== input.candidateDigest ||
       current.revision !== input.expectedRevision
@@ -1057,6 +1075,7 @@ export async function mutateWorkloadWorkbench(request: NextRequest) {
   }
   if (!result || result.ok)
     return NextResponse.json({ truthState: 'WRITE_AMBIGUITY' }, { status: 202, headers: noStore });
+  await logOwnerFailure(`workload-${value.mutation.toLowerCase()}-commit`, result);
   return ownerFailure(result, request);
 }
 
@@ -1077,7 +1096,12 @@ export async function readWorkloadWorkbench(request: NextRequest) {
   });
   const originalBinding = digest(binding(session));
   const response = await readWorkloadForSession(request, runtime, session);
-  if (!response.ok || !request.nextUrl.searchParams.has('recoveryEnrollmentId')) return response;
+  if (
+    !response.ok ||
+    (!request.nextUrl.searchParams.has('recoveryEnrollmentId') &&
+      !request.nextUrl.searchParams.has('renewalPolicyId'))
+  )
+    return response;
   const current = await authenticated(request, runtime);
   if (!current || digest(binding(current)) !== originalBinding)
     return safeProblem('PC-AUTH-0005', request);
@@ -1089,9 +1113,38 @@ async function readWorkloadForSession(
   runtime: LocalConfig,
   session: IdentitySession,
 ) {
+  if (request.nextUrl.searchParams.has('renewalPolicyId')) {
+    const selected = z
+      .uuidv7()
+      .regex(/^[0-9a-f-]+$/u)
+      .safeParse(request.nextUrl.searchParams.get('renewalPolicyId'));
+    if (!selected.success || [...request.nextUrl.searchParams.keys()].length !== 1)
+      return safeProblem('PC-DATA-6004', request);
+    const actor = actorBinding(session);
+    if (!actor) return safeProblem('PC-AUTH-0005', request);
+    const policy = await readOwner(
+      runtime,
+      session,
+      `workload-renewal-policies/${selected.data}`,
+      workloadRenewalPolicyRecordSchema,
+      request,
+    );
+    if (isResponse(policy)) return policy;
+    if (
+      policy.policyId !== selected.data ||
+      policy.definition.policyId !== selected.data ||
+      policy.definition.participantId !== actor.participantId ||
+      policy.definition.privacyDomainId !== actor.privacyDomainId ||
+      policy.definitionDigest !== workloadRenewalPolicyDefinitionDigest(policy.definition)
+    )
+      return safeProblem('PC-INTEGRATION-5001', request);
+    return NextResponse.json({ actor, renewalPolicy: policy }, { headers: noStore });
+  }
   const query = z
     .strictObject({
       lane: z.enum(['maker', 'checker']).default('checker'),
+      limit: z.coerce.number().int().min(1).max(50).default(50),
+      read: z.enum(['context', 'summary']).optional(),
       cursor: z.string().max(8192).optional(),
       credentialId: uuid.optional(),
       originalApprovalRequestId: uuid.optional(),
@@ -1102,6 +1155,18 @@ async function readWorkloadForSession(
       privacyDomainId: z.uuidv7().optional(),
     })
     .superRefine((value, ctx) => {
+      if (
+        value.read &&
+        ((value.read === 'context' && value.cursor) ||
+          value.credentialId ||
+          value.originalApprovalRequestId ||
+          value.candidateDigest ||
+          value.expectedRevision ||
+          value.recoveryEnrollmentId ||
+          value.recoveryId ||
+          value.privacyDomainId)
+      )
+        ctx.addIssue({ code: 'custom', message: 'Conflicting context read selectors' });
       const present = [value.recoveryEnrollmentId, value.recoveryId, value.privacyDomainId].filter(
         Boolean,
       ).length;
@@ -1154,6 +1219,8 @@ async function readWorkloadForSession(
       return safeProblem('PC-AUTH-0005', request);
   }
   if (!actor) return safeProblem('PC-AUTH-0005', request);
+  if (query.data.read === 'context')
+    return NextResponse.json({ actor, approvals: [], nextCursor: null }, { headers: noStore });
   if (!recovery && (query.data.originalApprovalRequestId || query.data.candidateDigest)) {
     // An exact owner read works independently of catalogue pagination and of
     // browser storage. It confers no replacement-session mutation authority.
@@ -1368,7 +1435,7 @@ async function readWorkloadForSession(
     );
   }
   const params = new URLSearchParams({
-    limit: '50',
+    limit: String(query.data.limit),
     sort: '-updatedAt',
     filter: `${query.data.lane === 'maker' ? 'makerSubjectRef' : 'checkerSubjectRef'}:eq:urn:openpc:resource:${actor.principalId}`,
     ...(query.data.cursor ? { cursor: query.data.cursor } : {}),
@@ -1382,6 +1449,87 @@ async function readWorkloadForSession(
     request,
   );
   if (isResponse(page)) return page;
+  if (query.data.read === 'summary') {
+    if (
+      page.items.some(
+        (item) =>
+          (query.data.lane === 'maker' ? item.makerSubjectRef : item.checkerSubjectRef) !==
+          `urn:openpc:resource:${actor.principalId}`,
+      )
+    )
+      return safeProblem('PC-INTEGRATION-5001', request);
+    const params = new URLSearchParams({
+      digests: page.items.map((item) => item.candidateDigest).join(','),
+      approvalRequestIds: page.items.map((item) => item.approvalRequestId.slice(-36)).join(','),
+    });
+    const schema = z.strictObject({
+      items: z
+        .array(
+          z.strictObject({
+            candidateDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/u),
+            approvalRequestId: uuid,
+            makerPrincipalId: uuid,
+            resourceId: uuid,
+            catalogOperationId: z.enum([
+              'ID-OP-WORKLOAD-ISSUE',
+              'ID-OP-WORKLOAD-ROTATE',
+              'ID-OP-WORKLOAD-REVOKE',
+            ]),
+            state: z.string(),
+            expiresAt: z.string().datetime(),
+          }),
+        )
+        .max(50),
+    });
+    const result = page.items.length
+      ? await readOwner(runtime, session, `workload-proposal-summaries?${params}`, schema, request)
+      : { items: [] };
+    if (isResponse(result)) return result;
+    const summaries = new Map(result.items.map((item) => [item.approvalRequestId, item]));
+    if (
+      summaries.size !== result.items.length ||
+      result.items.some(
+        (summary) =>
+          !page.items.some(
+            (item) =>
+              item.approvalRequestId.slice(-36) === summary.approvalRequestId &&
+              item.candidateDigest === summary.candidateDigest &&
+              item.makerSubjectRef === `urn:openpc:resource:${summary.makerPrincipalId}`,
+          ),
+      )
+    )
+      return safeProblem('PC-INTEGRATION-5001', request);
+    const current = await authenticated(request, runtime);
+    if (!current || digest(actorBinding(current)) !== digest(actor))
+      return safeProblem('PC-AUTH-0005', request);
+    return NextResponse.json(
+      {
+        actor,
+        approvals: page.items.flatMap((item) => {
+          const summary = summaries.get(item.approvalRequestId.slice(-36));
+          return summary
+            ? [
+                {
+                  approvalRequestId: item.approvalRequestId,
+                  candidateDigest: item.candidateDigest,
+                  state: item.state,
+                  makerSubjectRef: item.makerSubjectRef,
+                  checkerSubjectRef: item.checkerSubjectRef,
+                  summary: {
+                    candidateDigest: summary.candidateDigest,
+                    catalogOperationId: summary.catalogOperationId,
+                    state: summary.state,
+                    expiresAt: summary.expiresAt,
+                  },
+                },
+              ]
+            : [];
+        }),
+        nextCursor: page.nextCursor,
+      },
+      { headers: noStore },
+    );
+  }
   const approvals = [];
   for (const item of page.items) {
     if (
@@ -1425,4 +1573,582 @@ async function readWorkloadForSession(
       return safeProblem('PC-AUTH-0005', request);
   }
   return NextResponse.json({ actor, approvals, nextCursor: page.nextCursor }, { headers: noStore });
+}
+
+// Policy configuration is a separate governed owner. These commands never enroll
+// an instance, grant runtime permission, or replay an unresolved mutation.
+const policyUuid = z.uuidv7().regex(/^[0-9a-f-]+$/u);
+const policyRevision = workloadRenewalPolicyProposalSchema.shape.expectedRevision;
+const policyDigest = workloadReview.shape.candidateDigest;
+const policyMutation = z.enum(['CREATE', 'REVISE', 'SUSPEND', 'REVOKE']);
+const policyBody = z.union([workloadRenewalPolicyProposalSchema, workloadRenewalPolicyStopSchema]);
+const policySeal = z.strictObject({
+  kind: z.literal('WORKLOAD_RENEWAL_POLICY'),
+  mutation: policyMutation,
+  policyId: policyUuid,
+  body: policyBody,
+  candidateDigest: policyDigest,
+  checkerPrincipalId: policyUuid,
+  actor: recoveryActor,
+  origin: z.url(),
+  idempotencyKey: z
+    .string()
+    .min(16)
+    .max(128)
+    .regex(/^[A-Za-z0-9._~-]+$/u),
+});
+type PolicySeal = z.infer<typeof policySeal>;
+const policyCommands = z.discriminatedUnion('command', [
+  z.strictObject({
+    command: z.literal('POLICY_PREPARE'),
+    mutation: policyMutation,
+    policyId: policyUuid,
+    expectedRevision: policyRevision,
+    definition: workloadRenewalPolicyProposalSchema.shape.definition.optional(),
+    reason: workloadRenewalPolicyProposalSchema.shape.reason,
+    checkerPrincipalId: policyUuid,
+    expectedSessionId: policyUuid,
+  }),
+  z.strictObject({
+    command: z.literal('POLICY_SUBMIT'),
+    reviewToken: z.string().min(80).max(65536),
+  }),
+  z.strictObject({
+    command: z.literal('POLICY_READ_ORIGINAL'),
+    reviewToken: z.string().min(80).max(65536).optional(),
+    approvalRequestId: policyUuid.optional(),
+  }),
+  z.strictObject({
+    command: z.literal('POLICY_APPROVE'),
+    approvalRequestId: policyUuid,
+    candidateDigest: policyDigest,
+    expectedRevision: policyRevision,
+    approvalRevision: policyRevision,
+    mutation: policyMutation,
+    policyId: policyUuid,
+  }),
+  z.strictObject({
+    command: z.literal('POLICY_COMMIT'),
+    reviewToken: z.string().min(80).max(65536),
+    approvalRequestId: policyUuid,
+  }),
+]);
+type PolicyApproval = Exclude<Awaited<ReturnType<typeof approval>>, NextResponse>;
+type PolicyCandidate = z.infer<typeof approvalCandidateResponseSchema>;
+export type RenewalPolicyWorkflowView = {
+  actor: z.infer<typeof recoveryActor>;
+  review?: {
+    mutation: PolicySeal['mutation'];
+    policyId: string;
+    body: PolicySeal['body'];
+    candidateDigest: string;
+    checkerPrincipalId: string;
+    makerPrincipalId: string;
+  };
+  reviewToken?: string;
+  approval?: PolicyApproval;
+  candidateState?: PolicyCandidate['state'];
+  operation?: z.infer<typeof operationResponseSchema>;
+  currentPolicy?: z.infer<typeof workloadRenewalPolicyRecordSchema>;
+  stepUp?: {
+    actionIntentId: string;
+    actionIntentDigest: string;
+    resourceId: string;
+    resourceDigest: string;
+  };
+  canApprove: boolean;
+  canCommit: boolean;
+  outcome: 'PREPARED' | 'OBSERVED' | 'UNRESOLVED';
+};
+function policyActor(session: IdentitySession) {
+  return session.contextMode === 'PARTICIPANT' ? actorBinding(session) : undefined;
+}
+function samePolicySession(a: IdentitySession, b: IdentitySession) {
+  const binding = (s: IdentitySession) => [
+    s.sessionId,
+    s.principalId,
+    s.participantId,
+    s.contextMode,
+    s.privacyDomainId ?? null,
+    s.contextEpoch,
+  ];
+  return digest(binding(a)) === digest(binding(b));
+}
+async function policyFence(request: NextRequest, runtime: LocalConfig, session: IdentitySession) {
+  if (request.signal.aborted) return false;
+  const current = await authenticated(request, runtime);
+  return !!current && !request.signal.aborted && samePolicySession(current, session);
+}
+type PolicyPublic = Omit<PolicySeal, 'origin' | 'idempotencyKey'>;
+function validPolicySeal(value: PolicyPublic) {
+  const defining = value.mutation === 'CREATE' || value.mutation === 'REVISE';
+  return (
+    digest(value.body) === value.candidateDigest &&
+    value.actor.principalId !== value.checkerPrincipalId &&
+    (value.mutation === 'CREATE'
+      ? value.body.expectedRevision === '0'
+      : value.body.expectedRevision !== '0') &&
+    (defining
+      ? 'definition' in value.body &&
+        value.body.definition.policyId === value.policyId &&
+        value.body.definition.participantId === value.actor.participantId &&
+        value.body.definition.privacyDomainId === value.actor.privacyDomainId
+      : !('definition' in value.body))
+  );
+}
+function policyReview(value: PolicyPublic): NonNullable<RenewalPolicyWorkflowView['review']> {
+  return {
+    mutation: value.mutation,
+    policyId: value.policyId,
+    body: value.body,
+    candidateDigest: value.candidateDigest,
+    checkerPrincipalId: value.checkerPrincipalId,
+    makerPrincipalId: value.actor.principalId,
+  };
+}
+async function policyHead(
+  runtime: LocalConfig,
+  session: IdentitySession,
+  id: string,
+  request: NextRequest,
+) {
+  const result = await readOwner(
+    runtime,
+    session,
+    `workload-renewal-policies/${id}`,
+    workloadRenewalPolicyRecordSchema,
+    request,
+  );
+  if (isResponse(result)) return result;
+  if (
+    result.policyId !== id ||
+    result.definition.policyId !== id ||
+    result.definition.participantId !== session.participantId ||
+    result.definition.privacyDomainId !== session.privacyDomainId ||
+    result.definitionDigest !== workloadRenewalPolicyDefinitionDigest(result.definition)
+  )
+    return safeProblem('PC-INTEGRATION-5001', request);
+  return result;
+}
+async function policyOriginal(
+  runtime: LocalConfig,
+  session: IdentitySession,
+  id: string,
+  request: NextRequest,
+  original?: PolicySeal,
+) {
+  const actor = policyActor(session);
+  if (!actor) return safeProblem('PC-AUTH-0005', request);
+  const current = await approval(runtime, session, id, request);
+  if (isResponse(current)) return current;
+  const native = await approvalCandidate(runtime, session, id, request);
+  if (isResponse(native)) return native;
+  const operation = workloadRenewalPolicyOperations.find(
+    (item) => item.catalogOperationId === native.catalogOperationId,
+  );
+  if (
+    !operation ||
+    native.approvalRequestId !== `urn:openpc:resource:${id}` ||
+    current.approvalRequestId !== native.approvalRequestId ||
+    current.actionIntentId !== participantAction.id ||
+    native.actionIntentId !== participantAction.id ||
+    current.candidateDigest !== native.candidateDigest ||
+    native.runtimePermission !== 'NONE' ||
+    native.redactedFields.length !== 0 ||
+    native.deploymentIntent !== null ||
+    !current.checkerSubjectRef ||
+    current.makerSubjectRef === current.checkerSubjectRef ||
+    ![current.makerSubjectRef, current.checkerSubjectRef].includes(
+      `urn:openpc:resource:${actor.principalId}`,
+    )
+  )
+    return safeProblem('PC-INTEGRATION-5001', request);
+  const mutation = policyMutation.parse(operation.command);
+  const body = (
+    mutation === 'CREATE' || mutation === 'REVISE'
+      ? workloadRenewalPolicyProposalSchema
+      : workloadRenewalPolicyStopSchema
+  ).safeParse(native.candidate);
+  const resource = policyUuid.safeParse(native.resourceRef.slice('urn:openpc:resource:'.length));
+  if (
+    !body.success ||
+    !resource.success ||
+    body.data.expectedRevision !== native.expectedRevision ||
+    digest(body.data) !== native.candidateDigest ||
+    (mutation === 'CREATE' ? native.expectedRevision !== '0' : native.expectedRevision === '0')
+  )
+    return safeProblem('PC-INTEGRATION-5001', request);
+  const value: PolicyPublic = {
+    kind: 'WORKLOAD_RENEWAL_POLICY',
+    mutation,
+    policyId: resource.data,
+    body: body.data,
+    candidateDigest: native.candidateDigest,
+    checkerPrincipalId: current.checkerSubjectRef.slice('urn:openpc:resource:'.length),
+    actor: { ...actor, principalId: current.makerSubjectRef.slice('urn:openpc:resource:'.length) },
+  };
+  if (
+    !policyUuid.safeParse(value.checkerPrincipalId).success ||
+    !policyUuid.safeParse(value.actor.principalId).success ||
+    !validPolicySeal(value) ||
+    (original &&
+      (original.mutation !== value.mutation ||
+        original.policyId !== value.policyId ||
+        original.candidateDigest !== value.candidateDigest ||
+        digest(original.body) !== digest(value.body) ||
+        original.checkerPrincipalId !== value.checkerPrincipalId ||
+        original.actor.principalId !== value.actor.principalId ||
+        (native.businessIdempotencyKey !== null &&
+          native.businessIdempotencyKey !== undefined &&
+          original.idempotencyKey !== native.businessIdempotencyKey)))
+  )
+    return safeProblem('PC-INTEGRATION-5001', request);
+  const maker = current.makerSubjectRef === `urn:openpc:resource:${actor.principalId}`;
+  const live = Date.parse(native.expiresAt) > Date.now();
+  const view: RenewalPolicyWorkflowView = {
+    actor,
+    review: policyReview(value),
+    approval: current,
+    candidateState: native.state,
+    canApprove:
+      !maker && current.state === 'REQUESTED' && native.state === 'APPROVAL_REQUESTED' && live,
+    canCommit:
+      maker &&
+      native.makerSessionMatches === true &&
+      native.approvalUsable === true &&
+      current.state === 'APPROVED' &&
+      native.state === 'APPROVED' &&
+      live &&
+      !!native.businessIdempotencyKey,
+    outcome: 'OBSERVED',
+  };
+  // Only the current native maker session can receive a new execution seal.
+  if (maker && native.makerSessionMatches === true && native.businessIdempotencyKey) {
+    const currentSeal = policySeal.safeParse({
+      ...value,
+      origin: request.headers.get('origin')!,
+      idempotencyKey: native.businessIdempotencyKey,
+    });
+    if (!currentSeal.success) return safeProblem('PC-INTEGRATION-5001', request);
+    view.reviewToken = sealBffPayload(currentSeal.data, runtime.cookieKey, 'workload-review');
+  }
+  if (view.canApprove)
+    view.stepUp = {
+      actionIntentId: approvalDecisionAction.id,
+      actionIntentDigest: approvalDecisionAction.digest,
+      resourceId: id,
+      resourceDigest: digest({
+        actionIntentId: approvalDecisionAction.id,
+        approvalRequestId: current.approvalRequestId,
+        candidateDigest: current.candidateDigest,
+        expectedRevision: current.revision,
+        decision: 'APPROVE',
+      }),
+    };
+  if (view.canCommit)
+    view.stepUp = {
+      actionIntentId: participantAction.id,
+      actionIntentDigest: participantAction.digest,
+      resourceId: value.policyId,
+      resourceDigest: value.candidateDigest,
+    };
+  if (native.state === 'CONSUMED') {
+    if (!native.operationRef) return safeProblem('PC-INTEGRATION-5001', request);
+    const operationId = native.operationRef.slice('urn:openpc:operation:'.length);
+    const observed = await ownerJson(
+      await localOwnerFetch(`${runtime.publicApiUrl}/api/v1/operations/${operationId}`, {
+        cache: 'no-store',
+        headers: publicHeaders(runtime, session),
+        signal: request.signal,
+      }).catch(() => undefined),
+      operationResponseSchema,
+      request,
+    );
+    if (isResponse(observed)) return observed;
+    if (
+      observed.operationId !== operationId ||
+      observed.resourceRef !== native.resourceRef ||
+      observed.actionIntentId !== participantAction.id ||
+      observed.intentDigest !== participantAction.digest ||
+      (maker && observed.idempotencyKey !== native.businessIdempotencyKey)
+    )
+      return safeProblem('PC-INTEGRATION-5001', request);
+    view.operation = observed;
+  } else if (native.operationRef !== null) return safeProblem('PC-INTEGRATION-5001', request);
+  if (mutation !== 'CREATE' || native.state === 'CONSUMED') {
+    const head = await policyHead(runtime, session, value.policyId, request);
+    if (isResponse(head)) return head;
+    view.currentPolicy = head;
+    // Current-head readback is not proof of the original operation's effect.
+    if (
+      native.state !== 'CONSUMED' &&
+      (head.revision !== value.body.expectedRevision ||
+        head.state === 'REVOKED' ||
+        (mutation === 'SUSPEND' && head.state !== 'ACTIVE'))
+    ) {
+      view.canApprove = false;
+      view.canCommit = false;
+      delete view.stepUp;
+    }
+  }
+  return view;
+}
+async function findPolicyOriginal(
+  runtime: LocalConfig,
+  session: IdentitySession,
+  value: PolicySeal,
+  request: NextRequest,
+) {
+  const page = await ownerJson(
+    await localOwnerFetch(
+      `${runtime.publicApiUrl}/api/v1/approval-requests?${new URLSearchParams({
+        filter: `candidateDigest:eq:${value.candidateDigest}`,
+        limit: '50',
+      })}`,
+      { cache: 'no-store', headers: publicHeaders(runtime, session), signal: request.signal },
+    ).catch(() => undefined),
+    approvalPageSchema,
+    request,
+  );
+  if (isResponse(page)) return page;
+  // An empty/partial page cannot prove that staging or approval creation had no effect.
+  if (page.nextCursor !== null || page.completeness !== 'COMPLETE' || page.items.length !== 1)
+    return {
+      actor: policyActor(session)!,
+      review: policyReview(value),
+      reviewToken: sealBffPayload(value, runtime.cookieKey, 'workload-review'),
+      canApprove: false,
+      canCommit: false,
+      outcome: 'UNRESOLVED',
+    } satisfies RenewalPolicyWorkflowView;
+  const item = page.items[0]!;
+  if (item.candidateDigest !== value.candidateDigest)
+    return safeProblem('PC-INTEGRATION-5001', request);
+  return policyOriginal(
+    runtime,
+    session,
+    item.approvalRequestId.slice('urn:openpc:resource:'.length),
+    request,
+    value,
+  );
+}
+async function policyWrite(
+  runtime: LocalConfig,
+  session: IdentitySession,
+  value: PolicySeal,
+  request: NextRequest,
+  proposalOnly: boolean,
+) {
+  const token = await csrf(runtime, session, participantAction.id);
+  if (!token || !(await policyFence(request, runtime, session)))
+    return safeProblem('PC-AUTH-0005', request);
+  const suffix =
+    value.mutation === 'CREATE' || value.mutation === 'REVISE'
+      ? proposalOnly
+        ? 'proposals'
+        : `${value.policyId}/commit`
+      : `${value.policyId}/${value.mutation.toLowerCase()}${proposalOnly ? '/proposals' : ''}`;
+  return localOwnerFetch(
+    `${runtime.publicApiUrl}/v1/identity/workload-renewal-policies/${suffix}`,
+    {
+      method: 'POST',
+      cache: 'no-store',
+      headers: {
+        ...publicHeaders(runtime, session),
+        'Content-Type': 'application/json',
+        'X-CSRF-Token': token,
+        'Idempotency-Key': value.idempotencyKey,
+        'OpenPC-Action-Intent-Digest': participantAction.digest,
+        'X-OpenPC-Action-Intent-Digest': participantAction.digest,
+        'If-Match': `"${digest({ resourceId: value.policyId, revision: value.body.expectedRevision })}"`,
+      },
+      body: JSON.stringify(value.body),
+    },
+  ).catch(() => undefined);
+}
+async function policyWorkbench(
+  request: NextRequest,
+  runtime: LocalConfig,
+  session: IdentitySession,
+  document: unknown,
+): Promise<NextResponse> {
+  const parsed = policyCommands.safeParse(document),
+    actor = policyActor(session);
+  if (!parsed.success) return safeProblem('PC-DATA-6004', request);
+  if (!actor) return safeProblem('PC-AUTH-0005', request);
+  const input = parsed.data;
+  const respond = async (view: RenewalPolicyWorkflowView) =>
+    (await policyFence(request, runtime, session))
+      ? NextResponse.json(view, { headers: noStore })
+      : safeProblem('PC-AUTH-0005', request);
+  if (input.command === 'POLICY_PREPARE') {
+    if (
+      input.expectedSessionId !== actor.sessionId ||
+      input.checkerPrincipalId === actor.principalId
+    )
+      return safeProblem('PC-AUTH-0005', request);
+    const defining = input.mutation === 'CREATE' || input.mutation === 'REVISE';
+    const body = (
+      defining ? workloadRenewalPolicyProposalSchema : workloadRenewalPolicyStopSchema
+    ).safeParse({
+      requestId: responseIds().requestId,
+      expectedRevision: input.expectedRevision,
+      reason: input.reason,
+      ...(input.definition === undefined ? {} : { definition: input.definition }),
+    });
+    if (!body.success || defining !== (input.definition !== undefined))
+      return safeProblem('PC-DATA-6004', request);
+    const value: PolicySeal = {
+      kind: 'WORKLOAD_RENEWAL_POLICY',
+      mutation: input.mutation,
+      policyId: input.policyId,
+      body: body.data,
+      candidateDigest: digest(body.data),
+      checkerPrincipalId: input.checkerPrincipalId,
+      actor,
+      origin: request.headers.get('origin')!,
+      idempotencyKey: `renewal-policy-${body.data.requestId}`,
+    };
+    if (!validPolicySeal(value)) return safeProblem('PC-DATA-6004', request);
+    let currentPolicy: RenewalPolicyWorkflowView['currentPolicy'];
+    if (input.mutation !== 'CREATE') {
+      const head = await policyHead(runtime, session, input.policyId, request);
+      if (isResponse(head)) return head;
+      if (
+        head.revision !== input.expectedRevision ||
+        head.state === 'REVOKED' ||
+        (input.mutation === 'SUSPEND' && head.state !== 'ACTIVE') ||
+        (input.definition !== undefined &&
+          (input.definition.principalId !== head.definition.principalId ||
+            input.definition.workloadId !== head.definition.workloadId))
+      )
+        return safeProblem('PC-DATA-6007', request);
+      currentPolicy = head;
+    }
+    return respond({
+      actor,
+      review: policyReview(value),
+      reviewToken: sealBffPayload(value, runtime.cookieKey, 'workload-review'),
+      ...(currentPolicy ? { currentPolicy } : {}),
+      canApprove: false,
+      canCommit: false,
+      outcome: 'PREPARED',
+    });
+  }
+  let value: PolicySeal | undefined;
+  if ('reviewToken' in input && input.reviewToken) {
+    const opened = policySeal.safeParse(
+      openBffPayload(input.reviewToken, runtime.cookieKey, 'workload-review'),
+    );
+    if (
+      !opened.success ||
+      !validPolicySeal(opened.data) ||
+      opened.data.origin !== request.headers.get('origin') ||
+      opened.data.actor.principalId !== actor.principalId ||
+      opened.data.actor.participantId !== actor.participantId ||
+      opened.data.actor.privacyDomainId !== actor.privacyDomainId
+    )
+      return safeProblem('PC-AUTH-0005', request);
+    value = opened.data;
+    if (input.command !== 'POLICY_READ_ORIGINAL' && digest(value.actor) !== digest(actor))
+      return safeProblem('PC-AUTH-0005', request);
+  }
+  if (input.command === 'POLICY_READ_ORIGINAL') {
+    if (!input.approvalRequestId && !value) return safeProblem('PC-DATA-6004', request);
+    const result = input.approvalRequestId
+      ? await policyOriginal(runtime, session, input.approvalRequestId, request, value)
+      : await findPolicyOriginal(runtime, session, value!, request);
+    return isResponse(result) ? result : respond(result);
+  }
+  if (input.command === 'POLICY_APPROVE' || input.command === 'POLICY_COMMIT') {
+    const current = await policyOriginal(runtime, session, input.approvalRequestId, request, value);
+    if (isResponse(current)) return current;
+    if (input.command === 'POLICY_APPROVE') {
+      if (
+        current.review?.candidateDigest !== input.candidateDigest ||
+        current.review.body.expectedRevision !== input.expectedRevision ||
+        current.review.mutation !== input.mutation ||
+        current.review.policyId !== input.policyId ||
+        current.approval?.revision !== input.approvalRevision ||
+        !current.canApprove
+      )
+        return safeProblem('PC-DATA-6007', request);
+      if (!(await policyFence(request, runtime, session)))
+        return safeProblem('PC-AUTH-0005', request);
+      const decision = await approveGovernanceRequest(
+        runtime,
+        session,
+        input.approvalRequestId,
+        request,
+      );
+      if (!decision.ok) return decision;
+    } else {
+      if (current.candidateState === 'CONSUMED') return respond(current);
+      if (!value || !current.canCommit) return safeProblem('PC-DATA-6007', request);
+      const written = await policyWrite(runtime, session, value, request, false);
+      // Always reconcile the original after dispatch, even when its response is lost.
+      const observed = await policyOriginal(
+        runtime,
+        session,
+        input.approvalRequestId,
+        request,
+        value,
+      );
+      if (!isResponse(observed) && observed.candidateState === 'CONSUMED') return respond(observed);
+      if (!written?.ok) return ownerFailure(written, request);
+      return isResponse(observed)
+        ? observed
+        : respond({ ...observed, canCommit: false, outcome: 'UNRESOLVED' });
+    }
+    const observed = await policyOriginal(
+      runtime,
+      session,
+      input.approvalRequestId,
+      request,
+      value,
+    );
+    return isResponse(observed) ? observed : respond(observed);
+  }
+  if (!value) return safeProblem('PC-AUTH-0005', request);
+  const staged = await policyWrite(runtime, session, value, request, true);
+  const receipt = await ownerJson(
+    staged,
+    z.strictObject({
+      resourceRef: z.literal(`urn:openpc:resource:${value.policyId}`),
+      actionIntentId: z.literal(participantAction.id),
+      candidateDigest: z.literal(value.candidateDigest),
+      expectedRevision: z.literal(value.body.expectedRevision),
+      runtimePermission: z.literal('NONE'),
+    }),
+    request,
+  );
+  if (isResponse(receipt)) return receipt;
+  const token = await csrf(runtime, session, approvalCreateAction.id);
+  if (!token || !(await policyFence(request, runtime, session)))
+    return safeProblem('PC-AUTH-0005', request);
+  const created = await localOwnerFetch(`${runtime.publicApiUrl}/api/v1/approval-requests`, {
+    method: 'POST',
+    cache: 'no-store',
+    headers: {
+      ...publicHeaders(runtime, session),
+      'Content-Type': 'application/json',
+      'X-CSRF-Token': token,
+      'Idempotency-Key': `${value.idempotencyKey}-request`,
+      'OpenPC-Action-Intent-Digest': approvalCreateAction.digest,
+      'X-OpenPC-Action-Intent-Digest': approvalCreateAction.digest,
+    },
+    body: JSON.stringify({
+      actionIntentId: approvalCreateAction.id,
+      actionIntentDigest: approvalCreateAction.digest,
+      candidateDigest: value.candidateDigest,
+      makerSubjectRef: `urn:openpc:resource:${actor.principalId}`,
+      checkerSubjectRef: `urn:openpc:resource:${value.checkerPrincipalId}`,
+      reason: value.body.reason,
+    }),
+  }).catch(() => undefined);
+  // The native collection can locate an acknowledged or lost approval creation.
+  const observed = await findPolicyOriginal(runtime, session, value, request);
+  if (!isResponse(observed) && observed.approval) return respond(observed);
+  if (!created?.ok) return ownerFailure(created, request);
+  return isResponse(observed) ? observed : respond(observed);
 }

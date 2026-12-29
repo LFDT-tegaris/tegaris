@@ -22,7 +22,7 @@ const factory = {
 
 /** The admitted reference grammar is explicit. Publishing this definition is
  * not provider/tracer certification, activation, an intent or permission to send.
- * Other mechanisms and assurance profiles retain their own admission requirements.
+ * Broader C17 mechanisms/assurance profiles retain their own admission owners.
  */
 export const deploymentPolicyDefinitionSchema = z
   .strictObject({
@@ -118,11 +118,33 @@ export const deploymentPolicyDefinitionSchema = z
 
 export type DeploymentPolicyDefinition = z.infer<typeof deploymentPolicyDefinitionSchema>;
 
+/** Authoring capability gate only. Historical signed definitions retain their
+ * original schema and bytes, including unsupported invocation requirements.
+ * Management approval and step-up are independently required by the catalogue.
+ */
+export const deploymentPolicyAuthoringSchema = deploymentPolicyDefinitionSchema.superRefine(
+  (definition, context) => {
+    if (definition.approvalRequirement !== 'NONE')
+      context.addIssue({
+        code: 'custom',
+        path: ['approvalRequirement'],
+        message: 'Additional native invocation approval is not supported by this profile.',
+      });
+    if (definition.webauthnRequired)
+      context.addIssue({
+        code: 'custom',
+        path: ['webauthnRequired'],
+        message: 'Additional native invocation WebAuthn is not supported by this profile.',
+      });
+  },
+);
+
 export const createDeploymentPolicySchema = z.strictObject({
+  resourceId: z.uuidv7().optional(),
   actionIntentId: z.literal('ACT-DEPLOYMENT_POLICIES_CREATE_RESOURCE-V1'),
   actionIntentDigest: digestSchema,
   reason: z.string().min(1).max(1024),
-  definition: deploymentPolicyDefinitionSchema,
+  definition: deploymentPolicyAuthoringSchema,
 });
 
 /** Digests identify exact retained inputs; neither identifier is a readiness proof. */

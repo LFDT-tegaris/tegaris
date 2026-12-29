@@ -109,6 +109,17 @@ impl crate::activation::WireOwner {
         &self,
         installed: &InstalledOverlay,
     ) -> RuntimeResult<(EmergencyDenyOverlay, BTreeSet<String>)> {
+        let result = self.verify_restriction_signature(installed)?;
+        if result.0.overlay_id.starts_with("allocation-ceiling:") {
+            return Err(RuntimeError::TargetIdentity);
+        }
+        Ok(result)
+    }
+
+    fn verify_restriction_signature(
+        &self,
+        installed: &InstalledOverlay,
+    ) -> RuntimeResult<(EmergencyDenyOverlay, BTreeSet<String>)> {
         let (overlay, keys) = self
             .verifier
             .verify_emergency_overlay_keys(&installed.signed, &installed.keys)?;
@@ -119,8 +130,82 @@ impl crate::activation::WireOwner {
         }
         Ok((overlay, keys))
     }
+
+    pub(crate) fn verify_allocation_overlay(
+        &self,
+        installed: &InstalledOverlay,
+    ) -> RuntimeResult<(EmergencyDenyOverlay, BTreeSet<String>)> {
+        let (overlay, keys) = self.verify_restriction_signature(installed)?;
+        if overlay.overlay_id != format!("allocation-ceiling:{}", self.trust.target_id)
+            || keys
+                .iter()
+                .any(|key| !key.starts_with(pc_runtime_types::allocation::SCOPE_PREFIX))
+        {
+            return Err(RuntimeError::TargetIdentity);
+        }
+        Ok((overlay, keys))
+    }
 }
+
 impl RuntimeAgent {
+    /// Allocation custody has its own monotonic sequence and finite freshness.
+    /// It cannot replace, renew or satisfy an emergency restriction generation.
+    pub fn with_allocation_overlay<R>(
+        &self,
+        read: impl FnOnce(Option<(&[u8], &[u8])>) -> RuntimeResult<R>,
+    ) -> RuntimeResult<R> {
+        let journal = self
+            .journal
+            .lock()
+            .map_err(|_| RuntimeError::RuntimeUnavailable)?;
+        let overlay = journal
+            .state()?
+            .canonical
+            .as_ref()
+            .and_then(|state| state.allocation_overlay.as_ref());
+        if let Some(overlay) = overlay {
+            self.wire()?.verify_allocation_overlay(overlay)?;
+        }
+        read(overlay.map(|overlay| (overlay.signed.as_slice(), overlay.keys.as_slice())))
+    }
+
+    pub fn install_allocation_overlay(
+        &self,
+        signed: &[u8],
+        keys: &[u8],
+        now_ns: u64,
+    ) -> RuntimeResult<()> {
+        let installed = InstalledOverlay {
+            signed: signed.to_vec(),
+            keys: keys.to_vec(),
+        };
+        let owner = self.wire()?;
+        let (overlay, _) = owner.verify_allocation_overlay(&installed)?;
+        let mut journal = self
+            .journal
+            .lock()
+            .map_err(|_| RuntimeError::RuntimeUnavailable)?;
+        let mut next = journal.state()?.clone();
+        let state = next.canonical.get_or_insert_with(Default::default);
+        if let Some(prior) = &state.allocation_overlay {
+            if prior.signed == signed && prior.keys == keys {
+                // Exact retained replay preserves custody, never freshness.
+                return Ok(());
+            }
+            let (previous, _) = owner.verify_allocation_overlay(prior)?;
+            if overlay.generation <= previous.generation
+                || overlay.issued_at_ns < previous.issued_at_ns
+            {
+                return Err(RuntimeError::GenerationMismatch);
+            }
+        }
+        if now_ns < overlay.issued_at_ns || now_ns >= overlay.hard_expiry_ns {
+            return Err(RuntimeError::ExpiredAuthorization);
+        }
+        state.allocation_overlay = Some(installed);
+        journal.commit(next)
+    }
+
     /// Lend the authenticated complete restriction set from the committed
     /// journal. Activation may renew it, but absence does not authorize clearing
     /// a separately signed delivery that has not yet reached this journal.
@@ -155,6 +240,9 @@ impl RuntimeAgent {
         };
         let owner = self.wire()?;
         let (overlay, _) = owner.verify_overlay(&installed)?;
+        if overlay.overlay_id.starts_with("allocation-ceiling:") {
+            return Err(RuntimeError::TargetIdentity);
+        }
         if now_ns < overlay.issued_at_ns || now_ns >= overlay.hard_expiry_ns {
             return Err(RuntimeError::ExpiredAuthorization);
         }

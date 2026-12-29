@@ -5,12 +5,12 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { Pool } from 'pg';
 import { expect, it } from 'vitest';
-import { createFixtureSigningProvider } from '../local-runtime/signing-provider-fixture.js';
+import { createFixtureSigningProvider } from '../../../deploy/local/providers/signing-provider-fixture.js';
 import {
   rpcRetirementSigningFamilies,
   rpcRetirementSigningProfiles,
   rpcRetirementSigningWorkload,
-} from '../local-runtime/rpc-retirement-signing.js';
+} from '../../../deploy/local/providers/rpc-retirement-signing.js';
 import {
   discoverBusinessSigningKey,
   fenceBusinessSigningKey,
@@ -46,7 +46,7 @@ integration(
           [
             '--import',
             'tsx',
-            'tests/integration/local-runtime/signing-provider-bootstrap.ts',
+            'tests/integration/runtime-fixtures/signing-provider-bootstrap.ts',
             secrets,
             providerRoot,
             ...extra,
@@ -108,7 +108,7 @@ integration(
           [
             '--import',
             'tsx',
-            'tests/integration/local-runtime/business-signing-bootstrap.mjs',
+            'tests/integration/runtime-fixtures/business-signing-bootstrap.mjs',
             secrets,
             participantId,
             privacyDomainId,

@@ -9,7 +9,6 @@ autoInstallPeers: false
 engineStrict: true
 ignoreScripts: true
 nodeLinker: isolated
-enableGlobalVirtualStore: false
 pmOnFail: error
 preferFrozenLockfile: true
 saveExact: true
@@ -19,12 +18,8 @@ verifyStoreIntegrity: true
 # A normal run/exec must not silently install or ask to repair stale dependencies.
 verifyDepsBeforeRun: error
 allowBuilds:
-  cpu-features: false
   esbuild: false
-  msw: false
   protobufjs: false
-  ssh2: false
-  unrs-resolver: false
 minimumReleaseAgeExclude:
   - '@tanstack/query-core@5.102.7'
   - '@tanstack/react-query@5.102.7'

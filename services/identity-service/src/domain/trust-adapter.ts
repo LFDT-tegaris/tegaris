@@ -11,6 +11,8 @@ export interface VerifiedOidcIdentity {
   readonly nonce: string;
   readonly issuer: string;
   readonly subject: string;
+  /** Present only when a verified provider token asserts email_verified=true. */
+  readonly verifiedEmail?: string;
   readonly audience: string;
   readonly authorizedParty: string;
   readonly issuedAt: Date;

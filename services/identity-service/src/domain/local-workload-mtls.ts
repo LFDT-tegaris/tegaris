@@ -5,6 +5,8 @@ import type { Pool } from 'pg';
 import { z } from 'zod';
 
 import { IdentityKernel } from './identity-kernel.js';
+import { IdentityKernelError } from './identity-errors.js';
+import { AuthorityFenceError } from '../db/authority-fence.js';
 import { authenticateWorkloadPeer } from './workload-peer.js';
 export { presentedCertificate, type PresentedCertificate } from './workload-transport.js';
 
@@ -62,8 +64,10 @@ export function buildLocalWorkloadMtlsService(
         notBefore: identity.notBefore.toISOString(),
         notAfter: identity.notAfter.toISOString(),
       };
-    } catch {
-      return reply.code(401).send({ code: 'PC-IDENTITY-1006' });
+    } catch (error) {
+      if (error instanceof IdentityKernelError || error instanceof AuthorityFenceError)
+        return reply.code(401).send({ code: 'PC-IDENTITY-1006' });
+      return reply.code(503).send({ code: 'PC-INTEGRATION-5001' });
     }
   });
 

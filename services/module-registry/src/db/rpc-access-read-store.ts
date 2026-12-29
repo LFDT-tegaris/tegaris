@@ -1,3 +1,5 @@
+import { moduleInventoryLimit } from '../domain/module-release-limits.js';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { Pool, PoolClient } from 'pg';
 
 import { fenceBoundAuthorities } from '../../../identity-service/src/db/authority-fence.js';
@@ -17,19 +19,17 @@ export const rpcAccessMethods = {
 
 type RpcMethod = keyof typeof rpcAccessMethods;
 
-async function scopedRead<T>(
+export async function scopedRead<T>(
   pool: Pool,
   scope: PublicApprovalScope,
   operation: (client: PoolClient) => Promise<T>,
 ): Promise<T> {
-  for (let attempt = 0; attempt < 3; attempt += 1) {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
     const client = await pool.connect();
     let open = false;
-    let committing = false;
     let discard = false;
     try {
-      // Each attempt rechecks the same authority in a fresh snapshot. No
-      // provider calls or writes belong inside this read-only operation.
+      // A fresh snapshot must recheck every authority fence after a known abort.
       await client.query('begin isolation level repeatable read');
       open = true;
       await client.query('set local row_security=on');
@@ -41,35 +41,46 @@ async function scopedRead<T>(
       await fenceBoundAuthorities(client, scope.participantId, [scope.authority]);
       const result = await operation(client);
       await fenceBoundAuthorities(client, scope.participantId, [scope.authority]);
-      committing = true;
       await client.query('commit');
       open = false;
       return result;
     } catch (error) {
-      if (open) {
-        try {
-          await client.query('rollback');
-          open = false;
-        } catch {
-          discard = true;
-          throw new ContractError('PC-POLICY-2005', 'RPC access rollback unavailable');
-        }
+      const rolledBack =
+        open &&
+        (await client.query('rollback').then(
+          () => true,
+          () => false,
+        ));
+      open = false;
+      discard = !rolledBack;
+      const code =
+        error && typeof error === 'object' && 'code' in error ? String(error.code) : undefined;
+      const retry = rolledBack && ['40001', '40P01'].includes(code ?? '') && attempt < 4;
+      process.stderr.write(
+        JSON.stringify({
+          event: 'rpc_access_read_rejected',
+          operationId: scope.operationId,
+          actionIntentId: scope.actionIntentId,
+          code: code && /^[0-9A-Z]{5}$/u.test(code) ? code : 'OWNER_REJECTED',
+          nextAttempt: retry ? attempt + 2 : undefined,
+          disposition: retry ? 'CONFIRMED_ROLLBACK_REVALIDATE_AUTHORITY' : 'NO_RESULT_RELEASED',
+        }) + '\n',
+      );
+      if (!retry) {
+        if (error instanceof ContractError) throw error;
+        throw new ContractError('PC-POLICY-2005', 'RPC access read unavailable');
       }
-      if (
-        !committing &&
-        attempt < 2 &&
-        error instanceof Error &&
-        'code' in error &&
-        (error.code === '40001' || error.code === '40P01')
-      )
-        continue;
-      if (error instanceof ContractError) throw error;
-      throw new ContractError('PC-POLICY-2005', 'RPC access read unavailable');
     } finally {
+      if (open)
+        discard = !(await client.query('rollback').then(
+          () => true,
+          () => false,
+        ));
       client.release(discard);
     }
+    await delay(Math.min(600, 50 * 3 ** attempt));
   }
-  throw new ContractError('PC-POLICY-2005', 'RPC access read unavailable');
+  throw new ContractError('PC-POLICY-2005');
 }
 
 export function readPolicyAuthoringContext(pool: Pool, scope: PublicApprovalScope) {
@@ -96,10 +107,10 @@ export function readPolicyAuthoringContext(pool: Pool, scope: PublicApprovalScop
         where installation.participant_id=$1 and installation.privacy_domain_id=$2
           and installation.state='ENABLED' and configuration.active=true
           and installation.active_manifest_digest=version.manifest_digest
-        order by version.module_id limit 34`,
-      [scope.participantId, scope.privacyDomainId],
+        order by version.module_id limit $3`,
+      [scope.participantId, scope.privacyDomainId, moduleInventoryLimit + 1],
     );
-    if (rows.rows.length > 33) throw new ContractError('PC-POLICY-2005');
+    if (rows.rows.length > moduleInventoryLimit) throw new ContractError('PC-POLICY-2005');
     const simulationAuthorities = await listContractSimulationAuthorities(
       client,
       scope.participantId,

@@ -79,64 +79,6 @@ it('admits the exact authenticated session as the only platform logout target', 
   expect(runScopedTransaction).not.toHaveBeenCalled();
 });
 
-it('admits the exact authenticated session as the only platform refresh target', async () => {
-  const refreshKernel = {
-    sessionSnapshot: vi.fn().mockResolvedValue({ ...context, contextMode: 'PLATFORM' }),
-  } as unknown as IdentityKernel;
-  vi.mocked(runScopedTransaction).mockResolvedValue(context);
-  const input = {
-    sessionToken: `${participantId}.${sessionId}`,
-    privacyDomainId,
-    actionIntentId: 'ACT-IDENTITY_CREATE_SESSION-V1',
-    catalogOperationId: 'ID-OP-SESSION-REFRESH',
-    resourceId: sessionId,
-    stepUpRequired: false,
-    allowPlatformContextSelection: true,
-  };
-
-  await expect(authorizeLocalPolicyAction({} as Pool, refreshKernel, input)).resolves.toEqual(
-    context,
-  );
-  expect(runScopedTransaction).toHaveBeenCalledOnce();
-
-  vi.mocked(runScopedTransaction).mockClear();
-  await expect(
-    authorizeLocalPolicyAction({} as Pool, refreshKernel, {
-      ...input,
-      resourceId: '018f0000-0000-7000-8000-000000000702',
-    }),
-  ).rejects.toMatchObject({ code: 'PC-IDENTITY-1005' } satisfies Partial<IdentityKernelError>);
-  expect(runScopedTransaction).not.toHaveBeenCalled();
-
-  await expect(
-    authorizeLocalPolicyAction({} as Pool, refreshKernel, {
-      ...input,
-      actionIntentId: 'ACT-PARTICIPANTS_READ_RESOURCE-V1',
-    }),
-  ).rejects.toMatchObject({ code: 'PC-IDENTITY-1005' } satisfies Partial<IdentityKernelError>);
-  expect(runScopedTransaction).not.toHaveBeenCalled();
-  await expect(
-    authorizeLocalPolicyAction({} as Pool, refreshKernel, { ...input, resourceId: participantId }),
-  ).rejects.toMatchObject({ code: 'PC-IDENTITY-1005' });
-  expect(runScopedTransaction).not.toHaveBeenCalled();
-
-  await expect(
-    authorizeLocalPolicyAction({} as Pool, refreshKernel, {
-      ...input,
-      catalogOperationId: 'ID-OP-SESSION-CONTEXT-SELECT',
-    }),
-  ).rejects.toMatchObject({ code: 'PC-IDENTITY-1005' });
-  expect(runScopedTransaction).not.toHaveBeenCalled();
-  await expect(
-    authorizeLocalPolicyAction({} as Pool, refreshKernel, {
-      ...input,
-      catalogOperationId: 'ID-OP-SESSION-CONTEXT-SELECT',
-      resourceId: participantId,
-    }),
-  ).resolves.toEqual(context);
-  expect(runScopedTransaction).toHaveBeenCalledOnce();
-});
-
 it.each(['same envelope', 'different envelope', 'missing ordinary grant', 'denied purpose'])(
   'requires %s after purpose context admission',
   async (reason) => {

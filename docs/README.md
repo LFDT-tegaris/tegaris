@@ -9,7 +9,7 @@ Tegaris Application Layer Privacy governs application access to shared EVM netwo
 
 The source is a development baseline. A documented interface or available component is not a claim that a deployment has passed production qualification. Read the [release scope](releases/README.md) before selecting a version or planning an integration.
 
-For the first release, start with [onboarding](../ONBOARDING.md) and the [v0.9.0 getting-started checks](releases/v0.9.0.md#getting-started-checks). The broader sequence below describes subsequent validation stages; completing them is not assumed by the v0.9.0 label.
+Start with [onboarding](../ONBOARDING.md), the [v0.10.0 setup guide](getting-started.md) and [release limits](releases/v0.10.0.md). See [licensing and attribution](../LICENSING.md).
 
 ## Choose a starting point
 
@@ -40,15 +40,15 @@ The [validation plan](evaluation/README.md) supplies a review structure and scen
 
 The architecture and privacy guides explain responsibilities and assumptions. Setup and console guides describe human tasks. Integration and interface guides cover application behavior. Operations covers continuity and recovery. Development and testing explain how to change the implementation without breaking those contracts.
 
-Use the [glossary](reference/glossary.md) for project terms. _Approved_, _published_, _active_ and _finalized_ refer to different states; treating them as interchangeable can lead to incorrect integration decisions.
+Use the [glossary](reference/glossary.md) for project terms. _Approved_, _published_, _active_ and _finalized_ refer to different states. Treating them as interchangeable can lead to incorrect integration decisions.
 
-For public installation provenance, signed site configuration and source-verification failures, see [Installation configuration sources](operations/installation-source.md).
+For the distinction between local installation, signed configuration and public source authentication, see [installation provenance](operations/installation-source.md).
 
 For signed releases, dependency setup and governed registration, installation and activation, use the [module operations guide](operations/modules.md).
 
 Operators responsible for persistent environments should also read the [certificate and workload identity lifecycle guide](operations/certificates.md). It covers separate HTTPS, service TLS, signing-provider and admitted workload lifecycles, with inspection commands and rotation acceptance checks.
 
-Machine-readable schemas in the selected revision define fields and validation rules. Prose explains their use. If a guide and a schema disagree, preserve the reproduction and report the mismatch; do not weaken validation to match an example.
+Machine-readable schemas in the selected revision define fields and validation rules. Prose explains their use. If a guide and a schema disagree, preserve the reproduction and report the mismatch. Do not weaken validation to match an example.
 
 Examples use synthetic organizations, contracts and identifiers. Replace configuration through the supported setup process. Do not copy development credentials or signing material into another environment.
 
@@ -62,6 +62,6 @@ Use [SUPPORT.md](../SUPPORT.md) for questions and reproducible defects. Follow [
 
 ## Advanced development references
 
-The [local Compose guide](../deploy/compose/local/README.md) explains the test environment, migration ownership and retained-state operations. Read its [secret handling guide](../deploy/compose/local/secrets/README.md) before inspecting or moving environment material.
+The [local Compose guide](../deploy/local/README.md) describes the network, installer, jobs, storage and restart procedure. [Standalone onboarding](../deploy/local/onboarding.md) covers operator and Participant setup. Check [compatibility](releases/compatibility.md) before considering an existing database.
 
 The [experimental administration CLI](../apps/admin-cli/README.md) has separate opt-in checks and incomplete command coverage. Its documentation describes the implemented authentication and readback paths without treating it as a supported release interface.

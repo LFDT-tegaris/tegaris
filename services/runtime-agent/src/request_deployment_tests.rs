@@ -52,6 +52,7 @@ fn managed_deployment_decoder_requires_exact_pinned_handoff_and_keeps_rpc_creati
         "publicationAuthorityDigest":d,"factoryBinding":null}))
     .unwrap();
     let configuration = ActiveInvocationConfigurationV1 {
+        participant_scope: None,
         workload_scope: None,
         visibility_resources: Vec::new(),
         schema_version: "1.0".into(),

@@ -2,7 +2,11 @@ import { expect, it, vi } from 'vitest';
 import { createHash, generateKeyPairSync } from 'node:crypto';
 import { createRequire } from 'node:module';
 import type { PoolClient } from 'pg';
-import { authenticateCompletedRootExpiryRecoveryReceipt } from './root-expiry-recovery-command.js';
+import {
+  authenticateCompletedRootExpiryRecoveryReceipt,
+  executeRootExpiryRecoveryCommand,
+} from './root-expiry-recovery-command.js';
+import type { PlatformRecoveryCommand } from './platform-recovery-command.js';
 import { localRootExpiryRecoveryFixture } from '../domain/local-root-expiry-recovery.test-fixture.js';
 import { localRootExpiryRecoveryIntent } from '../contracts/local-root-expiry-recovery.js';
 import { canonicalAuthorizationDigest } from '../contracts/authorization.js';
@@ -18,6 +22,8 @@ import {
   rootExpiryRecoveryGuardsSql,
   rootExpiryRecoveryGrantsSql,
   rootExpiryAncestryPreambleSql,
+  platformScopePendingRootAncestrySql,
+  platformScopePendingRootAncestryPreambleSql,
 } from './root-expiry-recovery-guards.mjs';
 import { verifyConditionCases, verifyFunctionGrants } from './function-grants.js';
 const { platformScopeCommitGuardsSql } = createRequire(import.meta.url)(
@@ -153,8 +159,181 @@ async function completedReceiptFixture() {
   };
   const query = vi.fn(async () => ({ rowCount: 1, rows: [scope] }));
   const client = { query } as unknown as PoolClient;
-  return { read, scope, signer, client, query };
+  return { read, scope, signer, client, query, custody: f.signed };
 }
+async function concurrentConsumedProofFixture() {
+  const f = await completedReceiptFixture();
+  const activation = f.read.proofs[3]!;
+  const actor = {
+    participantId: f.read.enrollment.participantId,
+    principalId: activation.principalId,
+    sessionToken: `${f.read.enrollment.participantId}.${activation.sessionId}`,
+    platform: true,
+  };
+  const origin = 'https://recovery.openpc.test';
+  const assertion = { id: 'original-assertion', response: { signature: 'consumed-signature' } };
+  const command: Extract<PlatformRecoveryCommand, { kind: 'PROVE' }> = {
+    kind: 'PROVE',
+    phase: 'ACTIVATE',
+    recoveryId: f.read.intent.recoveryId,
+    proof: {
+      challengeId: id(530),
+      challenge: 'original-consumed-challenge',
+      intentDigest: canonicalAuthorizationDigest(f.read.intent),
+      assertion: JSON.stringify(assertion),
+    },
+  };
+  const consumed = {
+    assertion,
+    session_id: activation.sessionId,
+    session_epoch: activation.sessionEpoch,
+  };
+  let committed = false;
+  let available = true;
+  const observations: string[] = [];
+  const query = vi.fn(async (sql: string, args: unknown[] = []) => {
+    const rows = (values: unknown[]) => ({ rowCount: values.length, rows: values });
+    if (sql.includes('openpc.lock_root_expiry_recovery_enrollment')) {
+      // The first consumer commits while this transaction waits for its enrollment lock.
+      committed = true;
+      observations.push('serialized');
+      return rows([
+        {
+          document: f.read.enrollment,
+          document_digest: Buffer.from(f.read.intent.enrollmentDigest.slice(7), 'hex'),
+          signature: Buffer.from(f.custody.signature, 'base64url'),
+          state: 'ACTIVE',
+          row_version: '1',
+          trust: f.read.trust,
+          trust_digest: Buffer.from(canonicalAuthorizationDigest(f.read.trust).slice(7), 'hex'),
+          trust_state: 'ACTIVE',
+          trust_revision: '1',
+          enrollment_created_at: f.read.enrollmentCreatedAt,
+          trust_created_at: f.read.trustCreatedAt,
+        },
+      ]);
+    }
+    if (sql.includes('from control.session s'))
+      return rows([
+        {
+          tokenDigest: createHash('sha256').update(actor.sessionToken).digest(),
+          sessionEpoch: '1',
+          durationProfile: 'C17',
+          expiresAt: new Date(f.read.enrollmentCreatedAt.getTime() + 900000),
+        },
+      ]);
+    if (sql.includes('from control.root_expiry_recovery_case where')) {
+      expect(committed).toBe(true);
+      observations.push('case locked');
+      return rows([f.read.row]);
+    }
+    if (sql.includes('from control.root_expiry_recovery_proof proof')) return rows(f.read.proofs);
+    if (sql.includes("p.assertion_evidence->'assertion'")) {
+      observations.push('consumed lookup');
+      const matches =
+        args[0] === f.read.enrollment.participantId &&
+        args[1] === f.read.enrollment.enrollmentId &&
+        args[2] === command.recoveryId &&
+        args[3] === activation.principalId &&
+        args[4] === 'ACTIVATE' &&
+        args[5] === id(530) &&
+        Buffer.isBuffer(args[6]) &&
+        args[6].equals(f.read.row.intent_digest) &&
+        args[7] === origin &&
+        Buffer.isBuffer(args[8]) &&
+        args[8].equals(createHash('sha256').update('original-consumed-challenge').digest());
+      return rows(committed && available && matches ? [consumed] : []);
+    }
+    if (sql.includes('openpc.read_root_expiry_recovery_source')) {
+      observations.push('fresh source denied');
+      return rows([]); // Its predecessor expired; the committed successor is now live.
+    }
+    if (sql.includes('from control.root_expiry_recovery_scope')) return rows([f.scope]);
+    throw new Error(`Unexpected owning query: ${sql}`);
+  });
+  const sign = vi.fn();
+  const execute = (input = command, inputActor = actor, inputOrigin = origin) =>
+    executeRootExpiryRecoveryCommand(
+      { query } as unknown as PoolClient,
+      inputActor,
+      f.read.enrollment.enrollmentId,
+      input,
+      inputOrigin,
+      id(531),
+      true,
+      { verifyCanonicalAssertion: f.signer.verifyCanonicalAssertion, signCanonicalAssertion: sign },
+    );
+  return {
+    ...f,
+    actor,
+    command,
+    consumed,
+    observations,
+    query,
+    sign,
+    execute,
+    removeConsumedProof: () => {
+      available = false;
+    },
+  };
+}
+it('reconciles an exact consumed activation after waiting for its original consumer to commit', async () => {
+  const f = await concurrentConsumedProofFixture();
+  const result = await f.execute();
+  expect(result).toMatchObject({
+    recoveryId: f.read.intent.recoveryId,
+    state: 'COMPLETED',
+    authority: 'NONE',
+    result: f.read.row.result,
+    intent: f.read.intent,
+  });
+  expect('proofs' in result && result.proofs).toHaveLength(4);
+  expect(f.observations.slice(0, 3)).toEqual(['serialized', 'case locked', 'consumed lookup']);
+  expect(f.observations).not.toContain('fresh source denied');
+  expect(f.sign).not.toHaveBeenCalled();
+});
+it.each([
+  'missing proof',
+  'assertion',
+  'session',
+  'epoch',
+  'origin',
+  'challenge',
+  'intent',
+  'actor',
+  'participant',
+])(
+  'denies forged or unavailable consumed activation %s without another effect',
+  async (failure) => {
+    const f = await concurrentConsumedProofFixture();
+    let command = f.command;
+    let actor = f.actor;
+    let origin: string | undefined;
+    if (failure === 'missing proof') f.removeConsumedProof();
+    if (failure === 'assertion')
+      command = {
+        ...command,
+        proof: { ...command.proof, assertion: JSON.stringify({ id: 'forged' }) },
+      };
+    if (failure === 'session') f.consumed.session_id = id(999);
+    if (failure === 'epoch') f.consumed.session_epoch = '2';
+    if (failure === 'origin') origin = 'https://foreign.openpc.test';
+    if (failure === 'challenge')
+      command = { ...command, proof: { ...command.proof, challenge: 'forged' } };
+    if (failure === 'intent')
+      command = {
+        ...command,
+        proof: { ...command.proof, intentDigest: `sha256:${'0'.repeat(64)}` },
+      };
+    if (failure === 'actor') actor = { ...actor, principalId: id(999) };
+    if (failure === 'participant') actor = { ...actor, participantId: id(999) };
+    await expect(f.execute(command, actor, origin)).rejects.toThrow();
+    expect(f.query.mock.calls.some(([sql]) => /^\s*(insert|update|delete)\b/iu.test(sql))).toBe(
+      false,
+    );
+    expect(f.sign).not.toHaveBeenCalled();
+  },
+);
 it('authenticates the complete signed original Root receipt without creating authority or signing again', async () => {
   const f = await completedReceiptFixture();
   const sign = vi.fn();
@@ -300,5 +479,41 @@ it('preserves the full owning readiness observations and normal direct-predecess
   );
   expect(rootExpiryRecoveryGuardsSql).toContain(
     'readiness:=openpc.read_root_expiry_pending_ancestry_readiness(r.replacement_id);',
+  );
+});
+
+it('keeps Root historical eligibility unchanged and adds an independently fenced Core reader', () => {
+  const root = rootExpiryRecoveryGuardsSql.slice(
+    0,
+    rootExpiryRecoveryGuardsSql.indexOf(
+      'CREATE OR REPLACE FUNCTION openpc.platform_scope_pending_root_ancestry',
+    ),
+  );
+  expect(root).toContain(
+    "OR pending.state<>'WITHDRAWING' OR pending.row_version<>1 OR pending.superseded_by IS NOT NULL",
+  );
+  expect(root).toContain(
+    "custody.document#>>'{pending,replacementRevision}' IS DISTINCT FROM pending.row_version::text",
+  );
+  expect(root).not.toContain("pending.state='SUPERSEDED'");
+  expect(platformScopePendingRootAncestryPreambleSql).toContain('BEGIN RETURN NULL; END $$;');
+  expect(platformScopePendingRootAncestrySql).toContain(
+    "pending.state='SUPERSEDED' AND pending.row_version=2",
+  );
+  expect(platformScopePendingRootAncestrySql).toContain("IS DISTINCT FROM '1'");
+  expect(platformScopePendingRootAncestrySql).toContain(
+    "recovery.intent->'preparation'=successor.candidate",
+  );
+  expect(platformScopePendingRootAncestrySql).toContain(
+    'recovery.planned_record_ids=jsonb_build_array(',
+  );
+  expect(platformScopePendingRootAncestrySql).toContain(
+    'recovery.activation_operation_id IS NOT NULL',
+  );
+  expect(platformScopePendingRootAncestrySql).toContain('depth>32');
+  expect(platformScopePendingRootAncestrySql).toContain('completed.recovery_id=ANY(visited)');
+  expect(platformScopePendingRootAncestrySql).toContain('event.cose_sign1=completed.evidence_cose');
+  expect(platformScopePendingRootAncestrySql).toContain(
+    'proof.intent_digest=completed.intent_digest)<>4',
   );
 });

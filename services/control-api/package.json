@@ -1,8 +1,8 @@
 {
   "name": "@openpc/control-api",
   "version": "2.0.0-r1",
-  "license": "Apache-2.0",
   "private": true,
+  "license": "Apache-2.0",
   "type": "module",
   "exports": {
     "./privacy-explorer": "./src/privacy-explorer/index.ts",
@@ -11,7 +11,7 @@
   "scripts": {
     "check": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run --config vitest.config.ts",
-    "db:generate": "drizzle-kit generate --config drizzle.config.ts && node --import tsx src/configuration/generate-security-tail.mjs",
+    "db:generate": "node ../../scripts/migrations/require-generation-sources.mjs && drizzle-kit generate --config drizzle.config.ts && node --import tsx src/configuration/generate-security-tail.mjs",
     "test:b4": "vitest run --config ../../tests/privacy/i07-gate2-vitest.config.ts",
     "lint": "pnpm exec eslint src",
     "format": "pnpm exec prettier --check src"

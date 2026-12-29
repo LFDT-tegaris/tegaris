@@ -230,11 +230,7 @@ export function validateNetwork(network, binding, identity) {
     !object(network.IPAM.Config[0]) ||
     network.IPAM.Config[0].Subnet !== binding.subnet ||
     network.IPAM.Config[0].Gateway !== binding.gateway ||
-    // Docker may report an unset allocation range as an empty string.
-    (network.IPAM.Config[0].IPRange !== undefined && network.IPAM.Config[0].IPRange !== '') ||
-    Object.keys(network.IPAM.Config[0]).some(
-      (key) => !['Subnet', 'Gateway', 'IPRange'].includes(key),
-    ) ||
+    Object.keys(network.IPAM.Config[0]).some((key) => !['Subnet', 'Gateway'].includes(key)) ||
     !object(network.Containers) ||
     !object(network.Options) ||
     Object.keys(network.Options).length ||
@@ -1170,7 +1166,7 @@ function composeForRetained(identity) {
     '--profile',
     'astra05',
     '-f',
-    join(repository, 'deploy/compose/local/compose.yaml'),
+    join(repository, 'tests/fixtures/installation/compose.render.yaml'),
     '-f',
     join(identity.root, 'data/runtime-bootstrap/compose.json'),
   ];
@@ -1289,7 +1285,7 @@ function recover(mode, file, previous, identity, snapshot, subnet, gateway) {
     '-p',
     identity.project,
     '-f',
-    join(repository, 'deploy/compose/local/compose.yaml'),
+    join(repository, 'tests/fixtures/installation/compose.render.yaml'),
     '-f',
     original,
   ];

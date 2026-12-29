@@ -1,0 +1,965 @@
+# Local development only. Use deploy/local/up.sh for sequential builds.
+name: 'openpc-local'
+x-test-ttl-environment: &test-ttl-environment
+  OPENPC_TEST_IDENTITY_SNAPSHOT_TTL_MS: '${OPENPC_TEST_IDENTITY_SNAPSHOT_TTL_MS:-}'
+  OPENPC_TEST_WORKLOAD_ASSERTION_TTL_MS: '${OPENPC_TEST_WORKLOAD_ASSERTION_TTL_MS:-}'
+  OPENPC_TEST_TTL_OVERRIDES: '${OPENPC_TEST_TTL_OVERRIDES:-0}'
+  OPENPC_TEST_SESSION_IDLE_MS: '${OPENPC_TEST_SESSION_IDLE_MS:-}'
+  OPENPC_TEST_SESSION_ABSOLUTE_MS: '${OPENPC_TEST_SESSION_ABSOLUTE_MS:-}'
+  OPENPC_TEST_STEP_UP_FRESHNESS_MS: '${OPENPC_TEST_STEP_UP_FRESHNESS_MS:-}'
+  OPENPC_TEST_APPROVAL_TTL_MS: '${OPENPC_TEST_APPROVAL_TTL_MS:-}'
+  OPENPC_TEST_CANDIDATE_TTL_MS: '${OPENPC_TEST_CANDIDATE_TTL_MS:-}'
+  OPENPC_TEST_REVIEW_TTL_MS: '${OPENPC_TEST_REVIEW_TTL_MS:-}'
+  OPENPC_TEST_OIDC_TRANSACTION_TTL_MS: '${OPENPC_TEST_OIDC_TRANSACTION_TTL_MS:-}'
+  OPENPC_TEST_WEBAUTHN_CHALLENGE_TTL_MS: '${OPENPC_TEST_WEBAUTHN_CHALLENGE_TTL_MS:-}'
+  OPENPC_TEST_WALLET_RPC_LEASE_TTL_MS: '${OPENPC_TEST_WALLET_RPC_LEASE_TTL_MS:-}'
+  OPENPC_TEST_WALLET_RPC_CHALLENGE_TTL_MS: '${OPENPC_TEST_WALLET_RPC_CHALLENGE_TTL_MS:-}'
+  OPENPC_TEST_WALLET_RPC_REQUEST_PROOF_TTL_MS: '${OPENPC_TEST_WALLET_RPC_REQUEST_PROOF_TTL_MS:-}'
+# Bound verbose runtime step diagnostics in this local installation.
+x-runtime-step-logging: &runtime-step-logging
+  driver: 'json-file'
+  options:
+    max-size: '20m'
+    max-file: '3'
+services:
+  init:
+    restart: 'no'
+    init: true
+    read_only: true
+    tmpfs:
+      - '/tmp'
+    cpus: 1
+    mem_limit: '256m'
+    pids_limit: 256
+    image: 'openpc-local/support:local'
+    build:
+      context: '.'
+      dockerfile: 'deploy/local/Dockerfile'
+    volumes:
+      - './volumes/local:/data'
+    environment:
+      OPENPC_TESTNET_RPC_URL: '${OPENPC_TESTNET_RPC_URL:-https://rpc.testnet.watr.org/ext/bc/2ZZiR6T2sJjebQguABb53rRpzme8zfK4R9zt5vMM8MX1oUm3g/rpc}'
+      OPENPC_LOCAL_MODULE_SIGNING_CERT_DAYS: '${OPENPC_LOCAL_MODULE_SIGNING_CERT_DAYS:-365}'
+      PGHOST: '${OPENPC_CONTROL_DB_HOST:-control-pg}'
+      PGPORT: '${OPENPC_CONTROL_DB_PORT:-5432}'
+      PGDATABASE: '${OPENPC_CONTROL_DB_NAME:-openpc_control}'
+      PGUSER: '${OPENPC_CONTROL_DB_ADMIN:-openpc_control}'
+  control-pg:
+    restart: 'unless-stopped'
+    init: true
+    read_only: false
+    tmpfs:
+      - '/tmp'
+    cpus: 1
+    mem_limit: '512m'
+    pids_limit: 256
+    image: 'docker.io/library/postgres:18.6@sha256:7341002d2b8c7c5bdd7542a671a95b36196c0b5b888daf454ae4fc33ba5346d7'
+    command:
+      - 'postgres'
+      - '-c'
+      - 'jit=off'
+      - '-c'
+      - 'shared_buffers=64MB'
+    environment:
+      POSTGRES_DB: 'openpc_control'
+      POSTGRES_USER: 'openpc_control'
+      POSTGRES_PASSWORD_FILE: '/run/secrets/control_pg_password'
+    volumes:
+      - './volumes/local/control-pg:/var/lib/postgresql'
+      - './volumes/local/credentials/control-pg:/run/secrets:ro'
+    depends_on:
+      init:
+        condition: 'service_completed_successfully'
+    healthcheck:
+      test:
+        - 'CMD'
+        - 'pg_isready'
+        - '-U'
+        - 'openpc_control'
+        - '-d'
+        - 'openpc_control'
+      interval: '10s'
+      timeout: '5s'
+      retries: 30
+      start_period: '15s'
+  control-migrate:
+    restart: 'no'
+    init: true
+    read_only: true
+    tmpfs:
+      - '/tmp'
+      - '/migrations'
+    cpus: 1
+    mem_limit: '256m'
+    pids_limit: 256
+    image: 'docker.io/library/postgres:18.6@sha256:7341002d2b8c7c5bdd7542a671a95b36196c0b5b888daf454ae4fc33ba5346d7'
+    entrypoint:
+      - 'sh'
+      - '/setup/migrate.sh'
+      - 'control'
+    environment:
+      PGHOST: 'control-pg'
+      PGUSER: 'openpc_control'
+      PGDATABASE: 'openpc_control'
+    volumes:
+      - type: tmpfs
+        target: /var/lib/postgresql
+      - './migrations/postgres:/source:ro'
+      - './deploy/local:/setup:ro'
+      - './volumes/local/secrets:/run/secrets:ro'
+    depends_on:
+      control-pg:
+        condition: 'service_healthy'
+  fact-pg:
+    restart: 'unless-stopped'
+    init: true
+    read_only: false
+    tmpfs:
+      - '/tmp'
+    cpus: 1
+    mem_limit: '512m'
+    pids_limit: 256
+    image: 'docker.io/library/postgres:18.6@sha256:7341002d2b8c7c5bdd7542a671a95b36196c0b5b888daf454ae4fc33ba5346d7'
+    command:
+      - 'postgres'
+      - '-c'
+      - 'jit=off'
+      - '-c'
+      - 'shared_buffers=64MB'
+    environment:
+      POSTGRES_DB: 'openpc_facts'
+      POSTGRES_USER: 'openpc_facts'
+      POSTGRES_PASSWORD_FILE: '/run/secrets/fact_pg_password'
+    volumes:
+      - './volumes/local/fact-pg:/var/lib/postgresql'
+      - './volumes/local/credentials/fact-pg:/run/secrets:ro'
+    depends_on:
+      init:
+        condition: 'service_completed_successfully'
+    healthcheck:
+      test:
+        - 'CMD'
+        - 'pg_isready'
+        - '-U'
+        - 'openpc_facts'
+        - '-d'
+        - 'openpc_facts'
+      interval: '10s'
+      timeout: '5s'
+      retries: 30
+      start_period: '15s'
+  fact-migrate:
+    restart: 'no'
+    init: true
+    read_only: true
+    tmpfs:
+      - '/tmp'
+      - '/migrations'
+    cpus: 1
+    mem_limit: '256m'
+    pids_limit: 256
+    image: 'docker.io/library/postgres:18.6@sha256:7341002d2b8c7c5bdd7542a671a95b36196c0b5b888daf454ae4fc33ba5346d7'
+    entrypoint:
+      - 'sh'
+      - '/setup/migrate.sh'
+      - 'fact'
+    environment:
+      PGHOST: 'fact-pg'
+      PGUSER: 'openpc_facts'
+      PGDATABASE: 'openpc_facts'
+    volumes:
+      - type: tmpfs
+        target: /var/lib/postgresql
+      - './migrations/postgres:/source:ro'
+      - './deploy/local:/setup:ro'
+      - './volumes/local/secrets:/run/secrets:ro'
+    depends_on:
+      fact-pg:
+        condition: 'service_healthy'
+      control-migrate:
+        condition: 'service_completed_successfully'
+  candidate-index-pg:
+    restart: 'unless-stopped'
+    init: true
+    read_only: false
+    tmpfs:
+      - '/tmp'
+    cpus: 1
+    mem_limit: '512m'
+    pids_limit: 256
+    image: 'docker.io/library/postgres:18.6@sha256:7341002d2b8c7c5bdd7542a671a95b36196c0b5b888daf454ae4fc33ba5346d7'
+    command:
+      - 'postgres'
+      - '-c'
+      - 'jit=off'
+      - '-c'
+      - 'shared_buffers=64MB'
+    environment:
+      POSTGRES_DB: 'openpc_candidate_index'
+      POSTGRES_USER: 'openpc_candidate_index_admin'
+      POSTGRES_PASSWORD_FILE: '/run/secrets/candidate_index_pg_password'
+    volumes:
+      - './volumes/local/candidate-index-pg:/var/lib/postgresql'
+      - './volumes/local/credentials/candidate-index-pg:/run/secrets:ro'
+    depends_on:
+      init:
+        condition: 'service_completed_successfully'
+    healthcheck:
+      test:
+        - 'CMD'
+        - 'pg_isready'
+        - '-U'
+        - 'openpc_candidate_index_admin'
+        - '-d'
+        - 'openpc_candidate_index'
+      interval: '10s'
+      timeout: '5s'
+      retries: 30
+      start_period: '15s'
+  candidate-index-migrate:
+    restart: 'no'
+    init: true
+    read_only: true
+    tmpfs:
+      - '/tmp'
+      - '/migrations'
+    cpus: 1
+    mem_limit: '256m'
+    pids_limit: 256
+    image: 'docker.io/library/postgres:18.6@sha256:7341002d2b8c7c5bdd7542a671a95b36196c0b5b888daf454ae4fc33ba5346d7'
+    entrypoint:
+      - 'sh'
+      - '/setup/migrate.sh'
+      - 'candidate_index'
+    environment:
+      PGHOST: 'candidate-index-pg'
+      PGUSER: 'openpc_candidate_index_admin'
+      PGDATABASE: 'openpc_candidate_index'
+    volumes:
+      - type: tmpfs
+        target: /var/lib/postgresql
+      - './migrations/postgres:/source:ro'
+      - './deploy/local:/setup:ro'
+      - './volumes/local/secrets:/run/secrets:ro'
+    depends_on:
+      candidate-index-pg:
+        condition: 'service_healthy'
+      fact-migrate:
+        condition: 'service_completed_successfully'
+  identity-provider:
+    restart: 'unless-stopped'
+    cpus: 1
+    mem_limit: '1g'
+    pids_limit: 256
+    image: 'quay.io/keycloak/keycloak:26.8.1@sha256:a78d6b79572168cb25886b80a8b5b8d4ed4390743e3eecb810538683e209dd6b'
+    entrypoint:
+      - '/bin/bash'
+      - '-c'
+      - 'export KC_BOOTSTRAP_ADMIN_PASSWORD="$(cat /run/secrets/keycloak_admin_password)"; export OPENPC_LOCAL_OIDC_CLIENT_SECRET="$(cat /run/secrets/keycloak_client_secret)"; exec /opt/keycloak/bin/kc.sh start-dev --import-realm'
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: 'openpc-local-admin'
+      KC_HTTP_PORT: '53006'
+      KC_HOSTNAME: 'http://openpc-idp.localhost:53006'
+      KC_HEALTH_ENABLED: 'true'
+    volumes:
+      - './volumes/local/keycloak:/opt/keycloak/data'
+      - './volumes/local/credentials/identity-provider:/run/secrets:ro'
+      - './deploy/local/keycloak/openpc-realm.json:/opt/keycloak/data/import/openpc-realm.json:ro'
+    ports:
+      - '127.0.0.1:53006:53006'
+    networks:
+      default:
+        aliases:
+          - 'openpc-idp.localhost'
+    depends_on:
+      init:
+        condition: 'service_completed_successfully'
+    healthcheck:
+      test:
+        - 'CMD'
+        - 'bash'
+        - '-c'
+        - 'exec 3<>/dev/tcp/127.0.0.1/9000; printf "GET /health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" >&3; read -r status <&3; case "$$status" in *" 200 "*) exit 0;; *) exit 1;; esac'
+      interval: '10s'
+      timeout: '5s'
+      retries: 30
+      start_period: '45s'
+  workload-issuer:
+    restart: 'unless-stopped'
+    init: true
+    read_only: true
+    tmpfs:
+      - '/tmp'
+    cpus: 1
+    mem_limit: '128m'
+    pids_limit: 256
+    image: 'openpc-local/support:local'
+    pull_policy: 'never'
+    command:
+      - '/app/adapters/workload-issuer-runtime.mjs'
+    user: '65532:65532'
+    environment:
+      OPENPC_WORKLOAD_ISSUER_LISTEN: '0.0.0.0:3008'
+      OPENPC_WORKLOAD_ISSUER_MANIFEST: '/config/workload-issuer.json'
+      OPENPC_WORKLOAD_ISSUER_TOKEN_FILE: '/run/secrets/workload_issuer_token'
+    volumes:
+      - './volumes/local/credentials/workload-issuer:/run/secrets:ro'
+      - './volumes/local/config:/config:ro'
+    depends_on:
+      init:
+        condition: 'service_completed_successfully'
+    healthcheck:
+      test:
+        - 'CMD'
+        - 'node'
+        - '-e'
+        - "fetch('http://127.0.0.1:3008/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: '10s'
+      timeout: '5s'
+      retries: 30
+      start_period: '15s'
+  signing-provider:
+    restart: 'unless-stopped'
+    init: true
+    read_only: true
+    tmpfs:
+      - '/tmp'
+    cpus: 1
+    mem_limit: '256m'
+    pids_limit: 256
+    image: 'openpc-local/support:local'
+    pull_policy: 'never'
+    command:
+      - '/app/adapters/signing-provider.mjs'
+    user: '65532:65532'
+    volumes:
+      - './volumes/local/credentials/signing-provider:/run/secrets:ro'
+      - './volumes/local/signing-provider:/provider'
+    depends_on:
+      init:
+        condition: 'service_completed_successfully'
+    healthcheck:
+      test:
+        - 'CMD'
+        - 'node'
+        - '-e'
+        - "const c=require('node:net').connect(3007,'127.0.0.1',()=>{c.end();process.exit(0)});c.on('error',()=>process.exit(1))"
+      interval: '10s'
+      timeout: '5s'
+      retries: 30
+      start_period: '15s'
+  identity-service:
+    restart: 'unless-stopped'
+    # Fact's authenticated transport pins this address as well as the TLS identity.
+    networks:
+      default:
+        ipv4_address: '172.18.0.2'
+    init: true
+    read_only: true
+    tmpfs:
+      - '/tmp'
+    cpus: 1
+    mem_limit: '512m'
+    pids_limit: 256
+    image: 'openpc-dev/identity-service:local'
+    build:
+      context: '.'
+      dockerfile: 'services/identity-service/Dockerfile'
+    environment:
+      <<: *test-ttl-environment
+      OPENPC_LOCAL_RUNTIME: '1'
+      IDENTITY_DATABASE_HOST: 'control-pg'
+      IDENTITY_DATABASE_PORT: '5432'
+      IDENTITY_DATABASE_NAME: 'openpc_control'
+      IDENTITY_DATABASE_USER: 'openpc_identity_runtime'
+      IDENTITY_DATABASE_PASSWORD_FILE: '/run/secrets/identity_runtime_db_password'
+      IDENTITY_INTERNAL_TOKEN_FILE: '/run/secrets/identity_internal_token'
+      IDENTITY_RUNTIME_SIGNING_PRIVATE_KEY_FILE: '/run/secrets/identity_runtime_es256_signing_private_key'
+      IDENTITY_RUNTIME_SIGNING_PUBLIC_KEY_FILE: '/run/secrets/identity_runtime_es256_signing_public_key'
+      IDENTITY_RUNTIME_TRUSTED_PUBLIC_KEY_FILES: '/run/secrets/identity_runtime_es256_signing_public_key'
+      IDENTITY_FOUNDATION_POLICY_SIGNER_URL: 'https://signing-provider:3007'
+      IDENTITY_FOUNDATION_POLICY_SIGNING_TTL_MS: '${OPENPC_FOUNDATION_POLICY_SIGNING_TTL_MS:-60000}'
+      IDENTITY_FOUNDATION_POLICY_IDEMPOTENCY_TTL_MS: '${OPENPC_FOUNDATION_POLICY_IDEMPOTENCY_TTL_MS:-86400000}'
+      IDENTITY_ROLE_ASSIGNMENT_LISTEN: '0.0.0.0:3446'
+      IDENTITY_ROLE_ASSIGNMENT_PROTO_FILE: '/app/proto/openpc/identity/v1/participant_role_assignment.proto'
+      IDENTITY_ROLE_ASSIGNMENT_PRIVATE_KEY_FILE: '/run/secrets/identity_role_assignment_signing_private_key'
+      IDENTITY_ROLE_ASSIGNMENT_TRUSTED_PUBLIC_KEY_FILES: '/run/secrets/identity_role_assignment_signing_public_key'
+      IDENTITY_ROLE_ASSIGNMENT_CLIENT_CERT_FILE: '/run/secrets/participant_role_assignment_client_cert'
+      NODE_OPTIONS: '--tls-min-v1.3'
+      IDENTITY_LOCAL_OPERATOR_CREDENTIAL_FILE: '/run/secrets/local_operator_credential'
+      IDENTITY_LOCAL_VIEWER_CREDENTIAL_FILE: '/run/secrets/local_viewer_credential'
+      IDENTITY_MTLS_CA_FILE: '/run/secrets/identity_mtls_ca'
+      IDENTITY_MTLS_SERVER_CERT_FILE: '/run/secrets/identity_mtls_server_cert'
+      IDENTITY_MTLS_SERVER_KEY_FILE: '/run/secrets/identity_mtls_server_key'
+      IDENTITY_WORKLOAD_ISSUER_TOKEN_FILE: '/run/secrets/workload_issuer_token'
+      IDENTITY_SIGNING_CONTINUATION_CLIENT_CA_FILE: '/run/secrets/business_provider_ca'
+      IDENTITY_SIGNING_CONTINUATION_PRIVATE_KEY_FILE: '/run/secrets/identity_continuation_private_key'
+      IDENTITY_SIGNING_CONTINUATION_PUBLIC_KEY_FILE: '/run/secrets/identity_continuation_public_key'
+      IDENTITY_SIGNING_CONTINUATION_TRUSTED_PUBLIC_KEY_FILES: '/run/secrets/identity_continuation_public_key'
+      IDENTITY_LOCAL_OPERATOR_PRINCIPAL_ID: '018f0000-0000-7000-8000-000000000111'
+      IDENTITY_LOCAL_VIEWER_PRINCIPAL_ID: '018f0000-0000-7000-8000-000000000112'
+      IDENTITY_LOCAL_PARTICIPANT_ID: '018f0000-0000-7000-8000-000000000101'
+      IDENTITY_LOCAL_PRIVACY_DOMAIN_ID: '018f0000-0000-7000-8000-000000000201'
+      IDENTITY_RUNTIME_REFRESH_PARTICIPANT_ID:
+      IDENTITY_RUNTIME_REFRESH_PRIVACY_DOMAIN_ID:
+      IDENTITY_OIDC_ISSUER: 'http://openpc-idp.localhost:53006/realms/openpc'
+      IDENTITY_OIDC_CLIENT_ID: 'openpc-local-workbench'
+      IDENTITY_OIDC_CLIENT_SECRET_FILE: '/run/secrets/keycloak_client_secret'
+      IDENTITY_PLATFORM_INITIAL_TRUST_KEY_FILE: '/run/secrets/platform_initial_trust_public_key'
+      OPENPC_MODULE_RELEASE_CATALOG_FILE: '/config/module-catalog.json'
+      OPENPC_MODULE_RELEASE_TRUST_FILE: '/config/module-trust.json'
+      IDENTITY_OIDC_REDIRECT_URI: 'http://localhost:8080/api/v1/ui/oidc-session/callback'
+      IDENTITY_WORKLOAD_ISSUER_URL: 'http://workload-issuer:3008/v1/certificates'
+      IDENTITY_MTLS_LISTEN: '0.0.0.0:3443'
+      IDENTITY_SIGNING_CONTINUATION_LISTEN: '0.0.0.0:3444'
+      IDENTITY_LISTEN: '0.0.0.0:3001'
+    volumes:
+      - './volumes/local/credentials/identity-service:/run/secrets:ro'
+      - './volumes/local/config:/config:ro'
+    depends_on:
+      control-migrate:
+        condition: 'service_completed_successfully'
+      identity-provider:
+        condition: 'service_healthy'
+      workload-issuer:
+        condition: 'service_healthy'
+    healthcheck:
+      test:
+        - 'CMD'
+        - 'node'
+        - '-e'
+        - "fetch('http://127.0.0.1:3001/readyz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: '10s'
+      timeout: '5s'
+      retries: 30
+      start_period: '15s'
+  participant-service:
+    restart: 'unless-stopped'
+    init: true
+    read_only: true
+    tmpfs:
+      - '/tmp'
+    cpus: 1
+    mem_limit: '512m'
+    pids_limit: 256
+    image: 'openpc-dev/participant-service:local'
+    build:
+      context: '.'
+      dockerfile: 'services/participant-service/Dockerfile'
+    environment:
+      <<: *test-ttl-environment
+      OPENPC_LOCAL_RUNTIME: '1'
+      PARTICIPANT_DATABASE_HOST: 'control-pg'
+      PARTICIPANT_DATABASE_PORT: '5432'
+      PARTICIPANT_DATABASE_NAME: 'openpc_control'
+      PARTICIPANT_DATABASE_USER: 'openpc_participant_runtime'
+      PARTICIPANT_DATABASE_PASSWORD_FILE: '/run/secrets/participant_runtime_db_password'
+      PARTICIPANT_IDENTITY_INTERNAL_TOKEN_FILE: '/run/secrets/identity_internal_token'
+      PARTICIPANT_IDENTITY_RUNTIME_TRUSTED_PUBLIC_KEY_FILES: '/run/secrets/identity_runtime_es256_signing_public_key'
+      PARTICIPANT_ROLE_ASSIGNMENT_ADDRESS: 'identity-service:3446'
+      PARTICIPANT_ROLE_ASSIGNMENT_PROTO_FILE: '/app/proto/openpc/identity/v1/participant_role_assignment.proto'
+      PARTICIPANT_ROLE_ASSIGNMENT_CA_FILE: '/run/secrets/identity_mtls_ca'
+      PARTICIPANT_ROLE_ASSIGNMENT_CLIENT_CERT_FILE: '/run/secrets/participant_role_assignment_client_cert'
+      PARTICIPANT_ROLE_ASSIGNMENT_CLIENT_KEY_FILE: '/run/secrets/participant_role_assignment_client_key'
+      PARTICIPANT_ROLE_ASSIGNMENT_TRUSTED_PUBLIC_KEY_FILES: '/run/secrets/identity_role_assignment_signing_public_key'
+      NODE_OPTIONS: '--tls-min-v1.3'
+      PARTICIPANT_INITIAL_PLATFORM_TRUST_KEY_FILE: '/run/secrets/platform_initial_trust_public_key'
+      # Configure this complete optional tuple only after its normal signer setup.
+      # An old Participant's credential must not be a fresh-install default.
+      PARTICIPANT_ENVELOPE_SIGNING_PROVIDER_URL:
+      PARTICIPANT_ENVELOPE_SIGNING_PROVIDER_CA_FILE:
+      PARTICIPANT_ENVELOPE_SIGNING_PROVIDER_CERT_FILE:
+      PARTICIPANT_ENVELOPE_SIGNING_PROVIDER_KEY_FILE:
+      PARTICIPANT_ENVELOPE_SIGNING_PROVIDER_SERVER_CERT_FILE:
+      PARTICIPANT_ENVELOPE_SIGNING_ENVIRONMENT_ID:
+      PARTICIPANT_ENVELOPE_SIGNING_CALLER_CREDENTIAL_ID:
+      OPENPC_MODULE_RELEASE_CATALOG_FILE: '/config/module-catalog.json'
+      OPENPC_MODULE_RELEASE_TRUST_FILE: '/config/module-trust.json'
+      PARTICIPANT_LOCAL_PRIVACY_DOMAIN_ID: '018f0000-0000-7000-8000-000000000201'
+      PARTICIPANT_IDENTITY_URL: 'http://identity-service:3001'
+      PARTICIPANT_LISTEN: '0.0.0.0:3005'
+    volumes:
+      - './volumes/local/credentials/participant-service:/run/secrets:ro'
+      - './volumes/local/config:/config:ro'
+    depends_on:
+      control-migrate:
+        condition: 'service_completed_successfully'
+      identity-service:
+        condition: 'service_healthy'
+    healthcheck:
+      test:
+        - 'CMD'
+        - 'node'
+        - '-e'
+        - "fetch('http://127.0.0.1:3005/readyz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: '10s'
+      timeout: '5s'
+      retries: 30
+      start_period: '15s'
+  policy-service:
+    restart: 'unless-stopped'
+    init: true
+    read_only: true
+    tmpfs:
+      - '/tmp'
+    cpus: 1
+    mem_limit: '512m'
+    pids_limit: 256
+    image: 'openpc-dev/policy-service:local'
+    build:
+      context: '.'
+      dockerfile: 'services/module-registry/Dockerfile'
+    environment:
+      <<: *test-ttl-environment
+      OPENPC_LOCAL_RUNTIME: '1'
+      POLICY_DATABASE_HOST: 'control-pg'
+      POLICY_DATABASE_PORT: '5432'
+      POLICY_DATABASE_NAME: 'openpc_control'
+      POLICY_DATABASE_USER: 'openpc_policy_runtime'
+      POLICY_DATABASE_PASSWORD_FILE: '/run/secrets/policy_runtime_db_password'
+      POLICY_FACT_DATABASE_HOST: 'fact-pg'
+      POLICY_FACT_DATABASE_PORT: '5432'
+      POLICY_FACT_DATABASE_NAME: 'openpc_facts'
+      POLICY_FACT_DATABASE_USER: 'openpc_policy_fact_runtime'
+      POLICY_FACT_DATABASE_PASSWORD_FILE: '/run/secrets/policy_fact_db_password'
+      POLICY_FACT_VERIFY_KEY_FILE: '/run/secrets/policy_fact_verify_key'
+      POLICY_FACT_VERIFY_KEY_ID: 'sha256:6bd1b7ff42169210dab9f9a28055f450b422a47834ff4e68e8c2de9d54804efc'
+      POLICY_INTERNAL_TOKEN_FILE: '/run/secrets/policy_internal_token'
+      POLICY_IDENTITY_INTERNAL_TOKEN_FILE: '/run/secrets/identity_internal_token'
+      POLICY_IDENTITY_RUNTIME_TRUSTED_PUBLIC_KEY_FILES: '/run/secrets/identity_runtime_es256_signing_public_key'
+      POLICY_INITIAL_PLATFORM_TRUST_KEY_FILE: '/run/secrets/platform_initial_trust_public_key'
+      POLICY_ARTIFACT_SIGNER_PUBLIC_KEY_FILE: '/run/secrets/policy_artifact_signer_public_key'
+      POLICY_ARTIFACT_SIGNER_PRIVATE_KEY_FILE: '/run/secrets/policy_artifact_signer_private_key'
+      POLICY_MODULE_RELEASE_CATALOG_FILE: '/config/module-catalog.json'
+      POLICY_MODULE_RELEASE_TRUST_FILE: '/config/module-trust.json'
+      POLICY_IDENTITY_URL: 'http://identity-service:3001'
+      POLICY_LISTEN: '0.0.0.0:3002'
+    volumes:
+      - './volumes/local/credentials/policy-service:/run/secrets:ro'
+      - './volumes/local/config:/config:ro'
+    depends_on:
+      control-migrate:
+        condition: 'service_completed_successfully'
+      fact-migrate:
+        condition: 'service_completed_successfully'
+      identity-service:
+        condition: 'service_healthy'
+    healthcheck:
+      test:
+        - 'CMD'
+        - 'node'
+        - '-e'
+        - "fetch('http://127.0.0.1:3002/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: '10s'
+      timeout: '5s'
+      retries: 30
+      start_period: '15s'
+  control-api:
+    restart: 'unless-stopped'
+    init: true
+    read_only: true
+    tmpfs:
+      - '/tmp'
+    cpus: 1
+    mem_limit: '512m'
+    pids_limit: 256
+    image: 'openpc-dev/control-api:local'
+    build:
+      context: '.'
+      dockerfile: 'services/control-api/Dockerfile'
+    environment:
+      <<: *test-ttl-environment
+      OPENPC_LOCAL_RUNTIME: '1'
+      CONTROL_API_DATABASE_HOST: 'control-pg'
+      OPENPC_PROVIDER_BOUNDED_QA_SOURCE_DIGEST: '${OPENPC_PROVIDER_BOUNDED_QA_SOURCE_DIGEST:-}'
+      OPENPC_PROVIDER_BOUNDED_QA_ADDITIONAL_SOURCE_DIGESTS:
+      CONTROL_API_DATABASE_PORT: '5432'
+      CONTROL_API_DATABASE_NAME: 'openpc_control'
+      CONTROL_API_DATABASE_USER: 'openpc_configuration_runtime'
+      CONTROL_API_INITIAL_PLATFORM_TRUST_KEY_FILE: '/run/secrets/platform_initial_trust_public_key'
+      CONTROL_API_DATABASE_PASSWORD_FILE: '/run/secrets/control_api_runtime_db_password'
+      POLICY_FACT_DATABASE_HOST: 'fact-pg'
+      POLICY_FACT_DATABASE_PORT: '5432'
+      POLICY_FACT_DATABASE_NAME: 'openpc_facts'
+      POLICY_FACT_DATABASE_USER: 'openpc_policy_fact_runtime'
+      POLICY_FACT_DATABASE_PASSWORD_FILE: '/run/secrets/policy_fact_db_password'
+      POLICY_FACT_VERIFY_KEY_FILE: '/run/secrets/policy_fact_verify_key'
+      POLICY_FACT_VERIFY_KEY_ID: 'sha256:6bd1b7ff42169210dab9f9a28055f450b422a47834ff4e68e8c2de9d54804efc'
+      CONTROL_API_IDENTITY_INTERNAL_TOKEN_FILE: '/run/secrets/identity_internal_token'
+      CONTROL_API_IDENTITY_RUNTIME_TRUSTED_PUBLIC_KEY_FILES: '/run/secrets/identity_runtime_es256_signing_public_key'
+      CONTROL_API_SIGNING_PROVIDER_CA_FILE: '/run/secrets/business_provider_ca'
+      CONTROL_API_SIGNING_PROVIDER_CERT_FILE: '/run/secrets/business_api_cert'
+      CONTROL_API_SIGNING_PROVIDER_KEY_FILE: '/run/secrets/business_api_key'
+      CONTROL_API_SIGNING_CONTINUATION_TRUSTED_PUBLIC_KEY_FILES: '/run/secrets/identity_continuation_public_key'
+      CONTROL_API_SIGNING_CONTINUATION_CA_FILE: '/run/secrets/identity_mtls_ca'
+      CONTROL_API_FACT_INTERNAL_TOKEN_FILE: '/run/secrets/fact_internal_token'
+      CONTROL_API_MODULE_RELEASE_CATALOG_FILE: '/config/module-catalog.json'
+      CONTROL_API_MODULE_RELEASE_TRUST_FILE: '/config/module-trust.json'
+      CONTROL_API_SIGNING_PROVIDER_URL: 'https://signing-provider:3007'
+      CONTROL_API_SIGNING_WORKLOAD_CREDENTIAL_ID: '018f0000-0000-7000-8000-000000000195'
+      CONTROL_API_SIGNING_LIFECYCLE_CREDENTIAL_ID: '018f0000-0000-7000-8000-000000000198'
+      CONTROL_API_EVIDENCE_ENVIRONMENT_ID: 'local'
+      CONTROL_API_LOCAL_PARTICIPANT_ID: '018f0000-0000-7000-8000-000000000101'
+      CONTROL_API_LOCAL_PRIVACY_DOMAIN_ID: '018f0000-0000-7000-8000-000000000201'
+      CONTROL_API_IDENTITY_URL: 'http://identity-service:3001'
+      CONTROL_API_FACT_URL: 'http://fact-service:8081'
+      CONTROL_API_SIGNING_CONTINUATION_URL: 'https://identity-service:3444'
+      CONTROL_API_LISTEN: '0.0.0.0:3003'
+    volumes:
+      - './volumes/local/credentials/control-api:/run/secrets:ro'
+      - './volumes/local/config:/config:ro'
+    depends_on:
+      control-migrate:
+        condition: 'service_completed_successfully'
+      fact-migrate:
+        condition: 'service_completed_successfully'
+      identity-service:
+        condition: 'service_healthy'
+      signing-provider:
+        condition: 'service_healthy'
+    healthcheck:
+      test:
+        - 'CMD'
+        - 'node'
+        - '-e'
+        - "fetch('http://127.0.0.1:3003/readyz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: '10s'
+      timeout: '5s'
+      retries: 30
+      start_period: '15s'
+  evidence-worker:
+    # Existing Control-image worker, enabled only after retained provisioning.
+    profiles: ['runtime-evidence']
+    restart: 'unless-stopped'
+    init: true
+    user: '65532:65532'
+    read_only: true
+    image: 'openpc-dev/control-api:local'
+    entrypoint: ['node', '/app/evidence-worker.mjs']
+    environment:
+      OPENPC_EVIDENCE_WORKER_CONFIG_FILE: '/run/secrets/configuration.json'
+    volumes:
+      - './volumes/local/credentials/evidence-worker:/run/secrets:ro'
+      - './volumes/local/credentials/control-worker/control_worker_runtime_db_password:/run/database/password:ro'
+      - './volumes/local/credentials/runtime-target/runtime_target_evidence_encryption_key:/run/runtime-secrets/evidence-key:ro'
+      - './volumes/local/runtime/evidence:/runtime-evidence:ro'
+      - './volumes/local/runtime/evidence-ack:/ack'
+      - './volumes/local/evidence/vault:/vault'
+    depends_on:
+      control-pg:
+        condition: 'service_healthy'
+  fact-service:
+    restart: 'unless-stopped'
+    init: true
+    read_only: true
+    tmpfs:
+      - '/tmp'
+    cpus: 1
+    mem_limit: '512m'
+    pids_limit: 256
+    image: 'openpc-dev/fact-service:local'
+    build:
+      context: '.'
+      dockerfile: 'services/fact-service/Dockerfile'
+    environment:
+      OPENPC_TEST_WORKLOAD_ASSERTION_TTL_MS: '${OPENPC_TEST_WORKLOAD_ASSERTION_TTL_MS:-}'
+      OPENPC_TEST_TTL_OVERRIDES: '${OPENPC_TEST_TTL_OVERRIDES:-0}'
+      OPENPC_TEST_PROVIDER_VALIDITY_MS: '${OPENPC_TEST_PROVIDER_VALIDITY_MS:-}'
+      OPENPC_LOCAL_RUNTIME: '1'
+      OPENPC_PROVIDER_BOUNDED_QA_SOURCE_DIGEST: '${OPENPC_PROVIDER_BOUNDED_QA_SOURCE_DIGEST:-}'
+      OPENPC_PROVIDER_BOUNDED_QA_ADDITIONAL_SOURCE_DIGESTS:
+      OPENPC_FACT_DATABASE_HOST: 'fact-pg'
+      OPENPC_FACT_DATABASE_PORT: '5432'
+      OPENPC_FACT_DATABASE_NAME: 'openpc_facts'
+      OPENPC_FACT_DATABASE_USER: 'openpc_fact_runtime'
+      OPENPC_FACT_DATABASE_PASSWORD_FILE: '/run/secrets/fact_runtime_db_password'
+      OPENPC_FACT_CAPABILITY_SECRET_FILE: '/run/secrets/fact_capability_secret'
+      OPENPC_FACT_SIGNING_SECRET_FILE: '/run/secrets/fact_signing_secret'
+      OPENPC_FACT_INTERNAL_TOKEN_FILE: '/run/secrets/fact_internal_token'
+      OPENPC_FACT_LISTEN: '0.0.0.0:8081'
+    volumes:
+      - './volumes/local/credentials/fact-service:/run/secrets:ro'
+      - './volumes/local/credentials/ptv-fact-producer:/fact-identity:ro'
+      - './volumes/local/ptv:/ptv:ro'
+      - './volumes/local/provider-sources:/provider-sources:ro'
+      - './volumes/local/ptv-fact-state:/fact-state'
+    depends_on:
+      fact-migrate:
+        condition: 'service_completed_successfully'
+    healthcheck:
+      test:
+        - 'CMD'
+        - '/usr/local/bin/openpc-fact-local-runtime'
+        - 'healthcheck'
+      interval: '10s'
+      timeout: '5s'
+      retries: 30
+      start_period: '15s'
+  control-worker:
+    logging: *runtime-step-logging
+    restart: 'unless-stopped'
+    init: true
+    read_only: true
+    tmpfs:
+      - '/tmp'
+    cpus: 1
+    mem_limit: '512m'
+    pids_limit: 256
+    image: 'openpc-dev/control-worker:local'
+    build:
+      context: '.'
+      dockerfile: 'services/fleet-controller/Dockerfile'
+    environment:
+      OPENPC_TEST_WORKLOAD_ASSERTION_TTL_MS: '${OPENPC_TEST_WORKLOAD_ASSERTION_TTL_MS:-}'
+      CONTROL_WORKER_ACTIVATION_MIN_REMAINING_MS: '${CONTROL_WORKER_ACTIVATION_MIN_REMAINING_MS:-15000}'
+      OPENPC_TEST_TTL_OVERRIDES: '${OPENPC_TEST_TTL_OVERRIDES:-0}'
+      OPENPC_TEST_PROVIDER_VALIDITY_MS: '${OPENPC_TEST_PROVIDER_VALIDITY_MS:-}'
+      OPENPC_LOCAL_RUNTIME: '1'
+      CONTROL_WORKER_DATABASE_HOST: 'control-pg'
+      CONTROL_WORKER_DATABASE_PORT: '5432'
+      CONTROL_WORKER_DATABASE_NAME: 'openpc_control'
+      CONTROL_WORKER_DATABASE_USER: 'openpc_local_control_worker'
+      CONTROL_WORKER_DATABASE_PASSWORD_FILE: '/run/secrets/control_worker_runtime_db_password'
+      CONTROL_WORKER_FACT_DATABASE_HOST: 'fact-pg'
+      CONTROL_WORKER_FACT_DATABASE_PORT: '5432'
+      CONTROL_WORKER_FACT_DATABASE_NAME: 'openpc_facts'
+      CONTROL_WORKER_FACT_DATABASE_USER: 'openpc_policy_fact_runtime'
+      CONTROL_WORKER_FACT_DATABASE_PASSWORD_FILE: '/run/secrets/policy_fact_db_password'
+      CONTROL_WORKER_FACT_VERIFY_KEY_FILE: '/run/secrets/policy_fact_verify_key'
+      CONTROL_WORKER_FACT_VERIFY_KEY_ID: 'sha256:6bd1b7ff42169210dab9f9a28055f450b422a47834ff4e68e8c2de9d54804efc'
+      CONTROL_WORKER_FLEET_SIGNING_SECRET_FILE: '/run/secrets/fleet_controller_signing_secret'
+      CONTROL_WORKER_AGENT_SIGNING_SECRET_FILE: '/run/secrets/runtime_agent_signing_secret'
+      CONTROL_WORKER_FACT_ADMISSION_KEY_FILE: '/run/secrets/fleet_fact_admission_key'
+      CONTROL_WORKER_FACT_FAILURE_SIGNING_KEY_FILE: '/run/secrets/fleet_fact_failure_signing_key'
+      CONTROL_WORKER_TARGET_DISPOSITION_KEY_FILE: '/run/secrets/runtime_target_disposition_key'
+      OPENPC_TARGET_DISPOSITION_ENDPOINT: 'https://control-worker:18000'
+      OPENPC_TARGET_DISPOSITION_SERVER_NAME: 'control-worker'
+      OPENPC_TARGET_DISPOSITION_CA_FILE: '/runtime/tls/ads-ca.pem'
+      OPENPC_TARGET_DISPOSITION_CERT_FILE: '/runtime/tls/ads-client.pem'
+      OPENPC_TARGET_DISPOSITION_TLS_KEY_FILE: '/runtime/tls/ads-client.key'
+      OPENPC_TARGET_DISPOSITION_CONTROL_PUBLIC_KEY_FILE: '/runtime/trust/fleet-bootstrap.pub'
+      OPENPC_TARGET_DISPOSITION_ACK_SECRET_FILE: '/run/secrets/runtime_agent_signing_secret'
+      CONTROL_WORKER_IDENTITY_RUNTIME_PUBLIC_KEY_FILE: '/run/secrets/identity_runtime_es256_signing_public_key'
+      CONTROL_WORKER_ADS_SERVER_CERT_FILE: '/run/secrets/runtime_ads_server_cert'
+      CONTROL_WORKER_ADS_SERVER_KEY_FILE: '/run/secrets/runtime_ads_server_key'
+      CONTROL_WORKER_ADS_CLIENT_CA_FILE: '/run/secrets/runtime_ads_ca'
+      CONTROL_WORKER_SIGNING_PROVIDER_CA_FILE: '/run/secrets/business_provider_ca'
+      CONTROL_WORKER_SIGNING_PROVIDER_CERT_FILE: '/run/secrets/business_worker_cert'
+      CONTROL_WORKER_SIGNING_PROVIDER_KEY_FILE: '/run/secrets/business_worker_key'
+      CONTROL_WORKER_PARTICIPANT_ID: '${CONTROL_WORKER_PARTICIPANT_ID:-018f0000-0000-7000-8000-000000000101}'
+      CONTROL_WORKER_PRIVACY_DOMAIN_ID: '${CONTROL_WORKER_PRIVACY_DOMAIN_ID:-018f0000-0000-7000-8000-000000000201}'
+      CONTROL_WORKER_ID: 'local-control-worker'
+      OPENPC_PROVIDER_SOURCE_DIRECTORY: '/provider-sources'
+      OPENPC_PROVIDER_PROBE_JOURNAL_DIRECTORY: '/runtime/provider-probe'
+      OPENPC_PROVIDER_BOUNDED_QA_SOURCE_DIGEST: '${OPENPC_PROVIDER_BOUNDED_QA_SOURCE_DIGEST:-}'
+      OPENPC_PROVIDER_BOUNDED_QA_ADDITIONAL_SOURCE_DIGESTS:
+      CONTROL_WORKER_ARTIFACT_CAPACITY_BYTES: '${OPENPC_RUNTIME_ARTIFACT_CAPACITY_BYTES:-1048576}'
+      OPENPC_RUNTIME_RECEIPT_REPLAY_CAPACITY: '${OPENPC_RUNTIME_RECEIPT_REPLAY_CAPACITY:-4096}'
+      OPENPC_RUNTIME_RECEIPT_REPLAY_BYTES: '${OPENPC_RUNTIME_RECEIPT_REPLAY_BYTES:-8388608}'
+      CONTROL_WORKER_ADS_LISTEN: '0.0.0.0:18000'
+      CONTROL_WORKER_TARGET_CLIENT_CERT_FILE: '/runtime/tls/ads-client.pem'
+      CONTROL_WORKER_PROTECTED_BIND: '0.0.0.0'
+      CONTROL_WORKER_PROTECTED_PORT: '18545'
+      CONTROL_WORKER_PDS_SOCKET: '/runtime/ipc/pds.sock'
+      CONTROL_WORKER_BROKER_SOCKET: '/runtime/ipc/broker.sock'
+      CONTROL_WORKER_PROTECTED_CERT_FILE: '/runtime/tls/protected-server.pem'
+      CONTROL_WORKER_PROTECTED_KEY_FILE: '/runtime/tls/protected-server.key'
+      CONTROL_WORKER_WORKLOAD_CA_FILE: '/runtime/tls/workload-ca.pem'
+      CONTROL_WORKER_SIGNING_PROVIDER_URL: 'https://signing-provider:3007'
+      CONTROL_WORKER_SIGNING_CREDENTIAL_ID: '018f0000-0000-7000-8000-000000000198'
+    volumes:
+      - './volumes/local/credentials/control-worker:/run/secrets:ro'
+      - './volumes/local/runtime:/runtime'
+      - './volumes/local/ptv:/ptv:ro'
+      - './volumes/local/provider-sources:/provider-sources:ro'
+    depends_on:
+      control-migrate:
+        condition: 'service_completed_successfully'
+      fact-migrate:
+        condition: 'service_completed_successfully'
+      signing-provider:
+        condition: 'service_healthy'
+      identity-service:
+        condition: 'service_healthy'
+    healthcheck:
+      test:
+        - 'CMD'
+        - '/usr/local/bin/openpc-control-worker'
+        - 'healthcheck'
+      interval: '10s'
+      timeout: '5s'
+      retries: 30
+      start_period: '15s'
+  admin-web:
+    restart: 'unless-stopped'
+    init: true
+    read_only: true
+    tmpfs:
+      - '/tmp'
+    cpus: 1
+    mem_limit: '768m'
+    pids_limit: 256
+    image: 'openpc-dev/admin-web:local'
+    build:
+      context: '.'
+      dockerfile: 'apps/admin-web/Dockerfile'
+    environment:
+      <<: *test-ttl-environment
+      PORT: '8090'
+      HOSTNAME: '0.0.0.0'
+      OPENPC_LOCAL_RUNTIME: '1'
+      OPENPC_PUBLIC_RUNTIME_ENDPOINTS_JSON: '${OPENPC_PUBLIC_RUNTIME_ENDPOINTS_JSON:-{}}'
+      OPENPC_PUBLIC_API_INTERNAL_URL: 'http://envoy:8080'
+      OPENPC_IDENTITY_INTERNAL_URL: 'http://identity-service:3001'
+      OPENPC_FACT_INTERNAL_URL: 'http://fact-service:8081'
+      OPENPC_POLICY_INTERNAL_URL: 'http://policy-service:3002'
+      OPENPC_OIDC_PUBLIC_AUTHORIZATION_URL: 'http://openpc-idp.localhost:53006/realms/openpc/protocol/openid-connect/auth'
+      OPENPC_IDENTITY_INTERNAL_TOKEN_FILE: '/run/secrets/identity_internal_token'
+      OPENPC_FACT_INTERNAL_TOKEN_FILE: '/run/secrets/fact_internal_token'
+      OPENPC_POLICY_INTERNAL_TOKEN_FILE: '/run/secrets/policy_internal_token'
+      OPENPC_BFF_COOKIE_KEY_FILE: '/run/secrets/bff_cookie_key'
+    volumes:
+      - './volumes/local/credentials/admin-web:/run/secrets:ro'
+    depends_on:
+      identity-service:
+        condition: 'service_healthy'
+      fact-service:
+        condition: 'service_healthy'
+      policy-service:
+        condition: 'service_healthy'
+      candidate-index-migrate:
+        condition: 'service_completed_successfully'
+    healthcheck:
+      test:
+        - 'CMD'
+        - 'node'
+        - '-e'
+        - "fetch('http://127.0.0.1:8090/api/v1/ui/local-session').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: '10s'
+      timeout: '5s'
+      retries: 30
+      start_period: '15s'
+  envoy:
+    restart: 'unless-stopped'
+    init: true
+    read_only: true
+    tmpfs:
+      - '/tmp'
+    cpus: 1
+    mem_limit: '256m'
+    pids_limit: 256
+    image: 'docker.io/envoyproxy/envoy:v1.39.0@sha256:f6e2f57b1bef8235083a2553b523508cf97d8991c893fd2aae3a94a6b21096a2'
+    command:
+      - '-c'
+      - '/etc/envoy/envoy.yaml'
+      - '--concurrency'
+      - '1'
+      - '--log-level'
+      - 'warning'
+    volumes:
+      - './deploy/local/gateway.yaml:/etc/envoy/envoy.yaml:ro'
+    ports:
+      - '127.0.0.1:8080:8080'
+    depends_on:
+      admin-web:
+        condition: 'service_healthy'
+      control-api:
+        condition: 'service_healthy'
+      participant-service:
+        condition: 'service_healthy'
+  runtime-target:
+    logging: *runtime-step-logging
+    restart: 'unless-stopped'
+    init: true
+    read_only: true
+    tmpfs:
+      - '/tmp'
+    cpus: 1
+    mem_limit: '256m'
+    pids_limit: 256
+    image: 'openpc-dev/control-worker:local'
+    pull_policy: 'never'
+    command:
+      - 'runtime-target'
+    environment:
+      OPENPC_WSS_TIMING: '${OPENPC_WSS_TIMING:-0}'
+      OPENPC_TEST_WORKLOAD_ASSERTION_TTL_MS: '${OPENPC_TEST_WORKLOAD_ASSERTION_TTL_MS:-}'
+      OPENPC_TEST_TTL_OVERRIDES: '${OPENPC_TEST_TTL_OVERRIDES:-0}'
+      OPENPC_TEST_PROVIDER_VALIDITY_MS: '${OPENPC_TEST_PROVIDER_VALIDITY_MS:-}'
+      OPENPC_LOCAL_RUNTIME: '1'
+      OPENPC_TARGET_ARTIFACT_CAPACITY_BYTES: '${OPENPC_RUNTIME_ARTIFACT_CAPACITY_BYTES:-1048576}'
+      OPENPC_TARGET_RUNTIME_ID: '019a0000-0000-7000-8000-000000000301'
+      OPENPC_TARGET_BOOTSTRAP_DIRECTORY: '/runtime/target-bootstrap/019a0000-0000-7000-8000-000000000301'
+      OPENPC_TARGET_BOOTSTRAP_PUBLIC_KEY_FILE: '/runtime/trust/fleet-bootstrap.pub'
+      OPENPC_TARGET_DISPOSITION_ENDPOINT: 'https://control-worker:18000'
+      OPENPC_TARGET_DISPOSITION_SERVER_NAME: 'control-worker'
+      OPENPC_TARGET_DISPOSITION_CA_FILE: '/runtime/tls/ads-ca.pem'
+      OPENPC_TARGET_DISPOSITION_CERT_FILE: '/runtime/tls/ads-client.pem'
+      OPENPC_TARGET_DISPOSITION_TLS_KEY_FILE: '/runtime/tls/ads-client.key'
+      OPENPC_TARGET_DISPOSITION_CONTROL_PUBLIC_KEY_FILE: '/runtime/trust/fleet-bootstrap.pub'
+      OPENPC_TARGET_DISPOSITION_ACK_SECRET_FILE: '/run/secrets/runtime_agent_signing_secret'
+      OPENPC_TARGET_PTV_FACT_URL: 'http://fact-service:8081'
+      OPENPC_TARGET_PTV_FACT_TOKEN_FILE: '/run/secrets/fact_internal_token'
+      OPENPC_TARGET_RUNTIME_ROOT: '/runtime'
+      OPENPC_RUNTIME_RECEIPT_REPLAY_CAPACITY: '${OPENPC_RUNTIME_RECEIPT_REPLAY_CAPACITY:-4096}'
+      OPENPC_RUNTIME_RECEIPT_REPLAY_BYTES: '${OPENPC_RUNTIME_RECEIPT_REPLAY_BYTES:-8388608}'
+      OPENPC_TARGET_PROVIDER_SOURCE_DIRECTORY: '/provider-sources'
+      OPENPC_PROVIDER_BOUNDED_QA_SOURCE_DIGEST: '${OPENPC_PROVIDER_BOUNDED_QA_SOURCE_DIGEST:-}'
+      OPENPC_PROVIDER_BOUNDED_QA_ADDITIONAL_SOURCE_DIGESTS:
+      OPENPC_TARGET_FACT_DATABASE_HOST: 'fact-pg'
+      OPENPC_TARGET_FACT_DATABASE_PORT: '5432'
+      OPENPC_TARGET_FACT_DATABASE_NAME: 'openpc_facts'
+      OPENPC_TARGET_FACT_DATABASE_USER: 'openpc_policy_fact_runtime'
+      OPENPC_TARGET_FACT_DATABASE_PASSWORD_FILE: '/run/secrets/policy_fact_db_password'
+      OPENPC_TARGET_PDS_SOCKET: '/runtime/ipc/pds.sock'
+      OPENPC_TARGET_BROKER_SOCKET: '/runtime/ipc/broker.sock'
+      OPENPC_TARGET_ENVOY_UID: '101'
+      OPENPC_TARGET_AGENT_SIGNING_SECRET_FILE: '/run/secrets/runtime_agent_signing_secret'
+      OPENPC_TARGET_EVIDENCE_ENCRYPTION_KEY_FILE: '/run/secrets/runtime_target_evidence_encryption_key'
+      OPENPC_TARGET_PDS_SIGNING_SECRET_FILE: '/run/secrets/runtime_target_pds_signing_secret'
+      OPENPC_TARGET_ANCHOR_SIGNING_SECRET_FILE: '/run/secrets/runtime_target_anchor_signing_secret'
+      OPENPC_TARGET_WITNESS_SIGNING_SECRET_FILE: '/run/secrets/runtime_target_witness_signing_secret'
+      OPENPC_TARGET_WITNESS_SET_SIGNING_SECRET_FILE: '/run/secrets/runtime_target_witness_set_signing_secret'
+    volumes:
+      - './volumes/local/credentials/runtime-target:/run/secrets:ro'
+      - './volumes/local/runtime:/runtime'
+      - './volumes/local/provider-sources:/provider-sources:ro'
+    depends_on:
+      fact-migrate:
+        condition: 'service_completed_successfully'
+      control-worker:
+        condition: 'service_healthy'
+  runtime-envoy:
+    restart: 'unless-stopped'
+    init: true
+    read_only: true
+    tmpfs:
+      - '/tmp'
+    cpus: 1
+    mem_limit: '256m'
+    pids_limit: 256
+    image: 'docker.io/envoyproxy/envoy:v1.39.0@sha256:f6e2f57b1bef8235083a2553b523508cf97d8991c893fd2aae3a94a6b21096a2'
+    user: '101:65532'
+    command:
+      - '-c'
+      - '/etc/envoy/runtime-envoy.yaml'
+      - '--concurrency'
+      - '1'
+      - '--log-level'
+      - 'warning'
+    volumes:
+      - './volumes/local/runtime:/runtime:ro'
+      - './deploy/local/runtime-envoy.yaml:/etc/envoy/runtime-envoy.yaml:ro'
+      - './deploy/local/runtime-ads-client-secret.yaml:/etc/envoy/runtime-ads-client-secret.yaml:ro'
+    ports:
+      - '127.0.0.1:18545:18545'
+    depends_on:
+      control-worker:
+        condition: 'service_healthy'
+
+# Keep the address space across Compose down/up. deploy/local/up.sh creates it
+# for a new installation; an existing installation keeps its current network.
+networks:
+  default:
+    name: 'openpc-local_default'
+    external: true

@@ -18,7 +18,10 @@ pub struct ActiveCapsuleLease<'a> {
     expires_at_ns: u64,
     emergency_deny_keys: BTreeSet<String>,
     emergency_generation: u64,
-    disposition_valid_until: Option<std::time::Instant>,
+    allocation_keys: BTreeSet<String>,
+    allocation_expires_at_ns: u64,
+    captured_at_ns: u64,
+    disposition_admission: Option<crate::target_disposition::AdmissionGuard>,
 }
 impl ActiveCapsuleLease<'_> {
     pub fn capsule(&self) -> &RuntimeCapsule {
@@ -29,6 +32,9 @@ impl ActiveCapsuleLease<'_> {
     }
     pub fn emergency_generation(&self) -> u64 {
         self.emergency_generation
+    }
+    pub(crate) fn emergency_deny_keys(&self) -> &BTreeSet<String> {
+        &self.emergency_deny_keys
     }
     /// The identity/policy owners resolve all applicable scopes from the peer
     /// and admitted material. Missing caller-provided scopes are never accepted.
@@ -47,6 +53,37 @@ impl ActiveCapsuleLease<'_> {
                 .into_iter()
                 .any(|scope| self.emergency_deny_keys.contains(scope))
     }
+    pub(crate) fn explorer_activated_at_ns(&self, owner: &RuntimeAgent) -> RuntimeResult<u64> {
+        let active = self
+            .guard
+            .state()?
+            .canonical
+            .as_ref()
+            .and_then(|state| state.active.as_ref())
+            .ok_or(RuntimeError::GenerationMismatch)?;
+        let receipt = owner.wire()?.validate_activation(active)?;
+        if receipt.capsule_digest != self.capsule.digest()?
+            || receipt.observed_at_ns > self.captured_at_ns
+        {
+            return Err(RuntimeError::GenerationMismatch);
+        }
+        Ok(receipt.observed_at_ns)
+    }
+
+    pub(crate) fn explorer_allocation(&self) -> (&BTreeSet<String>, u64) {
+        (&self.allocation_keys, self.allocation_expires_at_ns)
+    }
+
+    pub(crate) fn allocation_allows(&self, key: &str) -> bool {
+        self.captured_at_ns < self.allocation_expires_at_ns && self.allocation_keys.contains(key)
+    }
+    pub(crate) fn require_allocation_current(&self, now_ns: u64) -> RuntimeResult<()> {
+        if now_ns >= self.allocation_expires_at_ns {
+            return Err(RuntimeError::ExpiredAuthorization);
+        }
+        Ok(())
+    }
+
     pub fn artifacts(&self) -> RuntimeResult<&BTreeMap<Digest, Vec<u8>>> {
         self.guard
             .state()?
@@ -56,13 +93,22 @@ impl ActiveCapsuleLease<'_> {
             .map(|active| &active.custody.artifacts)
             .ok_or(RuntimeError::GenerationMismatch)
     }
+    pub(crate) fn policy_lineage(
+        &self,
+    ) -> RuntimeResult<Option<&crate::data_refresh::DataRefreshLineage>> {
+        let active = self
+            .guard
+            .state()?
+            .canonical
+            .as_ref()
+            .and_then(|state| state.active.as_ref())
+            .ok_or(RuntimeError::GenerationMismatch)?;
+        Ok(active.custody.policy_lineage.as_ref())
+    }
     pub fn revalidate(&self, now_ns: u64) -> RuntimeResult<()> {
         self.guard.state()?;
-        if self
-            .disposition_valid_until
-            .is_some_and(|until| std::time::Instant::now() >= until)
-        {
-            return Err(RuntimeError::RuntimeUnavailable);
+        if let Some(admission) = &self.disposition_admission {
+            admission.revalidate()?;
         }
         if now_ns < self.capsule.not_before_ns || now_ns >= self.expires_at_ns {
             return Err(RuntimeError::ExpiredAuthorization);
@@ -171,8 +217,9 @@ impl RuntimeAgent {
             .ok_or(RuntimeError::BudgetExhausted)
     }
 
-    /// A request from an old Envoy configuration cannot borrow the newly active
-    /// policy generation merely because it reached the same private socket.
+    /// Envoy identifies the configured activation. Only authenticated data-only
+    /// lineage may bind that unchanged configuration to current local data.
+    /// A foreign or older policy/configuration cannot borrow current authority.
     pub fn acquire_observed_capsule(
         &self,
         protected_class_set: &Digest,
@@ -180,9 +227,26 @@ impl RuntimeAgent {
         now_ns: u64,
     ) -> RuntimeResult<ActiveCapsuleLease<'_>> {
         let lease = self.acquire_fresh_active_capsule(protected_class_set, now_ns)?;
-        if lease.capsule().capsule_id != generation.capsule_id()
-            || lease.capsule().generation != generation.generation()
-        {
+        let direct = lease.capsule().capsule_id == generation.capsule_id()
+            && lease.capsule().generation == generation.generation();
+        let configured = if direct {
+            true
+        } else if let Some(lineage) = lease.policy_lineage()? {
+            let (base, _) =
+                lineage.verify_historical_base(&self.wire()?.verifier, lease.capsule())?;
+            base.capsule_id == generation.capsule_id() && base.generation == generation.generation()
+        } else {
+            false
+        };
+        if !configured {
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "event":"runtime_envoy_generation_mismatch", "targetId":self.target_id,
+                    "observedGeneration":generation.generation(), "activeGeneration":lease.capsule().generation,
+                    "observedCapsuleId":generation.capsule_id(), "activeCapsuleId":lease.capsule().capsule_id,
+                })
+            );
             return Err(RuntimeError::GenerationMismatch);
         }
         *self
@@ -296,7 +360,7 @@ impl RuntimeAgent {
             .canonical
             .as_ref()
             .ok_or(RuntimeError::GenerationMismatch)?;
-        let disposition_valid_until = self.require_disposition_current(state)?;
+        let disposition_admission = self.require_disposition_current(state)?;
         let lease = owner.verify_lease_identity(
             state
                 .freshness_lease
@@ -322,6 +386,16 @@ impl RuntimeAgent {
             emergency_generation = overlay.generation;
             emergency_deny_keys = keys;
         }
+        let (allocation_keys, allocation_expires_at_ns) = match &state.allocation_overlay {
+            Some(installed) => {
+                let (overlay, keys) = owner.verify_allocation_overlay(installed)?;
+                if now_ns < overlay.issued_at_ns {
+                    return Err(RuntimeError::ExpiredAuthorization);
+                }
+                (keys, overlay.hard_expiry_ns)
+            }
+            None => (BTreeSet::new(), 0),
+        };
         if now_ns < capsule.not_before_ns || now_ns < lease.issued_at_ns || now_ns >= expires_at_ns
         {
             return Err(RuntimeError::ExpiredAuthorization);
@@ -333,12 +407,15 @@ impl RuntimeAgent {
             return Err(RuntimeError::GenerationMismatch);
         }
         Ok(ActiveCapsuleLease {
-            disposition_valid_until,
+            disposition_admission,
             guard,
             capsule,
             expires_at_ns,
             emergency_generation,
             emergency_deny_keys,
+            allocation_keys,
+            allocation_expires_at_ns,
+            captured_at_ns: now_ns,
         })
     }
 }

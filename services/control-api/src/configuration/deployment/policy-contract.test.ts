@@ -2,6 +2,8 @@ import Fastify from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 import {
   deploymentDefinitionDigests,
+  createDeploymentPolicySchema,
+  deploymentPolicyAuthoringSchema,
   deploymentPolicyDefinitionSchema,
   type DeploymentPolicyDefinition,
 } from './policy-contract.js';
@@ -55,8 +57,8 @@ function definition(): DeploymentPolicyDefinition {
     route: { mechanism: 'TRANSACTION_CREATE' },
     allowedSenders: [`0x${'33'.repeat(20)}`],
     requiredRoles: ['role:deployer'],
-    approvalRequirement: 'MAKER_CHECKER',
-    webauthnRequired: true,
+    approvalRequirement: 'NONE',
+    webauthnRequired: false,
     expiresAt: '2030-01-01T00:00:00.000Z',
     transactionPolicy: {
       version: 1,
@@ -74,6 +76,20 @@ function definition(): DeploymentPolicyDefinition {
 }
 
 describe('deployment publication input boundary', () => {
+  it('rejects unsupported new invocation requirements while preserving historical definitions', () => {
+    const supported = definition();
+    expect(deploymentPolicyAuthoringSchema.safeParse(supported).success).toBe(true);
+    for (const patch of [{ approvalRequirement: 'MAKER_CHECKER' }, { webauthnRequired: true }]) {
+      const historical = { ...supported, ...patch };
+      expect(deploymentPolicyAuthoringSchema.safeParse(historical).success).toBe(false);
+      const original = JSON.stringify(historical);
+      const decoded = deploymentPolicyDefinitionSchema.parse(historical);
+      expect(decoded).toEqual(historical);
+      expect(deploymentDefinitionDigests(decoded)).toEqual(
+        deploymentDefinitionDigests(deploymentPolicyDefinitionSchema.parse(JSON.parse(original))),
+      );
+    }
+  });
   it('binds the exact artifact and governance definition without asserting activation', () => {
     const original = definition();
     const result = deploymentDefinitionDigests(original);
@@ -216,4 +232,25 @@ describe('deployment publication input boundary', () => {
       await app.close();
     }
   });
+});
+
+it('admits an exact optional planned publication ID and preserves omitted-ID compatibility', () => {
+  const input = {
+    actionIntentId: 'ACT-DEPLOYMENT_POLICIES_CREATE_RESOURCE-V1',
+    actionIntentDigest: digest,
+    reason: 'Publish a planned resource.',
+    definition: definition(),
+  };
+  const legacy = createDeploymentPolicySchema.parse(input);
+  expect(legacy).not.toHaveProperty('resourceId');
+  expect(createDeploymentPolicySchema.parse({ ...input, resourceId })).toEqual({
+    ...legacy,
+    resourceId,
+  });
+  expect(
+    createDeploymentPolicySchema.safeParse({
+      ...input,
+      resourceId: resourceId.replace('-7000-', '-4000-'),
+    }).success,
+  ).toBe(false);
 });

@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { readFoundationScope } from './local-foundation-scope';
 import { NextResponse, type NextRequest } from 'next/server';
 import { z } from 'zod';
 import {
@@ -8,7 +9,7 @@ import {
   firstAdministratorCandidate,
   firstAdministratorChange,
   firstAdministratorCustody,
-} from '../../../../lib/first-administrator-contract';
+} from '../../../../lib/workbench-shared/lib/first-administrator-contract';
 import {
   participantAction,
   approval,
@@ -31,6 +32,7 @@ import {
   responseIds,
   safeProblem,
   sameOrigin,
+  stepUpMaximumAgeMs,
   sealBffPayload,
   type IdentitySession,
   type LocalConfig,
@@ -53,11 +55,21 @@ const reviewSchema = z.strictObject({
   checkerPrincipalId: z.uuid(),
   reason: z.string().min(10).max(1024),
   secret: z.string().length(43),
+  secondSecret: z.string().length(43).optional(),
   actionIntentDigest: digestSchema,
 });
 const commands = z.discriminatedUnion('command', [
   z.strictObject({ command: z.literal('SESSION') }),
-  z.strictObject({ command: z.literal('READ_CUSTODY'), participantId: z.uuid() }),
+  z.strictObject({ command: z.literal('CHECKERS') }),
+  z.strictObject({
+    command: z.literal('RESUME'),
+    resourceId: z.uuid(),
+    candidateDigest: digestSchema,
+  }),
+  z.strictObject({
+    command: z.literal('READ_CUSTODY'),
+    participantId: z.uuid(),
+  }),
   z.strictObject({
     command: z.literal('PREPARE_CHANGE'),
     participantId: z.uuid(),
@@ -66,17 +78,29 @@ const commands = z.discriminatedUnion('command', [
   }),
   z.strictObject({
     command: z.literal('PREPARE'),
+    requestId: z.uuidv7(),
     displayName: z.string().trim().min(1).max(160),
     administratorName: z.string().trim().min(1).max(160),
-    recipientIssuer: z.url(),
-    recipientSubject: z.string().min(1).max(255),
-    recipientAudience: z.string().min(1).max(255),
+    secondAdministratorName: z.string().trim().min(1).max(160),
+    recipientEmail: z
+      .string()
+      .trim()
+      .pipe(z.email().max(254))
+      .transform((value) => value.toLowerCase()),
+    secondRecipientEmail: z
+      .string()
+      .trim()
+      .pipe(z.email().max(254))
+      .transform((value) => value.toLowerCase()),
     ttlMinutes: z.number().int().min(15).max(10080),
     checkerPrincipalId: z.uuid(),
     reason: z.string().trim().min(10).max(1024),
     actionIntentIds: firstAdministratorCreate.shape.firstAdministrator.shape.actionIntentIds,
   }),
-  z.strictObject({ command: z.literal('SUBMIT'), reviewToken: z.string().min(80).max(65536) }),
+  z.strictObject({
+    command: z.literal('SUBMIT'),
+    reviewToken: z.string().min(80).max(65536),
+  }),
   z.strictObject({
     command: z.literal('READ_ORIGINAL'),
     reviewToken: z.string().min(80).max(65536),
@@ -213,10 +237,17 @@ export async function participantBootstrapWorkbench(request: NextRequest) {
   )
     return safeProblem('PC-AUTH-0005', request);
   const session = { ...current, privacyDomainId: info.privacyDomainId };
+  if (input.command === 'CHECKERS')
+    return NextResponse.json({ items: info.checkers ?? [] }, { headers: noStore });
   if (input.command === 'SESSION')
     return NextResponse.json(
       {
         actor,
+        verificationRequired:
+          !session.stepUpVerifiedAt ||
+          !Number.isFinite(Date.parse(session.stepUpVerifiedAt)) ||
+          Date.parse(session.stepUpVerifiedAt) > Date.now() ||
+          Date.now() - Date.parse(session.stepUpVerifiedAt) >= stepUpMaximumAgeMs,
         stepUp: {
           actionIntentId: 'ACT-IDENTITY_UPDATE_STEP_UP-V1',
           actionIntentDigest: info.stepUpActionIntentDigest,
@@ -229,6 +260,50 @@ export async function participantBootstrapWorkbench(request: NextRequest) {
       },
       { headers: noStore },
     );
+  if (input.command === 'RESUME') {
+    const detail = await proposal(
+      runtime,
+      session,
+      input.resourceId,
+      input.candidateDigest,
+      request,
+    );
+    if (isResponse(detail)) return detail;
+    if (!detail.encryptedReview)
+      return NextResponse.json({ state: 'MATERIAL_UNAVAILABLE' }, { headers: noStore });
+    const stored = reviewSchema.safeParse(
+      openBffPayload(detail.encryptedReview, runtime.cookieKey, 'participant-bootstrap-review'),
+    );
+    if (
+      !stored.success ||
+      stored.data.actor.participantId !== actor.participantId ||
+      stored.data.actor.principalId !== actor.principalId ||
+      stored.data.origin !== request.headers.get('origin') ||
+      stored.data.candidateDigest !== detail.candidateDigest ||
+      digest(stored.data.candidate) !== detail.candidateDigest
+    )
+      return safeProblem('PC-AUTH-0005', request);
+    const value = { ...stored.data, actor };
+    return NextResponse.json(
+      {
+        review: {
+          candidate: value.candidate,
+          candidateDigest: value.candidateDigest,
+          reviewToken: sealBffPayload(value, runtime.cookieKey, 'participant-bootstrap-review'),
+          stepUp: {
+            actionIntentId: createAction,
+            actionIntentDigest: value.actionIntentDigest,
+            resourceId: value.candidate.participantId,
+            resourceDigest: value.candidateDigest,
+          },
+        },
+        approvalRequestId: detail.approvalRequestId ?? null,
+        proposalState: detail.state,
+        expiresAt: detail.expiresAt,
+      },
+      { headers: noStore },
+    );
+  }
   if (input.command === 'READ_CUSTODY' || input.command === 'PREPARE_CHANGE') {
     const custody = await ownerJson(
       await fetch(
@@ -338,12 +413,88 @@ export async function participantBootstrapWorkbench(request: NextRequest) {
   }
   if (input.command === 'PREPARE') {
     if (input.checkerPrincipalId === actor.principalId) return safeProblem('PC-AUTH-0002', request);
+    if (input.recipientEmail === input.secondRecipientEmail)
+      return safeProblem('PC-AUTH-0002', request);
+    // A client request identity is only a correlation key. Current native READ and
+    // the original maker binding still authorize every recovered response.
+    const catalogue = await ownerJson(
+      await fetch(
+        `${runtime.publicApiUrl}/v1/participants/bootstrap-proposals?${new URLSearchParams({ search: input.requestId, limit: '25' })}`,
+        {
+          cache: 'no-store',
+          headers: {
+            ...publicHeaders(runtime, session),
+            Authorization: `Bearer ${session.sessionToken}`,
+          },
+        },
+      ).catch(() => undefined),
+      z.object({
+        items: z.array(z.object({ participantId: z.uuid(), candidateDigest: digestSchema })),
+      }),
+      request,
+    );
+    if (isResponse(catalogue)) return catalogue;
+    const existing = catalogue.items.filter((item) => item.participantId === input.requestId);
+    if (existing.length > 1) return safeProblem('PC-INTEGRATION-5001', request);
+    if (existing[0]) {
+      const detail = await proposal(
+        runtime,
+        session,
+        input.requestId,
+        existing[0].candidateDigest,
+        request,
+      );
+      if (isResponse(detail)) return detail;
+      const original = reviewSchema.safeParse(
+        detail.encryptedReview &&
+          openBffPayload(detail.encryptedReview, runtime.cookieKey, 'participant-bootstrap-review'),
+      );
+      if (
+        !original.success ||
+        original.data.actor.participantId !== actor.participantId ||
+        original.data.actor.principalId !== actor.principalId ||
+        original.data.origin !== request.headers.get('origin') ||
+        original.data.candidateDigest !== detail.candidateDigest ||
+        digest(original.data.candidate) !== detail.candidateDigest
+      )
+        return safeProblem('PC-AUTH-0005', request);
+      return NextResponse.json(
+        {
+          candidate: original.data.candidate,
+          candidateDigest: detail.candidateDigest,
+          reviewToken: sealBffPayload(
+            { ...original.data, actor },
+            runtime.cookieKey,
+            'participant-bootstrap-review',
+          ),
+          stepUp: {
+            actionIntentId: createAction,
+            actionIntentDigest: original.data.actionIntentDigest,
+            resourceId: input.requestId,
+            resourceDigest: detail.candidateDigest,
+          },
+        },
+        { headers: noStore },
+      );
+    }
+    const foundation = await readFoundationScope(runtime, session);
+    if (!foundation) return safeProblem('PC-AUTH-0005', request);
+    const provider = await ownerJson(
+      await fetch(`${runtime.identityUrl}/internal/v1/local/oidc/provider`, {
+        cache: 'no-store',
+        headers: { Authorization: `Bearer ${runtime.identityToken}` },
+      }).catch(() => undefined),
+      z.strictObject({ issuer: z.url(), clientId: z.string().min(1).max(255) }),
+      request,
+    );
+    if (isResponse(provider)) return provider;
     const secret = randomBytes(32).toString('base64url'),
+      secondSecret = randomBytes(32).toString('base64url'),
       id = () => responseIds().requestId;
     const candidate = firstAdministratorCreate.parse({
-      participantId: id(),
+      participantId: input.requestId,
       displayName: input.displayName,
-      idempotencyKey: `participant-bootstrap-${randomUUID()}`,
+      idempotencyKey: `participant-bootstrap-${input.requestId}`,
       firstAdministrator: {
         invitationId: id(),
         mandateId: id(),
@@ -351,15 +502,46 @@ export async function participantBootstrapWorkbench(request: NextRequest) {
         roleId: id(),
         authorityEnvelopeId: id(),
         assignmentId: id(),
+        administrationRoot: {
+          envelopeId: id(),
+          foundationPolicyDigest: foundation.intentDigest,
+          validUntil: foundation.validUntil,
+        },
         displayName: input.administratorName,
-        recipientIssuer: input.recipientIssuer,
-        recipientSubject: input.recipientSubject,
-        recipientAudience: input.recipientAudience,
+        recipientIssuer: provider.issuer,
+        recipientEmail: input.recipientEmail,
+        recipientAudience: provider.clientId,
         tokenDigest: `sha256:${createHash('sha256').update(secret).digest('hex')}`,
+        secondAdministrator: {
+          invitationId: id(),
+          authorityEnvelopeId: id(),
+          assignmentId: id(),
+          displayName: input.secondAdministratorName,
+          recipientEmail: input.secondRecipientEmail,
+          tokenDigest: `sha256:${createHash('sha256').update(secondSecret).digest('hex')}`,
+        },
         actionIntentIds: input.actionIntentIds,
-        configuration: { 'participant.first_admin_invite_ttl': input.ttlMinutes * 60000 },
+        configuration: {
+          'participant.first_admin_invite_ttl': input.ttlMinutes * 60000,
+        },
       },
     });
+    const encryptedReview = sealBffPayload(
+      {
+        candidate,
+        candidateDigest: digest(candidate),
+        actor,
+        sourcePrivacyDomainId: info.privacyDomainId,
+        origin: request.headers.get('origin'),
+        checkerPrincipalId: input.checkerPrincipalId,
+        reason: input.reason,
+        secret,
+        secondSecret,
+        actionIntentDigest: info.actionIntentDigest,
+      },
+      runtime.cookieKey,
+      'participant-bootstrap-review',
+    );
     const token = await csrf(runtime, session, createAction);
     if (!token) return safeProblem('PC-AUTH-0005', request);
     const prepared = await ownerJson(
@@ -375,7 +557,7 @@ export async function participantBootstrapWorkbench(request: NextRequest) {
           'X-OpenPC-Aggregate-Version': '0',
           'OpenPC-Action-Intent-Digest': info.actionIntentDigest,
         },
-        body: JSON.stringify(candidate),
+        body: JSON.stringify({ candidate, encryptedReview }),
       }).catch(() => undefined),
       z.strictObject({
         candidate: firstAdministratorCreate,
@@ -406,6 +588,7 @@ export async function participantBootstrapWorkbench(request: NextRequest) {
             checkerPrincipalId: input.checkerPrincipalId,
             reason: input.reason,
             secret,
+            secondSecret,
             actionIntentDigest: info.actionIntentDigest,
           },
           runtime.cookieKey,
@@ -514,7 +697,10 @@ export async function participantBootstrapWorkbench(request: NextRequest) {
       const candidate = value.candidate,
         before = value.custody;
       const saved = z
-        .strictObject({ operationId: z.uuid(), result: firstAdministratorCustody })
+        .strictObject({
+          operationId: z.uuid(),
+          result: firstAdministratorCustody,
+        })
         .safeParse(after.result);
       const rotating = candidate.change.mutation === 'ROTATE';
       if (
@@ -540,7 +726,7 @@ export async function participantBootstrapWorkbench(request: NextRequest) {
         result.state !== (rotating ? 'ACTIVE' : 'CANCELLED')
       )
         return safeProblem('PC-INTEGRATION-5001', request);
-      const link = new URL('/govern/memberships?view=invitation-acceptance', value.origin);
+      const link = new URL('/invitations/accept', value.origin);
       link.hash = new URLSearchParams({
         participantId: result.participantId,
         privacyDomainId: result.privacyDomainId,
@@ -572,6 +758,7 @@ export async function participantBootstrapWorkbench(request: NextRequest) {
           bootstrap: z.strictObject({
             mandateId: z.uuid(),
             invitationId: z.uuid(),
+            invitationIds: z.array(z.uuid()).length(2).optional(),
             privacyDomainId: z.uuid(),
             state: z.literal('ACTIVE'),
             expiresAt: z.string().datetime(),
@@ -592,7 +779,18 @@ export async function participantBootstrapWorkbench(request: NextRequest) {
       digest(saved.data.result.bootstrap.configuration) !== digest(first.configuration)
     )
       return safeProblem('PC-INTEGRATION-5001', request);
-    const link = new URL('/govern/memberships?view=invitation-acceptance', value.origin);
+    if (
+      first.secondAdministrator &&
+      (!value.secondSecret ||
+        saved.data.result.bootstrap.invitationIds?.[0] !== first.invitationId ||
+        saved.data.result.bootstrap.invitationIds?.[1] !== first.secondAdministrator.invitationId ||
+        `sha256:${createHash('sha256').update(value.secondSecret).digest('hex')}` !==
+          first.secondAdministrator.tokenDigest)
+    )
+      return safeProblem('PC-INTEGRATION-5001', request);
+    if (`sha256:${createHash('sha256').update(value.secret).digest('hex')}` !== first.tokenDigest)
+      return safeProblem('PC-INTEGRATION-5001', request);
+    const link = new URL('/invitations/accept', value.origin);
     link.hash = new URLSearchParams({
       participantId: candidate.participantId,
       privacyDomainId: first.privacyDomainId,
@@ -600,12 +798,35 @@ export async function participantBootstrapWorkbench(request: NextRequest) {
       tokenVersion: '1',
       token: value.secret,
     }).toString();
+    const secondLink =
+      first.secondAdministrator && value.secondSecret
+        ? new URL('/invitations/accept', value.origin)
+        : undefined;
+    if (secondLink && first.secondAdministrator && value.secondSecret)
+      secondLink.hash = new URLSearchParams({
+        participantId: candidate.participantId,
+        privacyDomainId: first.privacyDomainId,
+        invitationId: first.secondAdministrator.invitationId,
+        tokenVersion: '1',
+        token: value.secondSecret,
+      }).toString();
     return NextResponse.json(
       {
         operationId: after.operationId,
         participantId: candidate.participantId,
         state: 'PROVISIONING',
-        invitationLink: link.href,
+        ...(after.progress ? { progress: after.progress } : {}),
+        ...(secondLink && first.secondAdministrator
+          ? {
+              invitationLinks: [
+                { name: first.displayName, url: link.href },
+                {
+                  name: first.secondAdministrator.displayName,
+                  url: secondLink.href,
+                },
+              ],
+            }
+          : { invitationLink: link.href }),
       },
       { headers: noStore },
     );

@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 mod delivery;
+mod ptv_queries;
 mod quarantine;
 use delivery::{DeliveryClaim, DeliveryLease};
 
@@ -57,7 +58,7 @@ impl FleetFactAdmissionConsumer {
 
     pub async fn tick(&self, control: &PgPool, participant: &str, privacy: &str) -> Result<u64> {
         let mut consumed = 0;
-        for kind in ["CONTRACT_STATE_CALL", "RELATIONSHIP", "EXTERNAL_DECISION"] {
+        for kind in openpc_fact_service::facts::FactType::ALL.map(|kind| kind.as_str()) {
             let mut tx = control.begin().await.map_err(|_| rejected())?;
             context(&mut tx, participant, privacy).await?;
             let head: Option<String> = sqlx::query_scalar("select sequence::text from control.fleet_fact_admission_cursor where participant_id=$1::text::uuid and privacy_domain_id=$2::text::uuid and fact_type=$3")
@@ -170,5 +171,49 @@ pub async fn require_admitted(
         }
     }
     tx.rollback().await.map_err(|_| rejected())?;
+    Ok(())
+}
+
+/// Dynamic references come from the verified PTV index. Empty initialization
+/// contains no transaction or consumer acknowledgement to invent.
+pub async fn require_ptv_admitted(
+    control: &PgPool,
+    publication: &openpc_fact_service::ptv_publication::PtvIndexPublication,
+) -> Result<()> {
+    let index = publication.index();
+    let scope = index.scope();
+    if index.entry_count() == 0 {
+        return Ok(());
+    }
+    let mut tx = control.begin().await.map_err(|_| rejected())?;
+    context(&mut tx, &scope.participant_id, &scope.privacy_domain_id).await?;
+    require_ptv_admitted_in(&mut tx, publication).await?;
+    tx.rollback().await.map_err(|_| rejected())?;
+    Ok(())
+}
+
+/// Use the caller's scoped transaction when retaining installation sources.
+pub async fn require_ptv_admitted_in(
+    tx: &mut Transaction<'_, Postgres>,
+    publication: &openpc_fact_service::ptv_publication::PtvIndexPublication,
+) -> Result<()> {
+    let index = publication.index();
+    let scope = index.scope();
+    if index.entry_count() == 0 {
+        return Ok(());
+    }
+    for group in index.references().chunks(openpc_fact_service::facts::ptv_index::PAGE_SIZE) {
+        let references = serde_json::to_value(group).map_err(|_| rejected())?;
+        if ptv_queries::missing_references(
+            tx,
+            &scope.participant_id,
+            &scope.privacy_domain_id,
+            references,
+        )
+        .await
+        .map_err(|_| rejected())? {
+            return Err(rejected());
+        }
+    }
     Ok(())
 }

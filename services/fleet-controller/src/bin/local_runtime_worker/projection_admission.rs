@@ -154,6 +154,7 @@ mod tests {
         let plan_digest = Digest::of(&plan_cbor);
         let profile_id = "018f0000-0000-7000-8000-000000000406";
         let configuration = ActiveInvocationConfigurationV1 {
+            participant_scope: None,
             workload_scope: None,
             visibility_resources: Vec::new(),
             schema_version: "1.0".into(),

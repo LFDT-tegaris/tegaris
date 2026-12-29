@@ -1,3 +1,4 @@
+import { createRequire } from 'node:module';
 import { describe, expect, it } from 'vitest';
 import { getTableConfig, PgDialect } from 'drizzle-orm/pg-core';
 import {
@@ -9,7 +10,6 @@ import {
 } from './schema/root-expiry-recovery.js';
 import { platformRecoveryEnrollments, platformRecoveryCases } from './schema/platform-recovery.js';
 import { outboxEvents } from './schema/workflow.js';
-import { platformRecoveryApprovalOwnerReadDefinitions } from './schema/platform-recovery-source.js';
 import { controlOwnerRole } from './schema/common.js';
 import { authorityRoles } from './schema/authority-roles.js';
 import { platformEnvelopeScopes } from './schema/platform-envelope-scope.js';
@@ -26,122 +26,11 @@ import {
 } from './platform-recovery-guards.mjs';
 import { verifyConditionCases, verifyFunctionGrants } from './function-grants.js';
 import { discoveryCertificateRecoveryActions } from '../domain/discovery-certificate-recovery.js';
-import { platformRecoveryContinuationLeaseActions } from '../domain/platform-recovery-lease.js';
+import {
+  platformRecoveryContinuationLeaseActions,
+  platformRecoveryLeaseActions,
+} from '../domain/platform-recovery-lease.js';
 import { platformRecoveryResourceSql } from './platform-recovery-lease-guards.mjs';
-import { platformContextReadSql } from './platform-context-guards.mjs';
-import { platformContexts } from './schema/platform-context.js';
-
-it('isolates historical pending preparation reads without changing their owner or receipt checks', () => {
-  const policy = getTableConfig(outboxEvents).policies.find(
-    (p) => p.name === 'root_expiry_pending_preparation_outbox_source_read',
-  )!;
-  expect(policy.to).toEqual([controlOwnerRole]);
-  const leaf = new PgDialect().sqlToQuery(policy.using!).sql;
-  expect(leaf).toContain('openpc.platform_history_outbox_event_pending_preparation_read(');
-  expect(leaf).not.toContain('control.mutation_candidate');
-  const definition = platformRecoveryApprovalOwnerReadDefinitions(outboxEvents).find(
-    (d) => d.functionName === 'platform_history_outbox_event_pending_preparation_read',
-  )!;
-  for (const required of [
-    "pending.state='WITHDRAWING'",
-    "candidate.state='CONSUMED'",
-    "approval.state='APPROVED'",
-    "committed.terminal_state='COMMITTED'",
-    'scope.admission_digest=pending.predecessor_digest',
-    'pending.successor_digest=sha256(pending.successor_preimage)',
-    'evidence.evidence_cbor',
-    'evidence.evidence_digest',
-    'evidence.cose_sign1',
-  ])
-    expect(new PgDialect().sqlToQuery(definition.predicate).sql).toContain(required);
-  expect(definition.body).toContain('VOLATILE SECURITY INVOKER');
-  expect(definition.body).toContain('SET row_security=on');
-  expect(definition.body).toContain('TO openpc_control_owner;');
-  expect(definition.body).not.toContain('SECURITY DEFINER');
-  expect(definition.preamble).toContain('BEGIN RETURN false; END');
-});
-
-it('keeps Root visibility invoker-scoped behind a non-inline planning boundary', () => {
-  const policy = getTableConfig(platformContexts).policies.find(
-    (p) => p.name === 'platform_context_scoped_read',
-  )!;
-  const sql = new PgDialect().sqlToQuery(policy.using!).sql;
-  expect(sql).toContain('openpc.platform_context_scoped_read_current(');
-  expect(sql).not.toContain('authority_envelope');
-  expect(platformContextReadSql).toContain('LANGUAGE plpgsql STABLE SECURITY INVOKER');
-  expect(platformContextReadSql).toContain('SET row_security=on');
-  expect(platformContextReadSql).toContain(
-    "current_user='openpc_control_owner' AND openpc.matches_participant(p_owner)",
-  );
-  expect(platformContextReadSql).toContain(
-    'envelope.platform_context_id=p_root AND openpc.matches_participant(envelope.participant_id)',
-  );
-  expect(platformContextReadSql).toContain('FROM PUBLIC');
-  const grants = verifyFunctionGrants(platformContextReadSql, platformContextReadSql);
-  expect(grants).toContain('openpc_control_runtime');
-  expect(grants).not.toContain('openpc_backup_operator');
-});
-
-it('binds unused handoff bridge trust and proof reads to the exact live supersession', () => {
-  for (const table of [rootExpiryRecoveryTrust, rootExpiryRecoveryProofs]) {
-    const policy = getTableConfig(table).policies.find(
-      (p) => p.name === 'root_expiry_admin_receipt_prerequisite_read',
-    )!;
-    expect(policy.for).toBe('select');
-    const statement = new PgDialect().sqlToQuery(policy.using!).sql;
-    for (const bound of [
-      "source.source_purpose='ROOT_EXPIRY_RECOVERY'",
-      "source.document#>>'{uneffectedPredecessor,schema}'='pc.identity.platform-expired-uneffected-recovery'",
-      "source.document#>>'{uneffectedPredecessor,schemaVersion}'='1'",
-      "lease.intent->'supersession'=jsonb_build_object(",
-      "lease.state='ACTIVE'",
-      'lease.valid_until>clock_timestamp()',
-      "completed.state='COMPLETED'",
-      "source.document#>>'{source,receiptDigest}'='sha256:'||encode(completed.evidence_digest,'hex')",
-    ])
-      expect(statement).toContain(bound);
-  }
-});
-
-it('reads the unused handoff Root completion event only through its exact live lease', () => {
-  const policy = getTableConfig(outboxEvents).policies.find(
-    (p) => p.name === 'root_expiry_admin_receipt_prerequisite_read',
-  )!;
-  expect(policy.for).toBe('select');
-  const statement = new PgDialect().sqlToQuery(policy.using!).sql;
-  for (const bound of [
-    'openpc.matches_participant(',
-    'openpc.matches_privacy(',
-    'openpc.local_qa_runtime',
-    'ACT-IDENTITY_UPDATE_STEP_UP-V1',
-    "source.source_purpose='ROOT_EXPIRY_RECOVERY'",
-    "source.document#>>'{uneffectedPredecessor,schema}'='pc.identity.platform-expired-uneffected-recovery'",
-    "source.document#>>'{uneffectedPredecessor,schemaVersion}'='1'",
-    "lease.intent->'supersession'=jsonb_build_object(",
-    "lease.state='ACTIVE'",
-    'lease.valid_until>clock_timestamp()',
-    'root.authority_epoch=source.root_epoch',
-    'root.row_version=source.root_revision',
-    'custody.document_digest=receipt.enrollment_digest',
-    "receipt.state='COMPLETED'",
-    "source.document#>>'{source,receiptDigest}'='sha256:'||encode(receipt.evidence_digest,'hex')",
-    'local-root-expiry-recovery',
-    'openpc.identity.local-root-expiry-recovery.completed.v1',
-    'receipt.evidence_cbor',
-    'receipt.evidence_digest',
-    'receipt.evidence_cose',
-  ])
-    expect(statement).toContain(bound);
-  expect(statement).not.toContain('platform_scope_pending_root_bridge_current(');
-  expect(statement).not.toContain('platform_recovery_uneffected_source_current(');
-  expect(statement).not.toContain('set_config(');
-  const installation = platformRecoveryApprovalOwnerReadDefinitions(outboxEvents).find(
-    (d) => d.functionName === 'platform_history_outbox_event_root_source_read',
-  )!;
-  expect(new PgDialect().sqlToQuery(installation.predicate).sql).toContain(
-    "openpc.current_action_intent_id()='ACT-PARTICIPANTS_UPDATE_RESOURCE-V1'",
-  );
-});
 
 it('reads only the consumed preparation approval named by the current receiving continuation', () => {
   const branch = platformRecoveryResourceSql
@@ -423,10 +312,6 @@ describe('exact historical receipt witness visibility declaration', () => {
     expect(invoker).toContain("current_user='openpc_control_owner'");
     expect(invoker).toContain("enrollment.source_purpose='ROOT_EXPIRY_RECOVERY_CONTINUATION'");
     expect(invoker).toContain("enrollment.document->>'schemaVersion'='3'");
-    expect(invoker).toContain(
-      "enrollment.document#>>'{uneffectedPredecessor,schema}'='pc.identity.platform-expired-uneffected-recovery'",
-    );
-    expect(invoker).toContain("enrollment.document#>>'{uneffectedPredecessor,schemaVersion}'='1'");
     expect(invoker).toContain('openpc.platform_recovery_source_root_current(enrollment)');
     for (const action of platformRecoveryContinuationLeaseActions)
       expect(invoker).toContain(action);
@@ -438,11 +323,7 @@ describe('exact historical receipt witness visibility declaration', () => {
     expect(policy?.for).toBe('select');
     expect(policy?.to).toEqual([controlOwnerRole]);
     expect(policy?.using).toBeDefined();
-    const definition = platformRecoveryApprovalOwnerReadDefinitions(outboxEvents).find(
-      (d) => d.functionName === 'platform_history_outbox_event_root_source_read',
-    )!;
-    expect(new PgDialect().sqlToQuery(policy!.using!).sql).toContain(definition.functionName);
-    const statement = new PgDialect().sqlToQuery(definition.predicate).sql;
+    const statement = new PgDialect().sqlToQuery(policy!.using!).sql;
     for (const required of [
       'openpc.matches_participant(',
       'openpc.matches_privacy(',
@@ -473,11 +354,7 @@ describe('exact historical receipt witness visibility declaration', () => {
     );
     expect(policy?.for).toBe('select');
     expect(policy?.to).toEqual([controlOwnerRole]);
-    const definition = platformRecoveryApprovalOwnerReadDefinitions(outboxEvents).find(
-      (d) => d.functionName === 'platform_history_outbox_event_root_installation_read',
-    )!;
-    expect(new PgDialect().sqlToQuery(policy!.using!).sql).toContain(definition.functionName);
-    const statement = new PgDialect().sqlToQuery(definition.predicate).sql;
+    const statement = new PgDialect().sqlToQuery(policy!.using!).sql;
     for (const required of [
       'openpc.matches_participant(',
       'openpc.matches_privacy(',
@@ -509,6 +386,70 @@ describe('exact historical receipt witness visibility declaration', () => {
       /platform_recovery_(?:enrollment|case)|from control.outbox_event|platform_scope_pending_root_bridge_current|set_config\(|security definer|\b(?:insert|update|delete)\s+control\./iu,
     );
   });
+  it('anchors V3 installation history to the actual current original pending lineage without recursive outbox reads', () => {
+    const policy = getTableConfig(outboxEvents).policies.find(
+      (p) => p.name === 'root_expiry_admin_installation_receipt_read',
+    );
+    expect(policy?.for).toBe('select');
+    expect(policy?.to).toEqual([controlOwnerRole]);
+    const statement = new PgDialect().sqlToQuery(policy!.using!).sql;
+    for (const required of [
+      "custody.document->>'schemaVersion'='3'",
+      'pc.installation.local-root-expiry-pending-ancestry-custody.v3',
+      "trust.document->>'schemaVersion'=custody.document->>'schemaVersion'",
+      "trust.document->'rootAncestry' is not distinct from custody.document->'rootAncestry'",
+      "completed.intent->>'schemaVersion'='3'",
+      'LOCAL_ROOT_EXPIRY_PENDING_ANCESTRY_RECOVERY_ONLY',
+      "completed.intent->'rootAncestry'=custody.document->'rootAncestry'",
+      'openpc.root_expiry_pending_ancestry(scope.platform_context_id,to_jsonb(pending))',
+      "witness.value->>'rootEpoch'=root.authority_epoch::text",
+      "witness.value->>'rootRevision'=root.row_version::text",
+      "witness.value->>'rootDigest'='sha256:'||encode(scope.admission_digest,'hex')",
+      "witness.value->'receipts'->-1->>'recoveryId'=completed.recovery_id::text",
+      "witness.value->'receipts'->-1->>'enrollmentId'=completed.enrollment_id::text",
+      "witness.value->'receipts'->-1->>'activationOperationId'=completed.operation_id::text",
+      "witness.value->'receipts'->-1->>'receiptDigest'='sha256:'||encode(completed.evidence_digest,'hex')",
+      'ancestry.depth<32',
+      'receipt.evidence_cbor',
+      'receipt.evidence_digest',
+      'receipt.evidence_cose',
+    ])
+      expect(statement).toContain(required);
+    expect(statement).not.toMatch(
+      /from control.outbox_event|platform_scope_pending_root_ancestry|platform_scope_pending_root_bridge_current|set_config\(|\b(?:insert|update|delete)\s+control\./iu,
+    );
+  });
+  it.each([rootExpiryRecoveryTrust, rootExpiryRecoveryProofs, outboxEvents])(
+    'keeps genuine V3 receiving facts behind the existing live source and exact active lease',
+    (table) => {
+      const policy = getTableConfig(table).policies.find(
+        (p) => p.name === 'root_expiry_admin_receipt_prerequisite_read',
+      );
+      expect(policy?.for).toBe('select');
+      const statement = new PgDialect().sqlToQuery(policy!.using!).sql;
+      for (const required of [
+        "source.state='ACTIVE' and source.row_version=1",
+        'source.valid_until>clock_timestamp()',
+        "lease.state='ACTIVE'",
+        'lease.valid_until>clock_timestamp()',
+        'lease.enrollment_digest=source.document_digest',
+        'lease.activation_operation_id is not null',
+        "source.document#>>'{source,receiptDigest}'",
+        'LOCAL_ROOT_EXPIRY_PENDING_RECOVERY_ONLY',
+        'LOCAL_ROOT_EXPIRY_PENDING_ANCESTRY_RECOVERY_ONLY',
+        "custody.document->>'schemaVersion'='3'",
+        'pc.installation.local-root-expiry-pending-ancestry-custody.v3',
+        "intent->'pending'=custody.document->'pending'",
+        "intent->'rootAncestry'=custody.document->'rootAncestry'",
+        'root.authority_epoch=source.root_epoch and root.row_version=source.root_revision',
+      ])
+        expect(statement).toContain(required);
+      expect(statement).not.toMatch(
+        /platform_scope_pending_root_ancestry|platform_scope_pending_root_bridge_current|openpc\.root_expiry_pending_ancestry\(|set_config\(|\b(?:insert|update|delete)\s+control\./iu,
+      );
+      for (const action of platformRecoveryLeaseActions) expect(statement).toContain(action);
+    },
+  );
   it('keeps source and lease policy dependencies scoped and the historical branch read-only', () => {
     for (const table of [platformRecoveryEnrollments, platformRecoveryCases]) {
       const policies = getTableConfig(table).policies.filter(
@@ -520,7 +461,6 @@ describe('exact historical receipt witness visibility declaration', () => {
         const statement = new PgDialect().sqlToQuery(policy.using).sql;
         const pendingApprovalHistory =
           policy.name === 'platform_prepare_approval_continuation_history_read';
-        const liveLease = policy.name === 'platform_recovery_continuation_lease_source_read';
         const scopedSource =
           policy.name.startsWith('platform_recovery_continuation_') || pendingApprovalHistory;
         if (scopedSource) {
@@ -555,25 +495,6 @@ describe('exact historical receipt witness visibility declaration', () => {
             ])
               expect(statement).toContain(required);
           }
-          if (liveLease) {
-            for (const required of [
-              'source.row_version=',
-              'source.document_digest=',
-              '"state"=\'ACTIVE\'',
-              '"valid_from"<=clock_timestamp()',
-              '"valid_until">clock_timestamp()',
-              '"valid_until"<=source.valid_until',
-              "source.source_purpose='ROOT_EXPIRY_RECOVERY' and source.document->>'schemaVersion'='2'",
-              'uneffectedPredecessor,intentDigest',
-              'uneffectedPredecessor,preparationOperationId',
-              'uneffectedPredecessor,preparationApprovalId',
-              '"intent_digest"=sha256(convert_to(openpc.signing_canonical_json(',
-              '"activation_evidence_digest"=sha256(',
-              'octet_length(',
-              'jsonb_array_length(',
-            ])
-              expect(statement).toContain(required);
-          }
           expect(statement).not.toMatch(
             /set_config\(|openpc\.platform_recovery_(?:envelope_current|continuation_current)\(/iu,
           );
@@ -590,7 +511,7 @@ describe('exact historical receipt witness visibility declaration', () => {
             ...(scopedSource
               ? ['current_action_intent_id', 'platform_recovery_continuation_root_matches']
               : []),
-            ...(pendingApprovalHistory || liveLease ? ['signing_canonical_json'] : []),
+            ...(pendingApprovalHistory ? ['signing_canonical_json'] : []),
           ]).toContain(name);
       }
     }
@@ -771,4 +692,22 @@ it('adds only filtered V3 immutable outbox metadata and preserves the ordinary s
   expect(scopeSql).toContain('openpc.matches_privacy(');
   expect(scopeSql).toContain('ACT-PARTICIPANTS_UPDATE_RESOURCE-V1');
   expect(scopeSql).toContain('then false else exists(select 1 from control.authority_envelope');
+});
+
+it('routes the Core pending bridge through the exact historical reader while retaining the original direct V2 branch', () => {
+  const { platformScopeReplacementGuardsSql: sql } = createRequire(import.meta.url)(
+    './platform-scope-replacement-guards.mjs',
+  ) as { platformScopeReplacementGuardsSql: string };
+  const own = sql
+    .split('CREATE OR REPLACE FUNCTION openpc.platform_scope_pending_root_bridge_current(')[1]!
+    .split('END $$;')[0]!;
+  expect(own).toContain(
+    'ancestry:=openpc.platform_scope_pending_root_ancestry(r.platform_context_id,to_jsonb(r));',
+  );
+  expect(own).toContain("ancestry->>'rootEpoch'=next_epoch::text");
+  expect(own).toContain("ancestry->>'rootRevision'=next_revision::text");
+  expect(own).toContain("ancestry->>'rootDigest'='sha256:'||encode(next_digest,'hex')");
+  expect(own).toContain("e.document->>'schemaVersion'='2'");
+  expect(own).toContain('next_epoch=r.predecessor_epoch+1');
+  expect(own).toContain('next_revision=r.expected_root_revision+1');
 });

@@ -1,18 +1,39 @@
+import { renderPolicyActivationContinuityMigration } from './cigl/successor-function-migration.mjs';
+import { discoveryCredentialTransitionSql } from './discovery-guards.mjs';
 import {
-  expiredCredentialDenialProvenanceSql,
-  expiredCredentialDenialAdmissionSql,
-  expiredCredentialDenialIssuanceSql,
-} from './expired-credential-denial-guards.mjs';
-import { expiredDenialHandoverGuardsSql } from './expired-denial-handover-guards.mjs';
-import { expiredActivationGuardsSql } from './expired-activation-guards.mjs';
-import { activationMaintenanceGuardsSql } from './activation-maintenance-guards.mjs';
+  credentialWithdrawalSql,
+  credentialCurrentProofSql,
+  credentialHeadSql,
+  credentialRestoreSql,
+  credentialRecoverySql,
+} from './target-disposition/credential-guards.mjs';
+import { providerBindingRenewalMigration } from './ptv/binding-renewal-migration.mjs';
+import { runtimeWorkInputGuardsSql } from './runtime-work-input-guards.mjs';
+import { ptvFactProfileGuardsSql } from './ptv/fact-profile-guards.mjs';
+import { runtimeCeilingGuardsSql } from '../../../identity-service/src/db/runtime-ceiling-guards.mjs';
+import { ptvRecipientPolicyValidationSql } from './ptv/recipient-guards.mjs';
+import { ptvReceiverGuardsSql } from './ptv/receiver-guards.mjs';
+import { ptvSourceReadGuardsSql } from './ptv/source-read-guards.mjs';
+import { ptvFactDeliveryMigration } from './ptv/fact-delivery-migration.mjs';
+import {
+  extractFunctions,
+  renderCiglSuccessorFunctions,
+  renderCiglConfigurationTransitionFunctions,
+  publishNewCiglFunctionMigration,
+  renderRuntimeRetryRefreshMigration,
+  renderRuntimeRestoredRetryMigration,
+} from './cigl/successor-function-migration.mjs';
 import { runtimeArtifactRetirementAdmissionSql } from '../evidence/runtime-artifact-retirement-admission.mjs';
 import { runtimeArtifactDispositionGuardsSql } from '../evidence/runtime-artifact-disposition-guards.mjs';
 import { notificationCompletionWorkerRegistrationSql } from '../notifications/completion-worker-registration.mjs';
 import { notificationAsyncWorkerGuardsSql } from '../notifications/async-worker-guards.mjs';
 import { notificationCompletionDispositionRegistrationSql } from '../notifications/completion-disposition-registration.mjs';
 import { workItemLifecycleGuardsSql } from '../../../identity-service/src/db/work-item-receipt-guards.mjs';
-import { targetDispositionRegistrationSql } from './target-disposition/registration.mjs';
+import {
+  targetDispositionRegistrationSql,
+  targetDispositionOwnerAssertionSql,
+} from './target-disposition/registration.mjs';
+import { targetDispositionReceiptSql } from './target-disposition/receipt-guards.mjs';
 import { runtimeArtifactRetirementGuardsSql } from '../evidence/runtime-artifact-retirement-guards.mjs';
 import { runtimeArtifactUseGuardsSql } from '../evidence/runtime-artifact-use-guards.mjs';
 import { runtimeArtifactSourceGuardsSql } from '../evidence/runtime-artifact-source-guards.mjs';
@@ -91,6 +112,7 @@ import { protectedRemoteCustodyGuardsSql } from '../evidence/protected-remote-cu
 import { protectedRemoteArchiveSourceSql } from '../evidence/protected-remote-archive-guards.mjs';
 import { evidenceDeletionGuardsSql } from '../evidence/deletion-guards.mjs';
 import { runtimeInputGuardsSql } from './runtime-input-guards.mjs';
+import { runtimeProjectionGuardsSql } from './runtime-activation/projection-guards.mjs';
 import { runtimeArtifactFenceSql } from '../evidence/runtime-artifact-fence.mjs';
 import { runtimeArtifactReferenceGuardsSql } from '../evidence/runtime-artifact-reference-guards.mjs';
 import { preparationGuardsSql, contractRegistrationGuardsSql } from './preparation-guards.mjs';
@@ -109,6 +131,7 @@ import { storeRetirementDeliveryGuardsSql } from '../evidence/store-retirement-d
 import { sourceDispatchGuardsSql } from './source-dispatch-guards.mjs';
 import { contractAdministrationGuardsSql } from './contract-administration-guards.mjs';
 import { deploymentReservationGuardsSql } from './deployment/reservation-guards.mjs';
+import { deploymentHandoffGuardsSql } from './deployment/handoff-guards.mjs';
 import { deploymentRejectionGuardsSql } from './deployment/rejection-guards.mjs';
 import { deploymentPolicyGuardsSql } from './deployment/policy-guards.mjs';
 import { deploymentIntentGuardsSql } from './deployment/intent-guards.mjs';
@@ -118,21 +141,106 @@ import { ciglGrantGuardsSql } from './cigl/grant-guards.mjs';
 import { ciglAnalysisGuardsSql } from './cigl/analysis-guards.mjs';
 import { ciglProfileGuardsSql } from './cigl/profile-guards.mjs';
 import { ciglDependencyGuardsSql } from './cigl/dependency-guards.mjs';
-import { ciglActivationGuardsSql } from './cigl/activation-guards.mjs';
-import { runtimeTargetProfileBindingGuardsSql } from './runtime-profile/guards.mjs';
+import { activationIdentitySql, activationWithdrawalSql, ciglActivationGuardsSql } from './cigl/activation-guards.mjs';
+import { undeliveredConfirmationRecoverySql } from './target-disposition/undelivered-confirmation-guards.mjs';
+import { targetDispositionAdmissionSql } from './target-disposition/admission-guards.mjs';
+import { targetDispositionIssuanceSql } from './target-disposition/issuance-guards.mjs';
 import { deploymentAssociationGuardsSql } from '../../../participant-service/src/domain/deployment-association-guards.mjs';
 import { readFile, readdir, writeFile } from 'node:fs/promises';
 import { verifyConditionCases } from '../../../identity-service/src/db/function-grants.ts';
+import { ptvDataRefreshGuardsSql } from './ptv/data-refresh-guards.mjs';
+import { targetDispositionCurrentSourcesSql } from './target-disposition/restore-source-guards.mjs';
 
+import { targetDispositionRestoreSql } from './target-disposition/restore-guards.mjs';
+const arguments_ = process.argv.slice(2);
+const undeliveredArgument = arguments_[0]?.match(
+  /^--undelivered-activation-only=([0-9]{4}_undelivered_activation(?:_chain|_retry)?\.sql)$/u,
+);
+const activationIdentityArgument = arguments_[0]?.match(
+  /^--activation-identity-only=([0-9]{4}_activation_identity\.sql)$/u,
+);
+const featureArgument = arguments_[0]?.match(/^--independent-features=([0-9]{4}_independent_runtime_features\.sql)$/u);
+const activationContinuityArgument = arguments_[0]?.match(
+  /^--policy-activation-continuity-only=([0-9]{4}_policy_activation_continuity\.sql)$/u,
+);
+const runtimeDataRestorationArgument = arguments_[0]?.match(
+  /^--runtime-data-restoration-only=([0-9]{4}_runtime_data_restoration\.sql)$/u,
+);
+const credentialRecoveryArgument = arguments_[0]?.match(
+  /^--credential-recovery-functions-only=([0-9]{4}_[a-z0-9_]+\.sql)$/u,
+);
+const credentialRenewalArgument = arguments_[0]?.match(
+  /^--credential-renewal-only=([0-9]{4}_runtime_credential_renewal\.sql)$/u,
+);
+const rpcProvenanceArgument = arguments_[0]?.match(
+  /^--rpc-provenance-only=([0-9]{4}_rpc_archive_refresh_custody\.sql)$/u,
+);
+const retryRefreshArgument = arguments_[0]?.match(
+  /^--runtime-retry-refresh-only=([0-9]{4}_runtime_retry_refresh_source\.sql)$/u,
+);
+const retryHistoryArgument = arguments_[0]?.match(
+  /^--runtime-retry-history-only=([0-9]{4}_runtime_retry_acknowledged_history\.sql)$/u,
+);
+const providerBindingArgument = arguments_[0]?.match(
+  /^--provider-binding-renewal-only=([0-9]{4}_provider_binding_renewal\.sql)$/u,
+);
+const acknowledgementReplayArgument = arguments_[0]?.match(
+  /^--target-disposition-ack-replay-only=([0-9]{4}_target_disposition_ack_replay\.sql)$/u,
+);
+const ptvAudienceArgument = arguments_[0]?.match(
+  /^--ptv-audience-only=([0-9]{4}_ptv_explicit_audience\.sql)$/u,
+);
+const ptvFactsArgument = arguments_[0]?.match(
+  /^--ptv-facts-only=([0-9]{4}_ptv_fact_delivery\.sql)$/u,
+);
+const ptvReceiverArgument = arguments_[0]?.match(
+  /^--ptv-receiver-only=([0-9]{4}_ptv_receiver_rule\.sql)$/u,
+);
+const ptvProfileArgument = arguments_[0]?.match(
+  /^--ptv-profile-only=([0-9]{4}_ptv_source_profile\.sql)$/u,
+);
+const ptvActivationArgument = arguments_[0]?.match(
+  /^--ptv-activation-only=([0-9]{4}_ptv_activation_inputs\.sql)$/u,
+);
+const ptvProviderFenceArgument = arguments_[0]?.match(
+  /^--ptv-provider-fence-only=([0-9]{4}_ptv_provider_fence\.sql)$/u,
+);
+const ptvRefreshArgument = arguments_[0]?.match(
+  /^--ptv-refresh-only=([0-9]{4}_ptv_data_refresh\.sql)$/u,
+);
+const scopedArgument = arguments_[0]?.match(
+  /^--cigl-successor-functions-only=([0-9]{4}_[a-z0-9_]+\.sql)$/u,
+);
+const transitionArgument = arguments_[0]?.match(
+  /^--cigl-configuration-transition-functions-only=([0-9]{4}_[a-z0-9_]+\.sql)$/u,
+);
+if (
+  arguments_.length &&
+  (arguments_.length !== 1 ||
+    (!featureArgument && !activationIdentityArgument && !undeliveredArgument &&
+      !activationContinuityArgument &&
+      !runtimeDataRestorationArgument &&
+      !credentialRecoveryArgument &&
+      !credentialRenewalArgument &&
+      !rpcProvenanceArgument &&
+      !retryHistoryArgument &&
+      !retryRefreshArgument &&
+      !providerBindingArgument &&
+      !acknowledgementReplayArgument &&
+      !scopedArgument &&
+      !transitionArgument &&
+      !ptvReceiverArgument &&
+      !ptvAudienceArgument &&
+      !ptvFactsArgument &&
+      !ptvActivationArgument &&
+      !ptvRefreshArgument &&
+      !ptvProviderFenceArgument &&
+      !ptvProfileArgument))
+)
+  throw new Error('Unsupported control migration generation arguments');
 const marker = '-- OPENPC CONTROL-API SECURITY TAIL';
 const preludeBegin = '-- OPENPC CONTROL-API REFERENCE PRELUDE';
 const preludeEnd = '-- END OPENPC CONTROL-API REFERENCE PRELUDE';
-const generationArguments = process.argv.slice(2);
-if (
-  generationArguments.length > 1 ||
-  (generationArguments.length === 1 && generationArguments[0] !== '--operations-source-only')
-)
-  throw new Error('Unsupported security-tail generation arguments');
 const directory = new URL('../../../../migrations/postgres/control-api/', import.meta.url);
 const migrations = (await readdir(directory))
   .filter((name) => /^[0-9]{4}_.*\.sql$/u.test(name))
@@ -141,30 +249,268 @@ const latest = migrations.at(-1);
 if (latest === undefined) throw new Error('control-api migration missing');
 const path = new URL(latest, directory);
 const source = await readFile(path, 'utf8');
-if (generationArguments[0] === '--operations-source-only') {
-  // Drizzle creates the journal entry and empty custom migration first. This
-  // lane emits only the changed source owner, leaving applied bytes untouched.
-  const journal = JSON.parse(await readFile(new URL('meta/_journal.json', directory), 'utf8'));
-  if (
-    !/^[0-9]{4}_public_operations_source_v1\.sql$/u.test(latest) ||
-    journal.entries?.at(-1)?.tag !== latest.slice(0, -4)
-  )
-    throw new Error('A new latest Drizzle public-source custom migration is required');
-  const generated = `-- Generated from configuration/operations/source-authentication-guards.mjs.\n${operationsSourceAuthenticationGuardsSql.trim()}\n`;
-  if (source !== generated) {
-    const empty = source.replace(/^\s*--[^\n]*(?:\n|$)/gmu, '').trim() === '';
-    if (!empty) throw new Error('Existing migration bytes are immutable; create a new migration');
-    await writeFile(path, generated, 'utf8');
-  }
-  process.exit(0);
-}
-
 const withoutPrelude = source.startsWith(preludeBegin)
   ? source.slice(source.indexOf(preludeEnd) + preludeEnd.length).trimStart()
   : source;
 const base = withoutPrelude.includes(marker)
   ? withoutPrelude.slice(0, withoutPrelude.indexOf(marker)).trimEnd()
   : withoutPrelude.trimEnd();
+if (credentialRecoveryArgument) {
+  if (
+    latest !== credentialRecoveryArgument[1] ||
+    source.includes(marker) ||
+    base.trim() !== '-- Runtime credential delivery recovery.'
+  )
+    throw new Error('Credential recovery requires the exact new function-only migration');
+  await writeFile(
+    path,
+    `${marker}\nSET ROLE openpc_control_owner;\n${discoveryCredentialTransitionSql}\n${credentialRecoverySql}\n${credentialHeadSql}\n${targetDispositionOwnerAssertionSql}\n`,
+  );
+  process.exit(0);
+}
+if (credentialRenewalArgument) {
+  if (
+    latest !== credentialRenewalArgument[1] ||
+    source.includes(marker) ||
+    base.trim() !== '-- Runtime credential serving handover.'
+  )
+    throw new Error('Credential renewal requires the exact new function-only migration');
+  await writeFile(
+    path,
+    `${marker}\nSET ROLE openpc_control_owner;\n${discoveryCredentialTransitionSql}\n${credentialWithdrawalSql}\n${credentialCurrentProofSql}\n${credentialHeadSql}\n${credentialRestoreSql}\n${targetDispositionOwnerAssertionSql}\n`,
+  );
+  process.exit(0);
+}
+if (rpcProvenanceArgument) {
+  if (
+    latest !== rpcProvenanceArgument[1] ||
+    source.includes(marker) ||
+    base.trim() !== '-- RPC archive refresh custody guard.'
+  )
+    throw new Error('RPC provenance requires the exact new function-only migration');
+  await writeFile(path, `${marker}\nSET ROLE openpc_control_owner;\n${rpcProvenanceGuardsSql}\n`);
+  process.exit(0);
+}
+if (featureArgument) {
+  const migrationSql = [
+    marker, 'SET ROLE openpc_control_owner;', ptvRecipientPolicyValidationSql.trim(),
+    ...extractFunctions([runtimeCeilingGuardsSql, ptvDataRefreshGuardsSql],
+      ['check_runtime_ceiling_receipt', 'guard_runtime_data_refresh_observation']),
+    renderCiglConfigurationTransitionFunctions(ciglActivationGuardsSql).trim(),
+  ].join('\n\n') + '\n';
+  verifyConditionCases(migrationSql);
+  await publishNewCiglFunctionMigration(directory, latest, source, featureArgument[1], migrationSql,
+    { allowRetainedUnjournaled: true });
+  process.exit(0);
+}
+if (activationIdentityArgument) {
+  const migrationSql = `${marker}\nSET ROLE openpc_control_owner;\n${activationIdentitySql}\n${renderCiglConfigurationTransitionFunctions(ciglActivationGuardsSql)}`;
+  verifyConditionCases(migrationSql);
+  await publishNewCiglFunctionMigration(directory, latest, source, activationIdentityArgument[1], migrationSql,
+    { allowRetainedUnjournaled: true });
+  process.exit(0);
+}
+if (activationContinuityArgument) {
+  if (
+    latest !== activationContinuityArgument[1] ||
+    source.includes(marker) ||
+    base.replace(/--[^\n]*/gu, '').trim()
+  )
+    throw Error('Policy activation continuity requires the exact new empty custom migration');
+  const migrationSql = `${marker}\n${renderPolicyActivationContinuityMigration(ciglActivationGuardsSql, runtimeGenerationRetryGuardsSql)}`;
+  verifyConditionCases(migrationSql);
+  await publishNewCiglFunctionMigration(
+    directory,
+    latest,
+    source,
+    activationContinuityArgument[1],
+    migrationSql,
+    { allowRetainedUnjournaled: true },
+  );
+  process.exit(0);
+}
+if (retryRefreshArgument) {
+  if (latest !== retryRefreshArgument[1] || source.includes(marker))
+    throw new Error('Runtime retry refresh requires the exact new custom migration');
+  const migrationSql = `${marker}\n${renderRuntimeRetryRefreshMigration(base, runtimeGenerationRetryGuardsSql)}`;
+  verifyConditionCases(migrationSql);
+  await publishNewCiglFunctionMigration(
+    directory,
+    latest,
+    source,
+    retryRefreshArgument[1],
+    migrationSql,
+    { allowRetainedUnjournaled: '0199_cigl_no_effect_successor_retry.sql' },
+  );
+  process.exit(0);
+}
+if (retryHistoryArgument) {
+  if (latest !== retryHistoryArgument[1] || source.includes(marker))
+    throw new Error('Runtime retry history requires the exact new custom migration');
+  const migrationSql = `${marker}\nSET ROLE openpc_control_owner;\n${renderRuntimeRestoredRetryMigration(base, runtimeGenerationRetryGuardsSql)}`;
+  verifyConditionCases(migrationSql);
+  await publishNewCiglFunctionMigration(
+    directory,
+    latest,
+    source,
+    retryHistoryArgument[1],
+    migrationSql,
+  );
+  process.exit(0);
+}
+if (undeliveredArgument) {
+  if (latest !== undeliveredArgument[1] || !base.includes('Custom SQL migration') ||
+    source.includes(marker) || base.replace(/--[^\n]*/gu, '').trim())
+    throw new Error('Undelivered activation requires the exact empty custom migration');
+  const retry = renderRuntimeRestoredRetryMigration(base, runtimeGenerationRetryGuardsSql);
+  const migration = `${marker}\nSET ROLE openpc_control_owner;\n${activationWithdrawalSql}\n${undeliveredConfirmationRecoverySql}\n${targetDispositionAdmissionSql}\n${targetDispositionIssuanceSql}\n${retry}\n${targetDispositionOwnerAssertionSql}\n`;
+  verifyConditionCases(migration);
+  await writeFile(path, migration);
+  process.exit(0);
+}
+if (runtimeDataRestorationArgument) {
+  if (
+    latest !== runtimeDataRestorationArgument[1] ||
+    source.includes(marker) ||
+    !base.includes('Custom SQL migration') ||
+    base.replace(/--[^\n]*/gu, '').trim()
+  )
+    throw new Error('Runtime data restoration requires the exact empty custom migration');
+  const migration = `${marker}\nSET ROLE openpc_control_owner;\n${targetDispositionRestoreSql}\n${targetDispositionCurrentSourcesSql}\n${targetDispositionReceiptSql}\n${targetDispositionOwnerAssertionSql}\nSELECT openpc.assert_runtime_target_disposition_owner();\n`;
+  verifyConditionCases(migration);
+  await writeFile(path, migration);
+  process.exit(0);
+}
+if (providerBindingArgument) {
+  if (latest !== providerBindingArgument[1] || source.includes(marker))
+    throw new Error('Provider binding renewal requires the exact new custom migration');
+  await writeFile(path, providerBindingRenewalMigration(base, marker));
+  process.exit(0);
+}
+if (acknowledgementReplayArgument) {
+  if (
+    latest !== acknowledgementReplayArgument[1] ||
+    source.includes(marker) ||
+    !base.includes('Custom SQL migration') ||
+    base.replace(/--[^\n]*/gu, '').trim()
+  )
+    throw new Error(
+      'Acknowledgement replay projection requires the exact new empty custom migration',
+    );
+  await writeFile(
+    path,
+    `${marker}\nSET ROLE openpc_control_owner;\n${targetDispositionReceiptSql}\n${targetDispositionOwnerAssertionSql}\n`,
+  );
+  process.exit(0);
+}
+if (ptvAudienceArgument) {
+  if (
+    latest !== ptvAudienceArgument[1] ||
+    source.includes(marker) ||
+    !base.includes('Custom SQL migration') ||
+    base.replace(/--[^\n]*/gu, '').trim()
+  )
+    throw new Error('PTV audience projection requires the exact new empty custom migration');
+  await writeFile(
+    path,
+    `${marker}\nSET ROLE openpc_control_owner;\n${ptvReceiverGuardsSql}\n${ptvFactProfileGuardsSql}\n${ptvSourceReadGuardsSql}\n${targetDispositionRegistrationSql}\n`,
+  );
+  process.exit(0);
+}
+if (ptvFactsArgument) {
+  if (latest !== ptvFactsArgument[1] || source.includes(marker))
+    throw new Error('PTV delivery projection requires the exact new migration');
+  await writeFile(path, ptvFactDeliveryMigration(base, marker));
+  process.exit(0);
+}
+if (ptvProfileArgument) {
+  if (latest !== ptvProfileArgument[1] || source.includes(marker))
+    throw new Error('PTV profile projection requires the exact new migration');
+  if (
+    base.trim() !==
+    'ALTER TABLE "control"."contract_method_policy" ADD COLUMN "ptv_fact_admission_profile" jsonb;'
+  )
+    throw new Error('Unexpected PTV profile migration schema');
+  await writeFile(
+    path,
+    `${marker}\nSET ROLE openpc_control_owner;\n${base}\n${ptvFactProfileGuardsSql}\n${runtimeInputGuardsSql}\n`,
+  );
+  process.exit(0);
+}
+if (ptvActivationArgument) {
+  if (latest !== ptvActivationArgument[1] || source.includes(marker))
+    throw new Error('PTV activation projection requires the exact new migration');
+  if (
+    base.trim() !==
+    'ALTER TABLE "control"."runtime_configuration_generation" ALTER COLUMN "projection_plan_id" DROP NOT NULL;'
+  )
+    throw new Error('Unexpected PTV activation migration schema');
+  await writeFile(
+    path,
+    `${marker}\nSET ROLE openpc_control_owner;\n${base}\n${runtimeProjectionGuardsSql}\n${ciglActivationGuardsSql}\n${targetDispositionRegistrationSql}\n`,
+  );
+  process.exit(0);
+}
+if (ptvProviderFenceArgument) {
+  if (
+    latest !== ptvProviderFenceArgument[1] ||
+    source.includes(marker) ||
+    base.trim() !== '-- PTV current provider digest representation correction.'
+  )
+    throw new Error('PTV provider fence requires the exact new function-only migration');
+  await writeFile(
+    path,
+    `${marker}\nSET ROLE openpc_control_owner;\n${targetDispositionRegistrationSql}\n`,
+  );
+  process.exit(0);
+}
+if (ptvRefreshArgument) {
+  if (latest !== ptvRefreshArgument[1] || source.includes(marker))
+    throw new Error('PTV refresh projection requires the exact new migration');
+  const statements = base
+    .split('--> statement-breakpoint')
+    .map((value) => value.trim())
+    .filter(Boolean);
+  if (
+    statements.length !== 6 ||
+    statements.some(
+      (value) =>
+        !value.includes('"control"."runtime_data_refresh_observation"') ||
+        !/^(CREATE TABLE|ALTER TABLE|CREATE POLICY) /u.test(value),
+    )
+  )
+    throw new Error('Unexpected PTV refresh migration schema');
+  await writeFile(
+    path,
+    `${marker}\nSET ROLE openpc_control_owner;\n${base}\n${ptvDataRefreshGuardsSql}\n`,
+  );
+  process.exit(0);
+}
+if (ptvReceiverArgument) {
+  if (latest !== ptvReceiverArgument[1] || source.includes(marker))
+    throw new Error('Receiver projection requires the exact new migration');
+  const statements = base
+    .split('--> statement-breakpoint')
+    .map((value) => value.trim())
+    .filter(Boolean);
+  if (
+    statements.length !== 2 ||
+    statements.some(
+      (value) =>
+        !/^ALTER TABLE "control"\."contract_method_policy" ADD COLUMN "ptv_(?:receiver_rule|recipient_policy)" jsonb;$/u.test(
+          value,
+        ),
+    ) ||
+    !base.includes('"ptv_receiver_rule"') ||
+    !base.includes('"ptv_recipient_policy"')
+  )
+    throw new Error('Unexpected receiver migration schema');
+  await writeFile(
+    path,
+    `${marker}\nSET ROLE openpc_control_owner;\n${base}\n${ptvReceiverGuardsSql}`,
+  );
+  process.exit(0);
+}
 // Drizzle's new FKs run before the security tail. Restore only the referenced
 // columns for DDL; each owning tail revokes the temporary privilege again.
 const referenceGrants = [
@@ -178,16 +524,8 @@ const referenceGrants = [
     ? 'GRANT REFERENCES(participant_id,privacy_domain_id,environment_id,generation_id) ON control.operations_generation TO openpc_control_owner;'
     : '',
 ].filter(Boolean);
-// FK validation runs as the referenced table's real schema owner. Leave RLS
-// enabled and every runtime policy intact; the owning tail restores FORCE in
-// the same atomic migration before any catalogue change becomes visible.
-const referenceOwnerValidation =
-  /REFERENCES "control"\."runtime_expired_activation_denial"\(/u.test(base)
-    ? ['ALTER TABLE control.runtime_expired_activation_denial NO FORCE ROW LEVEL SECURITY;']
-    : [];
-const referencePreludeStatements = [...referenceGrants, ...referenceOwnerValidation];
-const referencePrelude = referencePreludeStatements.length
-  ? `${preludeBegin}\n${referencePreludeStatements.join('\n')}\n${preludeEnd}\n`
+const referencePrelude = referenceGrants.length
+  ? `${preludeBegin}\n${referenceGrants.join('\n')}\n${preludeEnd}\n`
   : '';
 const tables = [
   'privacy_explorer_profile',
@@ -206,7 +544,6 @@ const tables = [
   'provider_probe_observation',
   'indexer_profile',
   'runtime_target',
-  'runtime_target_profile_binding',
   'runtime_target_connection',
   'projection_plan',
   'runtime_configuration_generation',
@@ -216,6 +553,7 @@ const tables = [
   'runtime_route_publication',
   'deployment_address_reservation',
   'deployment_address_claim',
+  'deployment_handoff_envelope',
   'deployment_policy',
   'deployment_intent',
   'native_value_authorization',
@@ -239,12 +577,12 @@ const mutable = tables
       ![
         'runtime_activation_observation',
         'runtime_target_connection',
-        'runtime_target_profile_binding',
         'runtime_configuration_input',
         'provider_probe_observation',
         'runtime_route_publication',
         'deployment_address_reservation',
         'deployment_address_claim',
+        'deployment_handoff_envelope',
         'deployment_result',
         'native_value_authorization',
         'cigl_settings',
@@ -262,15 +600,19 @@ const mutable = tables
   )
   .map((table) => `"control"."${table}"`)
   .join(', ');
+const readinessSql = await readFile(new URL('./operations/readiness.sql', import.meta.url), 'utf8');
+const retryCurrentSql = await readFile(new URL('./operations/provider-retry-current.sql', import.meta.url), 'utf8');
 const tail = `${marker}
 ${preparationGuardsSql}
 ${contractRegistrationGuardsSql}
 ${discoveryGuardsSql}
 ${explorerProfileGuardsSql}
+${await readFile(new URL('./privacy-explorer/reader-approval.sql', import.meta.url), 'utf8')}
 ${explorerCustodyGuardsSql}
 ${contractAdministrationGuardsSql}
 ${deploymentRejectionGuardsSql}
 ${deploymentReservationGuardsSql}
+${deploymentHandoffGuardsSql}
 ${deploymentPolicyGuardsSql}
 ${deploymentIntentGuardsSql}
 ${nativeValueGuardsSql}
@@ -280,7 +622,6 @@ ${ciglAnalysisGuardsSql}
 ${ciglProfileGuardsSql}
 ${ciglDependencyGuardsSql}
 ${ciglActivationGuardsSql}
-${runtimeTargetProfileBindingGuardsSql}
 ${deploymentAssociationGuardsSql}
 ${runtimeArtifactRetirementGuardsSql}
 -- Native callers may observe denial and verify historical source proof only.
@@ -296,7 +637,10 @@ GRANT EXECUTE ON FUNCTION openpc.runtime_artifact_retirement_digest(control.runt
 ${runtimeArtifactUseGuardsSql}
 ${runtimeArtifactSourceGuardsSql}
 ${runtimeArtifactMaterializationGuardsSql}
+${ptvFactProfileGuardsSql}
 ${runtimeInputGuardsSql}
+${runtimeWorkInputGuardsSql}
+${runtimeProjectionGuardsSql}
 ${runtimeArtifactFenceSql}
 ${runtimeGenerationRetryGuardsSql}
 ${runtimeArtifactReferenceGuardsSql}
@@ -308,10 +652,6 @@ REVOKE ALL ON ${qualified} FROM "openpc_control_runtime", "openpc_control_worker
 GRANT SELECT, INSERT, UPDATE ON ${mutable} TO "openpc_control_runtime";
 GRANT SELECT ON "control"."runtime_activation_observation" TO "openpc_control_runtime";
 GRANT SELECT ON "control"."runtime_target_connection" TO "openpc_control_runtime";
-GRANT SELECT, INSERT ON control.runtime_target_profile_binding TO openpc_control_runtime;
--- Identity's installed login inherits openpc_control_runtime. Its login is
--- created after Control DDL, so refer to the existing runtime group here.
-GRANT SELECT ON control.runtime_target_profile_binding TO openpc_control_reader,openpc_control_worker;
 GRANT SELECT ON "control"."provider_probe_observation" TO "openpc_control_runtime";
 GRANT SELECT ON "control"."runtime_route_publication" TO "openpc_control_runtime";
 GRANT SELECT ON "control"."deployment_address_reservation" TO "openpc_control_runtime";
@@ -340,7 +680,10 @@ GRANT INSERT ON "control"."runtime_route_publication" TO "openpc_control_worker"
 GRANT INSERT, UPDATE ON "control"."provider_probe_observation" TO "openpc_control_worker";
 GRANT INSERT, UPDATE ON "control"."deployment_address_reservation" TO "openpc_control_worker";
 GRANT INSERT ON "control"."deployment_result" TO "openpc_control_worker";
-GRANT SELECT ON ${qualified} TO "openpc_control_reader";
+GRANT SELECT ON ${tables
+  .filter((table) => table !== 'deployment_handoff_envelope')
+  .map((table) => `"control"."${table}"`)
+  .join(', ')} TO "openpc_control_reader";
 ${runtimeArtifactPayloadGrantsSql}
 CREATE OR REPLACE FUNCTION openpc.reject_runtime_activation_observation_mutation()
 RETURNS trigger LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path = pg_catalog AS $$
@@ -358,10 +701,12 @@ RETURNS trigger LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path = pg_
 BEGIN
   IF TG_OP='DELETE' OR OLD.state<>'RUNNING' OR
     ROW(NEW.observation_id,NEW.participant_id,NEW.privacy_domain_id,NEW.provider_profile_id,
-        NEW.source_revision,NEW.input_digest,NEW.configuration_digest,NEW.created_at)
+        NEW.source_revision,NEW.input_digest,NEW.configuration_digest,NEW.created_at,
+        NEW.renewal_operation_id,NEW.predecessor_observation_id)
     IS DISTINCT FROM
     ROW(OLD.observation_id,OLD.participant_id,OLD.privacy_domain_id,OLD.provider_profile_id,
-        OLD.source_revision,OLD.input_digest,OLD.configuration_digest,OLD.created_at) THEN
+        OLD.source_revision,OLD.input_digest,OLD.configuration_digest,OLD.created_at,
+        OLD.renewal_operation_id,OLD.predecessor_observation_id) THEN
     RAISE EXCEPTION USING ERRCODE='P0001', MESSAGE='DATA-6020-IMMUTABLE-ROW';
   END IF;
   RETURN NEW;
@@ -426,6 +771,8 @@ ${providerRetryProbeSourceSql.trim()}
 ${qualificationKeyCustodyGuardsSql.trim()}
 ${qualificationKeyPeerGrantsSql.trim()}
 ${qualificationDeploymentObservationGuardsSql.trim()}
+${readinessSql}
+${retryCurrentSql}
 ${operationsGenerationGuardsSql}
 ${buildOperationsSecretResolutionGuardsSql()}
 ALTER TABLE control.notification_delivery ENABLE ROW LEVEL SECURITY;
@@ -559,15 +906,23 @@ GRANT INSERT ON control.notification_delivery_outcome,control.notification_deliv
 DROP TRIGGER IF EXISTS notification_outcome_closed ON control.notification_delivery_outcome;
 DROP TRIGGER IF EXISTS notification_outcome_closed ON control.notification_delivery_observation;
 ${notificationCompletionDispositionRegistrationSql}
-${activationMaintenanceGuardsSql}
-${expiredActivationGuardsSql}
-${expiredDenialHandoverGuardsSql}
-${expiredCredentialDenialProvenanceSql}
-${expiredCredentialDenialAdmissionSql}
-${expiredCredentialDenialIssuanceSql}
 
 `;
-const migrationSql = `${referencePrelude}${base}\n${tail.trimEnd()}\n`;
+let migrationSql;
+if (scopedArgument) {
+  migrationSql = `${marker}\n${renderCiglSuccessorFunctions(ciglActivationGuardsSql, runtimeGenerationRetryGuardsSql)}`;
+} else
+  migrationSql = `${referencePrelude}${base}\n${tail.trimEnd()}\n${ptvReceiverGuardsSql}\n${ptvSourceReadGuardsSql}\n`;
+if (transitionArgument)
+  migrationSql = `${marker}\n${renderCiglConfigurationTransitionFunctions(ciglActivationGuardsSql)}`;
 verifyConditionCases(migrationSql);
-await writeFile(path, migrationSql, 'utf8');
+if (scopedArgument || transitionArgument)
+  await publishNewCiglFunctionMigration(
+    directory,
+    latest,
+    source,
+    (scopedArgument ?? transitionArgument)[1],
+    migrationSql,
+  );
+else await writeFile(path, migrationSql, 'utf8');
 import { fleetFactGuardsSql } from './fleet-fact-guards.mjs';

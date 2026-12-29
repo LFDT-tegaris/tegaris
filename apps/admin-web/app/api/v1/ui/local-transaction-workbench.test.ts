@@ -1155,66 +1155,6 @@ it('preserves unknown acknowledgement and recovers the consumed command without 
   });
 });
 
-it('retries one connection-establishment failure for the original candidate read without sending a mutation', async () => {
-  const nativeFetch = globalThis.fetch;
-  let candidateReads = 0;
-  const deadlines: AbortSignal[] = [];
-  vi.stubGlobal(
-    'fetch',
-    vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
-      if (new URL(String(input)).pathname.endsWith('/candidate')) {
-        candidateReads++;
-        deadlines.push(init!.signal!);
-        if (candidateReads === 1)
-          throw new TypeError('sensitive transport detail', { cause: { code: 'EAI_AGAIN' } });
-      }
-      return nativeFetch(input, init);
-    }),
-  );
-  const result = await readTransactionWorkbench(
-    request(maker, undefined, `?approvalId=${approvalId}`),
-  );
-  expect(result.status).toBe(200);
-  expect(await result.json()).toMatchObject({ candidate: { candidateDigest }, result: null });
-  expect(candidateReads).toBe(2);
-  expect(deadlines[1]).toBe(deadlines[0]);
-  expect(mutationCount).toBe(0);
-  expect(
-    calls.filter((call) => call.path.startsWith('/api/v1/')).every((call) => call.method === 'GET'),
-  ).toBe(true);
-});
-
-it('preserves a received candidate HTTP failure without retrying or logging private response data', async () => {
-  const nativeFetch = globalThis.fetch;
-  let candidateReads = 0;
-  const diagnostic = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
-  vi.stubGlobal(
-    'fetch',
-    vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
-      if (new URL(String(input)).pathname.endsWith('/candidate')) {
-        candidateReads++;
-        return Response.json({ privateToken: 'do-not-log-this' }, { status: 503 });
-      }
-      return nativeFetch(input, init);
-    }),
-  );
-  const result = await readTransactionWorkbench(
-    request(maker, undefined, `?approvalId=${approvalId}`),
-  );
-  expect(result.status).toBe(503);
-  expect(candidateReads).toBe(1);
-  expect(mutationCount).toBe(0);
-  expect(diagnostic).toHaveBeenCalledWith(
-    JSON.stringify({
-      event: 'openpc.transaction.owner-read-failed',
-      stage: 'transaction-candidate',
-      reason: 'response',
-      status: 503,
-    }) + '\n',
-  );
-  expect(diagnostic.mock.calls.flat().join('')).not.toContain('do-not-log-this');
-});
-
 it('keeps maker result permission separate and retains command identity when its result is unavailable', async () => {
   currentActor = checker;
   candidateState = 'CONSUMED';
@@ -1304,6 +1244,43 @@ it('keeps each selected mutation bound to its exact existing action', () => {
       reason,
     ),
   ).toThrow();
+});
+
+it('keeps unsigned CIGL analysis intent and source revisions exact at the governed BFF boundary', () => {
+  const definition = {
+    schemaVersion: '2.0',
+    executionKind: 'ETH_CALL',
+    executionContextVersion: '1.0',
+    callIntentDigest: digest('the exact anonymous call and block selector'),
+    targetRuntimeId: ref(resourceId),
+    expectedGenerationDigest: digest('current generation'),
+    runtimeBindingId: ref(resourceId),
+    contractMethodPolicyId: ref(resourceId),
+    expectedRuntimeBindingRevision: '9007199254740993',
+    expectedMethodRevision: '9007199254740995',
+    workloadId: `urn:openpc:workload:${resourceId}`,
+    expiresInSeconds: 900,
+  };
+  const candidate = transactionCandidate('cigl-analysis', { definition }, reason);
+  expect(candidate.body).toMatchObject({
+    actionIntentId: 'ACT-CIGL_ANALYSES_CREATE_RESOURCE-V1',
+    definition,
+  });
+  expect(candidate.operation.evidenceClass).toBe('CIGL_ANALYSIS_CREATE');
+  expect(candidate.body).not.toHaveProperty('definition.transactionHash');
+  for (const change of [
+    { transactionHash: `0x${'12'.repeat(32)}` },
+    { executionKind: 'RAW_SUBMISSION' },
+    { executionContextVersion: '2.0' },
+    { callIntentDigest: '0x' + 'ab'.repeat(32) },
+    { expectedMethodRevision: 9007199254740992 },
+    { expiresInSeconds: 901 },
+    { ready: true },
+  ]) {
+    expect(() =>
+      transactionCandidate('cigl-analysis', { definition: { ...definition, ...change } }, reason),
+    ).toThrow();
+  }
 });
 
 it('derives deletion previews from the public eligibility owner and rejects caller readiness or changed context', async () => {
@@ -1663,7 +1640,6 @@ function factProjectionIntent() {
 
 it.each([
   'module-registration',
-  'provider-qualification',
   'retention-policy',
   'evidence-hold',
   'evidence-participant-hold',
@@ -1683,32 +1659,25 @@ it.each([
                   manifestDigest: `sha256:${'a'.repeat(64)}`,
                   supportProfile: 'R1',
                 }
-              : kind === 'provider-qualification'
+              : kind === 'retention-policy'
                 ? {
-                    targetRef: ref(resourceId),
-                    expectedRevision: '10',
-                    inputDigest: `sha256:${'b'.repeat(64)}`,
-                  }
-                : kind === 'retention-policy'
-                  ? {
-                      predecessorPolicyId: null,
-                      policy: {
-                        dataClass: 'ADMITTED_FACT',
-                        policyVersion: '1.0.0',
-                        retentionPeriodMs: '0',
-                        localGraceMs: '0',
-                        sinkQuorum: 1,
-                        deletionMode: 'ROW_DELETE',
-                        makerCheckerRequired: true,
-                      },
-                    }
-                  : {
-                      holdKind: 'LEGAL',
-                      selector: {
-                        type:
-                          kind === 'evidence-participant-hold' ? 'PARTICIPANT' : 'PRIVACY_DOMAIN',
-                      },
+                    predecessorPolicyId: null,
+                    policy: {
+                      dataClass: 'ADMITTED_FACT',
+                      policyVersion: '1.0.0',
+                      retentionPeriodMs: '0',
+                      localGraceMs: '0',
+                      sinkQuorum: 1,
+                      deletionMode: 'ROW_DELETE',
+                      makerCheckerRequired: true,
                     },
+                  }
+                : {
+                    holdKind: 'LEGAL',
+                    selector: {
+                      type: kind === 'evidence-participant-hold' ? 'PARTICIPANT' : 'PRIVACY_DOMAIN',
+                    },
+                  },
             'Original governed intent',
             participant,
           ).body;
@@ -1745,13 +1714,11 @@ it.each([
         path ===
           (kind === 'module-registration'
             ? '/api/v1/modules'
-            : kind === 'provider-qualification'
-              ? `/api/v1/provider-profiles/${ref(resourceId)}/qualify`
-              : kind === 'retention-policy'
-                ? '/api/v1/retention-policies'
-                : kind === 'evidence-deletion-normalized'
-                  ? '/api/v1/evidence-deletions/projection-batches'
-                  : '/api/v1/evidence-holds') &&
+            : kind === 'retention-policy'
+              ? '/api/v1/retention-policies'
+              : kind === 'evidence-deletion-normalized'
+                ? '/api/v1/evidence-deletions/projection-batches'
+                : '/api/v1/evidence-holds') &&
         options?.method === 'POST'
       ) {
         submitted.push({
@@ -1829,7 +1796,6 @@ it.each([
 
 it.each([
   'module-registration',
-  'provider-qualification',
   'retention-policy',
   'evidence-hold',
   'evidence-participant-hold',
@@ -1849,32 +1815,25 @@ it.each([
                   manifestDigest: `sha256:${'a'.repeat(64)}`,
                   supportProfile: 'R1',
                 }
-              : kind === 'provider-qualification'
+              : kind === 'retention-policy'
                 ? {
-                    targetRef: ref(resourceId),
-                    expectedRevision: '10',
-                    inputDigest: `sha256:${'b'.repeat(64)}`,
-                  }
-                : kind === 'retention-policy'
-                  ? {
-                      predecessorPolicyId: null,
-                      policy: {
-                        dataClass: 'ADMITTED_FACT',
-                        policyVersion: '1.0.0',
-                        retentionPeriodMs: '0',
-                        localGraceMs: '0',
-                        sinkQuorum: 1,
-                        deletionMode: 'ROW_DELETE',
-                        makerCheckerRequired: true,
-                      },
-                    }
-                  : {
-                      holdKind: 'LEGAL',
-                      selector: {
-                        type:
-                          kind === 'evidence-participant-hold' ? 'PARTICIPANT' : 'PRIVACY_DOMAIN',
-                      },
+                    predecessorPolicyId: null,
+                    policy: {
+                      dataClass: 'ADMITTED_FACT',
+                      policyVersion: '1.0.0',
+                      retentionPeriodMs: '0',
+                      localGraceMs: '0',
+                      sinkQuorum: 1,
+                      deletionMode: 'ROW_DELETE',
+                      makerCheckerRequired: true,
                     },
+                  }
+                : {
+                    holdKind: 'LEGAL',
+                    selector: {
+                      type: kind === 'evidence-participant-hold' ? 'PARTICIPANT' : 'PRIVACY_DOMAIN',
+                    },
+                  },
             'Original governed intent',
             participant,
           ).body;

@@ -28,7 +28,7 @@ const integration = adminUrl && runtimeUrl ? it : it.skip;
 const action = 'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1';
 const stepUpAction = 'ACT-IDENTITY_UPDATE_STEP_UP-V1';
 
-// Initial identities, credentials and envelopes establish trust only.
+// C17 TS-ID-RECOVERY: initial identities/credentials/envelopes establish trust only.
 // Qualification, custody decisions, recovery execution and review use public owners.
 integration(
   'executes two-custodian recovery, denies premature authority, and restores one authenticator with restart-safe readback',

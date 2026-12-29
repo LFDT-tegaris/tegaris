@@ -252,7 +252,6 @@ export async function synchronizeNotificationDeliveryBudget(
   }
 }
 
-/** Leased production entry; original API remains available to existing owners. */
 export function synchronizeNotificationDeliveryBudgetLeased(
   lease: unknown,
   pool: Pool,

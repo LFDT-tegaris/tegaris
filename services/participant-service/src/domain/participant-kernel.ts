@@ -1,4 +1,36 @@
+import type { AssignmentScopeNarrowing } from '../contracts/assignment.js';
+import { canonicalAuthorizationDigest } from '../../../identity-service/src/contracts/authorization.js';
+import { readGrantApprovalSummaries } from './grant-approval-summary.js';
+import type {
+  GrantApprovalSelector,
+  GrantApprovalSummarySource,
+} from '../contracts/grant-approval-summary.js';
+import { readGrantProposalAttempt } from './grant-proposal-attempt.js';
+import { captureParticipantRootEnvelopeProposal } from '../../../identity-service/src/db/identity-envelope-participant-proposal.js';
+import { authorityRoleClasses } from '../../../../packages/security-kernel/src/authority-role-classes.js';
+import { assertRuntimeAssignment } from './runtime-assignment.js';
+import type { TypedRuntimeEnvelopeBytes } from '../../../identity-service/src/db/typed-runtime-envelope-verification.js';
+import { readActivatedEnvelopeTarget } from '../db/identity-envelope-activation-read.js';
+import { readParticipantCreationProgress } from './participant-creation-progress.js';
+import { readBootstrapProposalCandidates } from './bootstrap-proposal-catalogue.js';
 import { currentPlatformEnvelopeSql } from '../../../identity-service/src/db/current-platform-envelope.js';
+import {
+  commitParticipantRoleAssignment,
+  type ParticipantRoleAssignmentRuntime,
+} from './participant-role-assignment-commit.js';
+import { participantRoleAssignmentVerifier } from './participant-role-assignment-verifier.js';
+import { IdentityKernelError } from '../../../identity-service/src/domain/identity-errors.js';
+import {
+  isProtectedAdministrator,
+  isProtectedAdministratorEnvelope,
+  isProtectedAdministratorRole,
+} from '../../../identity-service/src/domain/protected-administrators.js';
+import {
+  onboardingActions,
+  onboardingErrors,
+  onboardingOperations,
+} from '../../../../packages/security-kernel/src/onboarding-identifiers.js';
+import { fenceFoundationMutation } from '../../../identity-service/src/domain/foundation-mutation-fence.js';
 import { PlatformScopeOwnerFailure } from '../../../identity-service/src/db/platform-scope-owner-failure.js';
 import {
   commitPlatformScopeReplacement,
@@ -86,6 +118,7 @@ import { approvalAuthorityDependencies } from '../../../identity-service/src/db/
 import {
   AuthorityFenceError,
   fenceBoundAuthorities,
+  fenceDurableAuthorities,
   type AuthorityFence,
   type BoundAuthority,
 } from '../../../identity-service/src/db/authority-fence.js';
@@ -99,7 +132,6 @@ import {
   validateDelegation,
 } from './authority-kernel.js';
 import {
-  grantOperations,
   readGrant,
   readGrantProposal,
   grantDescendants,
@@ -108,6 +140,10 @@ import {
   type GrantProposal,
 } from './grant-lifecycle.js';
 import { assertGrantAdmission } from './grant-admission.js';
+import {
+  assertFactProducerAssignment,
+  isFactProducerAssignment,
+} from './fact-producer-assignment.js';
 import {
   readAdministrativeAccess,
   type AccessReviewQuery,
@@ -148,7 +184,9 @@ import {
 import {
   mutateGroup,
   readGroup,
+  readGroupSummary,
   readGroupProposal,
+  readGroupProposalSummary,
   resolveGroupProposal,
   type GroupReadback,
   type GroupProposal,
@@ -163,6 +201,7 @@ import {
   createRole,
   archiveRole,
   readRole,
+  readRoleSummary,
   readRoleProposal,
   type RoleProposal,
   type RoleDefinition,
@@ -182,7 +221,7 @@ import {
 export type AuthorityEvaluationTarget = Pick<
   AuthorizationRequest,
   'privacyDomainId' | 'actionIntentId' | 'resourceId' | 'riskClass'
->;
+> & { readonly selectedAssignmentId?: string };
 
 export interface ParticipantRecord {
   readonly participantId: string;
@@ -231,6 +270,9 @@ export interface MutationAuthorization {
   readonly idempotencyKey: string;
   readonly candidateDigest: string;
   readonly privacyDomainId: string;
+  readonly assignmentId: string;
+  readonly assignmentEpoch: string;
+  readonly authorityEnvelopeId: string;
   readonly approvalRequestId: string;
   readonly checkerPrincipalId: string;
   readonly aggregateVersion: string;
@@ -273,6 +315,12 @@ export interface EffectiveAuthority {
 }
 
 export interface ParticipantRepository {
+  exactReadNeedsVerification(
+    actor: AuthenticatedActor,
+    privacyDomainId: string,
+    id: string,
+    resource: 'roles' | 'assignments',
+  ): Promise<boolean>;
   platformScopeSource(
     actor: AuthenticatedActor,
     privacy: string,
@@ -353,6 +401,28 @@ export interface ParticipantRepository {
     privacyDomainId: string;
     actionIntentDigest: string;
     stepUpActionIntentDigest: string;
+    checkers?: readonly { principalId: string; displayName: string }[];
+  }>;
+  bootstrapProposalCatalogue(
+    actor: AuthenticatedActor,
+    privacyDomainId: string,
+    query: {
+      search: string;
+      after?: string;
+      limit: number;
+      approvalsOnly?: boolean;
+    },
+  ): Promise<{
+    items: {
+      id: string;
+      participantId: string;
+      displayName: string;
+      candidateDigest: string;
+      state: string;
+      approvalRequestId: string | null;
+      approvalState: string | null;
+    }[];
+    nextCursor: string | null;
   }>;
   getBootstrapProposal(
     actor: AuthenticatedActor,
@@ -366,6 +436,7 @@ export interface ParticipantRepository {
     privacyDomainId: string,
     subjectId: string,
     query: AccessReviewQuery,
+    verificationProbe?: true,
   ): Promise<readonly string[]>;
   getAccessReview(
     actor: AuthenticatedActor,
@@ -375,6 +446,14 @@ export interface ParticipantRepository {
     query: AccessReviewQuery,
     admissions: readonly AuthenticatedActor[],
   ): Promise<AccessReviewPage>;
+  accessReviewNeedsVerification(
+    actor: AuthenticatedActor,
+    participantId: string,
+    privacyDomainId: string,
+    subjectId: string,
+    query: AccessReviewQuery,
+    admissions: readonly AuthenticatedActor[],
+  ): Promise<boolean>;
   prepareDirectoryGroup(
     actor: AuthenticatedActor,
     participantId: string,
@@ -407,6 +486,20 @@ export interface ParticipantRepository {
     groupId: string,
     cursor?: string,
   ): Promise<GroupReadback>;
+  getGroupSummary(
+    actor: AuthenticatedActor,
+    participantId: string,
+    privacyDomainId: string,
+    groupId: string,
+  ): ReturnType<typeof readGroupSummary>;
+  getGroupProposalSummary(
+    actor: AuthenticatedActor,
+    participantId: string,
+    privacyDomainId: string,
+    resourceId: string,
+    candidateDigest: string,
+    approvalRequestId: string,
+  ): ReturnType<typeof readGroupProposalSummary>;
   groupCatalogueCandidates(
     actor: AuthenticatedActor,
     participantId: string,
@@ -443,17 +536,32 @@ export interface ParticipantRepository {
     participantId: string,
     privacyDomainId: string,
   ): Promise<void>;
+  grantApprovalSummaries(
+    actor: AuthenticatedActor,
+    participantId: string,
+    privacyDomainId: string,
+    selectors: readonly GrantApprovalSelector[],
+  ): Promise<GrantApprovalSummarySource[]>;
+  fenceGrantApprovalSummaries(
+    actor: AuthenticatedActor,
+    participantId: string,
+    privacyDomainId: string,
+    rows: readonly { source: GrantApprovalSummarySource; authorities: AuthenticatedActor[] }[],
+  ): Promise<GrantApprovalSummarySource[]>;
+
   resolveGrantProposalResource(
     actor: AuthenticatedActor,
     participantId: string,
     privacyDomainId: string,
     candidateDigest: string,
+    approvalRequestId?: string,
   ): Promise<string>;
   getGrantProposal(
     actor: AuthenticatedActor,
     participantId: string,
     privacyDomainId: string,
     candidateDigest: string,
+    approvalRequestId?: string,
   ): Promise<GrantProposal>;
   getDelegation(
     actor: AuthenticatedActor,
@@ -485,6 +593,12 @@ export interface ParticipantRepository {
     privacyDomainId: string,
     roleId: string,
   ): Promise<RoleReadback>;
+  getRoleSummary(
+    actor: AuthenticatedActor,
+    participantId: string,
+    privacyDomainId: string,
+    roleId: string,
+  ): ReturnType<typeof readRoleSummary>;
   getRoleBindingPreview(
     actor: AuthenticatedActor,
     participantId: string,
@@ -531,13 +645,18 @@ export interface ParticipantRepository {
     reason: string,
   ): Promise<AuthorityEnvelope>;
   createAssignment(actor: AuthenticatedActor, value: Assignment): Promise<Assignment>;
+  narrowAssignmentScope(
+    actor: AuthenticatedActor,
+    participantId: string,
+    input: AssignmentScopeNarrowing,
+  ): Promise<Assignment>;
   issueDelegation(actor: AuthenticatedActor, value: Delegation): Promise<Delegation>;
   revokeAuthority(
     actor: AuthenticatedActor,
     participantId: string,
     kind: 'assignment' | 'delegation',
     targetId: string,
-  ): Promise<{ readonly newEpoch: string }>;
+  ): Promise<{ readonly newEpoch: string; readonly reauthenticationRequired: boolean }>;
   effectiveAuthority(
     actor: AuthenticatedActor,
     participantId: string,
@@ -631,6 +750,14 @@ export class ParticipantKernel {
     return this.repository.preparePlatformScope(actor, candidate);
   }
   constructor(private readonly repository: ParticipantRepository = unavailableRepository) {}
+  exactReadNeedsVerification(
+    actor: AuthenticatedActor,
+    privacyDomainId: string,
+    id: string,
+    resource: 'roles' | 'assignments',
+  ) {
+    return this.repository.exactReadNeedsVerification(actor, privacyDomainId, id, resource);
+  }
   bootstrapReadback(actor: AuthenticatedActor, target: string, privacy: string) {
     return this.repository.bootstrapReadback(actor, target, privacy);
   }
@@ -639,6 +766,18 @@ export class ParticipantKernel {
   }
   bootstrapMetadata(actor: AuthenticatedActor) {
     return this.repository.bootstrapMetadata(actor);
+  }
+  bootstrapProposalCatalogue(
+    actor: AuthenticatedActor,
+    privacyDomainId: string,
+    query: {
+      search: string;
+      after?: string;
+      limit: number;
+      approvalsOnly?: boolean;
+    },
+  ) {
+    return this.repository.bootstrapProposalCatalogue(actor, privacyDomainId, query);
   }
   getBootstrapProposal(
     actor: AuthenticatedActor,
@@ -654,6 +793,7 @@ export class ParticipantKernel {
     privacyDomainId: string,
     subjectId: string,
     query: AccessReviewQuery,
+    verificationProbe?: true,
   ) {
     return this.repository.accessReviewResources(
       actor,
@@ -661,6 +801,7 @@ export class ParticipantKernel {
       privacyDomainId,
       subjectId,
       query,
+      verificationProbe,
     );
   }
   getAccessReview(
@@ -672,6 +813,23 @@ export class ParticipantKernel {
     admissions: readonly AuthenticatedActor[],
   ) {
     return this.repository.getAccessReview(
+      actor,
+      participantId,
+      privacyDomainId,
+      subjectId,
+      query,
+      admissions,
+    );
+  }
+  accessReviewNeedsVerification(
+    actor: AuthenticatedActor,
+    participantId: string,
+    privacyDomainId: string,
+    subjectId: string,
+    query: AccessReviewQuery,
+    admissions: readonly AuthenticatedActor[],
+  ) {
+    return this.repository.accessReviewNeedsVerification(
       actor,
       participantId,
       privacyDomainId,
@@ -731,17 +889,36 @@ export class ParticipantKernel {
     return this.repository.fenceRoleCatalogue(actor, participantId, privacyDomainId);
   }
 
+  grantApprovalSummaries(
+    actor: AuthenticatedActor,
+    participantId: string,
+    privacyDomainId: string,
+    selectors: readonly GrantApprovalSelector[],
+  ) {
+    return this.repository.grantApprovalSummaries(actor, participantId, privacyDomainId, selectors);
+  }
+  fenceGrantApprovalSummaries(
+    actor: AuthenticatedActor,
+    participantId: string,
+    privacyDomainId: string,
+    rows: readonly { source: GrantApprovalSummarySource; authorities: AuthenticatedActor[] }[],
+  ) {
+    return this.repository.fenceGrantApprovalSummaries(actor, participantId, privacyDomainId, rows);
+  }
+
   resolveGrantProposalResource(
     actor: AuthenticatedActor,
     participantId: string,
     privacyDomainId: string,
     candidateDigest: string,
+    approvalRequestId?: string,
   ) {
     return this.repository.resolveGrantProposalResource(
       actor,
       participantId,
       privacyDomainId,
       candidateDigest,
+      approvalRequestId,
     );
   }
   getGrantProposal(
@@ -749,8 +926,15 @@ export class ParticipantKernel {
     participantId: string,
     privacyDomainId: string,
     candidateDigest: string,
+    approvalRequestId?: string,
   ) {
-    return this.repository.getGrantProposal(actor, participantId, privacyDomainId, candidateDigest);
+    return this.repository.getGrantProposal(
+      actor,
+      participantId,
+      privacyDomainId,
+      candidateDigest,
+      approvalRequestId,
+    );
   }
   getDelegation(
     actor: AuthenticatedActor,
@@ -793,6 +977,31 @@ export class ParticipantKernel {
     cursor?: string,
   ) {
     return this.repository.getGroup(actor, participantId, privacyDomainId, groupId, cursor);
+  }
+  getGroupSummary(
+    actor: AuthenticatedActor,
+    participantId: string,
+    privacyDomainId: string,
+    groupId: string,
+  ) {
+    return this.repository.getGroupSummary(actor, participantId, privacyDomainId, groupId);
+  }
+  getGroupProposalSummary(
+    actor: AuthenticatedActor,
+    participantId: string,
+    privacyDomainId: string,
+    resourceId: string,
+    candidateDigest: string,
+    approvalRequestId: string,
+  ) {
+    return this.repository.getGroupProposalSummary(
+      actor,
+      participantId,
+      privacyDomainId,
+      resourceId,
+      candidateDigest,
+      approvalRequestId,
+    );
   }
   groupCatalogueCandidates(
     actor: AuthenticatedActor,
@@ -850,6 +1059,14 @@ export class ParticipantKernel {
   ) {
     return this.repository.getRole(actor, participantId, privacyDomainId, roleId);
   }
+  getRoleSummary(
+    actor: AuthenticatedActor,
+    participantId: string,
+    privacyDomainId: string,
+    roleId: string,
+  ) {
+    return this.repository.getRoleSummary(actor, participantId, privacyDomainId, roleId);
+  }
   getRoleBindingPreview(
     actor: AuthenticatedActor,
     participantId: string,
@@ -900,6 +1117,14 @@ export class ParticipantKernel {
   ) {
     return this.repository.revokeEnvelope(actor, participantId, envelopeId, reason);
   }
+  narrowAssignmentScope(
+    actor: AuthenticatedActor,
+    participantId: string,
+    input: AssignmentScopeNarrowing,
+  ) {
+    return this.repository.narrowAssignmentScope(actor, participantId, input);
+  }
+
   createAssignment(actor: AuthenticatedActor, value: Assignment) {
     return this.repository.createAssignment(actor, value);
   }
@@ -1010,7 +1235,9 @@ export class PostgresParticipantRepository implements ParticipantRepository {
           [candidate.platformContextId],
         );
         if (held.rows[0]?.held !== true) throw new AuthorityFenceError();
-        const plans = await client.query<{ candidate: PlatformScopeReplacementPreparation }>(
+        const plans = await client.query<{
+          candidate: PlatformScopeReplacementPreparation;
+        }>(
           `select candidate from control.platform_scope_replacement
           where participant_id=$1 and privacy_domain_id=$2 and replacement_id=$3 and state='WITHDRAWING'`,
           [actor.participantId, proof.privacyDomainId, candidate.replacementId],
@@ -1079,8 +1306,12 @@ export class PostgresParticipantRepository implements ParticipantRepository {
         );
         if (lock.rows[0]?.held !== true) throw new AuthorityFenceError();
         return {
-          principal: candidate.administrators.map((admin) => ({ id: admin.principalId })),
-          authority_role: candidate.administrators.map((admin) => ({ id: admin.roleId })),
+          principal: candidate.administrators.map((admin) => ({
+            id: admin.principalId,
+          })),
+          authority_role: candidate.administrators.map((admin) => ({
+            id: admin.roleId,
+          })),
         };
       },
     );
@@ -1179,7 +1410,9 @@ export class PostgresParticipantRepository implements ParticipantRepository {
           client,
           actor,
           privacyDomainId,
-          participantId,
+          // Platform discovery reads its own issued-proposal catalogue. The
+          // repository still restricts every result to the selected recipient.
+          actor.platform ? actor.participantId : participantId,
           'ACT-PARTICIPANTS_READ_COLLECTION-V1',
           actor.platform,
         );
@@ -1347,6 +1580,7 @@ export class PostgresParticipantRepository implements ParticipantRepository {
     private readonly pool: Pool,
     private readonly identityRuntimeVerifier?: IdentityRuntimeVerifier,
     private readonly initialEnvelopeActivation?: InitialEnvelopeActivationRuntime,
+    private readonly roleAssignmentRuntime?: ParticipantRoleAssignmentRuntime,
   ) {}
   bootstrapReadback(actor: AuthenticatedActor, target: string, privacy: string) {
     if (!actor.platform || !actor.sessionId) throw new ParticipantKernelError('PC-IDENTITY-1008');
@@ -1392,7 +1626,11 @@ export class PostgresParticipantRepository implements ParticipantRepository {
         actor.sessionId!,
       );
       const row = (
-        await client.query<{ privacy_domain_id: string; digest: string; step_up_digest: string }>(
+        await client.query<{
+          privacy_domain_id: string;
+          digest: string;
+          step_up_digest: string;
+        }>(
           `select participant.root_privacy_domain_id privacy_domain_id,'sha256:'||encode(action.semantic_digest,'hex') digest,
           (select 'sha256:'||encode(semantic_digest,'hex') from control.action_intent where action_intent_id='ACT-IDENTITY_UPDATE_STEP_UP-V1') step_up_digest
         from control.participant participant cross join control.action_intent action
@@ -1401,13 +1639,67 @@ export class PostgresParticipantRepository implements ParticipantRepository {
         )
       ).rows[0];
       if (!row) throw new ParticipantKernelError('PC-IDENTITY-1008');
+      const checkers = await client.query<{
+        principalId: string;
+        displayName: string;
+      }>(
+        `select distinct principal.principal_id::text "principalId",principal.display_label "displayName"
+         from control.principal principal
+         join control.assignment assignment on assignment.participant_id=principal.participant_id and assignment.principal_id=principal.principal_id
+         join control.authority_envelope envelope on envelope.participant_id=assignment.participant_id and envelope.authority_envelope_id=assignment.authority_envelope_id
+         where principal.participant_id=$1 and principal.principal_id<>$2 and principal.kind='PLATFORM_OPERATOR' and principal.state='ACTIVE'
+           and assignment.state='ACTIVE' and assignment.valid_during @> clock_timestamp()
+           and envelope.state='ACTIVE' and envelope.valid_from<=clock_timestamp() and (envelope.valid_until is null or envelope.valid_until>clock_timestamp())
+           and ${currentPlatformEnvelopeSql('envelope')}
+         order by "displayName","principalId" limit 50`,
+        [actor.participantId, actor.principalId],
+      );
       return {
+        checkers: checkers.rows,
         participantId: actor.participantId,
         privacyDomainId: row.privacy_domain_id,
         actionIntentDigest: row.digest,
         stepUpActionIntentDigest: row.step_up_digest,
       };
     });
+  }
+  async bootstrapProposalCatalogue(
+    actor: AuthenticatedActor,
+    privacyDomainId: string,
+    query: {
+      search: string;
+      after?: string;
+      limit: number;
+      approvalsOnly?: boolean;
+    },
+  ) {
+    if (!actor.platform || !actor.sessionId) throw new ParticipantKernelError('PC-IDENTITY-1008');
+    const candidates = await this.tx(
+      actor.participantId,
+      'ACT-PARTICIPANTS_READ_COLLECTION-V1',
+      async (client) => {
+        await this.fenceRead(
+          client,
+          actor,
+          privacyDomainId,
+          actor.participantId,
+          'ACT-PARTICIPANTS_READ_COLLECTION-V1',
+          true,
+        );
+        return readBootstrapProposalCandidates(client, {
+          ...query,
+          principalId: actor.principalId,
+          participantId: actor.participantId,
+          privacyDomainId,
+        });
+      },
+      privacyDomainId,
+    );
+    const items = candidates.slice(0, query.limit);
+    return {
+      items,
+      nextCursor: candidates.length > query.limit ? items.at(-1)!.id : null,
+    };
   }
   getBootstrapProposal(
     actor: AuthenticatedActor,
@@ -1435,26 +1727,52 @@ export class PostgresParticipantRepository implements ParticipantRepository {
             expires_at: Date;
             consumed_operation_id: string | null;
             result_payload: unknown;
+            encrypted_review: string | null;
+            approval_request_id: string | null;
           }>(
-            `select candidate.candidate_document,candidate.state,candidate.expires_at,candidate.consumed_operation_id,receipt.result_payload
+            `select candidate.candidate_document,candidate.state,candidate.expires_at,candidate.consumed_operation_id,receipt.result_payload,custody.encrypted_review,approval.approval_request_id::text
         from control.mutation_candidate candidate left join control.idempotency_record receipt on receipt.participant_id=candidate.participant_id
           and receipt.operation_id=candidate.consumed_operation_id and receipt.terminal_state='COMMITTED'
+        left join control.participant_creation_continuation custody on custody.candidate_id=candidate.mutation_candidate_id and custody.participant_id=candidate.participant_id and custody.privacy_domain_id=candidate.privacy_domain_id and custody.purpose='MAKER' and custody.principal_id=$5
+        left join control.approval_request approval on approval.participant_id=candidate.participant_id and approval.privacy_domain_id=candidate.privacy_domain_id and approval.subject_id=candidate.mutation_candidate_id
         where candidate.participant_id=$1 and candidate.privacy_domain_id=$2 and candidate.resource_id=$3 and candidate.candidate_digest=$4
           and candidate.catalog_operation_id in ('ID-OP-PARTICIPANT-CREATE','ID-OP-PARTICIPANT-FIRST-ADMIN-ROTATE','ID-OP-PARTICIPANT-FIRST-ADMIN-REVOKE')`,
-            [actor.participantId, privacyDomainId, resourceId, Buffer.from(digest.slice(7), 'hex')],
+            [
+              actor.participantId,
+              privacyDomainId,
+              resourceId,
+              Buffer.from(digest.slice(7), 'hex'),
+              actor.principalId,
+            ],
           )
         ).rows;
         if (row.length !== 1) throw new ParticipantKernelError('PC-IDENTITY-1008');
         const value = row[0]!;
+        const progress =
+          value.state === 'CONSUMED'
+            ? await readParticipantCreationProgress(
+                client,
+                actor.participantId,
+                privacyDomainId,
+                resourceId,
+              )
+            : undefined;
         return {
+          ...(progress ? { progress } : {}),
           candidate: participantBootstrapCreate
             .or(participantBootstrapChange)
             .parse(value.candidate_document),
           candidateDigest: digest,
-          state: value.state,
+          state:
+            ['PROPOSED', 'APPROVAL_REQUESTED', 'APPROVED'].includes(value.state) &&
+            value.expires_at.getTime() <= Date.now()
+              ? 'EXPIRED'
+              : value.state,
           expiresAt: value.expires_at.toISOString(),
           operationId: value.consumed_operation_id,
           result: value.result_payload ?? null,
+          encryptedReview: value.encrypted_review,
+          approvalRequestId: value.approval_request_id,
         };
       },
       privacyDomainId,
@@ -1466,19 +1784,22 @@ export class PostgresParticipantRepository implements ParticipantRepository {
     privacyDomainId: string,
     subjectId: string,
     query: AccessReviewQuery,
+    verificationProbe?: true,
   ) {
     this.owner(actor, participantId);
     return this.tx(
       participantId,
       'ACT-POLICY_READ_EFFECTIVE_ACCESS-V1',
       async (client) => {
-        await this.fenceRead(
+        const fresh = await this.readAssurance(
           client,
           actor,
           privacyDomainId,
           subjectId,
           'ACT-POLICY_READ_EFFECTIVE_ACCESS-V1',
+          false,
         );
+        if (!fresh && !verificationProbe) throw new ParticipantKernelError('PC-IDENTITY-1008');
         const ids = new Set<string>();
         await readAdministrativeAccess(
           client,
@@ -1503,21 +1824,62 @@ export class PostgresParticipantRepository implements ParticipantRepository {
     query: AccessReviewQuery,
     admissions: readonly AuthenticatedActor[],
   ) {
+    return this.accessReviewWithAssurance(
+      actor,
+      participantId,
+      privacyDomainId,
+      subjectId,
+      query,
+      admissions,
+      false,
+    );
+  }
+  accessReviewNeedsVerification(
+    actor: AuthenticatedActor,
+    participantId: string,
+    privacyDomainId: string,
+    subjectId: string,
+    query: AccessReviewQuery,
+    admissions: readonly AuthenticatedActor[],
+  ) {
+    return this.accessReviewWithAssurance(
+      actor,
+      participantId,
+      privacyDomainId,
+      subjectId,
+      query,
+      admissions,
+      true,
+    );
+  }
+  private accessReviewWithAssurance<T extends boolean>(
+    actor: AuthenticatedActor,
+    participantId: string,
+    privacyDomainId: string,
+    subjectId: string,
+    query: AccessReviewQuery,
+    admissions: readonly AuthenticatedActor[],
+    verificationProbe: T,
+  ): Promise<T extends true ? boolean : AccessReviewPage> {
     this.owner(actor, participantId);
     return this.tx(
       participantId,
       'ACT-POLICY_READ_EFFECTIVE_ACCESS-V1',
       async (client) => {
+        let needsVerification = false;
         const fence = async (admitted: AuthenticatedActor, resourceId: string) => {
           if (admitted.principalId !== actor.principalId || admitted.sessionId !== actor.sessionId)
             throw new ParticipantKernelError('PC-IDENTITY-1008');
-          await this.fenceRead(
+          const fresh = await this.readAssurance(
             client,
             admitted,
             privacyDomainId,
             resourceId,
             'ACT-POLICY_READ_EFFECTIVE_ACCESS-V1',
+            false,
           );
+          if (!fresh && !verificationProbe) throw new ParticipantKernelError('PC-IDENTITY-1008');
+          needsVerification ||= !fresh;
         };
         await fence(actor, subjectId);
         const byId = new Map<string, AuthenticatedActor>();
@@ -1539,9 +1901,12 @@ export class PostgresParticipantRepository implements ParticipantRepository {
         );
         // Recheck time-sensitive authority after reading. All HTTP authorization
         // happened before this transaction; no remote session writer waits on it.
+        needsVerification = false;
         await fence(actor, subjectId);
         for (const [id, admitted] of byId) await fence(admitted, id);
-        return page;
+        return (verificationProbe ? needsVerification : page) as T extends true
+          ? boolean
+          : AccessReviewPage;
       },
       privacyDomainId,
     );
@@ -1570,6 +1935,7 @@ export class PostgresParticipantRepository implements ParticipantRepository {
           actor.principalId,
           privacyDomainId,
           query,
+          actor.readAuthorization!.sessionId,
         );
       },
       privacyDomainId,
@@ -1592,30 +1958,77 @@ export class PostgresParticipantRepository implements ParticipantRepository {
     );
   }
 
+  grantApprovalSummaries(
+    actor: AuthenticatedActor,
+    participantId: string,
+    privacyDomainId: string,
+    selectors: readonly GrantApprovalSelector[],
+  ) {
+    this.owner(actor, participantId);
+    return this.tx(
+      participantId,
+      onboardingActions.readParticipant,
+      (client) => readGrantApprovalSummaries(client, participantId, privacyDomainId, selectors),
+      privacyDomainId,
+    );
+  }
+  fenceGrantApprovalSummaries(
+    actor: AuthenticatedActor,
+    participantId: string,
+    privacyDomainId: string,
+    rows: readonly { source: GrantApprovalSummarySource; authorities: AuthenticatedActor[] }[],
+  ) {
+    this.owner(actor, participantId);
+    return this.tx(
+      participantId,
+      onboardingActions.readParticipant,
+      async (client) => {
+        for (const row of rows) {
+          if (!row.authorities.length)
+            throw new ParticipantKernelError(onboardingErrors.resourceNotFound);
+          for (const authority of row.authorities) {
+            if (
+              authority.principalId !== actor.principalId ||
+              authority.sessionId !== actor.sessionId
+            )
+              throw new ParticipantKernelError(onboardingErrors.resourceNotFound);
+            await this.fenceRead(client, authority, privacyDomainId, row.source.resourceId);
+          }
+        }
+        const current = await readGrantApprovalSummaries(
+          client,
+          participantId,
+          privacyDomainId,
+          rows.map((row) => row.source),
+        );
+        if (JSON.stringify(current) !== JSON.stringify(rows.map((row) => row.source)))
+          throw new ParticipantKernelError(onboardingErrors.resourceNotFound);
+        return current;
+      },
+      privacyDomainId,
+    );
+  }
+
   resolveGrantProposalResource(
     actor: AuthenticatedActor,
     participantId: string,
     privacyDomainId: string,
     candidateDigest: string,
+    approvalRequestId?: string,
   ): Promise<string> {
     this.owner(actor, participantId);
     return this.tx(
       participantId,
       'ACT-PARTICIPANTS_READ_RESOURCE-V1',
       async (client) => {
-        const found = await client.query<{ resource_id: string }>(
-          `select resource_id from control.mutation_candidate
-        where participant_id=$1 and privacy_domain_id=$2 and candidate_digest=$3
-          and catalog_operation_id=any($4::text[]) limit 2`,
-          [
-            participantId,
-            privacyDomainId,
-            Buffer.from(candidateDigest.slice(7), 'hex'),
-            grantOperations,
-          ],
+        const found = await readGrantProposalAttempt(
+          client,
+          participantId,
+          privacyDomainId,
+          candidateDigest,
+          approvalRequestId,
         );
-        if (found.rowCount !== 1) throw new ParticipantKernelError('PC-IDENTITY-1008');
-        return found.rows[0]!.resource_id;
+        return found.resource_id;
       },
       privacyDomainId,
     );
@@ -1625,6 +2038,7 @@ export class PostgresParticipantRepository implements ParticipantRepository {
     participantId: string,
     privacyDomainId: string,
     candidateDigest: string,
+    approvalRequestId?: string,
   ): Promise<GrantProposal> {
     this.owner(actor, participantId);
     return this.tx(
@@ -1640,6 +2054,7 @@ export class PostgresParticipantRepository implements ParticipantRepository {
           privacyDomainId,
           candidateDigest,
           resourceId,
+          approvalRequestId,
         );
       },
       privacyDomainId,
@@ -1781,7 +2196,10 @@ export class PostgresParticipantRepository implements ParticipantRepository {
       groupOperationIds[change.mutation],
       'group',
       change.groupId,
-      { ...change, expectedRevision: actor.mutationAuthorization?.aggregateVersion },
+      {
+        ...change,
+        expectedRevision: actor.mutationAuthorization?.aggregateVersion,
+      },
       (client, operationId) =>
         mutateGroup(client, participantId, actor.principalId, change, operationId),
       async () => ({ participant: [{ id: participantId, write: true }] }),
@@ -1801,6 +2219,49 @@ export class PostgresParticipantRepository implements ParticipantRepository {
       async (client) => {
         await this.fenceRead(client, actor, privacyDomainId, groupId);
         return readGroup(client, participantId, groupId, cursor);
+      },
+      privacyDomainId,
+    );
+  }
+  getGroupSummary(
+    actor: AuthenticatedActor,
+    participantId: string,
+    privacyDomainId: string,
+    groupId: string,
+  ) {
+    this.owner(actor, participantId);
+    return this.tx(
+      participantId,
+      'ACT-PARTICIPANTS_READ_RESOURCE-V1',
+      async (client) => {
+        await this.fenceRead(client, actor, privacyDomainId, groupId);
+        return readGroupSummary(client, participantId, groupId);
+      },
+      privacyDomainId,
+    );
+  }
+  getGroupProposalSummary(
+    actor: AuthenticatedActor,
+    participantId: string,
+    privacyDomainId: string,
+    resourceId: string,
+    candidateDigest: string,
+    approvalRequestId: string,
+  ) {
+    this.owner(actor, participantId);
+    return this.tx(
+      participantId,
+      'ACT-PARTICIPANTS_READ_RESOURCE-V1',
+      async (client) => {
+        await this.fenceRead(client, actor, privacyDomainId, resourceId);
+        return readGroupProposalSummary(
+          client,
+          participantId,
+          privacyDomainId,
+          resourceId,
+          candidateDigest,
+          approvalRequestId,
+        );
       },
       privacyDomainId,
     );
@@ -1900,12 +2361,31 @@ export class PostgresParticipantRepository implements ParticipantRepository {
       actor,
       value.participantId,
       'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1',
-      'ID-OP-ROLE-CREATE',
+      onboardingOperations.createRole,
       'role',
       value.id,
       value,
-      (client, _operationId, envelopeId) =>
-        createRole(client, actor.principalId, envelopeId, value),
+      (client, _operationId, envelopeId, _bootstrap, _platform, _typed, maker) => {
+        if (
+          !maker ||
+          !this.identityRuntimeVerifier ||
+          (value.roleClass !== authorityRoleClasses.runtime && !this.roleAssignmentRuntime)
+        )
+          throw new ParticipantKernelError(onboardingErrors.unavailableAuthority);
+        return createRole(
+          client,
+          actor.principalId,
+          envelopeId,
+          value,
+          maker,
+          this.roleAssignmentRuntime
+            ? participantRoleAssignmentVerifier(
+                this.identityRuntimeVerifier,
+                this.roleAssignmentRuntime,
+              )
+            : undefined,
+        );
+      },
       async () => ({ participant: [{ id: value.participantId, write: true }] }),
     );
   }
@@ -1920,7 +2400,7 @@ export class PostgresParticipantRepository implements ParticipantRepository {
       actor,
       participantId,
       'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1',
-      'ID-OP-ROLE-ARCHIVE',
+      onboardingOperations.archiveRole,
       'role',
       roleId,
       { roleId, state: 'ARCHIVED' },
@@ -1943,6 +2423,24 @@ export class PostgresParticipantRepository implements ParticipantRepository {
       async (client) => {
         await this.fenceRead(client, actor, privacyDomainId, roleId);
         return readRole(client, participantId, privacyDomainId, roleId);
+      },
+      privacyDomainId,
+    );
+  }
+
+  getRoleSummary(
+    actor: AuthenticatedActor,
+    participantId: string,
+    privacyDomainId: string,
+    roleId: string,
+  ) {
+    this.owner(actor, participantId);
+    return this.tx(
+      participantId,
+      'ACT-PARTICIPANTS_READ_RESOURCE-V1',
+      async (client) => {
+        await this.fenceRead(client, actor, privacyDomainId, roleId);
+        return readRoleSummary(client, participantId, roleId);
       },
       privacyDomainId,
     );
@@ -1986,7 +2484,10 @@ export class PostgresParticipantRepository implements ParticipantRepository {
       async (client) => {
         await this.fenceRead(client, actor, privacyDomainId, assignmentId);
         const result = await client.query<
-          AssignmentRow & { row_version: string; consumed_operation_id: string | null }
+          AssignmentRow & {
+            row_version: string;
+            consumed_operation_id: string | null;
+          }
         >(
           `select assignment.*,lower(assignment.valid_during) valid_from,
                   upper(assignment.valid_during) valid_until,candidate.consumed_operation_id::text
@@ -2017,7 +2518,10 @@ export class PostgresParticipantRepository implements ParticipantRepository {
         );
         const row = one(result.rows, 'PC-IDENTITY-1008');
         return {
-          effect: { ...assignmentFromRow(row), privacyDomainIds: [privacyDomainId] },
+          effect: {
+            ...assignmentFromRow(row),
+            privacyDomainIds: [privacyDomainId],
+          },
           revision: String(row.row_version),
           operationId: row.consumed_operation_id,
         };
@@ -2139,7 +2643,10 @@ export class PostgresParticipantRepository implements ParticipantRepository {
         );
         const row = one(result.rows, 'PC-IDENTITY-1008');
         return {
-          effect: { ...envelopeFromRow(row), privacyDomainIds: [privacyDomainId] },
+          effect: {
+            ...envelopeFromRow(row),
+            privacyDomainIds: [privacyDomainId],
+          },
           operationId: row.consumed_operation_id,
         };
       },
@@ -2159,8 +2666,8 @@ export class PostgresParticipantRepository implements ParticipantRepository {
     return this.mutationTx(
       actor,
       participant.participantId,
-      'ACT-PARTICIPANTS_CREATE_RESOURCE-V1',
-      'ID-OP-PARTICIPANT-CREATE',
+      onboardingActions.createParticipant,
+      onboardingOperations.createParticipant,
       'participant',
       participant.participantId,
       request,
@@ -2393,6 +2900,8 @@ export class PostgresParticipantRepository implements ParticipantRepository {
       envelopeId,
       candidate,
       async (client, operationId) => {
+        if (await isProtectedAdministratorEnvelope(client, participantId, envelopeId))
+          throw new ParticipantKernelError(onboardingErrors.unavailableAuthority);
         const result = await client.query<EnvelopeRow>(
           `update control.authority_envelope
               set state='REVOKED',row_version=row_version+1,
@@ -2416,7 +2925,6 @@ export class PostgresParticipantRepository implements ParticipantRepository {
     const runtime = this.initialEnvelopeActivation;
     if (
       !runtime ||
-      !actor.platform ||
       actor.participantId !== participantId ||
       actor.sessionId === undefined ||
       proof === undefined ||
@@ -2539,12 +3047,7 @@ export class PostgresParticipantRepository implements ParticipantRepository {
         participantId,
         scope.actionIntentId,
         async (client) => {
-          const selected = await client.query<EnvelopeRow>(
-            `select * from control.authority_envelope
-             where participant_id=$1 and authority_envelope_id=$2 and state='ACTIVE'`,
-            [participantId, envelopeId],
-          );
-          return envelopeFromRow(one(selected.rows, 'PC-IDENTITY-1005'));
+          return envelopeFromRow(await readActivatedEnvelopeTarget(client, scope, envelopeId));
         },
         proof.privacyDomainId,
       );
@@ -2588,12 +3091,9 @@ export class PostgresParticipantRepository implements ParticipantRepository {
           [activation.candidate_id, scope.operationId],
         );
         if (consumed.rowCount !== 1) throw new ParticipantKernelError('PC-IDENTITY-1005');
-        const selected = await client.query<EnvelopeRow>(
-          `select * from control.authority_envelope
-           where participant_id=$1 and authority_envelope_id=$2 and state='ACTIVE'`,
-          [participantId, envelopeId],
+        const result = envelopeFromRow(
+          await readActivatedEnvelopeTarget(client, scope, envelopeId),
         );
-        const result = envelopeFromRow(one(selected.rows, 'PC-IDENTITY-1005'));
         const sequence = one(
           (
             await client.query<{ last_sequence: string }>(
@@ -2673,32 +3173,171 @@ export class PostgresParticipantRepository implements ParticipantRepository {
     );
   }
 
+  async narrowAssignmentScope(
+    actor: AuthenticatedActor,
+    participantId: string,
+    input: AssignmentScopeNarrowing,
+  ) {
+    this.owner(actor, participantId);
+    const proof = actor.mutationAuthorization;
+    if (actor.platform || !proof || proof.aggregateVersion !== input.expectedRevision)
+      throw new ParticipantKernelError(onboardingErrors.invalidAssignment);
+    return this.mutationTx(
+      actor,
+      participantId,
+      onboardingActions.updateParticipant,
+      onboardingOperations.narrowAssignmentScope,
+      'assignment',
+      input.assignmentId,
+      input,
+      async (client, operationId) => {
+        const row = one(
+          (
+            await client.query<AssignmentRow & { row_version: string }>(
+              `select *,row_version::text,lower(valid_during) valid_from,upper(valid_during) valid_until
+           from control.assignment where participant_id=$1 and assignment_id=$2
+           and state='ACTIVE' and valid_during @> clock_timestamp() for update`,
+              [participantId, input.assignmentId],
+            )
+          ).rows,
+          onboardingErrors.invalidAssignment,
+        );
+        const current = assignmentFromRow(row);
+        if (
+          row.row_version !== input.expectedRevision ||
+          current.scopeDigest !== input.previousScopeDigest ||
+          current.onwardDelegationDepth !== 0 ||
+          !current.capabilityIds?.length ||
+          current.validUntil === null ||
+          input.resourceIds.length >= current.resourceIds.length ||
+          current.resourceIds.some(
+            (id) =>
+              !/^urn:openpc:resource:[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(
+                id,
+              ),
+          ) ||
+          !input.resourceIds.every((id) => current.resourceIds.includes(id)) ||
+          (
+            await client.query(
+              `select 1 from control.delegation where participant_id=$1 and parent_assignment_id=$2
+               and state in ('ACTIVE','SUSPENDED') limit 1`,
+              [participantId, input.assignmentId],
+            )
+          ).rowCount !== 0
+        )
+          throw new ParticipantKernelError(onboardingErrors.invalidAssignment);
+        const envelope = one(
+          (
+            await client.query<TypedRuntimeEnvelopeBytes>(
+              `select * from control.authority_envelope where participant_id=$1
+           and authority_envelope_id=$2 and state='ACTIVE' for share`,
+              [participantId, current.authorityEnvelopeId],
+            )
+          ).rows,
+          onboardingErrors.invalidAssignment,
+        );
+        const permission = {
+          participantId,
+          privacyDomainIds: current.privacyDomainIds,
+          actionIntentIds: current.actionIntentIds,
+          capabilityIds: current.capabilityIds,
+          resourceIds: input.resourceIds,
+          riskClasses: current.riskClasses,
+          validFrom: current.validFrom.toISOString(),
+          validUntil: current.validUntil.toISOString(),
+          makerCheckerRequired: current.makerCheckerRequired,
+          stepUpRequired: current.stepUpRequired,
+          onwardDelegationDepth: current.onwardDelegationDepth,
+        };
+        const scopeDigest = canonicalAuthorizationDigest(permission);
+        await assertRuntimeAssignment(
+          client,
+          { ...current, resourceIds: input.resourceIds, scopeDigest },
+          envelope,
+          proof.privacyDomainId,
+        );
+        const updated = await client.query<AssignmentRow>(
+          `update control.assignment set resource_ids=$3, scope_digest=$4, row_version=row_version+1,
+             last_mutation_operation_id=$5, updated_at=clock_timestamp()
+           where participant_id=$1 and assignment_id=$2 and row_version=$6
+           returning *,lower(valid_during) valid_from,upper(valid_during) valid_until`,
+          [
+            participantId,
+            input.assignmentId,
+            input.resourceIds,
+            digest(scopeDigest),
+            operationId,
+            input.expectedRevision,
+          ],
+        );
+        return assignmentFromRow(one(updated.rows, onboardingErrors.invalidAssignment));
+      },
+      async () => ({
+        participant: [{ id: participantId, write: true }],
+        assignment: [{ id: input.assignmentId, write: true }],
+      }),
+    );
+  }
+
   async createAssignment(actor: AuthenticatedActor, value: Assignment) {
     this.owner(actor, value.participantId);
+    if (!actor.platform && value.actionIntentIds.length !== 0 && !isFactProducerAssignment(value))
+      return this.createApprovedParticipantRoleAssignment(actor, value);
     return this.mutationTx(
       actor,
       value.participantId,
-      'ACT-PARTICIPANT_CREATE_MEMBER-V1',
-      'ID-OP-ASSIGNMENT-CREATE',
+      onboardingActions.createMember,
+      onboardingOperations.createAssignment,
       'assignment',
       value.id,
       value,
       async (client, operationId) => {
-        const stored = await client.query<EnvelopeRow>(
+        if (
+          // Participant runtime grants are independently checked below against
+          // their typed ceiling and RUNTIME role. They do not alter a protected
+          // administrator's appointment or confer administrative permission.
+          ((actor.platform || isFactProducerAssignment(value)) &&
+            (await isProtectedAdministrator(client, value.participantId, value.principalId))) ||
+          (value.roleId !== undefined &&
+            (await isProtectedAdministratorRole(client, value.participantId, value.roleId)))
+        )
+          throw new ParticipantKernelError(onboardingErrors.unavailableAuthority);
+        const stored = await client.query<
+          EnvelopeRow & TypedRuntimeEnvelopeBytes & { principal_id: string | null }
+        >(
           `select * from control.authority_envelope where participant_id=$1 and authority_envelope_id=$2 and state='ACTIVE' for share`,
           [value.participantId, value.authorityEnvelopeId],
         );
-        const envelope = envelopeFromRow(one(stored.rows, 'PC-IDENTITY-1002'));
-        if (value.state !== 'ACTIVE' || !subsetOf(value, envelope))
-          throw new ParticipantKernelError('PC-IDENTITY-1002');
+        const envelope = envelopeFromRow(one(stored.rows, onboardingErrors.invalidAssignment));
+        if (!actor.platform) {
+          if (!actor.mutationAuthorization)
+            throw new ParticipantKernelError(onboardingErrors.invalidAssignment);
+          const assertAssignment = isFactProducerAssignment(value)
+            ? assertFactProducerAssignment
+            : assertRuntimeAssignment;
+          await assertAssignment(
+            client,
+            value,
+            stored.rows[0]!,
+            actor.mutationAuthorization.privacyDomainId,
+          );
+        }
+        if (
+          value.state !== 'ACTIVE' ||
+          (stored.rows[0]!.representation === 'LEGACY' &&
+            stored.rows[0]!.principal_id !== value.principalId) ||
+          !subsetOf(value, envelope)
+        )
+          throw new ParticipantKernelError(onboardingErrors.invalidAssignment);
         if (value.roleId !== undefined) {
-          const role = await client.query<{ action_intent_ids: string[] }>(
-            `select action_intent_ids from control.authority_role
+          const role = await client.query<{ action_intent_ids: string[]; role_class: string }>(
+            `select action_intent_ids,role_class from control.authority_role
               where participant_id=$1 and role_id=$2 and state='ACTIVE' for share`,
             [value.participantId, value.roleId],
           );
           if (
             role.rowCount !== 1 ||
+            (actor.platform && role.rows[0]!.role_class === authorityRoleClasses.runtime) ||
             !value.actionIntentIds.every((action) =>
               role.rows[0]!.action_intent_ids.includes(action),
             )
@@ -2762,6 +3401,104 @@ export class PostgresParticipantRepository implements ParticipantRepository {
         participant: [{ id: value.participantId, write: true }],
         principal: [{ id: value.principalId }],
         authority_envelope: [{ id: value.authorityEnvelopeId }],
+        ...(!actor.platform && value.roleId
+          ? { authority_role: [{ id: value.roleId.slice(-36) }] }
+          : {}),
+      }),
+    );
+  }
+
+  private async createApprovedParticipantRoleAssignment(
+    actor: AuthenticatedActor,
+    value: Assignment,
+  ) {
+    const proof = actor.mutationAuthorization;
+    const runtime = this.roleAssignmentRuntime;
+    const identityVerifier = this.identityRuntimeVerifier;
+    if (
+      !proof ||
+      !actor.sessionId ||
+      !actor.sessionToken ||
+      !runtime ||
+      !identityVerifier ||
+      !value.roleId?.startsWith('urn:openpc:role:')
+    )
+      throw new ParticipantKernelError(onboardingErrors.unavailableAuthority);
+    const roleId = value.roleId.slice('urn:openpc:role:'.length);
+    // Resolve the remote signer before taking database locks. A failed call
+    // still enters mutationTx so an already-committed original can be read.
+    const signed = await runtime
+      .signApproved({
+        sessionToken: actor.sessionToken,
+        privacyDomainId: proof.privacyDomainId,
+        assignmentId: value.id,
+        candidateDigest: proof.candidateDigest,
+        approvalRequestId: proof.approvalRequestId,
+      })
+      .catch(() => undefined);
+    return this.mutationTx(
+      actor,
+      value.participantId,
+      onboardingActions.createMember,
+      onboardingOperations.createAssignment,
+      'assignment',
+      value.id,
+      value,
+      async (client, operationId) => {
+        if (!signed) throw new ParticipantKernelError(onboardingErrors.unavailableAuthority);
+        const session = await client.query<{
+          session_epoch: string;
+          delegation_epoch: string;
+        }>(
+          `select session_epoch::text,delegation_epoch::text from control.session
+           where participant_id=$1 and principal_id=$2 and session_id=$3 and state='ACTIVE'`,
+          [actor.participantId, actor.principalId, actor.sessionId],
+        );
+        if (session.rowCount !== 1 || !session.rows[0])
+          throw new ParticipantKernelError(onboardingErrors.invalidSession);
+        const maker: BoundAuthority = {
+          principalId: actor.principalId,
+          sessionId: actor.sessionId!,
+          sessionEpoch: session.rows[0].session_epoch,
+          participantEpoch: actor.boundParticipantEpoch,
+          principalEpoch: actor.boundPrincipalEpoch,
+          assignmentId: proof.assignmentId,
+          assignmentRowVersion: proof.assignmentEpoch,
+          authorityEnvelopeId: proof.authorityEnvelopeId,
+          authorityEpoch: actor.boundEnvelopeEpoch,
+          delegationEpoch: session.rows[0].delegation_epoch,
+          privacyDomainId: proof.privacyDomainId,
+          actionIntentId: onboardingActions.createMember,
+          catalogOperationId: onboardingOperations.createAssignment,
+          resourceId: value.id,
+        };
+        try {
+          return await commitParticipantRoleAssignment(client, {
+            assignment: value,
+            operationId,
+            approvalRequestId: proof.approvalRequestId,
+            candidateDigest: proof.candidateDigest,
+            maker,
+            checkerPrincipalId: proof.checkerPrincipalId,
+            verifier: participantRoleAssignmentVerifier(identityVerifier, runtime),
+            signed,
+            verifySigned: runtime.verifySigned,
+            verifySignedV2: runtime.verifySignedV2,
+          });
+        } catch (error) {
+          if (error instanceof IdentityKernelError) {
+            process.stderr.write(
+              `${JSON.stringify({ boundary: 'participant_role_assignment_commit', code: error.code })}\n`,
+            );
+            throw new ParticipantKernelError(error.code);
+          }
+          throw error;
+        }
+      },
+      async () => ({
+        participant: [{ id: value.participantId, write: true }],
+        principal: [{ id: value.principalId, write: true }],
+        authority_role: [{ id: roleId }],
       }),
     );
   }
@@ -2773,11 +3510,13 @@ export class PostgresParticipantRepository implements ParticipantRepository {
       actor,
       value.participantId,
       'ACT-PARTICIPANT_CREATE_MEMBER-V1',
-      'ID-OP-DELEGATION-ISSUE',
+      onboardingOperations.issueDelegation,
       'delegation',
       value.id,
       value,
       async (client, operationId) => {
+        if (await isProtectedAdministrator(client, value.participantId, value.granteeId))
+          throw new ParticipantKernelError(onboardingErrors.unavailableAuthority);
         const parent = await this.parent(client, value.participantId, value.parentId);
         if (parent === undefined || validateDelegation(value, parent) !== undefined)
           throw new ParticipantKernelError('PC-IDENTITY-1003');
@@ -2839,13 +3578,23 @@ export class PostgresParticipantRepository implements ParticipantRepository {
     return this.mutationTx(
       actor,
       participantId,
-      'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1',
-      kind === 'assignment' ? 'ID-OP-ASSIGNMENT-REVOKE' : 'ID-OP-DELEGATION-REVOKE',
+      onboardingActions.updateParticipant,
+      kind === 'assignment'
+        ? onboardingOperations.revokeAssignment
+        : onboardingOperations.revokeDelegation,
       kind,
       targetId,
       { kind, targetId },
       (client, operationId) =>
-        revokeGrant(client, participantId, actor.principalId, kind, targetId, operationId),
+        revokeGrant(
+          client,
+          participantId,
+          actor.principalId,
+          kind,
+          targetId,
+          operationId,
+          actor.platform,
+        ),
       async (client) => {
         const descendants = await grantDescendants(client, participantId, kind, targetId);
         return {
@@ -2883,9 +3632,13 @@ export class PostgresParticipantRepository implements ParticipantRepository {
           target.actionIntentId,
           [target.resourceId],
           target.riskClass,
+          actor.sessionId,
         );
-        if (resolved.rowCount !== 1) return undefined;
-        const chain = one(resolved.rows);
+        const paths = target.selectedAssignmentId
+          ? resolved.rows.filter((row) => row.assignment_id === target.selectedAssignmentId)
+          : resolved.rows;
+        if (paths.length !== 1) return undefined;
+        const chain = one(paths);
         const assignment = await client.query<AssignmentRow>(
           `select *,lower(valid_during) valid_from,upper(valid_during) valid_until
            from control.assignment where participant_id=$1 and assignment_id=$2 and state='ACTIVE'`,
@@ -2939,6 +3692,33 @@ export class PostgresParticipantRepository implements ParticipantRepository {
   }
 
   /** Keep the live authority fenced until the read transaction commits. */
+  exactReadNeedsVerification(
+    actor: AuthenticatedActor,
+    privacyDomainId: string,
+    id: string,
+    resource: 'roles' | 'assignments',
+  ): Promise<boolean> {
+    const action = 'ACT-PARTICIPANTS_READ_RESOURCE-V1';
+    return this.tx(
+      actor.participantId,
+      action,
+      async (client) => {
+        const fresh = await this.readAssurance(client, actor, privacyDomainId, id, action, false);
+        if (fresh) return false;
+        const exists = await client.query(
+          resource === 'roles'
+            ? 'select 1 from control.authority_role where participant_id=$1 and authority_role_id=$2'
+            : 'select 1 from control.assignment where participant_id=$1 and assignment_id=$2 and $3::text=any(privacy_domain_ids)',
+          resource === 'roles'
+            ? [actor.participantId, id]
+            : [actor.participantId, id, privacyDomainId],
+        );
+        return exists.rowCount === 1;
+      },
+      privacyDomainId,
+    );
+  }
+
   private async fenceRead(
     client: PoolClient,
     actor: AuthenticatedActor,
@@ -2947,6 +3727,28 @@ export class PostgresParticipantRepository implements ParticipantRepository {
     actionIntentId = 'ACT-PARTICIPANTS_READ_RESOURCE-V1',
     bootstrapRead = false,
   ): Promise<void> {
+    if (
+      !(await this.readAssurance(
+        client,
+        actor,
+        privacyDomainId,
+        resourceId,
+        actionIntentId,
+        bootstrapRead,
+      ))
+    )
+      throw new ParticipantKernelError('PC-IDENTITY-1008');
+  }
+
+  /** A false result means the bound authority passed and only session assurance is missing. */
+  private async readAssurance(
+    client: PoolClient,
+    actor: AuthenticatedActor,
+    privacyDomainId: string,
+    resourceId: string,
+    actionIntentId: string,
+    bootstrapRead: boolean,
+  ): Promise<boolean> {
     const authority = actor.readAuthorization;
     if (
       authority === undefined ||
@@ -2970,7 +3772,7 @@ export class PostgresParticipantRepository implements ParticipantRepository {
           actor.principalId,
           authority.sessionId,
         );
-      const assurance = await client.query(
+      const assurance = await client.query<{ fresh: boolean }>(
         `with permissions as (
            select risk_classes,step_up_required from control.authority_envelope
             where participant_id=$1 and authority_envelope_id=$3
@@ -2981,12 +3783,12 @@ export class PostgresParticipantRepository implements ParticipantRepository {
            select risk_classes,step_up_required from control.delegation
             where participant_id=$1 and delegation_id=any($5::uuid[])
          )
-         select session.session_id from control.session session
+         select (not exists (select 1 from permissions where step_up_required)
+              or coalesce(openpc.session_step_up_valid_until(session.participant_id,session.session_id,session.principal_id)>clock_timestamp(),false)) fresh
+           from control.session session
           where session.participant_id=$1 and session.session_id=$2
             and ((session.context_mode='PARTICIPANT' and session.privacy_domain_id=$6) or ($7 and session.context_mode='PLATFORM' and session.privacy_domain_id is null))
-            and not exists (select 1 from permissions where not 'LOW'=any(risk_classes))
-            and (not exists (select 1 from permissions where step_up_required)
-              or openpc.session_step_up_valid_until(session.participant_id,session.session_id,session.principal_id)>clock_timestamp())`,
+            and not exists (select 1 from permissions where not 'LOW'=any(risk_classes))`,
         [
           actor.participantId,
           authority.sessionId,
@@ -2998,6 +3800,7 @@ export class PostgresParticipantRepository implements ParticipantRepository {
         ],
       );
       if (assurance.rowCount !== 1) throw new ParticipantKernelError('PC-IDENTITY-1008');
+      return assurance.rows[0]?.fresh === true;
     } catch (error) {
       if (error instanceof AuthorityFenceError)
         throw new ParticipantKernelError('PC-IDENTITY-1008');
@@ -3110,6 +3913,7 @@ export class PostgresParticipantRepository implements ParticipantRepository {
       bootstrapAuthority?: BootstrapIssuanceAuthority,
       platformContext?: EnvelopePlatformContext | null,
       typedProposal?: Awaited<ReturnType<typeof captureInitialRootEnvelopeProposal>>,
+      makerAuthority?: BoundAuthority,
     ) => Promise<T>,
     writeDependencies?: (client: PoolClient) => Promise<AuthorityFence>,
   ): Promise<T> {
@@ -3177,7 +3981,10 @@ export class PostgresParticipantRepository implements ParticipantRepository {
         `select openpc.set_request_context('PARTICIPANT',$1,$2,$3,$4,true),openpc.assert_request_context(true)`,
         [actor.participantId, proof.privacyDomainId, operationId, actionIntentId],
       );
-      const current = await client.query<{ sessionEpoch: string; delegationEpoch: string }>(
+      const current = await client.query<{
+        sessionEpoch: string;
+        delegationEpoch: string;
+      }>(
         `select s.session_epoch::text as "sessionEpoch",s.delegation_epoch::text as "delegationEpoch"
           from control.participant p join control.principal pr on pr.participant_id=p.participant_id
           join control.session s on s.participant_id=p.participant_id and s.principal_id=pr.principal_id
@@ -3205,7 +4012,8 @@ export class PostgresParticipantRepository implements ParticipantRepository {
           }>(
             `with recursive authority_chain as (
                select a.assignment_id,null::uuid current_delegation_id,a.principal_id terminal_principal_id,0 depth
-                 from control.assignment a where a.participant_id=$1 and a.state='ACTIVE'
+                 from control.assignment a where a.participant_id=$1 and a.assignment_id=$8
+                  and a.row_version=$9 and a.authority_envelope_id=$10 and a.state='ACTIVE'
                   and a.valid_during @> clock_timestamp() and $4=any(a.action_intent_ids)
                   and $5::text=any(a.privacy_domain_ids)
                   and openpc.administration_resource_permits(a.resource_ids,$6::text,$4,$1,$2,$7,a.authority_envelope_id)
@@ -3240,6 +4048,9 @@ export class PostgresParticipantRepository implements ParticipantRepository {
               proof.privacyDomainId,
               aggregateId,
               actor.sessionId,
+              proof.assignmentId,
+              proof.assignmentEpoch,
+              proof.authorityEnvelopeId,
             ],
           )
         ).rows,
@@ -3247,7 +4058,10 @@ export class PostgresParticipantRepository implements ParticipantRepository {
       );
       const dependencies = await approvalAuthorityDependencies(
         client,
-        { participantId: actor.participantId, privacyDomainId: proof.privacyDomainId },
+        {
+          participantId: actor.participantId,
+          privacyDomainId: proof.privacyDomainId,
+        },
         proof.approvalRequestId,
         true,
       );
@@ -3265,18 +4079,24 @@ export class PostgresParticipantRepository implements ParticipantRepository {
               ...dependencies.authorities[1],
               actionIntentId,
               resourceId: aggregateId,
-              catalogOperationId: undefined,
+              catalogOperationId:
+                typedRequest.data.issuance === 'PARTICIPANT_ROOT' ? catalogOperationId : undefined,
             }
           : undefined;
       if (typedRequest?.success) {
-        if (!actor.platform || !checkerBusiness)
-          throw new ParticipantKernelError('PC-IDENTITY-1005');
-        await assertPlatformBootstrapActor(
-          client,
-          actor.participantId,
-          actor.principalId,
-          actor.sessionId!,
-        );
+        if (!checkerBusiness) throw new ParticipantKernelError('PC-IDENTITY-1005');
+        if (typedRequest.data.issuance === 'PARTICIPANT_ROOT') {
+          if (actor.platform || targetParticipantId !== actor.participantId)
+            throw new ParticipantKernelError('PC-IDENTITY-1005');
+        } else {
+          if (!actor.platform) throw new ParticipantKernelError('PC-IDENTITY-1005');
+          await assertPlatformBootstrapActor(
+            client,
+            actor.participantId,
+            actor.principalId,
+            actor.sessionId!,
+          );
+        }
         typedTargetEpoch = await fenceEnvelopeProposalParticipants(
           client,
           issuerScope,
@@ -3284,6 +4104,9 @@ export class PostgresParticipantRepository implements ParticipantRepository {
         );
       }
       const makerAuthority: BoundAuthority = {
+        ...(typedRequest?.success && typedRequest.data.issuance === 'PARTICIPANT_ROOT'
+          ? { catalogOperationId }
+          : {}),
         principalId: actor.principalId,
         sessionId: actor.sessionId!,
         sessionEpoch: session.sessionEpoch,
@@ -3298,29 +4121,58 @@ export class PostgresParticipantRepository implements ParticipantRepository {
         actionIntentId,
         resourceId: aggregateId,
       };
-      await fenceBoundAuthorities(
-        client,
-        actor.participantId,
-        [
-          makerAuthority,
-          ...dependencies.authorities,
-          ...(checkerBusiness ? [checkerBusiness] : []),
+      const creationDurable =
+        catalogOperationId === onboardingOperations.createParticipant
+          ? dependencies.durableAuthorities
+          : undefined;
+      const fenceRows = {
+        ...writes,
+        credential: [
+          { id: proof.signerCredentialId },
+          ...(proof.webauthnSignerCredentialId === undefined
+            ? []
+            : [{ id: proof.webauthnSignerCredentialId }]),
+          ...(dependencies.rows.credential ?? []),
+          ...(writes?.credential ?? []),
         ],
-        {
-          ...writes,
-          credential: [
-            { id: proof.signerCredentialId },
-            ...(proof.webauthnSignerCredentialId === undefined
-              ? []
-              : [{ id: proof.webauthnSignerCredentialId }]),
-            ...(dependencies.rows.credential ?? []),
-            ...(writes?.credential ?? []),
+      };
+      if (creationDurable)
+        await fenceDurableAuthorities(client, actor.participantId, creationDurable, fenceRows, [
+          makerAuthority,
+        ]);
+      else
+        await fenceBoundAuthorities(
+          client,
+          actor.participantId,
+          [
+            makerAuthority,
+            ...dependencies.authorities,
+            ...(checkerBusiness ? [checkerBusiness] : []),
           ],
-        },
-      );
+          fenceRows,
+        );
+      if (process.env.OPENPC_LOCAL_RUNTIME === '1') {
+        const trustKeyFile = process.env.PARTICIPANT_INITIAL_PLATFORM_TRUST_KEY_FILE;
+        if (!trustKeyFile) throw new ParticipantKernelError(onboardingErrors.unavailableAuthority);
+        await fenceFoundationMutation(client, {
+          participantId: actor.participantId,
+          envelopeId: makerAuthority.authorityEnvelopeId,
+          trustKeyFile,
+          actionIntentId,
+          catalogOperationId,
+          candidate: {
+            privacyDomainId: proof.privacyDomainId,
+            makerPrincipalId: actor.principalId,
+            digest: candidateDigest,
+          },
+        });
+      }
       await approvalAuthorityDependencies(
         client,
-        { participantId: actor.participantId, privacyDomainId: proof.privacyDomainId },
+        {
+          participantId: actor.participantId,
+          privacyDomainId: proof.privacyDomainId,
+        },
         proof.approvalRequestId,
         true,
       );
@@ -3351,7 +4203,11 @@ export class PostgresParticipantRepository implements ParticipantRepository {
         !idempotency.replay &&
         typedTargetEpoch !== undefined &&
         checkerBusiness
-          ? await captureInitialRootEnvelopeProposal(
+          ? await (
+              typedRequest.data.issuance === 'PARTICIPANT_ROOT'
+                ? captureParticipantRootEnvelopeProposal
+                : captureInitialRootEnvelopeProposal
+            )(
               client,
               issuerScope,
               typedRequest.data,
@@ -3586,7 +4442,7 @@ export class PostgresParticipantRepository implements ParticipantRepository {
           where challenge.participant_id=$1 and challenge.mfa_challenge_id=$2
             and challenge.session_id=$3 and challenge.principal_id=$4
             and challenge.action_intent_id=$5 and challenge.resource_digest=$6
-            and challenge.consumed_at>clock_timestamp()-interval '5 minutes'
+            and challenge.consumed_at+challenge.verified_proof_max_age_ms*interval '1 millisecond'>clock_timestamp()
             and challenge.expires_at>clock_timestamp()
             and (challenge.used_at is null or challenge.used_operation_id=$7)
             and not exists (
@@ -3640,7 +4496,7 @@ export class PostgresParticipantRepository implements ParticipantRepository {
       const challengeId = stepUp.mfa_challenge_id;
       if (idempotency.replay) return idempotency.result as T;
       let bootstrapAuthority: BootstrapIssuanceAuthority | undefined;
-      if (catalogOperationId === 'ID-OP-PARTICIPANT-CREATE') {
+      if (catalogOperationId === onboardingOperations.createParticipant) {
         if (
           !actor.platform ||
           typeof request !== 'object' ||
@@ -3657,6 +4513,7 @@ export class PostgresParticipantRepository implements ParticipantRepository {
           makerSignerCredentialId: proof.webauthnSignerCredentialId,
           checkerSignerCredentialId: proof.signerCredentialId,
           approvalAuthorities: dependencies.authorities,
+          durableApprovalAuthorities: creationDurable,
           makerAuthority: {
             principalId: actor.principalId,
             sessionId: actor.sessionId!,
@@ -3688,6 +4545,7 @@ export class PostgresParticipantRepository implements ParticipantRepository {
         bootstrapAuthority,
         envelopePlatform,
         typedProposal,
+        makerAuthority,
       );
       const successState = await this.currentCatalogState(
         client,
@@ -3822,7 +4680,10 @@ export class PostgresParticipantRepository implements ParticipantRepository {
       return row.rows[0]?.row_version ?? '0';
     }
     const lookup: Readonly<Record<string, { readonly table: string; readonly id: string }>> = {
-      'authority-envelope': { table: 'authority_envelope', id: 'authority_envelope_id' },
+      'authority-envelope': {
+        table: 'authority_envelope',
+        id: 'authority_envelope_id',
+      },
       'assignment': { table: 'assignment', id: 'assignment_id' },
       'delegation': { table: 'delegation', id: 'delegation_id' },
       'role': { table: 'authority_role', id: 'authority_role_id' },
@@ -3854,7 +4715,10 @@ export class PostgresParticipantRepository implements ParticipantRepository {
       return row.rows[0]?.state;
     }
     const lookup: Readonly<Record<string, { readonly table: string; readonly id: string }>> = {
-      'authority-envelope': { table: 'authority_envelope', id: 'authority_envelope_id' },
+      'authority-envelope': {
+        table: 'authority_envelope',
+        id: 'authority_envelope_id',
+      },
       'assignment': { table: 'assignment', id: 'assignment_id' },
       'delegation': { table: 'delegation', id: 'delegation_id' },
       'role': { table: 'authority_role', id: 'authority_role_id' },

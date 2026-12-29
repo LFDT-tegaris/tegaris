@@ -8,6 +8,7 @@ use pc_runtime_types::Digest;
 pub(super) enum ResultKind {
     Journal(u64),
     ReservationRejection,
+    NoStartClosure(u64),
 }
 
 pub(super) async fn emit(
@@ -17,6 +18,11 @@ pub(super) async fn emit(
     kind: ResultKind,
 ) -> Result<()> {
     let (event_type, payload) = match kind {
+        ResultKind::NoStartClosure(sequence) => (
+            "openpc.deployment.no_start.closed.v1",
+            serde_json::json!({"operationId":expected.command_id,"targetRuntimeId":expected.target_runtime_id,
+                "journalSequence":sequence.to_string(),"resultDigest":digest,"runtimePermission":"NONE"}),
+        ),
         ResultKind::Journal(sequence) => (
             "openpc.deployment.result.observed.v1",
             serde_json::json!({"operationId":expected.command_id,"targetRuntimeId":expected.target_runtime_id,

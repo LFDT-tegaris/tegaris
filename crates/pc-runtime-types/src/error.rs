@@ -1,6 +1,7 @@
 use thiserror::Error;
 
 pub type RuntimeResult<T> = Result<T, RuntimeError>;
+pub const RUNTIME_SUCCESS_CODE: &str = "PC-RUNTIME-0000";
 
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum RuntimeError {
@@ -40,12 +41,18 @@ pub enum RuntimeError {
     CanonicalEncoding,
     #[error("PC-RUNTIME-3018 finite budget exhausted")]
     BudgetExhausted,
+    #[error("read provider unavailable")]
+    ReadProviderUnavailable,
+    #[error("read provider rate limited")]
+    ReadRateLimited,
+    #[error("read anchor no longer canonical")]
+    ReadReorg,
 }
 
 impl RuntimeError {
     /// Version-one local diagnostic identity, retained in the existing local
     /// journals and PDS/Broker compatibility objects. These numeric assignments
-    /// are not public registry entries. Public adapters use public_error().
+    /// are not the C17 public error registry. Public adapters use public_error().
     #[must_use]
     pub const fn pc_code(&self) -> &'static str {
         match self {
@@ -67,6 +74,9 @@ impl RuntimeError {
             Self::InvalidDigest => "PC-RUNTIME-3016",
             Self::CanonicalEncoding => "PC-RUNTIME-3017",
             Self::BudgetExhausted => "PC-RUNTIME-3018",
+            Self::ReadProviderUnavailable => "PC-RUNTIME-3019",
+            Self::ReadRateLimited => "PC-RUNTIME-3020",
+            Self::ReadReorg => "PC-RUNTIME-3021",
         }
     }
 
@@ -92,12 +102,19 @@ impl RuntimeError {
             Self::InvalidDigest,
             Self::CanonicalEncoding,
             Self::BudgetExhausted,
+            Self::ReadProviderUnavailable,
+            Self::ReadRateLimited,
+            Self::ReadReorg,
         ]
         .into_iter()
         .find(|error| error.pc_code() == code)
     }
 
-    /// the public error registry. A local owner failure never implies
+    pub fn retryable(&self) -> bool {
+        matches!(self, Self::ReadProviderUnavailable | Self::ReadRateLimited)
+    }
+
+    /// C17 INTERFACES/error-registry.yaml. A local owner failure never implies
     /// that a provider was contacted, or creates provider retry eligibility.
     pub const fn public_error(&self) -> PublicRuntimeError {
         match self {
@@ -120,6 +137,27 @@ impl RuntimeError {
                 409,
                 "WRITE_AMBIGUITY",
                 "Write outcome is ambiguous",
+            ),
+            Self::ReadProviderUnavailable => PublicRuntimeError::new(
+                "PC-RUNTIME-3003",
+                -32003,
+                503,
+                "UNAVAILABLE",
+                "Provider unavailable",
+            ),
+            Self::ReadRateLimited => PublicRuntimeError::new(
+                "PC-OPS-9001",
+                -32091,
+                429,
+                "RETRY_ELIGIBLE",
+                "Rate limited",
+            ),
+            Self::ReadReorg => PublicRuntimeError::new(
+                "PC-FACT-4003",
+                -32033,
+                409,
+                "REORG",
+                "Block no longer canonical",
             ),
             Self::BudgetExhausted => PublicRuntimeError::new(
                 "PC-RUNTIME-3006",

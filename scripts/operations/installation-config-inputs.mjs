@@ -91,7 +91,7 @@ export async function readConfigurationBytes(path, maximumBytes = 131072) {
   }
 }
 
-// The five packaged profiles use block maps and single-line flow collections.
+// C17's five immutable profiles use block maps and single-line flow collections.
 // Accept only that closed syntax, never YAML tags, aliases, merges or implicit types.
 // Operator/site documents use the shared strict JSON owner above.
 function profileFlow(source) {
@@ -212,7 +212,7 @@ export async function loadInstallationSources({ c17Root, profile, sitePath, envi
     invalid('UNKNOWN_PROFILE');
   if (c17Root !== undefined && (typeof c17Root !== 'string' || !isAbsolute(c17Root)))
     invalid('C17_INPUT_BINDING_MISSING');
-  // Packaged inputs preserve the original archive bytes. Their presence alone
+  // Shipped normative inputs are copied verbatim from C17. Their presence alone
   // grants no archive, site, generation or deployment qualification.
   const installed = fileURLToPath(new URL('../../config/', import.meta.url));
   const operations =

@@ -94,7 +94,60 @@ impl TargetState {
         Ok(recovery)
     }
 }
+// Ten times the former five-second transport phase, clipped to genuine
+// signed parents. Per-exchange authority acquisition remains mandatory.
+const OBSERVATION_BUDGET_NS: u64 = 50_000_000_000;
+fn observation_duration(now: u64, parents: &[u64]) -> RuntimeResult<std::time::Duration> {
+    let until = parents
+        .iter()
+        .copied()
+        .min()
+        .ok_or(RuntimeError::InvalidAuthorization)?;
+    let remaining = until
+        .checked_sub(now)
+        .filter(|value| *value > 0)
+        .ok_or(RuntimeError::ExpiredAuthorization)?;
+    Ok(std::time::Duration::from_nanos(
+        remaining.min(OBSERVATION_BUDGET_NS),
+    ))
+}
+fn observation_deadline_from_snapshot(
+    sampled: tokio::time::Instant,
+    now: u64,
+    parents: &[u64],
+) -> RuntimeResult<tokio::time::Instant> {
+    Ok(sampled + observation_duration(now, parents)?)
+}
 impl CapturedRecovery {
+    fn observation_deadline(&self) -> RuntimeResult<tokio::time::Instant> {
+        let now = wall_clock_ns()?;
+        let active = self
+            .state
+            .agent
+            .acquire_fresh_active_capsule(&self.state.protected_class_set, now)?;
+        let sampled = tokio::time::Instant::now();
+        let now = wall_clock_ns()?;
+        let deadline = observation_deadline_from_snapshot(
+            sampled,
+            now,
+            &[
+                active.capsule().hard_expiry_ns,
+                self.evidence.anchor.valid_until_ns(),
+                self.evidence.witness.witness().selection_deadline_ns,
+                self.evidence.witness_set.valid_until_ns(),
+                self.evidence
+                    .connection
+                    .record()
+                    .map_err(|_| RuntimeError::GenerationMismatch)?
+                    .valid_until_ms
+                    .saturating_mul(1_000_000),
+            ],
+        )?;
+        // The short renewable lease is reacquired by the existing authority
+        // callback before every exchange; never hold its journal lock over I/O.
+        drop(active);
+        Ok(deadline)
+    }
     pub async fn observe_for_replacement(
         self,
     ) -> RuntimeResult<openpc_broker::write_dispatch::ReplacementObservation> {
@@ -105,7 +158,7 @@ impl CapturedRecovery {
                 &self.evidence.anchor,
                 &self.evidence.witness,
                 &self,
-                tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+                self.observation_deadline()?,
             )
             .await
     }
@@ -118,7 +171,7 @@ impl CapturedRecovery {
                 &self.evidence.anchor,
                 &self.evidence.witness,
                 &self,
-                tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+                self.observation_deadline()?,
             )
             .await
     }
@@ -175,7 +228,7 @@ impl LiveObservationAuthority for CapturedRecovery {
         {
             return Err(RuntimeError::InvalidAuthorization);
         }
-        let (routing, _) = self.state.routing.admit(capsule, artifacts)?;
+        let (routing, _) = self.state.routing.admit_active(&active)?;
         let route = routing.select_observation(target)?;
         route.validate_emergency(&active)?;
         route.validate_witness(witness.witness(), connection, now)?;
@@ -246,5 +299,52 @@ impl LiveObservationAuthority for CapturedRecovery {
         };
         lease.revalidate()?;
         Ok(Box::new(lease))
+    }
+}
+
+#[cfg(test)]
+mod observation_budget_tests {
+    use super::*;
+    #[test]
+    fn nine_provider_exchanges_fit_without_extending_signed_parents() {
+        let duration =
+            observation_duration(1, &[60_000_000_001, 30_000_000_001, 20_000_000_001]).unwrap();
+        assert_eq!(duration, std::time::Duration::from_secs(20));
+        assert!(std::time::Duration::from_millis(9 * 650) > std::time::Duration::from_secs(5));
+        assert!(std::time::Duration::from_millis(9 * 650) < duration);
+        assert_eq!(
+            observation_duration(1, &[600_000_000_001]).unwrap(),
+            std::time::Duration::from_secs(50)
+        );
+    }
+    #[test]
+    fn elapsed_input_inspection_cannot_renew_the_monotonic_deadline() {
+        let sampled = tokio::time::Instant::now() - std::time::Duration::from_secs(60);
+        let deadline = observation_deadline_from_snapshot(sampled, 1, &[20_000_000_001]).unwrap();
+        assert_eq!(deadline, sampled + std::time::Duration::from_secs(20));
+        assert!(deadline < tokio::time::Instant::now());
+        assert!(matches!(
+            observation_deadline_from_snapshot(sampled, 100, &[100]),
+            Err(RuntimeError::ExpiredAuthorization)
+        ));
+    }
+    #[test]
+    fn earlier_parent_and_exact_expiry_are_authoritative() {
+        assert_eq!(
+            observation_duration(1, &[100_000_001, 60_000_000_001]).unwrap(),
+            std::time::Duration::from_millis(100)
+        );
+        assert!(matches!(
+            observation_duration(100, &[100]),
+            Err(RuntimeError::ExpiredAuthorization)
+        ));
+        assert!(matches!(
+            observation_duration(101, &[100]),
+            Err(RuntimeError::ExpiredAuthorization)
+        ));
+        assert!(matches!(
+            observation_duration(1, &[]),
+            Err(RuntimeError::InvalidAuthorization)
+        ));
     }
 }

@@ -7,7 +7,13 @@
 
 Tegaris applies access and disclosure policies to applications on shared EVM networks. It connects participant identity, contract permissions, policy review and runtime enforcement in one administration console.
 
+Platform operators make contracts available to organizations called Participants. Each Participant manages its own users, wallets and permissions. An application then calls a protected endpoint to use the access it was granted.
+
 Tegaris is an [LF Decentralized Trust Lab](https://lf-decentralized-trust-labs.github.io/labs/approved/tegaris.html), initially contributed by Zeeve.
+
+> **Tegaris v0.10.0 · Source release for fresh installations**
+>
+> Start with an empty database. Read the [release notes](docs/releases/v0.10.0.md) and [compatibility limits](docs/releases/compatibility.md) before installation.
 
 ## What you can work on
 
@@ -17,25 +23,23 @@ Tegaris is an [LF Decentralized Trust Lab](https://lf-decentralized-trust-labs.g
 - Governed RPC requests and participant-scoped data disclosure.
 - Runtime status, decision history and operational evidence.
 
-The source and documentation are available in this repository. The first versioned release, **v0.9.0**, has not yet been tagged. Start with the [v0.9.0 release notes and getting-started checks](docs/releases/v0.9.0.md), including its known limitations and validation status.
-
 ## Get started
 
 **Getting started?** Start with [ONBOARDING.md](ONBOARDING.md) for the first workspace, expected results and the boundary between initial checks and application testing.
 
 **Building an integration?** Use the [integration guide](docs/development/integration.md) and [interface reference](docs/reference/interfaces.md), including the published schemas and their coverage limits.
 
-**Try the [interactive demo](https://sandbox.tegaris.io/demo/).** Explore three permitted contract reads and three access-boundary examples using fictional payment data, with no account required. The [demo guide](docs/demo.md) explains each example and the separate invited console walkthrough.
+**Exploring without a deployment?** Follow the [institutional payments demo](docs/demo.md) with two banks and a simulated observer. The guide describes the original interactive demo and provides [sample records](docs/examples/demo-data.json) for offline use.
 
-Follow the [local setup guide](docs/getting-started.md) on a dedicated Linux machine with systemd and a local Docker Engine. Start by checking prerequisites:
+On a dedicated Linux x86-64 host, check the [local setup requirements](docs/getting-started.md) first. The installer builds the images, prepares the external network and creates local state. From the source root, run the following commands once those resources are free.
 
 ```sh
-bash scripts/operations/policy-testing.sh check
+docker compose config --quiet
+sh deploy/local/up.sh
+docker compose ps -a
 ```
 
-Then complete the guide's dependency installation and service-image build before starting the workspace. Dependency installation alone does not build the seven application images. The guide gives the pinned tool versions, resource requirements, build command, initialization steps, development-account handling and shutdown procedure.
-
-New workspaces started through that guide use the current Tegaris console. Keep their data directory outside the checkout and use synthetic data for testing.
+Check the [four startup jobs and running services](deploy/local/README.md#check-startup). Open [Admin Web](http://localhost:8080) and follow [standalone onboarding](deploy/local/onboarding.md). Two independent operators approve the initial Platform configuration. Keep the data directory with this installation. Some service names and configuration keys retain the name OpenPC.
 
 ## How it fits
 
@@ -51,6 +55,19 @@ flowchart LR
 
 Tegaris governs the configured application interface. Direct access to a node or database is a separate deployment boundary. Read the [architecture](docs/architecture.md) and [privacy model](docs/security/privacy-model.md) when defining that boundary for an institution.
 
+## What the user sees
+
+A Reader with access to `Counter.value()` can request that value through
+`eth_call`. To read through a Gateway that calls another contract, the
+interaction profile must cover the downstream calls as well. A signed write
+uses a separate authorization path.
+
+For a private submission, the recorded audience and each viewer’s current
+permissions govern transaction and receipt disclosure. Historical logs and
+live subscriptions have their own rules. These controls apply at Tegaris
+endpoints. Anyone able to reach a public blockchain directly can still
+observe public data.
+
 ## Documentation
 
 | Audience               | Start here                                                                              |
@@ -60,6 +77,8 @@ Tegaris governs the configured application interface. Direct access to a node or
 | Contributors           | [Development guide](docs/development/README.md)                                         |
 | API consumers          | [API contracts](docs/reference/interfaces.md)                                           |
 | Security reviewers     | [Security policy](SECURITY.md) and [privacy boundaries](docs/security/privacy-model.md) |
+| Operators              | [Local deployment](deploy/local/README.md) and [operations](docs/operations/README.md)  |
+| Release reviewers      | [Release process](RELEASE.md) and [change log](CHANGELOG.md)                            |
 
 ## Contribute
 
@@ -75,10 +94,8 @@ See the [contribution priorities](CONTRIBUTION_PROPOSAL.md) for useful starting 
 
 Application and platform teams can use the [validation guide](docs/evaluation/README.md) to assess a defined workflow with synthetic data. It covers architecture boundaries, reproducible setup, allowed and denied behavior, recovery and operational evidence.
 
-Start with the [documentation index](docs/README.md). Operators should also read [operations and recovery](docs/operations/README.md); developers should use the [interface reference](docs/reference/interfaces.md) to distinguish administrative session APIs from workload/runtime interfaces.
+Start with the [documentation index](docs/README.md). Operators should also read [operations and recovery](docs/operations/README.md). Developers should use the [interface reference](docs/reference/interfaces.md) to distinguish administrative session APIs from workload/runtime interfaces.
 
-v0.9.0 has known functional and operational limits, including an unqualified synthetic balance-read workflow. Review the [known issues](docs/releases/v0.9.0.md#known-issues-and-limits) before choosing an integration workflow. A running demo or documented interface does not establish production qualification, regulatory compliance or a support commitment. See [release scope](docs/releases/README.md) for the current limits.
+## License and attribution
 
-## License
-
-Project code uses [Apache-2.0](LICENSE). Project documentation uses [CC-BY-4.0](LICENSES/CC-BY-4.0.txt); code examples use Apache-2.0. See [licensing](LICENSES/README.md) for scope and third-party notices, and [CONTRIBUTING.md](CONTRIBUTING.md) for contribution terms.
+Tegaris code and examples use the [Apache License 2.0](LICENSE). Documentation and community prose use [CC BY 4.0](LICENSES/CC-BY-4.0.txt). See [licensing](LICENSING.md) for scope and [provenance and notices](LICENSES/README.md) for attribution and third-party terms.

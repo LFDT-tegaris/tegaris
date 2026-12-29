@@ -4,10 +4,8 @@ import { z } from 'zod';
 import {
   protectedAccessView,
   protectedConsumptionResponse,
-  protectedObjectView,
 } from '../../../../../../services/control-api/src/evidence/protected-contracts';
-import { collectionResponseSchema } from '../../../../../../services/control-api/src/configuration/resource-contracts';
-import { protectedCatalogueSchema } from '../../../../lib/protected-proof-catalogue';
+import { operationResponseSchema } from '../../../../../../services/control-api/src/configuration/resource-contracts';
 import {
   authenticated,
   hasJsonContentType,
@@ -45,22 +43,6 @@ const actorKey = (s: IdentitySession) =>
     sessionId: s.sessionId,
     contextEpoch: s.contextEpoch,
   });
-const actor = (s: IdentitySession) => ({
-  participantId: s.participantId,
-  privacyDomainId: s.privacyDomainId!,
-  principalId: s.principalId,
-  sessionId: s.sessionId,
-  contextEpoch: s.contextEpoch,
-});
-const objectSummary = (object: z.infer<typeof protectedObjectView>) => ({
-  objectRef: object.objectRef,
-  objectVersion: object.objectVersion,
-  purpose: object.purpose,
-  caseReference: object.caseReference,
-  retainUntil: object.retainUntil,
-  createdAt: object.createdAt,
-  updatedAt: object.updatedAt,
-});
 async function context(request: NextRequest, mutation = false) {
   const runtime = await localRuntimeConfig().catch(() => undefined);
   if (!runtime) return safeProblem('PC-INTEGRATION-5001', request);
@@ -103,108 +85,39 @@ export async function readProtectedProofWorkbench(request: NextRequest) {
   const ctx = await context(request);
   if (isResponse(ctx)) return ctx;
   const query = z
-    .union([
-      z.strictObject({ accessId: z.uuidv7() }),
-      z.strictObject({ objectId: z.uuidv7() }),
-      z.strictObject({
-        catalogue: z.enum(['objects', 'access']),
-        cursor: z.string().min(1).max(2048).optional(),
-      }),
-    ])
+    .strictObject({ accessId: z.uuidv7(), reconcile: z.literal('1').optional() })
     .safeParse(Object.fromEntries(request.nextUrl.searchParams));
-  if (
-    !query.success ||
-    new Set(request.nextUrl.searchParams.keys()).size !== [...request.nextUrl.searchParams].length
-  )
+  if (!query.success || [...request.nextUrl.searchParams].length !== Object.keys(query.data).length)
     return safeProblem('PC-DATA-6004', request);
-  if ('catalogue' in query.data) {
-    const { catalogue, cursor } = query.data;
-    const collection = catalogue === 'objects' ? 'protected-proofs' : 'protected-proof-access';
-    const response = await fetch(
-      `${ctx.runtime.publicApiUrl}/api/v1/${collection}?${new URLSearchParams({ limit: '20', sort: '-updatedAt', ...(cursor ? { cursor } : {}) })}`,
-      {
-        cache: 'no-store',
-        headers: publicHeaders(ctx.runtime, ctx.session),
-        signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)]),
-      },
-    ).catch(() => undefined);
-    const schema = z.union([
-      collectionResponseSchema(protectedObjectView),
-      collectionResponseSchema(protectedAccessView),
-    ]);
-    const page = await ownerJson(response, schema, request);
-    if (isResponse(page)) return page;
-    if (
-      page.items.some(
-        (item) =>
-          item.participantId !== `urn:openpc:participant:${ctx.session.participantId}` ||
-          item.privacyDomainId !== ctx.session.privacyDomainId,
-      )
-    )
-      return safeProblem('PC-INTEGRATION-5001', request);
-    const projected = protectedCatalogueSchema.safeParse({
-      ...page,
-      catalogue,
-      actorKey: actorKey(ctx.session),
-      actor: actor(ctx.session),
-      items: page.items.map((item) =>
-        'accessRef' in item
-          ? {
-              accessRef: item.accessRef,
-              objectRef: item.object.objectRef,
-              objectVersion: item.object.objectVersion,
-              purpose: item.purpose,
-              caseReference: item.caseReference,
-              recipientPrincipalId: item.recipientPrincipalId,
-              state: item.state,
-              expiresAt: item.expiresAt,
-              createdAt: item.createdAt,
-              updatedAt: item.updatedAt,
-            }
-          : objectSummary(item),
-      ),
-    });
-    if (!projected.success || (cursor && projected.data.nextCursor === cursor))
-      return safeProblem('PC-INTEGRATION-5001', request);
-    if (!(await current(request, ctx.runtime, ctx.session)))
-      return safeProblem('PC-AUTH-0005', request);
-    return NextResponse.json(projected.data, { headers: noStore });
-  }
-  if ('objectId' in query.data) {
-    const ref = `urn:openpc:resource:${query.data.objectId}`;
-    const response = await fetch(
-      `${ctx.runtime.publicApiUrl}/api/v1/protected-proofs/${encodeURIComponent(ref)}`,
-      {
-        cache: 'no-store',
-        headers: publicHeaders(ctx.runtime, ctx.session),
-        signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)]),
-      },
-    ).catch(() => undefined);
-    const object = await ownerJson(response, protectedObjectView, request);
-    if (isResponse(object)) return object;
-    if (
-      object.objectRef !== ref ||
-      object.participantId !== `urn:openpc:participant:${ctx.session.participantId}` ||
-      object.privacyDomainId !== ctx.session.privacyDomainId
-    )
-      return safeProblem('PC-INTEGRATION-5001', request);
-    if (!(await current(request, ctx.runtime, ctx.session)))
-      return safeProblem('PC-AUTH-0005', request);
-    return NextResponse.json(
-      { actorKey: actorKey(ctx.session), actor: actor(ctx.session), object: objectSummary(object) },
-      { headers: noStore },
-    );
-  }
   const access = await readAccess(request, ctx.runtime, ctx.session, query.data.accessId);
   if (isResponse(access)) return access;
+  let operation;
+  if (query.data.reconcile && access.consumptionOperationId) {
+    const response = await fetch(
+      `${ctx.runtime.publicApiUrl}/api/v1/operations/${encodeURIComponent(access.consumptionOperationId)}`,
+      {
+        cache: 'no-store',
+        headers: publicHeaders(ctx.runtime, ctx.session),
+        signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)]),
+      },
+    ).catch(() => undefined);
+    operation = await ownerJson(response, operationResponseSchema, request);
+    if (isResponse(operation)) return operation;
+    if (
+      operation.operationId !== access.consumptionOperationId ||
+      operation.resourceRef !== access.accessRef ||
+      operation.actionIntentId !== action
+    )
+      return safeProblem('PC-INTEGRATION-5001', request);
+  }
   if (!(await current(request, ctx.runtime, ctx.session)))
     return safeProblem('PC-AUTH-0005', request);
   return NextResponse.json(
     {
       actorKey: actorKey(ctx.session),
-      actor: actor(ctx.session),
       access,
       accessDigest: digest(access),
+      ...(operation ? { operation } : {}),
     },
     { headers: noStore },
   );

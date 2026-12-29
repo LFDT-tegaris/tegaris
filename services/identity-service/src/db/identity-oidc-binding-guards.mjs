@@ -108,6 +108,25 @@ BEGIN
  END IF;
  RETURN existing.identity_subject_id;
 END $$;
+
+-- The Identity login owner calls this only after verifying OIDC and the exact
+-- browser-bound transaction. Unlike invitation resolution this never writes.
+CREATE OR REPLACE FUNCTION openpc.find_oidc_login_contexts(issuer_value text,subject_value text,audience_value text)
+RETURNS TABLE(participant_id uuid,principal_id uuid)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,control AS $$
+ SELECT credential.participant_id,credential.principal_id
+ FROM control.identity_oidc_binding binding
+ JOIN control.participant_membership membership ON membership.identity_subject_id=binding.identity_subject_id
+ JOIN control.credential credential ON credential.participant_id=membership.participant_id
+   AND credential.principal_id=membership.membership_id
+   AND credential.issuer=binding.issuer AND credential.subject=binding.subject AND credential.audience=binding.audience
+ WHERE binding.issuer=issuer_value AND binding.subject=subject_value AND binding.audience=audience_value
+   AND binding.state='BOUND' AND credential.kind='OIDC_SUBJECT' AND credential.state='ACTIVE'
+   AND credential.credential_epoch>0 AND credential.valid_from<=clock_timestamp()
+   AND (credential.valid_until IS NULL OR credential.valid_until>clock_timestamp())
+ GROUP BY credential.participant_id,credential.principal_id HAVING count(*)=1
+ ORDER BY credential.participant_id,credential.principal_id LIMIT 65
+$$;
 `;
 
 export const identityOidcBindingGrantsSql = `
@@ -121,5 +140,8 @@ GRANT UPDATE ON control.identity_oidc_binding TO openpc_identity_binding_owner;
 GRANT EXECUTE ON FUNCTION openpc.assert_request_context(boolean),openpc.current_action_intent_id(),openpc.current_participant_id(),openpc.current_privacy_domain_id(),openpc.current_operation_id(),openpc.require_uuid_setting(text) TO openpc_identity_binding_owner;
 ALTER FUNCTION openpc.observe_oidc_identity_claim() OWNER TO openpc_identity_binding_owner;
 ALTER FUNCTION openpc.resolve_proved_oidc_identity(text,text,text) OWNER TO openpc_identity_binding_owner;
+ALTER FUNCTION openpc.find_oidc_login_contexts(text,text,text) OWNER TO openpc_identity_binding_owner;
+REVOKE ALL ON FUNCTION openpc.find_oidc_login_contexts(text,text,text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION openpc.resolve_proved_oidc_identity(text,text,text) TO openpc_identity_binding_resolver;
+GRANT EXECUTE ON FUNCTION openpc.find_oidc_login_contexts(text,text,text) TO openpc_identity_binding_resolver;
 `;

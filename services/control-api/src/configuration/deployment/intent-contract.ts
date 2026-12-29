@@ -10,6 +10,7 @@ const decimal = z.string().regex(/^(0|[1-9][0-9]*)$/u);
 /** Dedicated deployment preparation. Caller fields contain identity references
  * and the exact signing payload, never authority, approval or readiness claims. */
 export const createDeploymentIntentSchema = z.strictObject({
+  resourceId: z.uuidv7().optional(),
   actionIntentId: z.literal('ACT-DEPLOYMENT_INTENTS_CREATE_RESOURCE-V1'),
   actionIntentDigest: digestSchema,
   reason: z.string().min(1).max(1024),
@@ -47,7 +48,7 @@ export const deploymentIntentResponseSchema = z.strictObject({
   expectedContractAddress: address.nullable(),
   intentDigest: digestSchema,
   preparationDigest: digestSchema,
-  // Opaque canonical UTF-8 JSON preserves the full integer range.
+  // Opaque canonical UTF-8 JSON bytes preserve C17 integer fields losslessly.
   // This is a non-authorizing intent artifact, not a signed execution grant.
   intentDocument: bytes.max(524_290),
   createdAt: z.iso.datetime(),

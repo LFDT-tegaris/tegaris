@@ -1,3 +1,4 @@
+import { authenticatePublicOperationsSources } from './installation-source-authentication.mjs';
 import { z } from 'zod';
 import { evidenceKeyId } from '../../packages/security-kernel/src/business-transition/cose.ts';
 import { canonicalJson, sha256 } from '../../services/control-api/src/configuration/digest.ts';
@@ -69,6 +70,19 @@ export async function lockInstallationEnvironment(client, environment) {
     unavailable('GENERATION_BUSY');
 }
 const lock = lockInstallationEnvironment;
+
+export async function installPublicOperationsEnvironment(pool, scope, input) {
+  if (Object.hasOwn(input, 'sourceAuthentication')) unavailable('INSTALLATION_INVALID');
+  const { custody } = authenticatePublicOperationsSources({
+    profile: input.pins?.profile,
+    schemaBytes: input.schemaBytes,
+    profileBytes: input.profileBytes,
+  });
+  return installInitialOperationsEnvironment(pool, scope, {
+    ...input,
+    sourceAuthentication: custody,
+  });
+}
 
 /** Privileged initial public trust only. This does not admit a configuration,
  * qualification, resolved secret or service observation. No HTTP enrollment. */

@@ -46,7 +46,7 @@ impl SubmissionOutcome {
         }
         // If persistence became uncertain, the retained admitted identity is
         // sufficient to report ambiguity, never a no-send or retryable denial.
-        // Use the canonical safe error projection, with no raw error.
+        // This is the canonical C17 safe error projection, with no raw error.
         let fault = RuntimeError::WriteAmbiguity.public_error();
         openpc_multi_rpc::rfc8785_canonical_bytes(&serde_json::json!({
             "jsonrpc":"2.0", "id":id,
@@ -227,8 +227,23 @@ impl CapturedRequestRoute {
         } else {
             None
         };
+        let constructor_cigl = if self.request.decoded().deployment().is_some() {
+            self.deployment_preflight
+                .as_ref()
+                .ok_or(RuntimeError::InvalidAuthorization)?
+                .constructor_expectation(
+                    request.constructor_cigl_selection()?.as_ref(),
+                    preflight_witness_digest
+                        .as_ref()
+                        .ok_or(RuntimeError::InvalidAuthorization)?,
+                )?
+        } else {
+            None
+        };
         let admission = SubmissionAdmission {
+            ptv: request.ptv_submission(&grant)?,
             owner: SubmissionOwner {
+                actor_subject: scope.actor_subject.clone(),
                 participant_id: scope.participant_id.clone(),
                 privacy_domain_id: scope.privacy_domain_id.clone(),
                 actor_principal_id: scope.actor_principal_id.clone(),
@@ -239,9 +254,18 @@ impl CapturedRequestRoute {
                 .state()
                 .runtime_resource(self.request.decoded().request())?
                 .into(),
-            workload_peer_binding_digest: Some(self.request.peer().submission_binding_digest()?),
+            workload_peer_binding_digest: match self.request.peer() {
+                crate::request_peer::RequestPeer::Workload(peer) => {
+                    Some(peer.submission_binding_digest()?)
+                }
+                crate::request_peer::RequestPeer::Human(_) => None,
+                crate::request_peer::RequestPeer::Socket(_) => {
+                    return Err(RuntimeError::InvalidAuthorization);
+                }
+            },
             preflight_witness_digest,
             cigl_post_mine: self.cigl_post_mine_expectation(&request)?,
+            constructor_cigl,
             chain: Some(openpc_multi_rpc::submission_operation::SubmissionChain {
                 chain_environment_id: request
                     .state()
@@ -304,6 +328,14 @@ impl CapturedRequestRoute {
         facts
             .revalidate()
             .map_err(|_| RuntimeError::GenerationMismatch)?;
+        let dispatch_now_ms = wall_clock_ns()? / 1_000_000;
+        // Leave time for the one-use Envoy handoff and Broker's durable start.
+        const MIN_CIGL_DISPATCH_HEADROOM_MS: u64 = 1_000;
+        if self.cigl_preflight.is_some()
+            && valid_until_ms.saturating_sub(dispatch_now_ms) < MIN_CIGL_DISPATCH_HEADROOM_MS
+        {
+            return Err(RuntimeError::BudgetExhausted);
+        }
         let prepared = match replacement {
             None => broker.prepare(
                 self.request.decoded().request(),
@@ -314,7 +346,7 @@ impl CapturedRequestRoute {
                 &provider_instance_id,
                 &self.evidence.anchor.anchor().semantic_digest()?,
                 self.request.trace().as_str(),
-                wall_clock_ns()? / 1_000_000,
+                dispatch_now_ms,
             )?,
             Some(replacement) => broker.prepare_replacement(
                 self.request.decoded().request(),
@@ -325,7 +357,7 @@ impl CapturedRequestRoute {
                 &provider_instance_id,
                 &self.evidence.anchor.anchor().semantic_digest()?,
                 self.request.trace().as_str(),
-                wall_clock_ns()? / 1_000_000,
+                dispatch_now_ms,
                 replacement,
                 connection,
                 request.transaction_policy()?,
@@ -468,6 +500,7 @@ impl WriteAuthorityLease for SubmissionLease<'_> {
         let wallet = grant.submission_wallet()?;
         let scope = grant.authorization.facts();
         if now >= grant.valid_until_ns
+            || scope.actor_subject != owner.admission.owner.actor_subject
             || scope.actor_principal_id != owner.admission.owner.actor_principal_id
             || scope.participant_id != owner.admission.owner.participant_id
             || scope.privacy_domain_id != owner.admission.owner.privacy_domain_id
@@ -475,6 +508,7 @@ impl WriteAuthorityLease for SubmissionLease<'_> {
             || wallet.id() != owner.admission.wallet_binding_id
             || wallet.epoch() != owner.admission.wallet_binding_epoch
             || identity_vector(&grant)? != owner.admission.identity_vector_digest
+            || self.request.ptv_submission(&grant)? != owner.admission.ptv
             || self.request.state().active().capsule().digest()? != owner.admission.capsule_digest
             || self
                 .request
@@ -507,7 +541,7 @@ fn identity_vector(grant: &WorkloadAuthorization) -> RuntimeResult<Digest> {
     Digest::parse(
         grant
             .identity
-            .authority_vector_digest
+            .authority_vector_digest()
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect::<String>(),

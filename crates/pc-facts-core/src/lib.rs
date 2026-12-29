@@ -1,13 +1,18 @@
 #![forbid(unsafe_code)]
 
-//! Frozen Fact Bridge semantic identities and fail-closed state contracts.
-//!
-//! Gate2 deliberately contains no admission, persistence, signing, reorg, or
-//! publication implementation. Those obligations remain owned by I05 Gate3.
+//! Fact identities, admission validation and lifecycle rules.
+//! The Fact service handles persistence, signing and publication.
 
 mod admission;
 mod catalog;
+mod family;
+pub use family::{
+    FactFamily, PTV_CANDIDATE_SCHEMA_ID, PTV_FACT_SCHEMA_ID, PTV_SCHEMA_DIGEST_V2,
+    PTV_SCHEMA_IDENTITIES, PTV_SHARD_SCHEMA_ID, PTV_TRANSACTION_INDEX_PURPOSE,
+    PTV_TRANSACTION_INDEX_SCHEMA_ID,
+};
 mod identity;
+pub mod ptv_index;
 mod record;
 mod state;
 
@@ -23,7 +28,7 @@ pub use catalog::{
     RELATIONSHIP_SHARD_SCHEMA_ID, SchemaIdentity, fact_schema_identity, record_schema,
     record_schema_digest, validate_schema_identities,
 };
-pub use identity::{CanonicalFactIdentity, FactChainAnchor, FactObject, FactSubject};
+pub use identity::{CanonicalFactIdentity, FactChainAnchor, FactObject, FactSubject, FactType};
 pub use record::{FactCompletenessScope, FactGapState, FactRecord, fact_timestamp_from_ms};
 pub use state::{
     AdmissionOutcome, CandidateState, CheckpointState, FactLifecycleState, FactQueryOutcome,

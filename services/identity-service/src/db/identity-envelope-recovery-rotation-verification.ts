@@ -1,9 +1,3 @@
-import {
-  assertHistoricalRecoveryRotationStep,
-  recoveryRotationSubject,
-  requireCurrentRecoveryRotationActor,
-  type RecoveryRotationContext,
-} from './identity-envelope-recovery-rotation-context.js';
 import { createHash } from 'node:crypto';
 import {
   identityEnvelopeSigningTrustPreimage,
@@ -36,11 +30,11 @@ import {
   authenticatedIdentityEnvelopeSigningTrust,
   type IdentityEnvelopeSigningKeyRow,
 } from './identity-envelope-signing-store.js';
-import { captureIdentityEnvelopeRotationSource } from './identity-envelope-rotation-candidate.js';
-import { authenticateIdentityEnvelopeRecoveryRotationCreation } from './identity-envelope-recovery-rotation.js';
+import { captureIdentityEnvelopeRecoveryIssuerSource } from './identity-envelope-recovery-issuer-source.js';
+import { createIdentityEnvelopeRecoveryRotation } from './identity-envelope-recovery-rotation.js';
 import {
   commitIdentityEnvelopeRecoveryRotationPhase,
-  resolveIdentityEnvelopeRecoveryDistributedDescriptor,
+  readIdentityEnvelopeRecoveryDistributedDescriptor,
 } from './identity-envelope-recovery-rotation-prepare.js';
 
 /** Only confirmed original dual proofs may admit public 371 trust. Admission
@@ -54,27 +48,6 @@ export async function publishIdentityEnvelopeRecoveryVerification(
   localQaEnabled: boolean,
   signer: IdentityRuntimeEvidenceSigner,
 ): Promise<IdentityEnvelopeRecoveryRotationVerificationResult | undefined> {
-  return resolveIdentityEnvelopeRecoveryVerification(
-    client,
-    { kind: 'CURRENT', actor },
-    enrollment,
-    lease,
-    operationId,
-    localQaEnabled,
-    signer,
-  );
-}
-
-export async function resolveIdentityEnvelopeRecoveryVerification(
-  client: PoolClient,
-  context: RecoveryRotationContext,
-  enrollment: IdentityEnvelopeRecoveryEnrollment,
-  lease: IdentityEnvelopeRecoveryLease,
-  operationId: string,
-  localQaEnabled: boolean,
-  signer: IdentityRuntimeEvidenceSigner,
-): Promise<IdentityEnvelopeRecoveryRotationVerificationResult | undefined> {
-  const actor = recoveryRotationSubject(context, enrollment, lease);
   const selected = await client.query<{
     state: string;
     current: boolean;
@@ -84,7 +57,7 @@ export async function resolveIdentityEnvelopeRecoveryVerification(
     digest: Buffer | null;
     cose: Buffer | null;
   }>(
-    `select s.state,case when s.state='COMMITTED' then false else openpc.identity_envelope_rotation_step_current(s) end as current,openpc.identity_envelope_rotation_step_bound(s) as bound,
+    `select s.state,openpc.identity_envelope_rotation_step_current(s) as current,openpc.identity_envelope_rotation_step_bound(s) as bound,
  s.result,s.evidence_cbor as cbor,s.evidence_digest as digest,s.cose_sign1 as cose from control.identity_envelope_rotation_step s
  where s.operation_id=$1 and s.participant_id=$2 and s.privacy_domain_id=$3 and s.rotation_id=$4 and s.recovery_id=$5
  and s.principal_id=$6 and s.from_revision=4 and s.from_state='DISTRIBUTED' and s.to_state='VERIFIED' for update of s`,
@@ -98,7 +71,6 @@ export async function resolveIdentityEnvelopeRecoveryVerification(
     ],
   );
   const step = selected.rows[0];
-  assertHistoricalRecoveryRotationStep(context, step);
   if (selected.rowCount !== 1 || !step?.bound || actor.principalId !== lease.executorPrincipalId)
     throw new PlatformRecoveryError();
   const attempts = await client.query<{
@@ -139,9 +111,9 @@ export async function resolveIdentityEnvelopeRecoveryVerification(
     )
       throw new PlatformRecoveryError();
   }
-  const previous = await resolveIdentityEnvelopeRecoveryDistributedDescriptor(
+  const previous = await readIdentityEnvelopeRecoveryDistributedDescriptor(
     client,
-    context,
+    actor,
     enrollment,
     lease,
     localQaEnabled,
@@ -167,21 +139,16 @@ export async function resolveIdentityEnvelopeRecoveryVerification(
     currentIssuer = lease.issuer;
     nowNs = timestampNs(original!.completedAt);
   } else {
-    requireCurrentRecoveryRotationActor(context);
-    await authenticateIdentityEnvelopeRecoveryRotationCreation(
+    await createIdentityEnvelopeRecoveryRotation(
       client,
-      context,
-      enrollment,
-      lease,
+      actor,
+      enrollment.enrollmentId,
+      lease.recoveryId,
       lease.creationOperationId,
+      localQaEnabled,
       signer,
     );
-    const source = await captureIdentityEnvelopeRotationSource(
-      client,
-      enrollment,
-      enrollment.request,
-      signer,
-    );
+    const source = await captureIdentityEnvelopeRecoveryIssuerSource(client, enrollment, signer);
     oldTrust = source.trust;
     currentIssuer = source.issuer;
     nowNs = source.recordedAtNs;
@@ -264,18 +231,10 @@ export async function resolveIdentityEnvelopeRecoveryVerification(
       throw new PlatformRecoveryError();
     return result;
   }
-  requireCurrentRecoveryRotationActor(context);
   const signed = await signIdentityEnvelopeRecoveryEvidence(payload, signer);
   await commitIdentityEnvelopeRecoveryRotationPhase(
     client,
-    {
-      actor: requireCurrentRecoveryRotationActor(context),
-      enrollment,
-      lease,
-      result,
-      signed,
-      fromState: 'DISTRIBUTED',
-    },
+    { actor, enrollment, lease, result, signed, fromState: 'DISTRIBUTED' },
     () => admitIdentityEnvelopeRecoveryTrust(client, proof.trust),
   );
   return result;

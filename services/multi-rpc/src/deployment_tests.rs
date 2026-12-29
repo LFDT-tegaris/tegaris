@@ -1,10 +1,12 @@
 use super::*;
 use crate::signed_transaction::test_transaction_to;
 
+#[path = "deployment/constructor_cigl_tests.rs"]
+pub(crate) mod constructor_cigl_tests;
 #[path = "deployment/create3_tests.rs"]
 mod create3_tests;
 #[path = "deployment/intent_tests.rs"]
-mod intent_tests;
+pub(super) mod intent_tests;
 #[path = "deployment/simulation_tests.rs"]
 mod simulation_tests;
 

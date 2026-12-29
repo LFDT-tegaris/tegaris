@@ -6,7 +6,12 @@ import { createLocalIdentityRuntimeCryptoAdapter } from './identity-runtime-cryp
 import { identityActorKeyDigest } from './identity-runtime-authorization.js';
 import { RuntimeSnapshotPublisher } from './runtime-snapshot-publisher.js';
 
-function fixture(snapshotLifetimeMs: number, remainingMs: number) {
+const qa = {
+  OPENPC_LOCAL_RUNTIME: '1',
+  OPENPC_LOCAL_RUNTIME_QA_FIXTURE: '1',
+  OPENPC_LOCAL_QA_DURATION_PROFILE: 'LOCAL_QA_10X',
+};
+function fixture(snapshotLifetimeMs: number, remainingMs: number, environment = {}) {
   const pair = generateKeyPairSync('ed25519');
   const publicKey = pair.publicKey.export({ format: 'der', type: 'spki' });
   const adapter = createLocalIdentityRuntimeCryptoAdapter({
@@ -26,6 +31,7 @@ function fixture(snapshotLifetimeMs: number, remainingMs: number) {
     },
     { scope: ['workload', 'test-ca', 'TLS1.3-X509'], state: {} },
     snapshotLifetimeMs,
+    environment,
   );
   const subject = {
     participantId: '018f0000-0000-7000-8000-000000000101',
@@ -74,6 +80,8 @@ function fixture(snapshotLifetimeMs: number, remainingMs: number) {
 
 describe('authenticated workload assertion lifetime', () => {
   it.each([
+    ['ten-hour explicit QA snapshot', 36_000_000, 36_000_000, 60_000],
+    ['ten-hour snapshot clipped by parent', 36_000_000, 2_000, 2_000],
     ['one-hour QA snapshot', 3_600_000, 3_600_000, 60_000],
     ['normal snapshot', 60_000, 60_000, 60_000],
     ['retained snapshot near expiry', 3_600_000, 12_000, 12_000],
@@ -81,7 +89,7 @@ describe('authenticated workload assertion lifetime', () => {
   ])(
     'bounds the assertion for %s without changing snapshot authority',
     async (_, ttl, remaining, bound) => {
-      const { issue, publication, crypto } = fixture(ttl, remaining);
+      const { issue, publication, crypto } = fixture(ttl, remaining, ttl > 3_600_000 ? qa : {});
       const result = await issue();
       const payload = Buffer.from(result.assertionPayload, 'base64');
       const claims = decodeIdentityAuthContextAssertionPayload(payload);
@@ -114,4 +122,15 @@ describe('authenticated workload assertion lifetime', () => {
     await expect(issue()).rejects.toThrow();
     expect(sign).not.toHaveBeenCalled();
   });
+});
+
+it('rejects extended snapshots without every explicit QA flag and beyond ten hours', () => {
+  for (const environment of [
+    {},
+    { OPENPC_LOCAL_RUNTIME: '1', OPENPC_LOCAL_QA_DURATION_PROFILE: 'LOCAL_QA_10X' },
+    { ...qa, OPENPC_LOCAL_RUNTIME: '0' },
+    { ...qa, OPENPC_LOCAL_QA_DURATION_PROFILE: 'unknown' },
+  ])
+    expect(() => fixture(36_000_000, 36_000_000, environment)).toThrow();
+  expect(() => fixture(36_000_001, 36_000_001, qa)).toThrow();
 });

@@ -9,6 +9,11 @@ use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 #[path = "request_deployment.rs"]
 mod deployment;
+#[path = "request_event_logs.rs"]
+mod event_logs;
+#[path = "request_event_stream.rs"]
+mod event_stream;
+pub(crate) use event_stream::{EventBinding, resolve_event_bindings};
 #[path = "request_visibility.rs"]
 mod visibility;
 pub use deployment::DecodedDeployment;
@@ -20,8 +25,7 @@ pub struct RequestDecodeLimits<'a> {
     pub maximum_response_bytes: u64,
     pub timeout_ms: u64,
     /// Exact route-owner-selected JSON block selector, such as `0x10`.
-    /// `latest` is an alias for this admitted anchor, never a provider selector.
-    /// A caller cannot choose `pending` or another anchor.
+    /// A caller cannot choose `latest`, `pending`, or another anchor.
     pub block_selector: &'a str,
 }
 
@@ -33,25 +37,89 @@ pub struct DecodedProtectedRequest {
     body: Vec<u8>,
     signed_transaction: Option<openpc_multi_rpc::signed_transaction::SignedTransaction>,
     deployment: Option<DecodedDeployment>,
-    call_sender: Option<[u8; 20]>,
-    call_block_selector: Option<String>,
 }
 impl DecodedProtectedRequest {
+    pub(crate) fn set_read_timeout(&mut self, timeout_ms: u64) -> RuntimeResult<()> {
+        if !(1..=60_000).contains(&timeout_ms) || self.request.method != "eth_call" {
+            return Err(RuntimeError::InvalidAuthorization);
+        }
+        self.set_route_timeout(timeout_ms)
+    }
+
+    pub(crate) fn set_submission_timeout(&mut self, timeout_ms: u64) -> RuntimeResult<()> {
+        if !(1..=pc_policy_core::transaction_policy::MAX_TRANSACTION_DEADLINE_MS)
+            .contains(&timeout_ms)
+        {
+            return Err(RuntimeError::InvalidAuthorization);
+        }
+        self.set_route_timeout(timeout_ms)
+    }
+
+    fn set_route_timeout(&mut self, timeout_ms: u64) -> RuntimeResult<()> {
+        self.request.deadline_at_ms = self.request.received_at_ms
+            .checked_add(timeout_ms)
+            .ok_or(RuntimeError::InvalidInput)?;
+        self.request.request_digest = self.request.computed_digest()?;
+        Ok(())
+    }
+
+    /// Original authenticated body is retained. The Broker builds its separate
+    /// one-parameter provider body from verified signed bytes, never this metadata.
+    pub(crate) fn declared_ptv_viewers(
+        &self,
+    ) -> RuntimeResult<Vec<pc_runtime_types::ActorSubject>> {
+        let envelope = strict_json_rpc_envelope(&self.body, self.body.len())?;
+        openpc_multi_rpc::submission_ptv_metadata::declared_viewers(&envelope)
+    }
+
+    pub(crate) fn unsigned_call_params(&self) -> RuntimeResult<Value> {
+        if self.request.method != "eth_call"
+            || self.request.class != pc_runtime_types::RequestClass::Read
+            || self.request.visibility.is_some()
+            || self.request.deployment.is_some()
+        {
+            return Err(RuntimeError::InvalidInput);
+        }
+        let mut envelope = openpc_multi_rpc::parse_strict_json(&self.body, 8)
+            .map_err(|_| RuntimeError::InvalidInput)?;
+        envelope
+            .as_object_mut()
+            .and_then(|object| object.remove("params"))
+            .ok_or(RuntimeError::InvalidInput)
+    }
+
+    pub(crate) fn unsigned_provider_body(
+        &self,
+        context: &openpc_multi_rpc::cigl::unsigned_call::UnsignedCallContextV1,
+        anchor: &VerifiedChainAnchor,
+    ) -> RuntimeResult<Vec<u8>> {
+        context.validate(&self.request, anchor, crate::target_state::wall_clock_ns()?)?;
+        let mut body = openpc_multi_rpc::parse_strict_json(&self.body, 8)
+            .map_err(|_| RuntimeError::InvalidInput)?;
+        body["params"] = context.params();
+        openpc_multi_rpc::rfc8785_canonical_bytes(&body).map_err(|_| RuntimeError::InvalidInput)
+    }
+
     pub fn decode(
         body: &[u8],
         policies: &[ValidatedInvocationPolicy],
         limits: RequestDecodeLimits<'_>,
         received_at_ms: u64,
     ) -> RuntimeResult<Self> {
+        Self::decode_with_read_block_authority(body, policies, limits, received_at_ms, None)
+    }
+
+    pub(crate) fn decode_with_read_block_authority(
+        body: &[u8],
+        policies: &[ValidatedInvocationPolicy],
+        limits: RequestDecodeLimits<'_>,
+        received_at_ms: u64,
+        read_blocks: Option<&openpc_multi_rpc::read_block_authority::ReadBlockAuthority>,
+    ) -> RuntimeResult<Self> {
+        if let Some(authority) = read_blocks {
+            authority.validate()?;
+        }
         let envelope = strict_json_rpc_envelope(body, limits.maximum_request_bytes)?;
-        let call_sender = if envelope["method"] == "eth_call" {
-            envelope["params"][0]
-                .get("from")
-                .map(|value| address(value.as_str().ok_or(RuntimeError::InvalidInput)?))
-                .transpose()?
-        } else {
-            None
-        };
         let (request, signed_transaction) = if let Some(signed) =
             signed_submission_identity(&envelope)?
         {
@@ -98,19 +166,21 @@ impl DecodedProtectedRequest {
             (request, Some(signed))
         } else {
             (
-                decode_call(envelope, policies, limits, received_at_ms)?,
+                decode_call_with_read_blocks(
+                    envelope,
+                    policies,
+                    limits,
+                    received_at_ms,
+                    read_blocks,
+                )?,
                 None,
             )
         };
-        let call_block_selector =
-            (request.method == "eth_call").then(|| limits.block_selector.to_owned());
         Ok(Self {
             request,
             body: body.to_vec(),
             signed_transaction,
             deployment: None,
-            call_sender,
-            call_block_selector,
         })
     }
     pub fn request(&self) -> &RuntimeRequest {
@@ -127,8 +197,19 @@ impl DecodedProtectedRequest {
     ) -> Option<&openpc_multi_rpc::signed_transaction::SignedTransaction> {
         self.signed_transaction.as_ref()
     }
-    pub(crate) fn call_sender(&self) -> Option<&[u8; 20]> {
-        self.call_sender.as_ref()
+
+    pub(crate) fn matches_call_block(&self, anchor: &VerifiedChainAnchor) -> RuntimeResult<bool> {
+        let params = self.unsigned_call_params()?;
+        Ok(Self::pinned_call_block(&params[1], anchor.anchor()).is_some())
+    }
+
+    fn pinned_call_block(
+        selector: &Value,
+        anchor: &openpc_multi_rpc::route_witness::ChainAnchor,
+    ) -> Option<Value> {
+        let pinned = serde_json::json!({"blockHash": format!("0x{}", anchor.block_hash.as_str()), "requireCanonical": true});
+        (selector == &Value::String(format!("0x{:x}", anchor.block_number)) || selector == &pinned)
+            .then_some(pinned)
     }
 
     /// Convert the admitted block-number selector to the exact signed hash for
@@ -149,7 +230,12 @@ impl DecodedProtectedRequest {
             if matches!(
                 read.query,
                 pc_runtime_types::VisibilityReadQuery::Logs { .. }
+                    | pc_runtime_types::VisibilityReadQuery::Events { .. }
             ) {
+                if matches!(&read.query, pc_runtime_types::VisibilityReadQuery::Events { to_block_number, .. } if *to_block_number != read.block_number)
+                {
+                    return Err(RuntimeError::InvalidAuthorization);
+                }
                 let filter = value["params"][0]
                     .as_object_mut()
                     .ok_or(RuntimeError::InvalidInput)?;
@@ -200,16 +286,8 @@ impl DecodedProtectedRequest {
             .and_then(Value::as_array_mut)
             .filter(|p| p.len() == 2)
             .ok_or(RuntimeError::InvalidInput)?;
-        let pinned = serde_json::json!({"blockHash": format!("0x{}", anchor.block_hash.as_str()), "requireCanonical": true});
-        let selected = format!("0x{:x}", anchor.block_number);
-        if self.call_block_selector.as_deref() != Some(selected.as_str())
-            || (params[1] != Value::String(selected)
-                && params[1] != Value::String("latest".into())
-                && params[1] != pinned)
-        {
-            return Err(RuntimeError::InvalidAuthorization);
-        }
-        params[1] = pinned;
+        params[1] = Self::pinned_call_block(&params[1], anchor)
+            .ok_or(RuntimeError::InvalidAuthorization)?;
         openpc_multi_rpc::rfc8785_canonical_bytes(&value).map_err(|_| RuntimeError::InvalidInput)
     }
 }
@@ -229,6 +307,16 @@ fn decode_call(
     policies: &[ValidatedInvocationPolicy],
     limits: RequestDecodeLimits<'_>,
     received_at_ms: u64,
+) -> RuntimeResult<RuntimeRequest> {
+    decode_call_with_read_blocks(value, policies, limits, received_at_ms, None)
+}
+
+fn decode_call_with_read_blocks(
+    value: Value,
+    policies: &[ValidatedInvocationPolicy],
+    limits: RequestDecodeLimits<'_>,
+    received_at_ms: u64,
+    read_blocks: Option<&openpc_multi_rpc::read_block_authority::ReadBlockAuthority>,
 ) -> RuntimeResult<RuntimeRequest> {
     if limits.maximum_response_bytes == 0
         || limits.maximum_response_bytes > 16 * 1024 * 1024
@@ -257,18 +345,7 @@ fn decode_call(
         .and_then(Value::as_array)
         .filter(|params| params.len() == 2)
         .ok_or(RuntimeError::InvalidInput)?;
-    let call = params[0].as_object().ok_or(RuntimeError::InvalidInput)?;
-    if !call.contains_key("data")
-        || !call.contains_key("to")
-        || call
-            .keys()
-            .any(|key| !matches!(key.as_str(), "data" | "to" | "from"))
-    {
-        return Err(RuntimeError::InvalidInput);
-    }
-    if let Some(sender) = call.get("from") {
-        address(sender.as_str().ok_or(RuntimeError::InvalidInput)?)?;
-    }
+    let call = exact_object(&params[0], &["data", "to"])?;
     let target_address = address(
         call.get("to")
             .and_then(Value::as_str)
@@ -288,10 +365,22 @@ fn decode_call(
                 .and_then(Value::as_str)
                 .is_some_and(|hash| bytes(hash, 32).is_ok_and(|bytes| bytes.len() == 32))
     });
-    if params[1] != Value::String(limits.block_selector.into())
-        && params[1] != Value::String("latest".into())
-        && !hash_selector
-    {
+    let number_admitted = if let Some(authority) = read_blocks {
+        if let Some(number) = params[1].as_str() {
+            if !valid_block_selector(number) {
+                return Err(RuntimeError::InvalidInput);
+            }
+            let selected =
+                u64::from_str_radix(&number[2..], 16).map_err(|_| RuntimeError::InvalidInput)?;
+            authority.require_number(selected)?;
+            true
+        } else {
+            false
+        }
+    } else {
+        params[1] == Value::String(limits.block_selector.into())
+    };
+    if !number_admitted && !hash_selector {
         return Err(RuntimeError::InvalidAuthorization);
     }
     let (class, invocation) =
@@ -337,6 +426,12 @@ pub(crate) fn request_id_from_body(
     )
 }
 
+/// Selects only the ordinary signed-send binding path, without granting authority.
+pub(crate) fn ordinary_submission_body(body: &[u8], maximum: usize) -> RuntimeResult<bool> {
+    let envelope = strict_json_rpc_envelope(body, maximum)?;
+    Ok(signed_submission_identity(&envelope)?.is_some_and(|tx| tx.destination().is_some()))
+}
+
 /// The same exact signed identity parser serves new admission and prior-outcome
 /// binding. It grants no invocation permission and resolves no current policy.
 pub(crate) fn signed_submission_identity(
@@ -346,10 +441,10 @@ pub(crate) fn signed_submission_identity(
         return Ok(None);
     }
     request_id(envelope.get("id").ok_or(RuntimeError::InvalidInput)?)?;
+    openpc_multi_rpc::submission_ptv_metadata::declared_viewers(envelope)?;
     let params = envelope
         .get("params")
         .and_then(Value::as_array)
-        .filter(|v| v.len() == 1)
         .ok_or(RuntimeError::InvalidInput)?;
     let raw = bytes(
         params[0].as_str().ok_or(RuntimeError::InvalidInput)?,
@@ -412,8 +507,7 @@ fn valid_block_selector(value: &str) -> bool {
 }
 
 fn address(value: &str) -> RuntimeResult<[u8; 20]> {
-    let digits = value.strip_prefix("0x").ok_or(RuntimeError::InvalidInput)?;
-    let bytes = bytes(&format!("0x{}", digits.to_ascii_lowercase()), 20)?;
+    let bytes = bytes(value, 20)?;
     bytes.try_into().map_err(|_| RuntimeError::InvalidInput)
 }
 
@@ -507,6 +601,47 @@ mod tests {
             },
             100,
         )
+    }
+
+    #[test]
+    fn governed_read_blocks_admit_only_explicit_range_without_widening_legacy() {
+        use openpc_multi_rpc::read_block_authority::ReadBlockAuthority;
+        let bounds = ReadBlockAuthority::CanonicalRange {
+            minimum_block: "16".into(),
+            maximum_block: "18".into(),
+        };
+        let call = |selector: Value, authority: Option<&ReadBlockAuthority>| {
+            let mut request: Value = serde_json::from_slice(&body()).unwrap();
+            request["params"][1] = selector;
+            DecodedProtectedRequest::decode_with_read_block_authority(
+                &serde_json::to_vec(&request).unwrap(),
+                &policies(),
+                RequestDecodeLimits {
+                    maximum_request_bytes: 1024,
+                    maximum_response_bytes: 4096,
+                    timeout_ms: 1000,
+                    block_selector: "0x10",
+                },
+                100,
+                authority,
+            )
+        };
+        for value in ["0x10", "0x11", "0x12"] {
+            assert!(call(serde_json::json!(value), Some(&bounds)).is_ok());
+        }
+        for value in [
+            "0xf",
+            "0x13",
+            "latest",
+            "pending",
+            "0x011",
+            "0x10000000000000000",
+        ] {
+            assert!(call(serde_json::json!(value), Some(&bounds)).is_err());
+        }
+        assert!(call(serde_json::json!("0x11"), None).is_err());
+        assert!(call(serde_json::json!({"blockHash":format!("0x{}", "ab".repeat(32)),"requireCanonical":true}), Some(&bounds)).is_ok());
+        assert!(call(serde_json::json!({"blockHash":format!("0x{}", "ab".repeat(32)),"requireCanonical":false}), Some(&bounds)).is_err());
     }
 
     #[test]
@@ -630,13 +765,28 @@ mod tests {
                 &body,
                 &policies,
                 RequestDecodeLimits {
-                    timeout_ms: 10_001,
+                    timeout_ms: pc_policy_core::transaction_policy::MAX_TRANSACTION_DEADLINE_MS + 1,
                     ..limits
                 },
                 100
             )
             .is_err()
         );
+        for timeout_ms in [49_999, 50_000] {
+            let admitted = DecodedProtectedRequest::decode(
+                &body,
+                &policies,
+                RequestDecodeLimits {
+                    timeout_ms,
+                    ..limits
+                },
+                100,
+            )
+            .unwrap();
+            assert_eq!(admitted.request().deadline_at_ms, 100 + timeout_ms);
+            assert_eq!(admitted.signed_transaction().unwrap().nonce(), 9);
+            admitted.request().validate_digest().unwrap();
+        }
         assert_eq!(decoded.signed_transaction().unwrap().nonce(), 9);
         assert_eq!(decoded.request().class, RequestClass::Write);
         decoded.request().validate_digest().unwrap();
@@ -674,48 +824,6 @@ mod tests {
             [1; 20]
         );
         request.validate_digest().unwrap();
-    }
-
-    #[test]
-    fn standard_call_sender_is_captured_without_becoming_authority() {
-        let mut input: Value = serde_json::from_slice(&body()).unwrap();
-        input["params"][0]["from"] = Value::String(format!("0x{}", "aB".repeat(20)));
-        input["params"][1] = Value::String("latest".into());
-        let bytes = serde_json::to_vec(&input).unwrap();
-        let decoded = DecodedProtectedRequest::decode(
-            &bytes,
-            &policies(),
-            RequestDecodeLimits {
-                maximum_request_bytes: 1024,
-                maximum_response_bytes: 4096,
-                timeout_ms: 1000,
-                block_selector: "0x10",
-            },
-            100,
-        )
-        .unwrap();
-        assert_eq!(decoded.call_sender(), Some(&[0xab; 20]));
-        assert_eq!(decoded.call_block_selector.as_deref(), Some("0x10"));
-        assert_eq!(decoded.body(), bytes);
-        assert_ne!(
-            decoded.request().params_digest,
-            decode(&body()).unwrap().params_digest
-        );
-        // Decoding records a claim only. The authenticated snapshot owner must
-        // still match the address and require a separate invocation grant.
-        decoded.request().validate_digest().unwrap();
-        for sender in [
-            Value::Null,
-            serde_json::json!(1),
-            serde_json::json!("0x01"),
-            serde_json::json!(format!("0x{}", "gg".repeat(20))),
-        ] {
-            input["params"][0]["from"] = sender;
-            assert!(decode(&serde_json::to_vec(&input).unwrap()).is_err());
-        }
-        input["params"][0]["from"] = serde_json::json!(format!("0x{}", "ab".repeat(20)));
-        input["params"][0]["stateOverride"] = serde_json::json!({});
-        assert!(decode(&serde_json::to_vec(&input).unwrap()).is_err());
     }
 
     #[test]
@@ -787,24 +895,6 @@ mod tests {
         let provider = decoded.hash_pinned_provider_body(&verify(&anchor)).unwrap();
         let provider: Value = serde_json::from_slice(&provider).unwrap();
         let caller: Value = serde_json::from_slice(&original).unwrap();
-        let mut latest = caller.clone();
-        latest["params"][1] = Value::String("latest".into());
-        let latest = DecodedProtectedRequest::decode(
-            &serde_json::to_vec(&latest).unwrap(),
-            &policies(),
-            RequestDecodeLimits {
-                maximum_request_bytes: 1024,
-                maximum_response_bytes: 4096,
-                timeout_ms: 1000,
-                block_selector: "0x10",
-            },
-            100,
-        )
-        .unwrap();
-        assert_eq!(
-            latest.hash_pinned_provider_body(&verify(&anchor)).unwrap(),
-            decoded.hash_pinned_provider_body(&verify(&anchor)).unwrap()
-        );
         assert_eq!(provider["id"], caller["id"]);
         assert_eq!(provider["method"], caller["method"]);
         assert_eq!(provider["params"][0], caller["params"][0]);
@@ -852,7 +942,6 @@ mod tests {
         anchor.chain_id = 1;
         anchor.block_number = 17;
         assert!(decoded.hash_pinned_provider_body(&verify(&anchor)).is_err());
-        assert!(latest.hash_pinned_provider_body(&verify(&anchor)).is_err());
     }
 
     #[test]
@@ -861,8 +950,7 @@ mod tests {
         for changed in [
             original.replacen("\"id\":1", "\"id\":1,\"id\":2", 1),
             original.replacen("\"method\":", "\"extra\":true,\"method\":", 1),
-            original.replacen("\"0x10\"", "\"pending\"", 1),
-            original.replacen("\"0x10\"", "\"0x11\"", 1),
+            original.replacen("\"0x10\"", "\"latest\"", 1),
             original.replacen(&"01".repeat(20), &"02".repeat(20), 1),
             original.replacen("12345678", "87654321", 1),
         ] {

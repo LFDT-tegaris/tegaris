@@ -221,7 +221,7 @@ it.runIf(runtimeUrl && source && !admittedWithdrawal)(
 );
 
 it.runIf(runtimeUrl && source && admittedWithdrawal)(
-  'bounds a separate retry after acknowledged predecessor withdrawal without changing original effects',
+  'rejects retry after an actual admitted withdrawal even when no activation started',
   async () => {
     const q = z
       .strictObject({ participantId: z.uuid(), privacyDomainId: z.uuid(), generationId: z.uuid() })
@@ -276,63 +276,15 @@ it.runIf(runtimeUrl && source && admittedWithdrawal)(
       expect(row.active).toBe(row.generation.predecessor_digest);
       expect(row.observations).toBe(0);
       expect(row.withdrawals).toBe(1);
-      const insert = (state = 'ACTIVATING') =>
+      await expect(
         client.query(
           `insert into control.runtime_configuration_generation
         (participant_id,privacy_domain_id,runtime_target_id,provider_profile_id,projection_plan_id,predecessor_digest,generation_digest,policy_generation_digest,state)
-        select participant_id,privacy_domain_id,runtime_target_id,provider_profile_id,projection_plan_id,predecessor_digest,generation_digest,policy_generation_digest,$2
-        from control.runtime_configuration_generation where runtime_configuration_generation_id=$1
-        returning runtime_configuration_generation_id,state,revision,activated_at`,
-          [q.generationId, state],
-        );
-      // The acknowledged denial applies to the predecessor. The failed successor
-      // has no execution, so the installed guard permits a distinct generation;
-      // it does not create work, a delivery, an observation or serving authority.
-      const created = await insert();
-      expect(created.rowCount).toBe(1);
-      const next = created.rows[0];
-      expect(next.runtime_configuration_generation_id).not.toBe(q.generationId);
-      expect(next.state).toBe('ACTIVATING');
-      expect(String(next.revision)).toBe('1');
-      expect(next.activated_at).toBeNull();
-      expect(
-        (
-          await client.query(
-            `select
-              (select count(*)::int from control.configuration_work where runtime_configuration_generation_id=$1) work,
-              (select count(*)::int from control.runtime_activation_observation where runtime_configuration_generation_id=$1) observations,
-              (select count(*)::int from control.runtime_target_disposition_admission
-                where runtime_target_id=$2 and binding->'source'->>'runtime_configuration_generation_id'=$1::text) admissions`,
-            [next.runtime_configuration_generation_id, row.generation.runtime_target_id],
-          )
-        ).rows[0],
-      ).toEqual({ work: 0, observations: 0, admissions: 0 });
-      expect((await client.query(snapshot, [q.generationId])).rows).toEqual(before.rows);
-      await expect(insert()).rejects.toMatchObject({
-        code: 'P0001',
-        message: 'PC-DATA-6007-RUNTIME-RETRY',
-      });
-      await client.query('rollback');
-      await begin();
-      expect((await client.query(snapshot, [q.generationId])).rows).toEqual(before.rows);
-      await client.query('rollback');
-      for (const state of ['STAGED', 'ACTIVE', 'FAILED']) {
-        await begin();
-        await expect(insert(state)).rejects.toMatchObject({
-          code: 'P0001',
-          message: 'PC-DATA-6007-RUNTIME-RETRY',
-        });
-        await client.query('rollback');
-      }
-      await begin();
-      await client.query(
-        "select openpc.set_request_context('PARTICIPANT',$1,$2,$3,'ACT-PROVIDER_APPROVE_QUALIFICATION-V1',true)",
-        [q.participantId, q.privacyDomainId, id()],
-      );
-      await expect(insert()).rejects.toMatchObject({
-        code: 'P0001',
-        message: 'PC-DATA-6007-RUNTIME-RETRY',
-      });
+        select participant_id,privacy_domain_id,runtime_target_id,provider_profile_id,projection_plan_id,predecessor_digest,generation_digest,policy_generation_digest,'ACTIVATING'
+        from control.runtime_configuration_generation where runtime_configuration_generation_id=$1`,
+          [q.generationId],
+        ),
+      ).rejects.toMatchObject({ code: 'P0001', message: 'PC-DATA-6007-RUNTIME-RETRY' });
       await client.query('rollback');
       await begin();
       expect((await client.query(snapshot, [q.generationId])).rows).toEqual(before.rows);

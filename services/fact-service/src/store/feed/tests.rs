@@ -223,10 +223,17 @@ async fn external_observations_preserve_boolean_meaning_through_signed_publicati
             .unwrap();
         tx.commit().await.unwrap();
         assert!(store.replay_feed_batch(&events, &closing).await.unwrap());
-        let root = std::env::var_os("OPENPC_TEST_ROOT")
-            .or_else(|| std::env::var_os("OPENPC_TEST_TMP_ROOT"))
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
+        let root =
+            std::path::PathBuf::from(std::env::var("OPENPC_TEST_ROOT").unwrap_or_else(|_| {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .ancestors()
+                    .nth(3)
+                    .unwrap()
+                    .join("Agents/tmp")
+                    .to_str()
+                    .unwrap()
+                    .into()
+            }))
             .join(format!("external-shard-{}", Uuid::now_v7()));
         store
             .publish_candidate(

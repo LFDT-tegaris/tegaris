@@ -1,7 +1,7 @@
 import { NextRequest } from 'next/server';
 import { afterEach, expect, it, vi } from 'vitest';
 import { mutateInvitationWorkbench, readInvitationWorkbench } from './local-invitation-workbench';
-import { invitationState } from '../../../../lib/invitation-workflow';
+import { invitationState } from '../../../../lib/workbench-shared/lib/invitation-workflow';
 import {
   authenticated,
   localRuntimeConfig,

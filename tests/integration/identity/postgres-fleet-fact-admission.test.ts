@@ -1,6 +1,6 @@
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { installInitialFleetFailureSigner } from '../local-runtime/fact-failure-bootstrap.js';
+import { installInitialFleetFailureSigner } from '../runtime-fixtures/fact-failure-bootstrap.js';
 import { verifyFleetFailureCustody } from './fleet-failure-custody.js';
 import {
   encodeFactConsumerFailure,
@@ -13,7 +13,7 @@ import {
 } from '../../../packages/security-kernel/src/fact-consumer/failure-cose.js';
 import { createHash, createHmac, generateKeyPairSync, randomBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { installInitialFleetConsumerProfile } from '../local-runtime/fact-consumer-bootstrap.js';
+import { installInitialFleetConsumerProfile } from '../runtime-fixtures/fact-consumer-bootstrap.js';
 import {
   encodeFactConsumerProfile,
   evidenceKeyId,

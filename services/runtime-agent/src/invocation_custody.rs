@@ -7,7 +7,8 @@ use crate::{
 };
 use pc_policy_core::deployment_policy::ValidatedDeploymentPolicy;
 use pc_policy_core::invocation::{
-    ActiveInvocationScope, ValidatedInvocationPolicy, active_invocation_workload,
+    ActiveInvocationScope, InvocationActorScope, ValidatedInvocationPolicy,
+    active_invocation_participant_scope, active_invocation_workload,
     decode_active_invocation_policy_generation,
 };
 use pc_policy_core::semantics::{FactReference, validate_fact_references};
@@ -29,10 +30,12 @@ pub struct InvocationArtifactAdmission {
     policy: AuthoritySourceBinding,
     remaining: Arc<dyn ArtifactAdmission>,
 }
+#[derive(Clone)]
 pub struct InstalledInvocationPolicies {
     participant_id: String,
     privacy_domain_id: String,
     workload_id: String,
+    participant_scope: Option<InvocationActorScope>,
     capsule_digest: Digest,
     policy_bundle_digest: Digest,
     policies: Vec<ValidatedInvocationPolicy>,
@@ -44,6 +47,7 @@ pub struct InstalledInvocationPolicies {
     pub(crate) fact_conditions: Vec<pc_policy_core::fact_condition::FactCondition>,
     pub(crate) rpc_policies: Vec<pc_policy_core::rpc_policy::RpcSurfacePolicy>,
     pub(crate) visibility_policies: Vec<pc_policy_core::visibility_policy::VisibilityPolicy>,
+    pub(crate) requires_ptv_index: bool,
     pub(crate) visibility_resources:
         Vec<pc_policy_core::visibility_policy::AdmittedVisibilityResource>,
 }
@@ -93,8 +97,37 @@ impl InstalledInvocationPolicies {
         privacy_domain_id: &str,
         capsule: &RuntimeCapsule,
     ) -> RuntimeResult<&[ValidatedInvocationPolicy]> {
-        if peer.participant_id() != self.participant_id
-            || peer.workload_id() != self.workload_id
+        self.policies_for_actor(
+            peer.participant_id(),
+            &pc_runtime_types::ActorSubject::Workload {
+                workload_id: peer.workload_id().into(),
+            },
+            privacy_domain_id,
+            capsule,
+        )
+    }
+
+    /// Policy applicability is distinct from request authentication. This
+    /// selects admitted material only; each real actor still needs current grants.
+    pub fn policies_for_actor(
+        &self,
+        participant: &str,
+        actor: &pc_runtime_types::ActorSubject,
+        privacy_domain_id: &str,
+        capsule: &RuntimeCapsule,
+    ) -> RuntimeResult<&[ValidatedInvocationPolicy]> {
+        actor.validate()?;
+        let matches_actor = match (&self.participant_scope, actor) {
+            (Some(scope), _) => scope
+                .validate_context(participant, privacy_domain_id)
+                .is_ok(),
+            (None, pc_runtime_types::ActorSubject::Workload { workload_id }) => {
+                workload_id == &self.workload_id
+            }
+            (None, pc_runtime_types::ActorSubject::Human { .. }) => false,
+        };
+        if participant != self.participant_id
+            || !matches_actor
             || privacy_domain_id != self.privacy_domain_id
             || capsule.digest()? != self.capsule_digest
             || capsule.policy_bundle_digest != self.policy_bundle_digest
@@ -102,6 +135,31 @@ impl InstalledInvocationPolicies {
             return Err(RuntimeError::TargetIdentity);
         }
         Ok(&self.policies)
+    }
+
+    pub fn required_facts_for_actor(
+        &self,
+        participant: &str,
+        actor: &pc_runtime_types::ActorSubject,
+        privacy: &str,
+        capsule: &RuntimeCapsule,
+    ) -> RuntimeResult<&[FactReference]> {
+        self.policies_for_actor(participant, actor, privacy, capsule)?;
+        if !self.required_facts.is_empty() {
+            validate_fact_references(&self.required_facts)
+                .map_err(|_| RuntimeError::InvalidAuthorization)?;
+        }
+        Ok(&self.required_facts)
+    }
+    pub fn deployment_policies_for_actor(
+        &self,
+        participant: &str,
+        actor: &pc_runtime_types::ActorSubject,
+        privacy: &str,
+        capsule: &RuntimeCapsule,
+    ) -> RuntimeResult<&[ValidatedDeploymentPolicy]> {
+        self.policies_for_actor(participant, actor, privacy, capsule)?;
+        Ok(&self.deployment_policies)
     }
 }
 impl InvocationArtifactAdmission {
@@ -215,15 +273,25 @@ impl InvocationArtifactAdmission {
         if policy.source_content_sha256 != capsule.semantic_model_digest {
             return Err(RuntimeError::InvalidDigest);
         }
-        let workload_id = active_invocation_workload(
+        let participant_scope = active_invocation_participant_scope(
             configuration_bytes,
             &configuration.source_content_sha256,
             &self.participant_id,
             &self.privacy_domain_id,
-        )
-        .inspect_err(|error| {
-            eprintln!("runtime_invocation_admission stage=workload_scope reason={error:?}")
-        })?;
+        )?;
+        let workload_id = if participant_scope.is_some() {
+            String::new()
+        } else {
+            active_invocation_workload(
+                configuration_bytes,
+                &configuration.source_content_sha256,
+                &self.participant_id,
+                &self.privacy_domain_id,
+            )
+            .inspect_err(|error| {
+                eprintln!("runtime_invocation_admission stage=workload_scope reason={error:?}")
+            })?
+        };
         // The active signed policy bundle is the target-local generation
         // identity. Source byte identity remains distinct from that identity.
         let policies = ValidatedInvocationPolicy::load_active(
@@ -246,12 +314,18 @@ impl InvocationArtifactAdmission {
                 .inspect_err(|error| {
                     eprintln!("runtime_invocation_admission stage=generation reason={error:?}")
                 })?;
-        let visibility_resources =
+        let admitted_config =
             pc_policy_core::invocation::decode_active_invocation_configuration(
                 configuration_bytes,
                 &configuration.source_content_sha256,
-            )?
-            .visibility_resources;
+            )?;
+        // Match Fleet activation and refresh across the entire signed configuration.
+        // The viewer may have no method grants and still be a named recipient.
+        let requires_ptv_index = admitted_config
+            .assets
+            .iter()
+            .any(|asset| asset.ptv_recipient_policy.is_some());
+        let visibility_resources = admitted_config.visibility_resources;
         let cigl_settings = pc_policy_core::cigl::settings::InstalledCiglSettings::load(
             configuration_bytes,
             &configuration.source_content_sha256,
@@ -303,6 +377,7 @@ impl InvocationArtifactAdmission {
                 participant_id: self.participant_id.clone(),
                 privacy_domain_id: self.privacy_domain_id.clone(),
                 workload_id,
+                participant_scope,
                 capsule_digest: capsule.digest()?,
                 policy_bundle_digest: capsule.policy_bundle_digest.clone(),
                 policies,
@@ -314,6 +389,7 @@ impl InvocationArtifactAdmission {
                 fact_conditions: generation.fact_conditions,
                 rpc_policies: generation.rpc_policies,
                 visibility_policies: generation.visibility_policies,
+                requires_ptv_index,
                 visibility_resources,
             },
             closure,

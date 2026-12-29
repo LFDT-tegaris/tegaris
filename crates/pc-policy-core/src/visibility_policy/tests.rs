@@ -7,6 +7,8 @@ use crate::{
 fn policy() -> VisibilityPolicy {
     VisibilityPolicy {
         policy_id: "018f0000-0000-7000-8000-000000000901".into(),
+        owner_policy_id: None,
+        event_filter: None,
         selector: VisibilitySelector::Disclosure {
             profile_id: "018f0000-0000-7000-8000-000000000950".into(),
             profile_digest: format!("sha256:{}", "ab".repeat(32)),
@@ -197,6 +199,8 @@ fn visibility_simulation_uses_authenticated_subject_purpose_and_requested_dimens
     use crate::contract_simulation::SimulationActor;
     let document = disclosure_document();
     let mut input = VisibilitySimulationInput {
+        withdrawal_source: None,
+        human_prediction: None,
         visibility_inputs: vec![AdmittedVisibilityResource {
             state_output_types: None,
             contract_binding: None,
@@ -215,6 +219,9 @@ fn visibility_simulation_uses_authenticated_subject_purpose_and_requested_dimens
             authority_digest: "ab".repeat(32),
         },
         request: VisibilitySimulationRequest {
+            human_identity_subject_id: None,
+            assignment_id: None,
+            event_sample: None,
             visibility_policy_id: document.visibility_policies[0].policy_id.clone(),
             purpose: "AUDIT".into(),
             dimensions: vec![VisibilityDimension::Payload],

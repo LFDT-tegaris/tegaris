@@ -93,18 +93,22 @@ export class EvidenceCustody {
   private async transaction<T>(
     scopeValue: EvidenceScope,
     operation: (client: PoolClient, scope: EvidenceScope) => Promise<T>,
+    mode: 'admit' | 'prepare' = 'admit',
   ) {
     const scope = evidenceScope.parse(scopeValue);
     const client = await this.pool.connect();
     try {
-      await client.query('begin');
+      await client.query(
+        mode === 'prepare' ? 'begin isolation level repeatable read read only' : 'begin',
+      );
       await client.query('set local synchronous_commit=on');
       await client.query('set local row_security=on');
       await client.query(
         `select openpc.set_request_context('PARTICIPANT',$1,$2,$3,'ACT-EVIDENCE_EXPORT_RECORDS-V1',true),openpc.assert_request_context(true)`,
         [scope.participantId, scope.privacyDomainId, uuidv7()],
       );
-      await lockEvidenceLifecycle(client, scope.participantId, scope.privacyDomainId);
+      if (mode === 'admit')
+        await lockEvidenceLifecycle(client, scope.participantId, scope.privacyDomainId);
       const result = await operation(client, scope);
       await client.query('commit');
       return result;
@@ -358,11 +362,32 @@ export class EvidenceCustody {
     retentionUntil: string,
     capacityBytes: number,
   ) {
-    let batch: Awaited<ReturnType<typeof readRpcEvidenceBatch>> = [];
+    // Snapshot the append point together with the gap scan and original receipts.
+    // Never hold lifecycle or stream locks across native journal reads.
+    const position = async (client: PoolClient, bound: EvidenceScope) => {
+      const result = await client.query<{ head: string }>(
+        `select last_sequence::text || ':' || coalesce(last_segment_digest,'') as head
+         from control.evidence_stream where participant_id=$1 and privacy_domain_id=$2 and stream_id=$3`,
+        values(bound),
+      );
+      return result.rows[0]?.head ?? '0:';
+    };
+    const { head, batch } = await this.transaction(
+      scope,
+      async (client, bound) => ({
+        head: await position(client, bound),
+        batch: await readRpcEvidenceBatch(client, bound, source, true),
+      }),
+      'prepare',
+    );
+    if (!batch.length) return null;
     return this.admitSource(
       scope,
       async (client, boundScope) => {
-        batch = await readRpcEvidenceBatch(client, boundScope, source, true);
+        // The stream row is now locked. Projection retirement and activation
+        // bindings are rechecked by retainRpcProjections in this transaction.
+        if ((await position(client, boundScope)) !== head)
+          throw new EvidenceCustodyError('CONFLICT');
         const existing = await client.query<{ record_id: string }>(
           `select record_id from control.evidence_catalogue where participant_id=$1 and privacy_domain_id=$2 and stream_id=$3 and record_id=any($4::text[])`,
           [...values(boundScope), batch.map((entry) => entry.source.recordId)],

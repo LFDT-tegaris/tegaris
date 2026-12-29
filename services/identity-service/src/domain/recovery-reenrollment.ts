@@ -34,7 +34,7 @@ export async function fenceInitialEnrollment(
   principalId: string,
   sessionId: string,
   principalEpoch: string,
-  governedPrivacyDomainId?: string,
+  initialPrivacyDomainId?: string,
 ) {
   const credentials = await client.query<{ credential_id: string }>(
     `select credential_id from control.credential where participant_id=$1 and principal_id=$2`,
@@ -46,11 +46,9 @@ export async function fenceInitialEnrollment(
   );
   await lockAuthorityFence(client, participantId, {
     privacy_domain: [
-      ...new Set([
-        ...recoveryScopes.rows.map((row) => row.privacy_domain_id),
-        ...(governedPrivacyDomainId ? [governedPrivacyDomainId] : []),
-      ]),
-    ].map((id) => ({ id })),
+      ...recoveryScopes.rows.map((row) => ({ id: row.privacy_domain_id })),
+      ...(initialPrivacyDomainId ? [{ id: initialPrivacyDomainId }] : []),
+    ],
     participant: [{ id: participantId }],
     principal: [{ id: principalId, write: true }],
     session: [{ id: sessionId, write: true }],

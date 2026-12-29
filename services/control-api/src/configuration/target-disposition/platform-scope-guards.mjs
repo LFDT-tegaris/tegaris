@@ -68,7 +68,8 @@ BEGIN
   AND w.state='COMPLETED' AND w.work_kind='RUNTIME_ACTIVATION' AND w.execution_started_at IS NOT NULL
   AND w.result_receipt_digest=observation.activation_receipt_digest FOR SHARE;
  SELECT array_agg(i.runtime_configuration_input_id) INTO original_inputs FROM control.runtime_configuration_input i
-  WHERE i.participant_id=pid AND i.privacy_domain_id=privacy AND i.configuration_digest=decode(substring(original.configuration_digest from 8),'hex');
+  WHERE i.participant_id=pid AND i.privacy_domain_id=privacy AND i.runtime_configuration_input_id=original.runtime_configuration_input_id
+   AND i.configuration_digest=decode(substring(original.configuration_digest from 8),'hex');
  IF coalesce(cardinality(original_inputs),0)<>1 THEN RAISE EXCEPTION 'TARGET-DISPOSITION-INPUT-CARDINALITY'; END IF;
  SELECT * INTO STRICT input FROM control.runtime_configuration_input i WHERE i.participant_id=pid AND i.privacy_domain_id=privacy
   AND i.runtime_configuration_input_id=original_inputs[1] FOR SHARE;

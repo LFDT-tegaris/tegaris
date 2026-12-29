@@ -3,17 +3,16 @@
 openpc_use_project_toolchain() {
   local repository pins required_node required_pnpm candidate actual selected=""
   local -a candidates=()
-  repository=$(git rev-parse --path-format=absolute --git-common-dir) || return
-  repository=$(dirname "$repository")
+  repository=$(git rev-parse --show-toplevel) || return
   pins=$(python3 - "$repository/package.json" <<'PY'
 import json, re, sys
 with open(sys.argv[1]) as source:
     package = json.load(source)
 versions = [package['engines']['node'], package['engines']['pnpm']]
 if not all(re.fullmatch(r'\d+\.\d+\.\d+', version) for version in versions):
-    raise SystemExit('OpenPC requires exact Node and pnpm versions.')
+    raise SystemExit('Tegaris requires exact Node and pnpm versions.')
 if package.get('packageManager') != 'pnpm@' + versions[1]:
-    raise SystemExit('OpenPC pnpm pins disagree.')
+    raise SystemExit('Tegaris pnpm pins disagree.')
 print(*versions)
 PY
   ) || return 69
@@ -32,7 +31,7 @@ PY
     if [[ $actual = "v$required_node" ]]; then selected=$candidate; break; fi
   done
   if [[ -z $selected ]]; then
-    printf 'OpenPC requires installed Node %s; set OPENPC_NODE_BIN to its absolute executable. No workload started.\n' "$required_node" >&2
+    printf 'Tegaris requires installed Node %s; set OPENPC_NODE_BIN to its absolute executable. No workload started.\n' "$required_node" >&2
     return 69
   fi
   export PATH="$(dirname "$selected"):$PATH"
@@ -51,7 +50,7 @@ PY
   actual=$(COREPACK_ENABLE_NETWORK=0 COREPACK_ENABLE_DOWNLOAD_PROMPT=0 COREPACK_ENABLE_AUTO_PIN=0 \
     timeout 15s "$candidate" --version 2>/dev/null) || actual=""
   if [[ $actual != "$required_pnpm" ]]; then
-    printf 'OpenPC requires installed pnpm %s; found %s. No workload started.\n' "$required_pnpm" "${actual:-unavailable}" >&2
+    printf 'Tegaris requires installed pnpm %s; found %s. No workload started.\n' "$required_pnpm" "${actual:-unavailable}" >&2
     return 69
   fi
   export COREPACK_ENABLE_DOWNLOAD_PROMPT=0 COREPACK_ENABLE_AUTO_PIN=0

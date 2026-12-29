@@ -222,7 +222,8 @@ BEGIN
     AND EXISTS(SELECT 1 FROM control.runtime_activation_observation observation JOIN control.configuration_work prior
       ON prior.configuration_work_id=observation.configuration_work_id WHERE observation.participant_id=analysis.participant_id
       AND observation.privacy_domain_id=analysis.privacy_domain_id AND observation.runtime_target_id=analysis.runtime_target_id
-      AND observation.capsule_digest=analysis.capsule_digest AND observation.capsule_digest=NEW.generation_digest
+      AND observation.configuration_work_id=(select original_work_id
+        from openpc.runtime_capsule_activation_source(analysis.runtime_target_id,NEW.generation_digest))
       AND prior.participant_id=observation.participant_id AND prior.privacy_domain_id=observation.privacy_domain_id
       AND prior.work_kind='RUNTIME_ACTIVATION' AND prior.runtime_target_id=observation.runtime_target_id
       AND prior.runtime_configuration_generation_id=observation.runtime_configuration_generation_id
@@ -231,8 +232,8 @@ BEGIN
  IF NEW.state='COMPLETED' AND NOT EXISTS(SELECT 1 FROM control.cigl_analysis analysis JOIN control.runtime_target target
    ON target.runtime_target_id=analysis.runtime_target_id AND target.participant_id=analysis.participant_id AND target.privacy_domain_id=analysis.privacy_domain_id
    WHERE analysis.analysis_id=NEW.resource_id AND analysis.expires_at>clock_timestamp()
-    AND target.state='ACTIVE_MATCHED' AND target.active_generation_digest=NEW.generation_digest
-    AND target.desired_generation_digest=NEW.generation_digest) THEN
+    AND target.state='ACTIVE_MATCHED' AND target.active_generation_digest=target.desired_generation_digest
+    AND openpc.cigl_capsules_share_source(target.runtime_target_id,NEW.generation_digest,target.active_generation_digest)) THEN
   RAISE EXCEPTION 'PC-DATA-6007-CIGL-PROFILE-CURRENTNESS'; END IF;
  IF NEW.state IN ('COMPLETED','FAILED') AND NOT EXISTS(SELECT 1 FROM control.outbox_event event
     JOIN control.cigl_profile_version version ON version.configuration_work_id=NEW.configuration_work_id

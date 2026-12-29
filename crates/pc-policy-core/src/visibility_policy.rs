@@ -12,15 +12,27 @@ use crate::{
     semantics::{FactReference, digest, uuid_v7},
 };
 
+pub const TRANSACTION_READ_PURPOSE: &str = "TRANSACTION_READ";
+pub const EVENT_READ_PURPOSE: &str = "EVENT_READ";
+
 mod compilation;
+mod event_filter;
+pub use event_filter::{
+    EVM_LOG_TOPIC_COUNT, EventFilter, EventRecord, MAX_TOPIC_ALTERNATIVES, is_topic_word,
+};
 mod read;
-pub use read::{ValidatedVisibilityRead, VisibilityReadPolicySet, read_purpose, read_resource};
+pub use read::{
+    ValidatedVisibilityRead, VisibilityReadPolicySet, authenticated_visibility_subject,
+    read_purpose, read_resource,
+};
 mod simulation;
+mod simulation_withdrawal;
 pub(crate) use compilation::compile as compile_resources;
 pub use compilation::{AdmittedVisibilityResource, VisibilityContractBinding, validate_resources};
 pub use simulation::{
     VisibilitySimulationInput, VisibilitySimulationRequest, evaluate_visibility_simulation,
 };
+pub use simulation_withdrawal::{EVENT_WITHDRAWAL_DENIAL, WithdrawalSimulationSource};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -79,12 +91,20 @@ pub enum VisibilitySubject {
     Principal { principal_id: String },
     #[serde(rename_all = "camelCase")]
     Workload { workload_id: String },
+    /// Applicability to current runtime roles, never an asserted caller identity.
+    #[serde(rename_all = "camelCase")]
+    Role { role_id: String },
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct VisibilityPolicy {
     pub policy_id: String,
+    /// Stable authored policy ownership; used to replace only this contribution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_policy_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_filter: Option<EventFilter>,
     pub selector: VisibilitySelector,
     pub mode: VisibilityMode,
     pub effect: RpcEffect,
@@ -118,8 +138,11 @@ fn revision(value: &str) -> bool {
 }
 
 impl VisibilitySubject {
-    fn validate(&self) -> bool {
+    pub(crate) fn validate(&self) -> bool {
         match self {
+            Self::Role { role_id } => role_id
+                .strip_prefix("urn:openpc:role:")
+                .is_some_and(uuid_v7),
             Self::Principal { principal_id } => uuid_v7(principal_id),
             Self::Workload { workload_id } => workload_id
                 .strip_prefix("urn:openpc:workload:")
@@ -193,7 +216,7 @@ impl VisibilityPolicy {
         match (&self.selector, self.mode) {
             (VisibilitySelector::StateRead { .. }, _) => "pc.policy.state-read",
             (VisibilitySelector::Event { .. }, VisibilityMode::Static) => {
-                "pc.policy.event-visibility"
+                crate::event_stream::MODULE_ID
             }
             (VisibilitySelector::Event { .. }, VisibilityMode::Dynamic) => {
                 "pc.policy.dynamic-event-visibility"
@@ -207,7 +230,16 @@ impl VisibilityPolicy {
 
     pub fn validate(&self, facts: &[FactReference]) -> RuntimeResult<()> {
         validate_conditions(&self.conditions, facts)?;
+        if let Some(filter) = &self.event_filter {
+            filter.validate()?;
+        }
         if !uuid_v7(&self.policy_id)
+            || self
+                .owner_policy_id
+                .as_deref()
+                .is_some_and(|id| !uuid_v7(id))
+            || (self.event_filter.is_some() || self.owner_policy_id.is_some())
+                && !matches!(self.subject, VisibilitySubject::Role { .. })
             || !self.selector.validate()
             || !self.subject.validate()
             || !label(&self.purpose)
@@ -220,10 +252,22 @@ impl VisibilityPolicy {
             || (self.mode == VisibilityMode::Dynamic && self.conditions.is_empty())
             || (matches!(self.selector, VisibilitySelector::Receipt { .. })
                 && !self.fields.is_empty())
-            || (!matches!(self.selector, VisibilitySelector::Receipt { .. })
-                && self.effect == RpcEffect::Allow
+            || (!matches!(
+                self.selector,
+                VisibilitySelector::Receipt { .. } | VisibilitySelector::Event { .. }
+            ) && self.effect == RpcEffect::Allow
                 && self.dimensions.contains(&VisibilityDimension::Payload)
                 && self.fields.is_empty())
+            || matches!(&self.subject, VisibilitySubject::Role { role_id }
+                if !matches!(self.selector, VisibilitySelector::Event { .. })
+                    || self.mode != VisibilityMode::Static
+                    || self.purpose != EVENT_READ_PURPOSE
+                    || !self.conditions.is_empty()
+                    || self.owner_policy_id.is_none()
+                    || self.required_roles.len() != 1
+                    || self.required_roles.first() != Some(role_id)
+                    || (self.effect == RpcEffect::Allow && ![VisibilityDimension::Existence,
+                        VisibilityDimension::Metadata, VisibilityDimension::Payload].iter().all(|dimension| self.dimensions.contains(dimension))))
         {
             return Err(RuntimeError::InvalidInput);
         }
@@ -249,7 +293,7 @@ pub fn validate_policies(
             || (policy.mode == VisibilityMode::Dynamic
                 && matches!(policy.selector, VisibilitySelector::Event { .. })
                 && (!modules.contains("pc.policy.dynamic-event-ordering")
-                    || !modules.contains("pc.policy.event-visibility")))
+                    || !modules.contains(crate::event_stream::MODULE_ID)))
             || policy.conditions.iter().any(|condition| {
                 matches!(condition, FactCondition::Relationship { .. })
                     && !modules.contains(crate::fact_condition::RELATIONSHIP_MODULE)
@@ -287,13 +331,122 @@ pub fn evaluate_visibility(
     request: &VisibilityRequest<'_>,
     condition_allows: impl Fn(&FactCondition) -> bool,
 ) -> RuntimeResult<VisibilityDecision> {
+    evaluate(
+        policies,
+        required_facts,
+        request,
+        EventEvaluation::Unfiltered,
+        condition_allows,
+    )
+}
+
+/// Admission proves a potential event grant, not permission to release a log.
+/// Every actual log must pass evaluate_event_visibility under current authority.
+pub fn evaluate_event_admission(
+    policies: &[VisibilityPolicy],
+    required_facts: &[FactReference],
+    request: &VisibilityRequest<'_>,
+    condition_allows: impl Fn(&FactCondition) -> bool,
+) -> RuntimeResult<VisibilityDecision> {
+    if !matches!(request.selector, VisibilitySelector::Event { .. }) {
+        return Err(RuntimeError::InvalidInput);
+    }
+    evaluate(
+        policies,
+        required_facts,
+        request,
+        EventEvaluation::Admission,
+        condition_allows,
+    )
+}
+
+pub fn evaluate_event_visibility(
+    policies: &[VisibilityPolicy],
+    required_facts: &[FactReference],
+    request: &VisibilityRequest<'_>,
+    record: &EventRecord<'_>,
+    condition_allows: impl Fn(&FactCondition) -> bool,
+) -> RuntimeResult<VisibilityDecision> {
+    if !matches!(request.selector, VisibilitySelector::Event { .. }) {
+        return Err(RuntimeError::InvalidInput);
+    }
+    evaluate(
+        policies,
+        required_facts,
+        request,
+        EventEvaluation::Record(record, true),
+        condition_allows,
+    )
+}
+
+/// Receipt disclosure retains its independent, atomic event obligations. An
+/// ordinary role-based event grant is not a new prerequisite for a PTV receipt.
+pub fn evaluate_receipt_event_visibility(
+    policies: &[VisibilityPolicy],
+    required_facts: &[FactReference],
+    request: &VisibilityRequest<'_>,
+    record: &EventRecord<'_>,
+    condition_allows: impl Fn(&FactCondition) -> bool,
+) -> RuntimeResult<VisibilityDecision> {
+    if !matches!(request.selector, VisibilitySelector::Event { .. }) {
+        return Err(RuntimeError::InvalidInput);
+    }
+    evaluate(
+        policies,
+        required_facts,
+        request,
+        EventEvaluation::Record(record, false),
+        condition_allows,
+    )
+}
+
+enum EventEvaluation<'a> {
+    Unfiltered,
+    Admission,
+    Record(&'a EventRecord<'a>, bool),
+}
+
+fn evaluate(
+    policies: &[VisibilityPolicy],
+    required_facts: &[FactReference],
+    request: &VisibilityRequest<'_>,
+    event: EventEvaluation<'_>,
+    condition_allows: impl Fn(&FactCondition) -> bool,
+) -> RuntimeResult<VisibilityDecision> {
     let mut result: Option<VisibilityDecision> = None;
+    let mut role_grant: Option<VisibilityDecision> = None;
     let mut static_matched = false;
     let mut dynamic_matched = false;
     let mut dynamic_required = request.mode == VisibilityMode::Dynamic;
     for policy in policies {
         policy.validate(required_facts)?;
         if policy.selector != *request.selector {
+            continue;
+        }
+        if let VisibilitySubject::Role { role_id } = &policy.subject {
+            if !request.roles.contains(role_id) || policy.purpose != request.purpose {
+                continue;
+            }
+            if let Some(filter) = &policy.event_filter {
+                match &event {
+                    EventEvaluation::Unfiltered => continue,
+                    EventEvaluation::Admission if policy.effect == RpcEffect::Deny => continue,
+                    EventEvaluation::Admission => {}
+                    EventEvaluation::Record(record, _) if !filter.matches(record)? => continue,
+                    EventEvaluation::Record(_, _) => {}
+                }
+            }
+            if policy.effect == RpcEffect::Deny {
+                return Err(RuntimeError::Denied);
+            }
+            static_matched = true;
+            let grant = role_grant.get_or_insert_with(|| VisibilityDecision {
+                dimensions: BTreeSet::new(),
+                fields: BTreeSet::new(),
+                whole_receipt: false,
+            });
+            grant.dimensions.extend(policy.dimensions.iter().copied());
+            grant.fields.extend(policy.fields.iter().cloned());
             continue;
         }
         dynamic_required |= policy.mode == VisibilityMode::Dynamic;
@@ -330,10 +483,35 @@ pub fn evaluate_visibility(
             });
         }
     }
-    if !static_matched || (dynamic_required && !dynamic_matched) {
+    if !static_matched
+        || (dynamic_required && !dynamic_matched)
+        || (matches!(
+            event,
+            EventEvaluation::Admission | EventEvaluation::Record(_, true)
+        ) && role_grant.is_none())
+    {
         return Err(RuntimeError::Denied);
     }
-    let mut result = result.ok_or(RuntimeError::Denied)?;
+    // Role grants are alternatives within this family. Existing applicable
+    // principal/workload obligations still intersect the resulting permission.
+    let mut result = match (result, role_grant) {
+        (Some(mut required), Some(grant)) => {
+            required.dimensions = required
+                .dimensions
+                .intersection(&grant.dimensions)
+                .copied()
+                .collect();
+            required.fields = required
+                .fields
+                .intersection(&grant.fields)
+                .cloned()
+                .collect();
+            required
+        }
+        (Some(required), None) => required,
+        (None, Some(grant)) => grant,
+        (None, None) => return Err(RuntimeError::Denied),
+    };
     if matches!(request.selector, VisibilitySelector::Receipt { .. }) {
         result.whole_receipt = [
             VisibilityDimension::Existence,

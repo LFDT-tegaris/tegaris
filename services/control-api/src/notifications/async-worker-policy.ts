@@ -10,7 +10,7 @@ export class NotificationAsyncWorkerPolicyError extends Error {
 }
 
 /** No defaults. The accepted notification gateway schedule remains canonical;
- * a signed declaration cannot override the notification gateway schedule. */
+ * a signed declaration with a different schedule does not override C17. */
 export function assertNotificationWorkerSchedule(input: NotificationAsyncInputClaims) {
   encodeNotificationAsync('input', input);
   if (canonicalJson(input.retryDelaysMs) !== canonicalJson(notificationRetryDelaysMs))

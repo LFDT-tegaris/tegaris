@@ -168,6 +168,7 @@ pub(crate) fn fixture() -> (
     )
     .collect();
     let bytes = encode_active_invocation_configuration(&ActiveInvocationConfigurationV1 {
+        participant_scope: None,
         workload_scope: None,
         visibility_resources: Vec::new(),
         schema_version: "1.0".into(),
@@ -381,6 +382,71 @@ fn workload_prediction() -> WorkloadPolicyPrediction {
         evaluated_at_ns: "200".into(),
         credential_valid_until_ns: "900".into(),
     }
+}
+
+#[test]
+fn runtime_prediction_uses_submission_capability_resource_risk_and_expiry() {
+    use crate::invocation_capability::InvocationCapability;
+    let mut prediction = workload_prediction();
+    for grant in [
+        &mut prediction.paths[0][0]["grant"],
+        &mut prediction.envelopes[0],
+    ] {
+        grant["runtime_capability_ids"] = serde_json::json!(["SIGNED_TRANSACTION_SUBMISSION"]);
+        grant["risk_classes"] = serde_json::json!(["HIGH"]);
+    }
+    let roles = |source: &WorkloadPolicyPrediction, resource, capability, risk| {
+        source
+            .runtime_roles_for(WORKLOAD, PARTICIPANT, PRIVACY, resource, capability, risk)
+            .unwrap()
+            .1
+    };
+    assert_eq!(
+        roles(
+            &prediction,
+            SOURCE,
+            InvocationCapability::SignedTransactionSubmission,
+            "HIGH"
+        ),
+        ["source-reader"]
+    );
+    assert!(
+        roles(
+            &prediction,
+            SOURCE,
+            InvocationCapability::CallResultDisclosure,
+            "HIGH"
+        )
+        .is_empty()
+    );
+    assert!(
+        roles(
+            &prediction,
+            "another-policy",
+            InvocationCapability::SignedTransactionSubmission,
+            "HIGH"
+        )
+        .is_empty()
+    );
+    assert!(
+        roles(
+            &prediction,
+            SOURCE,
+            InvocationCapability::SignedTransactionSubmission,
+            "LOW"
+        )
+        .is_empty()
+    );
+    prediction.evaluated_at_ns = prediction.credential_valid_until_ns.clone();
+    assert!(
+        roles(
+            &prediction,
+            SOURCE,
+            InvocationCapability::SignedTransactionSubmission,
+            "HIGH"
+        )
+        .is_empty()
+    );
 }
 
 #[test]

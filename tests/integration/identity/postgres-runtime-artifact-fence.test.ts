@@ -193,17 +193,13 @@ integration(
         }
         expect(producer, `${table} needs an actual non-bypass producer`).toBeDefined();
         if (!producer) throw new Error('Missing runtime artifact producer');
-        const columns = await producer.query<{ name: string; type: string }>(
-          `select quote_ident(attname) name,format_type(atttypid,atttypmod) type from pg_attribute where attrelid=$1::regclass
+        const columns = await producer.query<{ name: string }>(
+          `select quote_ident(attname) name from pg_attribute where attrelid=$1::regclass
          and attnum>0 and not attisdropped and attgenerated='' and attidentity<>'a' order by attnum`,
           [tableName],
         );
         const names = columns.rows.map((column) => column.name).join(',');
-        // Some native producers may insert but cannot read protected originals.
-        // A typed empty projection reaches the statement guard with those
-        // actual grants and never creates or reads a business row.
-        const values = columns.rows.map((column) => `null::${column.type}`).join(',');
-        const mutation = `insert into ${tableName} (${names}) select ${values} where false`;
+        const mutation = `insert into ${tableName} (${names}) select ${names} from ${tableName} where false`;
         await begin(holder, participant, privacy);
         await lockEvidenceLifecycle(holder, participant, privacy);
         // Privacy changes cannot evade a Participant-wide hold/disposition fence.

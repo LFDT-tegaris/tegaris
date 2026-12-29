@@ -88,7 +88,7 @@ export const workloadRenewalPolicyRecordSchema = z.strictObject({
   runtimePermission: z.literal('NONE'),
 });
 
-/** Renewal-policy catalog; original identityOperations remains immutable. */
+/** Separate post-C17 catalog; original identityOperations stays immutable. */
 export const workloadRenewalExtensionOperations = Object.freeze([
   ...workloadRenewalPolicyOperations,
   workloadRenewalRoutineOperation,

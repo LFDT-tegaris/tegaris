@@ -15,7 +15,7 @@ import {
   localWorkloadIssuerManifestDigest,
   readLocalWorkloadIssuerProfiles,
   readLocalWorkloadIssuerUnknownRecovery,
-} from '../../../../tests/integration/local-runtime/workload-issuer-runtime.js';
+} from '../../../../deploy/local/providers/workload-issuer-runtime.js';
 import { renewalRequestFixture } from '../../../../packages/security-kernel/src/workload-renewal/fixture.js';
 import { execFileSync, spawn } from 'node:child_process';
 import { connect, createServer as netServer } from 'node:net';
@@ -26,7 +26,7 @@ import {
   issuerProcessStartTicks,
   LocalIssuerCaptureFailure,
   preflightOwnedLocalIssuerClaims,
-} from '../../../../tests/integration/local-runtime/workload-issuer-claims-capture.js';
+} from '../../../../tests/integration/runtime-fixtures/workload-issuer-claims-capture.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   chmod,

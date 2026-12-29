@@ -285,9 +285,7 @@ async function currentAuthority(
   }
 }
 
-/** The returned store is executable against its owning schema, but the
- * installed native worker/attestor and SQL mutation admission are not yet wired.
- * Default composition rejects before a claim, not after an invented approval. */
+/** Without an installation, the store rejects renewal before the worker can claim it. */
 export function createWorkloadRenewalStore(
   installation: WorkloadRenewalInstallation = unavailableWorkloadRenewalInstallation,
 ): WorkloadRenewalStore & {

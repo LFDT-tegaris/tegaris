@@ -14,7 +14,7 @@ import {
 import { localOperationId as id } from '../../../services/identity-service/src/domain/local-operation-id.js';
 import { createHttpIdentityEnvelopeSigningProvider } from '../../../services/identity-service/src/domain/http-identity-envelope-signing-provider.js';
 import type { IdentityEnvelopeProviderDescriptor } from '../../../services/identity-service/src/domain/identity-envelope-signing-provider.js';
-import { createFixtureSigningProvider } from '../local-runtime/signing-provider-fixture.js';
+import { createFixtureSigningProvider } from '../../../deploy/local/providers/signing-provider-fixture.js';
 import { runtimeSnapshotTlsFixture } from './runtime-snapshot-tls-fixture.js';
 
 const hash = (value: Buffer | string) => createHash('sha256').update(value).digest();

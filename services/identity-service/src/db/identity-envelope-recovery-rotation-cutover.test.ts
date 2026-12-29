@@ -11,7 +11,7 @@ vi.mock('./identity-envelope-rotation-candidate.js', () => ({
 }));
 vi.mock('./identity-envelope-recovery-rotation-prepare.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./identity-envelope-recovery-rotation-prepare.js')>()),
-  resolveIdentityEnvelopeRecoveryRotationPhase: owner.publish,
+  publishIdentityEnvelopeRecoveryRotationPhase: owner.publish,
 }));
 beforeEach(() => vi.resetAllMocks());
 function fixture() {
@@ -139,7 +139,7 @@ it('commits original versioned public cutover without any provider attempt, ordi
   ).toBe(false);
   expect(owner.publish).toHaveBeenCalledWith(
     expect.anything(),
-    { kind: 'CURRENT', actor: f.actor },
+    f.actor,
     f.enrollment,
     f.lease,
     f.prior.operationId,

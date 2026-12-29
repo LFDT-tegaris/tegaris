@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const PURPOSE: &str = "openpc:deployment-journal-projection:v1";
+pub const PURPOSE_V2: &str = "openpc:deployment-journal-projection:v2";
 pub const MAX_BYTES: usize = 16_384;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -31,6 +32,8 @@ pub struct DeploymentProjection {
     observed_at: String,
     status: OperationStatusView,
     outcome: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    constructor_cigl: Option<super::constructor_cigl::ConstructorCiglResultV1>,
 }
 
 /// Supplied by the Control reservation/preparation owner, never an API caller.
@@ -81,6 +84,9 @@ impl VerifiedDeploymentProjection {
             || prepared.unsigned().chain_id().to_string() != claims.chain_id
         {
             return Err(RuntimeError::InvalidAuthorization);
+        }
+        if let Some(constructor) = &claims.constructor_cigl {
+            constructor.verify_publication(publication)?;
         }
         let occurrence = &claims.outcome["occurrence"];
         if occurrence.is_null() {
@@ -197,6 +203,22 @@ impl VerifiedDeploymentProjection {
 }
 
 impl DeploymentProjection {
+    pub fn schema(&self) -> &str {
+        &self.schema
+    }
+    pub fn constructor_cigl(&self) -> Option<&super::constructor_cigl::ConstructorCiglResultV1> {
+        self.constructor_cigl.as_ref()
+    }
+    pub fn signing_purpose(&self) -> RuntimeResult<&'static str> {
+        match (self.schema.as_str(), &self.constructor_cigl) {
+            ("PC-DEPLOYMENT-JOURNAL-PROJECTION-1", None) => Ok(PURPOSE),
+            ("PC-DEPLOYMENT-JOURNAL-PROJECTION-2", Some(constructor)) => {
+                constructor.validate()?;
+                Ok(PURPOSE_V2)
+            }
+            _ => Err(RuntimeError::InvalidInput),
+        }
+    }
     pub fn operation_id(&self) -> &str {
         self.status
             .operation_id
@@ -237,7 +259,7 @@ impl DeploymentProjection {
     }
     pub fn sign(&self, signer: &PurposeSigner) -> RuntimeResult<Vec<u8>> {
         let envelope = signer.sign(self.clone())?;
-        if envelope.purpose != PURPOSE {
+        if envelope.purpose != self.signing_purpose()? {
             return Err(RuntimeError::InvalidAuthorization);
         }
         let bytes = canonical_bytes(&envelope)?;
@@ -261,10 +283,10 @@ impl DeploymentProjection {
         if canonical_bytes(&envelope)? != bytes {
             return Err(RuntimeError::CanonicalEncoding);
         }
-        PurposeVerifier::from_sec1_bytes(PURPOSE, public_key)?.verify(&envelope)?;
+        PurposeVerifier::from_sec1_bytes(envelope.claims.signing_purpose()?, public_key)?
+            .verify(&envelope)?;
         let claims = envelope.claims;
-        if claims.schema != "PC-DEPLOYMENT-JOURNAL-PROJECTION-1"
-            || claims.target_runtime_id != expected.target_runtime_id
+        if claims.target_runtime_id != expected.target_runtime_id
             || claims.owner != expected.owner
             || claims.intent_digest != expected.intent_digest
             || claims.preparation_digest != expected.preparation_digest
@@ -273,6 +295,13 @@ impl DeploymentProjection {
             || claims.status.operation_id != format!("urn:openpc:operation:{}", expected.command_id)
             || claims.status.attempt_id != expected.attempt_id
             || claims.status.signed_transaction_hash != expected.transaction_hash
+        {
+            return Err(RuntimeError::InvalidAuthorization);
+        }
+        if claims
+            .constructor_cigl
+            .as_ref()
+            .is_some_and(|constructor| !constructor.transaction_matches(&expected.transaction_hash))
         {
             return Err(RuntimeError::InvalidAuthorization);
         }
@@ -327,10 +356,29 @@ impl DeploymentProjection {
         if claims.status.state == "CONFIRMED"
             && claims.status.truth_state == "SUCCESS"
             && occurrence.is_null()
+            && !claims
+                .constructor_cigl
+                .as_ref()
+                .is_some_and(|constructor| constructor.diverged())
         {
             return Err(RuntimeError::InvalidAuthorization);
         }
         if !occurrence.is_null() {
+            if let Some(constructor) = &claims.constructor_cigl {
+                let hash = Digest::parse(
+                    occurrence["blockHash"]
+                        .as_str()
+                        .ok_or(RuntimeError::InvalidInput)?,
+                )?;
+                let number = occurrence["blockNumber"]
+                    .as_str()
+                    .ok_or(RuntimeError::InvalidInput)?
+                    .parse::<u64>()
+                    .map_err(|_| RuntimeError::InvalidInput)?;
+                if !constructor.block_matches(&hash, number) {
+                    return Err(RuntimeError::InvalidAuthorization);
+                }
+            }
             check_document(occurrence)?;
             if !invalidation.is_null()
                 || occurrence["intentDigest"] != claims.intent_digest.as_str()
@@ -382,7 +430,7 @@ impl DeploymentProjection {
 }
 
 // A durable no-send rejection has an allocated operation/attempt ID, but no
-// deployment attempt: that document exists only after verified STARTED.
+// C17 deployment attempt: that document exists only after verified STARTED.
 fn no_attempt_outcome() -> Value {
     serde_json::json!({"attempt": null, "occurrence": null, "invalidation": null})
 }
@@ -454,7 +502,12 @@ pub(crate) fn capture(
         .submission_projection_view(command_id, &admission.owner)?
         .ok_or(RuntimeError::RuntimeUnavailable)?;
     Ok(Some(DeploymentProjection {
-        schema: "PC-DEPLOYMENT-JOURNAL-PROJECTION-1".into(),
+        schema: if admission.constructor_cigl.is_some() {
+            "PC-DEPLOYMENT-JOURNAL-PROJECTION-2"
+        } else {
+            "PC-DEPLOYMENT-JOURNAL-PROJECTION-1"
+        }
+        .into(),
         target_runtime_id: admission.target_runtime_id.clone(),
         owner: admission.owner.clone(),
         intent_digest: deployment.intent_digest.clone(),
@@ -467,5 +520,116 @@ pub(crate) fn capture(
         observed_at: head.observed_at.clone(),
         status,
         outcome,
+        constructor_cigl: admission
+            .constructor_cigl
+            .as_ref()
+            .map(|expected| {
+                super::constructor_cigl::ConstructorCiglResultV1::capture(
+                    expected,
+                    journal
+                        .constructor_cigl_comparison(command_id)
+                        .map_err(|_| RuntimeError::RuntimeUnavailable)?,
+                )
+            })
+            .transpose()?,
     }))
+}
+
+#[cfg(test)]
+mod constructor_projection_tests {
+    use super::*;
+
+    #[test]
+    fn constructor_projection_has_distinct_purpose_and_cannot_downgrade_or_infer_a_comparison() {
+        let (publication, constructor, transaction_hash) =
+            crate::deployment::tests::constructor_cigl_tests::projection_fixture();
+        let command = "018f0000-0000-7000-8000-000000000a01";
+        let attempt = "018f0000-0000-7000-8000-000000000a02";
+        let owner = SubmissionOwner {
+            participant_id: publication.participant_id.clone(),
+            privacy_domain_id: publication.privacy_domain_id.clone(),
+            actor_principal_id: "maker".into(),
+            workload_id: "workload".into(),
+        };
+        let expected = ProjectionExpectation {
+            target_runtime_id: "018f0000-0000-7000-8000-000000000a03".into(),
+            owner: owner.clone(),
+            command_id: command.into(),
+            attempt_id: attempt.into(),
+            intent_digest: Digest::of("intent"),
+            preparation_digest: Digest::of("preparation"),
+            chain_id: "1".into(),
+            genesis_digest: Digest::parse(
+                publication
+                    .definition
+                    .genesis_digest
+                    .strip_prefix("sha256:")
+                    .unwrap(),
+            )
+            .unwrap(),
+            transaction_hash: transaction_hash.clone(),
+        };
+        let projection = DeploymentProjection {
+            schema: "PC-DEPLOYMENT-JOURNAL-PROJECTION-2".into(),
+            target_runtime_id: expected.target_runtime_id.clone(),
+            owner,
+            intent_digest: expected.intent_digest.clone(),
+            preparation_digest: expected.preparation_digest.clone(),
+            chain_environment_id: "018f0000-0000-7000-8000-000000000a04".into(),
+            chain_id: "1".into(),
+            genesis_digest: expected.genesis_digest.clone(),
+            sequence: "1".into(),
+            journal_sequence: "1".into(),
+            observed_at: "2026-10-16T00:00:00Z".into(),
+            status: OperationStatusView {
+                operation_id: format!("urn:openpc:operation:{command}"),
+                signed_transaction_hash: transaction_hash,
+                state: "REJECTED".into(),
+                truth_state: "DENIED".into(),
+                attempt_id: attempt.into(),
+                evidence_digest: Digest::of("evidence").as_str().into(),
+            },
+            outcome: no_attempt_outcome(),
+            constructor_cigl: Some(constructor),
+        };
+        let legacy_signer = PurposeSigner::from_secret_bytes(PURPOSE, [61; 32]).unwrap();
+        let signer = PurposeSigner::from_secret_bytes(PURPOSE_V2, [61; 32]).unwrap();
+        let key = signer.verifier().sec1_bytes();
+        assert!(projection.sign(&legacy_signer).is_err());
+        let bytes = projection.sign(&signer).unwrap();
+        let verified = DeploymentProjection::verify(&bytes, &key, &expected).unwrap();
+        assert_eq!(
+            verified.claims().schema(),
+            "PC-DEPLOYMENT-JOURNAL-PROJECTION-2"
+        );
+        assert!(!verified.claims().constructor_cigl().unwrap().matched());
+        assert_eq!(projection.sign(&signer).unwrap(), bytes);
+        let mut downgraded = projection.clone();
+        downgraded.schema = "PC-DEPLOYMENT-JOURNAL-PROJECTION-1".into();
+        assert!(downgraded.sign(&legacy_signer).is_err());
+        let mut absent = projection.clone();
+        absent.constructor_cigl = None;
+        assert!(absent.sign(&signer).is_err());
+        let forged = legacy_signer.sign(projection.clone()).unwrap();
+        assert!(
+            DeploymentProjection::verify(&canonical_bytes(&forged).unwrap(), &key, &expected)
+                .is_err()
+        );
+        let mut legacy = projection;
+        legacy.schema = "PC-DEPLOYMENT-JOURNAL-PROJECTION-1".into();
+        legacy.constructor_cigl = None;
+        let legacy_bytes = legacy.sign(&legacy_signer).unwrap();
+        assert!(
+            !String::from_utf8(legacy_bytes.clone())
+                .unwrap()
+                .contains("constructorCigl")
+        );
+        assert_eq!(
+            DeploymentProjection::verify(&legacy_bytes, &key, &expected)
+                .unwrap()
+                .claims()
+                .schema(),
+            "PC-DEPLOYMENT-JOURNAL-PROJECTION-1"
+        );
+    }
 }

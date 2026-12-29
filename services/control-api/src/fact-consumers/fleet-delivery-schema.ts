@@ -59,7 +59,7 @@ export const fleetFactDeliveries = control
       }).onDelete('restrict'),
       check(
         'fleet_delivery_identity_ck',
-        sql`${t.factType} in ('CONTRACT_STATE_CALL','RELATIONSHIP','EXTERNAL_DECISION') and ${t.sequence} between 1 and 9223372036854775807`,
+        sql`${t.factType} in ('CONTRACT_STATE_CALL','RELATIONSHIP','EXTERNAL_DECISION','TRANSACTION_VISIBILITY') and ${t.sequence} between 1 and 9223372036854775807`,
       ),
       check(
         'fleet_delivery_material_ck',

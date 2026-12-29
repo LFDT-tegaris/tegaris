@@ -3,10 +3,7 @@ import {
   renewPolicyActivationSchema,
   type PolicyActivationRenewalSource,
 } from '../policy-activation-renewal-contract.js';
-import {
-  assertPolicyRenewalSource,
-  policyRenewalTargetRevisionMatches,
-} from './policy-activation-renewal-source.js';
+import { assertPolicyRenewalSource } from './policy-activation-renewal-source.js';
 
 const id = (n: number) => `018f0000-0000-7000-8000-${n.toString().padStart(12, '0')}`;
 const d = (c: string) => `sha256:${c.repeat(64)}`;
@@ -84,54 +81,5 @@ describe('fresh activation renewal source binding', () => {
         targets: [current.targets[0], current.targets[0]],
       }).success,
     ).toBe(false);
-  });
-});
-
-describe('fresh initial activation after authenticated reconnect', () => {
-  const untouched = {
-    revision: '12',
-    state: 'DISCOVERED',
-    requiresAuthenticatedDiscovery: true,
-    activeGenerationDigest: null,
-    desiredGenerationDigest: null,
-    policyGenerationDigest: null,
-  };
-  it('accepts a monotonic reconnect revision only after the initial no-effect fence', () => {
-    expect(policyRenewalTargetRevisionMatches(true, '10', untouched)).toBe(true);
-    expect(policyRenewalTargetRevisionMatches(false, '10', untouched)).toBe(false);
-    expect(policyRenewalTargetRevisionMatches(true, '13', untouched)).toBe(false);
-  });
-  it.each([
-    { state: 'OFFLINE' },
-    { state: 'QUARANTINED' },
-    { state: 'INCOMPATIBLE' },
-    { state: 'STAGING' },
-    { state: 'ACTIVE_MATCHED' },
-    { requiresAuthenticatedDiscovery: false },
-    { requiresAuthenticatedDiscovery: undefined },
-    { activeGenerationDigest: d('1') },
-    { desiredGenerationDigest: d('1') },
-    { policyGenerationDigest: d('1') },
-  ])('rejects revision drift for unavailable or changed targets: %j', (change) => {
-    expect(policyRenewalTargetRevisionMatches(true, '10', { ...untouched, ...change })).toBe(false);
-  });
-  it('preserves equal revisions for the existing active-renewal path', () => {
-    expect(
-      policyRenewalTargetRevisionMatches(false, '12', {
-        ...untouched,
-        state: 'ACTIVE_MATCHED',
-        activeGenerationDigest: d('1'),
-        desiredGenerationDigest: d('1'),
-        policyGenerationDigest: d('2'),
-      }),
-    ).toBe(true);
-  });
-  it('rejects another reconnect after the exact current revision has been approved', () => {
-    const advanced = {
-      ...current,
-      targets: [{ ...current.targets[0]!, expectedRevision: '44' }],
-    };
-    expect(() => assertPolicyRenewalSource(input, advanced)).toThrow('PC-POLICY-2003');
-    expect(current.targets[0]!.expectedRevision).toBe('42');
   });
 });

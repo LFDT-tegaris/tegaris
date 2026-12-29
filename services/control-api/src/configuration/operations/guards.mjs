@@ -20,9 +20,8 @@ CREATE POLICY operations_installer ON control.${name} TO openpc_control_owner
   .join('\n')}
 GRANT INSERT,UPDATE ON control.operations_installation,control.operations_generation TO openpc_control_owner;
 GRANT INSERT ON control.operations_generation_commit TO openpc_control_owner;
--- Deliberately no writer for binding attestations until each real qualification,
--- secret-resolution and workload-observation admission owner is connected. An
--- installer or SQL fixture must not fabricate intermediate verification state.
+-- Live owner records are submitted through publish_operations_source.
+-- The legacy binding table retains its original restricted grants.
 
 CREATE OR REPLACE FUNCTION openpc.operations_generation_requirements(p_schema jsonb,p_configuration jsonb)
 RETURNS jsonb LANGUAGE sql IMMUTABLE SET search_path=pg_catalog AS $$
@@ -50,18 +49,22 @@ RETURNS jsonb LANGUAGE sql VOLATILE SET search_path=pg_catalog AS $$
  SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM control.operations_generation
  WHERE environment_id=p_environment AND generation_id=p_generation)
  THEN '["GENERATION:MISSING"]'::jsonb
+ WHEN EXISTS (
+   SELECT FROM control.operations_generation candidate
+   CROSS JOIN LATERAL jsonb_each(candidate.candidate->'configuration'->'features') flag
+   WHERE candidate.environment_id=p_environment AND candidate.generation_id=p_generation
+     AND flag.value='true'::jsonb
+ ) THEN '["FEATURE_COHORT_VERIFICATION_UNBOUND"]'::jsonb
  ELSE coalesce(jsonb_agg(requirement ORDER BY requirement),'[]'::jsonb) END
  FROM control.operations_generation g CROSS JOIN LATERAL jsonb_array_elements_text(g.requirements) requirement
  WHERE g.environment_id=p_environment AND g.generation_id=p_generation
  AND CASE WHEN requirement='SOURCE:C17_AUTHENTICATION'
  THEN NOT openpc.operations_generation_source_authenticated(p_environment,p_generation)
  WHEN requirement='QUALIFICATION:provider.read_retry_limit'
- THEN NOT coalesce(openpc.operations_provider_retry_qualification_bound(p_environment,p_generation),false)
- ELSE NOT EXISTS(SELECT 1 FROM control.operations_generation_binding b
- WHERE b.environment_id=g.environment_id AND b.generation_id=g.generation_id AND b.requirement_id=requirement
- AND b.participant_id=g.participant_id AND b.privacy_domain_id=g.privacy_domain_id AND b.state='CURRENT'
- AND b.valid_until_ms>floor(extract(epoch from clock_timestamp())*1000)
- AND b.effective_digest=g.candidate->'configuration'->'generation'->>'contentDigest') END;
+ THEN CASE WHEN (openpc.operations_source_current(p_environment,p_generation,'RETRY:EXECUTION')).source_digest IS NULL
+   OR (openpc.operations_source_current(p_environment,p_generation,'RETRY:REVIEW')).source_digest IS NULL
+  THEN true ELSE NOT coalesce(openpc.operations_provider_retry_qualification_bound(p_environment,p_generation),false) END
+ ELSE (openpc.operations_source_current(p_environment,p_generation,requirement)).source_digest IS NULL END;
 $$;
 
 CREATE OR REPLACE FUNCTION openpc.guard_operations_configuration() RETURNS trigger

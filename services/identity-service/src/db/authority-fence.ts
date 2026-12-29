@@ -2,6 +2,12 @@ import { currentPlatformEnvelopeSql } from './current-platform-envelope.js';
 import type { PoolClient } from 'pg';
 import { isDeepStrictEqual } from 'node:util';
 import { assertRecoveryPrincipalAction } from '../domain/recovery-principal.js';
+import { durableParticipantAdministrationSql } from './durable-participant-administration.js';
+import { platformSuperAdminFenceEligible } from './platform-super-admin-fence.js';
+import { participantSuperAdminFenceEligible } from './participant-super-admin-fence.js';
+import { fenceEnvelopePlatformContext } from './platform-context.js';
+import { readPlatformCataloguePermission } from './platform-catalogue-scope.js';
+import { platformContractCatalogueOperation } from '../../../../packages/security-kernel/src/platform-contract-catalogue-operations.js';
 
 /** Participant, privacy, authority roots, then children (C04 transaction order). */
 const authorityTables = [
@@ -27,6 +33,7 @@ export interface AuthorityRowLock {
 export type AuthorityFence = Partial<Readonly<Record<AuthorityTable, readonly AuthorityRowLock[]>>>;
 
 export interface GrantAuthority {
+  readonly proposedMutation?: { readonly candidate: unknown; readonly expectedRevision: string };
   readonly catalogOperationId?: string;
   readonly principalId: string;
   readonly participantEpoch: string;
@@ -122,7 +129,36 @@ async function authorityPath(
   client: PoolClient,
   participantId: string,
   authority: GrantAuthority | BoundAuthority,
+  allowInitialParticipant = false,
 ): Promise<AuthorityPath> {
+  let platformSuperAdmin: boolean;
+  let participantSuperAdmin: boolean;
+  try {
+    platformSuperAdmin = await platformSuperAdminFenceEligible(client, participantId, authority);
+    participantSuperAdmin = await participantSuperAdminFenceEligible(
+      client,
+      participantId,
+      authority,
+    );
+  } catch {
+    throw new AuthorityFenceError();
+  }
+  const catalogue = platformContractCatalogueOperation(authority.catalogOperationId)
+    ? await readPlatformCataloguePermission(client, {
+        ...authority,
+        participantId,
+        contextAssignmentId: authority.assignmentId,
+      })
+    : undefined;
+  if (
+    platformContractCatalogueOperation(authority.catalogOperationId) &&
+    (!catalogue?.valid || !('sessionId' in authority))
+  )
+    throw new AuthorityFenceError();
+  const durableResource = (column: 'a.resource_ids' | 'e.resource_ids') =>
+    !('sessionId' in authority) && allowInitialParticipant
+      ? ` or ${durableParticipantAdministrationSql(column)}`
+      : '';
   const selected = await client.query<AuthorityPath>(
     `with recursive path as (
        select a.principal_id terminal_principal_id,a.delegation_epoch,
@@ -132,12 +168,12 @@ async function authorityPath(
         where a.participant_id=$1 and a.assignment_id=$2 and a.state='ACTIVE'
           and a.row_version=$3 and a.authority_envelope_id=$4
           and a.valid_during @> clock_timestamp()
-          and $5=any(a.action_intent_ids) and $6=any(a.privacy_domain_ids)
-          and openpc.assignment_role_permits(a.participant_id,a.role_id,$5)
+          and ($5=any(a.action_intent_ids) or ${platformSuperAdmin} or ${participantSuperAdmin}) and $6=any(a.privacy_domain_ids)
+          and (openpc.assignment_role_permits(a.participant_id,a.role_id,$5) or ${participantSuperAdmin})
           and openpc.assignment_group_permits(a.participant_id,a.authority_group_id,a.principal_id,a.valid_during)
-          and openpc.administration_resource_permits(a.resource_ids,$7,$5,$1,$10,${
+          and (openpc.administration_resource_permits(a.resource_ids,$7,$5,$1,$10,${
             'sessionId' in authority ? '$13::uuid' : 'null::uuid'
-          },$4)
+          },$4)${durableResource('a.resource_ids')} or ${platformSuperAdmin} or ${participantSuperAdmin})
        union all
        select d.delegate_principal_id,d.delegation_epoch,d.onward_delegation_depth,
               d.delegation_id,p.delegation_ids||d.delegation_id,
@@ -162,12 +198,13 @@ async function authorityPath(
        join control.authority_envelope e on e.participant_id=$1
         and e.authority_envelope_id=$4 and e.authority_epoch=$8 and e.state='ACTIVE'
         and ${currentPlatformEnvelopeSql('e', false, true)}
+        ${catalogue ? 'and e.platform_context_id::text=$7 and cardinality(path.delegation_ids)=0' : ''}
         and e.valid_from<=clock_timestamp()
         and (e.valid_until is null or e.valid_until>clock_timestamp())
-        and $5=any(e.action_intent_ids) and $6=any(e.privacy_domain_ids)
-        and openpc.administration_resource_permits(e.resource_ids,$7,$5,$1,$10,${
+        and ($5=any(e.action_intent_ids) or ${platformSuperAdmin} or ${participantSuperAdmin}) and $6=any(e.privacy_domain_ids)
+        and (openpc.administration_resource_permits(e.resource_ids,$7,$5,$1,$10,${
           'sessionId' in authority ? '$13::uuid' : 'null::uuid'
-        },$4)
+        },$4)${durableResource('e.resource_ids')} or ${platformSuperAdmin} or ${participantSuperAdmin})
        join control.participant participant on participant.participant_id=$1
         and participant.state='ACTIVE' and participant.authority_epoch=$9
        join control.privacy_domain privacy on privacy.participant_id=$1
@@ -182,6 +219,7 @@ async function authorityPath(
         and session.state='ACTIVE' and session.session_epoch=$14
         and session.participant_epoch=$9 and session.authority_epoch=$11
         and session.delegation_epoch=$12
+        ${catalogue ? "and session.context_mode='PLATFORM' and session.privacy_domain_id is null" : ''}
         and session.idle_expires_at>clock_timestamp()
         and session.absolute_expires_at>clock_timestamp()`
            : ''
@@ -199,7 +237,7 @@ async function authorityPath(
       authority.authorityEnvelopeId,
       authority.actionIntentId,
       authority.privacyDomainId,
-      authority.resourceId,
+      catalogue?.resourceId ?? authority.resourceId,
       authority.authorityEpoch,
       authority.participantEpoch,
       authority.principalId,
@@ -227,6 +265,7 @@ async function fenceAuthorities(
   participantId: string,
   authorities: readonly (GrantAuthority | BoundAuthority)[],
   additional: AuthorityFence,
+  allowInitialParticipant = false,
 ): Promise<AuthorityFence> {
   const paths: AuthorityPath[] = [];
   const fence: Partial<Record<AuthorityTable, AuthorityRowLock[]>> = {};
@@ -248,7 +287,7 @@ async function fenceAuthorities(
     fence.principal!.push(
       ...qualification.rows.flatMap((row) => (row.principal_id ? [{ id: row.principal_id }] : [])),
     );
-    const path = await authorityPath(client, participantId, authority);
+    const path = await authorityPath(client, participantId, authority, allowInitialParticipant);
     paths.push(path);
     fence.principal!.push(...path.principalIds.map((id) => ({ id })));
     fence.privacy_domain!.push({ id: authority.privacyDomainId });
@@ -261,11 +300,26 @@ async function fenceAuthorities(
   await lockAuthorityFence(client, participantId, fence);
   for (const [index, authority] of authorities.entries()) {
     try {
+      if (
+        (await platformSuperAdminFenceEligible(client, participantId, authority)) ||
+        (await participantSuperAdminFenceEligible(client, participantId, authority))
+      ) {
+        const root = await fenceEnvelopePlatformContext(
+          client,
+          participantId,
+          authority.authorityEnvelopeId,
+        );
+        if (!root) throw new AuthorityFenceError();
+      }
+    } catch {
+      throw new AuthorityFenceError();
+    }
+    try {
       await assertRecoveryPrincipalAction(client, { ...authority, participantId });
     } catch {
       throw new AuthorityFenceError();
     }
-    const current = await authorityPath(client, participantId, authority);
+    const current = await authorityPath(client, participantId, authority, allowInitialParticipant);
     const previous = paths[index]!;
     if (
       JSON.stringify(current.delegationIds) !== JSON.stringify(previous.delegationIds) ||
@@ -315,8 +369,9 @@ async function durableDependencies(
   client: PoolClient,
   participantId: string,
   grant: GrantAuthority,
+  allowInitialParticipant = false,
 ) {
-  const path = await authorityPath(client, participantId, grant);
+  const path = await authorityPath(client, participantId, grant, allowInitialParticipant);
   const result = await client.query<{ dependencies: unknown }>(
     `select jsonb_build_object(
       'path',$2::jsonb,
@@ -344,6 +399,7 @@ export async function captureDurableAuthorities(
   client: PoolClient,
   participantId: string,
   authorities: readonly BoundAuthority[],
+  allowInitialParticipant = false,
 ): Promise<readonly DurableAuthority[]> {
   const result: DurableAuthority[] = [];
   for (const authority of authorities) {
@@ -364,7 +420,15 @@ export async function captureDurableAuthorities(
         ? {}
         : { catalogOperationId: authority.catalogOperationId }),
     };
-    result.push({ grant, dependencies: await durableDependencies(client, participantId, grant) });
+    result.push({
+      grant,
+      dependencies: await durableDependencies(
+        client,
+        participantId,
+        grant,
+        allowInitialParticipant,
+      ),
+    });
   }
   return result;
 }
@@ -396,6 +460,7 @@ export async function fenceDurableAuthorities(
   authorities: readonly DurableAuthority[],
   additional: AuthorityFence = {},
   current: readonly BoundAuthority[] = [],
+  allowInitialParticipant = false,
 ): Promise<void> {
   if (authorities.length === 0) throw new AuthorityFenceError();
   await fenceAuthorities(
@@ -403,9 +468,15 @@ export async function fenceDurableAuthorities(
     participantId,
     [...authorities.map((entry) => entry.grant), ...current],
     additional,
+    allowInitialParticipant,
   );
   for (const { grant, dependencies } of authorities) {
-    if (!isDeepStrictEqual(dependencies, await durableDependencies(client, participantId, grant)))
+    if (
+      !isDeepStrictEqual(
+        dependencies,
+        await durableDependencies(client, participantId, grant, allowInitialParticipant),
+      )
+    )
       throw new AuthorityFenceError();
   }
 }

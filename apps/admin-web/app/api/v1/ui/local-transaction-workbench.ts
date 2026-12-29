@@ -1,3 +1,13 @@
+import { prepareActivationRecoveryReview } from './local-activation-recovery-workbench';
+import {
+  providerChangeSummary,
+  type ProviderChangeSummary,
+} from '../../../../lib/workbench-shared/lib/provider-change-review';
+import { newReviewLifetime, reviewIsCurrent, reviewLifetimeFields } from './review-lifetime';
+import { platformSession } from './local-rpc-access-workbench';
+import { prepareRuntimeCeilingReview } from './local-runtime-ceiling-workbench';
+import { runtimeCeilingOperation } from '../../../../../../packages/security-kernel/src/runtime-ceiling-operation';
+import { prepareModuleSuccessorReview } from './local-module-successor-workbench';
 import {
   moduleLifecycleInputDigest,
   moduleReleaseResponseSchema,
@@ -24,7 +34,6 @@ import {
 } from '../../../../../../services/control-api/src/evidence/deletion-continuation-contracts';
 import { localEvidenceDeletionPlan } from '../../../../../../services/control-api/src/evidence/deletion-contracts';
 import { randomUUID } from 'node:crypto';
-import { approvalCatalogueSchema } from '../../../../lib/approval-catalogue';
 import { NextResponse, type NextRequest } from 'next/server';
 import { z } from 'zod';
 import { evidenceExportSelectionView } from '../../../../../../services/control-api/src/evidence/export-contracts';
@@ -32,6 +41,8 @@ import {
   operationResponseSchema,
   runtimeActivationCandidateResponseSchema,
   providerProfileResponseSchema,
+  providerRenewalAuthorizationSchema,
+  digestSchema,
 } from '../../../../../../services/control-api/src/configuration/resource-contracts';
 import {
   approvalCandidateResponseSchema,
@@ -41,7 +52,6 @@ import {
   authenticated,
   hasJsonContentType,
   localRuntimeConfig,
-  localOwnerFetch,
   openBffPayload,
   readPublicCommand,
   safeProblem,
@@ -77,7 +87,6 @@ import {
 const uuid = z.uuidv7();
 const noStore = { 'Cache-Control': 'no-store' };
 const maximumBody = 6 * 1024 * 1024;
-const lifetime = 30 * 60 * 1000;
 const contractRegistrationKinds = new Set<TransactionKind>([
   'contract-abi',
   'contract-asset',
@@ -87,9 +96,7 @@ const contractRegistrationKinds = new Set<TransactionKind>([
 const resumableKinds = new Set<TransactionKind>([
   ...contractRegistrationKinds,
   'provider-profile',
-  'provider-qualification',
   'provider-observation-renewal',
-  'runtime-profile-binding',
   'module-registration',
   'module-install',
   'retention-policy',
@@ -106,6 +113,7 @@ const reviewSchema = z.strictObject({
   version: z.literal(1),
   resourceReservationId: z.uuidv7().optional(),
   issuedAt: z.number().int().nonnegative(),
+  ...reviewLifetimeFields,
   sessionId: uuid,
   principalId: uuid,
   participantId: uuid,
@@ -131,6 +139,12 @@ const commandSchema = z.discriminatedUnion('command', [
   z.strictObject({
     command: z.literal('REQUEST_APPROVAL'),
     resourceReservationId: z.uuidv7().optional(),
+    reviewToken: z.string().max(maximumBody),
+    checkerId: uuid,
+    continueOriginal: z.literal(true).optional(),
+  }),
+  z.strictObject({
+    command: z.literal('CHECK_APPROVAL_REQUEST'),
     reviewToken: z.string().max(maximumBody),
     checkerId: uuid,
   }),
@@ -164,20 +178,33 @@ function actor(session: IdentitySession) {
   };
 }
 
-async function context(request: NextRequest, mutation: boolean) {
+async function context(request: NextRequest, mutation: boolean, platformRuntime = false) {
   const runtime = await localRuntimeConfig().catch(() => undefined);
   if (!runtime) return safeProblem('PC-INTEGRATION-5001', request);
   if (mutation && !sameOrigin(request)) return safeProblem('PC-AUTH-0005', request);
   const session = await authenticated(request, runtime);
+  if (platformRuntime) {
+    if (!session) return safeProblem('PC-AUTH-0005', request);
+    const selected = await platformSession(runtime, session, request);
+    if (!selected || isResponse(selected)) return selected ?? safeProblem('PC-AUTH-0005', request);
+    return { runtime, session: selected };
+  }
   if (!session || session.contextMode !== 'PARTICIPANT' || !session.privacyDomainId)
     return safeProblem('PC-AUTH-0005', request);
   return { runtime, session };
+}
+
+function kindInContext(session: IdentitySession, kind: TransactionKind) {
+  return session.contextMode === 'PLATFORM'
+    ? kind === 'runtime-ceiling'
+    : kind !== 'runtime-ceiling';
 }
 
 function openReview(
   token: string,
   runtime: LocalConfig,
   session: IdentitySession,
+  readOnly = false,
 ): Review | undefined {
   const parsed = reviewSchema.safeParse(
     openBffPayload(token, runtime.cookieKey, 'transaction-review'),
@@ -185,8 +212,8 @@ function openReview(
   if (!parsed.success) return undefined;
   const review = parsed.data;
   if (
-    review.issuedAt > Date.now() ||
-    Date.now() - review.issuedAt > lifetime ||
+    !kindInContext(session, review.kind) ||
+    (!readOnly && !reviewIsCurrent(review)) ||
     Object.entries(actor(session)).some(([key, value]) => review[key as keyof Review] !== value)
   )
     return undefined;
@@ -205,22 +232,72 @@ function openReview(
   return review;
 }
 
-export function functionalReviewMatches(
+const recoverableApprovalKinds = new Set<TransactionKind>([
+  'explorer-profile',
+  'cigl-settings',
+  'cigl-analysis',
+  'cigl-observation',
+  'cigl-review',
+  'cigl-grant',
+  'cigl-grant-status',
+  'cigl-activation',
+  'provider-profile',
+  'provider-qualification',
+  'provider-observation-renewal',
+]);
+function approvalSubmission(
+  review: Review,
+  principalId: string,
+  checkerId: string,
+  reservation?: string,
+) {
+  return {
+    actionIntentId: approvalCreateAction.id,
+    actionIntentDigest: approvalCreateAction.digest,
+    candidateDigest: digest(review.body),
+    resourceReservationId: reservation ?? review.resourceReservationId,
+    makerSubjectRef: `urn:openpc:resource:${principalId}`,
+    checkerSubjectRef: `urn:openpc:resource:${checkerId}`,
+    reason: review.reason ?? review.body.reason,
+  };
+}
+async function lookupApprovalAttempt(
   runtime: LocalConfig,
   session: IdentitySession,
-  token: string,
-  value: {
-    kind: string;
-    candidate: { candidateDigest: string };
-    approval: { makerSubjectRef: string };
-  },
+  review: Review,
+  checkerId: string,
+  request: NextRequest,
+  reservation?: string,
+  detectDigestConflict = false,
 ) {
-  const review = openReview(token, runtime, session);
-  return (
-    !!review &&
-    review.kind === value.kind &&
-    value.candidate.candidateDigest === digest(review.body) &&
-    value.approval.makerSubjectRef === `urn:openpc:resource:${session.principalId}`
+  const submission = approvalSubmission(review, session.principalId, checkerId, reservation);
+  const query = new URLSearchParams({
+    requestKey: review.key,
+    proposalKey: review.businessKey ?? `workbench-transaction-${review.key}`,
+    catalogOperationId: transactionOperation(review.kind).binding.catalogOperationId,
+    candidateDigest: submission.candidateDigest,
+    checkerId,
+    reasonDigest: digest(submission.reason),
+    inputDigest: digest(JSON.parse(JSON.stringify(submission))),
+  });
+  if (detectDigestConflict) query.set('detectDigestConflict', 'true');
+  const response = await fetch(
+    `${runtime.publicApiUrl}/api/v1/approval-requests/original?${query}`,
+    {
+      cache: 'no-store',
+      headers: publicHeaders(runtime, session),
+      signal: AbortSignal.timeout(8000),
+    },
+  ).catch(() => undefined);
+  return ownerJson(
+    response,
+    z.discriminatedUnion('state', [
+      z.strictObject({ state: z.literal('FOUND'), approvalId: uuid }),
+      z.strictObject({
+        state: z.enum(['NOT_OBSERVED', 'STAGED', 'EXPIRED_UNUSED', 'DIGEST_CONFLICT', 'UNKNOWN']),
+      }),
+    ]),
+    request,
   );
 }
 
@@ -229,25 +306,23 @@ async function readCandidate(
   session: IdentitySession,
   id: string,
   request: NextRequest,
+  reconcileRuntimeCeiling = false,
 ) {
-  const current = await approval(runtime, session, id, request, 'transaction-approval');
+  const current = await approval(runtime, session, id, request);
   if (isResponse(current)) return current;
-  const response = await localOwnerFetch(
-    `${runtime.publicApiUrl}/api/v1/approval-requests/${encodeURIComponent(current.approvalRequestId)}/candidate`,
+  const response = await fetch(
+    `${runtime.publicApiUrl}/api/v1/approval-requests/${encodeURIComponent(current.approvalRequestId)}/candidate${reconcileRuntimeCeiling ? '?view=runtime-ceiling-reconciliation' : ''}`,
     {
       cache: 'no-store',
       headers: publicHeaders(runtime, session),
       signal: AbortSignal.timeout(15_000),
     },
   ).catch(() => undefined);
-  const candidate = await ownerJson(
-    response,
-    approvalCandidateResponseSchema,
-    request,
-    'transaction-candidate',
-  );
+  const candidate = await ownerJson(response, approvalCandidateResponseSchema, request);
   if (isResponse(candidate)) return candidate;
   let kind = transactionKindForAction(candidate.actionIntentId);
+  if (candidate.catalogOperationId === runtimeCeilingOperation.catalogOperationId)
+    kind = 'runtime-ceiling';
   if (candidate.actionIntentId === 'ACT-EVIDENCE_DELETIONS_CREATE_PROJECTION_BATCH-V1') {
     const selection = projectionDeletionSelection.safeParse(candidate.candidate.selection);
     if (!selection.success) return safeProblem('PC-INTEGRATION-5001', request);
@@ -269,11 +344,28 @@ async function readCandidate(
   }
   if (
     !kind ||
+    !kindInContext(session, kind) ||
     candidate.approvalRequestId !== current.approvalRequestId ||
     candidate.candidateDigest !== current.candidateDigest ||
     candidate.actionIntentId !== current.actionIntentId
   )
     return safeProblem('PC-INTEGRATION-5001', request);
+  if (kind === 'explorer-profile') {
+    const operation = transactionOperation(kind);
+    const parsed = operation.input.safeParse(candidate.candidate);
+    if (
+      !parsed.success ||
+      // The owner projects catalogue IDs only for shared actions and renewals.
+      // Profile publication has its own action and a signed, digest-bound body.
+      candidate.actionIntentId !== operation.binding.actionIntentId ||
+      parsed.data.actionIntentId !== candidate.actionIntentId ||
+      candidate.expectedRevision !== '0' ||
+      candidate.redactedFields.length ||
+      parsed.data.actionIntentDigest !== operation.actionIntentDigest ||
+      digest(parsed.data) !== candidate.candidateDigest
+    )
+      return safeProblem('PC-INTEGRATION-5001', request);
+  }
   if (kind === 'wallet-binding') {
     const parsed = transactionOperation(kind).input.safeParse(candidate.candidate);
     if (
@@ -320,12 +412,33 @@ async function readCandidate(
       return safeProblem('PC-INTEGRATION-5001', request);
     }
   }
+  let providerChange;
+  if (kind === 'provider-observation-renewal') {
+    const result = await resourceRead(
+      runtime,
+      session,
+      kind,
+      candidate.resourceRef.slice(-36),
+      request,
+    );
+    const provider = !isResponse(result)
+      ? providerProfileResponseSchema.safeParse(result)
+      : undefined;
+    const current =
+      provider?.success &&
+      provider.data.providerProfileId === candidate.resourceRef &&
+      provider.data.participantId === `urn:openpc:participant:${session.participantId}`
+        ? provider.data
+        : null;
+    providerChange = providerChangeSummary(candidate.candidate, candidate.resourceRef, current);
+  }
   return {
     approval: current,
     candidate,
     kind,
     ...(evidenceSelection ? { evidenceSelection } : {}),
     ...(factRetirement ? { factRetirement } : {}),
+    ...(providerChange ? { providerChange } : {}),
   };
 }
 
@@ -341,12 +454,16 @@ async function resourceRead(
     kind === 'wallet-binding'
       ? `/v1/identity/wallet-bindings/${resourceId}?${new URLSearchParams({ privacyDomainId: session.privacyDomainId! })}`
       : `/api/v1/${operation.readCollection ?? operation.collection}/${encodeURIComponent(`urn:openpc:resource:${resourceId}`)}`;
-  const response = await localOwnerFetch(`${runtime.publicApiUrl}${path}`, {
+  const response = await fetch(`${runtime.publicApiUrl}${path}`, {
     cache: 'no-store',
     headers: publicHeaders(runtime, session),
     signal: AbortSignal.timeout(15_000),
   }).catch(() => undefined);
-  const result = await ownerJson(response, operation.output, request, 'transaction-resource');
+  const result = await ownerJson(response, operation.output, request);
+  if (kind === 'explorer-profile' && !isResponse(result)) {
+    const record = z.object({ registrationId: z.literal(`urn:openpc:resource:${resourceId}`) });
+    if (!record.safeParse(result).success) return safeProblem('PC-INTEGRATION-5001', request);
+  }
   if (kind === 'wallet-binding' && !isResponse(result)) {
     const parsed = walletBindingView.safeParse(result);
     if (
@@ -368,20 +485,12 @@ async function committedOperationRead(
   request: NextRequest,
 ) {
   const operationId = operationRef.slice(-36);
-  const response = await localOwnerFetch(
-    `${runtime.publicApiUrl}/api/v1/operations/${operationId}`,
-    {
-      cache: 'no-store',
-      headers: publicHeaders(runtime, session),
-      signal: AbortSignal.timeout(15_000),
-    },
-  ).catch(() => undefined);
-  const value = await ownerJson(
-    response,
-    operationResponseSchema,
-    request,
-    'transaction-operation',
-  );
+  const response = await fetch(`${runtime.publicApiUrl}/api/v1/operations/${operationId}`, {
+    cache: 'no-store',
+    headers: publicHeaders(runtime, session),
+    signal: AbortSignal.timeout(15_000),
+  }).catch(() => undefined);
+  const value = await ownerJson(response, operationResponseSchema, request);
   if (isResponse(value)) return value;
   if (value.operationId !== operationId || value.actionIntentId !== actionIntentId)
     return safeProblem('PC-DATA-6004', request);
@@ -394,8 +503,8 @@ async function committedOperationRead(
   };
 }
 
-export async function readTransactionWorkbench(request: NextRequest) {
-  const authorized = await context(request, false);
+export async function readTransactionWorkbench(request: NextRequest, platformRuntime = false) {
+  const authorized = await context(request, false, platformRuntime);
   if (isResponse(authorized)) return authorized;
   const { runtime, session } = authorized;
   const query = z
@@ -403,64 +512,32 @@ export async function readTransactionWorkbench(request: NextRequest) {
       approvalId: uuid.optional(),
       kind: transactionKindSchema.optional(),
       resourceId: uuid.optional(),
-      approvals: z.literal('1').optional(),
-      approvalsCursor: z.string().min(1).max(4096).optional(),
+      view: z.literal('reconciliation').optional(),
     })
     .safeParse(Object.fromEntries(request.nextUrl.searchParams));
   if (!query.success) return safeProblem('PC-DATA-6004', request);
-  if (query.data.approvals) {
-    if (query.data.approvalId || query.data.kind || query.data.resourceId)
-      return safeProblem('PC-DATA-6004', request);
-    const response = await localOwnerFetch(
-      `${runtime.publicApiUrl}/api/v1/approval-requests?${new URLSearchParams({
-        limit: '20',
-        sort: '-updatedAt',
-        ...(query.data.approvalsCursor ? { cursor: query.data.approvalsCursor } : {}),
-      })}`,
-      {
-        cache: 'no-store',
-        headers: publicHeaders(runtime, session),
-        signal: AbortSignal.timeout(15_000),
-      },
-    ).catch(() => undefined);
-    const page = await ownerJson(response, approvalPageSchema, request, 'transaction-approvals');
-    if (isResponse(page)) return page;
-    const catalogue = approvalCatalogueSchema.safeParse({
-      ...page,
-      actor: actor(session),
-      items: page.items.map((item) => ({
-        approvalRequestId: item.approvalRequestId,
-        actionIntentId: item.actionIntentId,
-        kinds: transactionKindSchema.options.filter(
-          (kind) => transactionOperation(kind).actionIntentId === item.actionIntentId,
-        ),
-        state: item.state,
-        revision: item.revision,
-        createdAt: item.createdAt,
-        updatedAt: item.updatedAt,
-        relationship:
-          item.makerSubjectRef === `urn:openpc:resource:${session.principalId}`
-            ? 'MAKER'
-            : item.checkerSubjectRef === `urn:openpc:resource:${session.principalId}`
-              ? 'CHECKER'
-              : 'REVIEWER',
-      })),
-    });
-    if (!catalogue.success) return safeProblem('PC-INTEGRATION-5001', request);
-    return NextResponse.json(catalogue.data, { headers: noStore });
-  }
-  if (query.data.approvalsCursor) return safeProblem('PC-DATA-6004', request);
+  if (query.data.view && (!platformRuntime || !query.data.approvalId))
+    return safeProblem('PC-DATA-6004', request);
+  if (query.data.kind && !kindInContext(session, query.data.kind))
+    return safeProblem('PC-AUTH-0005', request);
   if (query.data.approvalId) {
     if (query.data.kind || query.data.resourceId) return safeProblem('PC-DATA-6004', request);
-    const state = await readCandidate(runtime, session, query.data.approvalId, request);
+    const state = await readCandidate(
+      runtime,
+      session,
+      query.data.approvalId,
+      request,
+      query.data.view === 'reconciliation',
+    );
     if (isResponse(state)) return state;
     const maker = state.approval.makerSubjectRef === `urn:openpc:resource:${session.principalId}`;
     const checker =
       !maker && state.approval.checkerSubjectRef === `urn:openpc:resource:${session.principalId}`;
     const operation = transactionOperation(state.kind);
-    const makerSessionMatches = contractRegistrationKinds.has(state.kind)
-      ? state.candidate.makerSessionMatches === true
-      : state.candidate.makerSessionMatches !== false;
+    const makerSessionMatches =
+      contractRegistrationKinds.has(state.kind) || state.kind === 'module-upgrade'
+        ? state.candidate.makerSessionMatches === true
+        : state.candidate.makerSessionMatches !== false;
     const recoveredBody = operation.input.safeParse(state.candidate.candidate);
     // Restore only the maker's complete, digest-bound durable intent. This
     // grants no successor approval and preserves the original business key.
@@ -527,14 +604,13 @@ export async function readTransactionWorkbench(request: NextRequest) {
     return NextResponse.json(
       {
         actor: actor(session),
-        ...(runtime.functionalTest ? { functionalTest: true } : {}),
         ...state,
         ...(recoverable
           ? {
               reviewToken: sealBffPayload(
                 {
                   version: 1,
-                  issuedAt: Date.now(),
+                  ...newReviewLifetime(),
                   ...actor(session),
                   kind: state.kind,
                   key: state.candidate.attemptId,
@@ -542,7 +618,8 @@ export async function readTransactionWorkbench(request: NextRequest) {
                   body: state.candidate.candidate,
                   ...(state.kind === 'runtime-activation' ||
                   state.kind === 'provider-observation-renewal' ||
-                  state.kind === 'policy-activation-renewal'
+                  state.kind === 'policy-activation-renewal' ||
+                  state.kind === 'policy-activation-recovery'
                     ? { targetRef: state.candidate.resourceRef }
                     : {}),
                 },
@@ -575,10 +652,7 @@ export async function readTransactionWorkbench(request: NextRequest) {
     );
   }
   if (query.data.kind || query.data.resourceId) return safeProblem('PC-DATA-6004', request);
-  return NextResponse.json(
-    { actor: actor(session), ...(runtime.functionalTest ? { functionalTest: true } : {}) },
-    { headers: noStore },
-  );
+  return NextResponse.json({ actor: actor(session) }, { headers: noStore });
 }
 
 async function sendCandidate(
@@ -649,7 +723,7 @@ async function sendCandidate(
         ...(revision === undefined
           ? {}
           : {
-              'If-Match': `"${digest({ resourceId: String(review.targetRef ?? review.body.targetRef).slice(-36), revision })}"`,
+              'If-Match': `"${digest({ resourceId: String(review.kind === 'runtime-ceiling' ? review.body.resourceId : (review.targetRef ?? review.body.targetRef)).slice(-36), revision })}"`,
             }),
       },
       body: JSON.stringify(review.body),
@@ -657,19 +731,38 @@ async function sendCandidate(
   ).catch(() => undefined);
 }
 
-export async function mutateTransactionWorkbench(request: NextRequest) {
+export async function mutateTransactionWorkbench(request: NextRequest, platformRuntime = false) {
   if (!hasJsonContentType(request.headers.get('content-type')))
     return safeProblem('PC-DATA-6004', request);
-  const authorized = await context(request, true);
+  const authorized = await context(request, true, platformRuntime);
   if (isResponse(authorized)) return authorized;
   const { runtime, session } = authorized;
   const parsed = commandSchema.safeParse(await readPublicCommand(request, maximumBody));
   if (!parsed.success) return safeProblem('PC-DATA-6004', request);
   const input = parsed.data;
   if (input.command === 'PREVIEW') {
+    if (
+      input.kind === 'contract-asset' ||
+      input.kind === 'contract-abi' ||
+      input.kind === 'contract-binding'
+    )
+      return safeProblem('PC-AUTH-0005', request);
+    if (!kindInContext(session, input.kind)) return safeProblem('PC-AUTH-0005', request);
     try {
       let fields = input.fields;
+      if (input.kind === 'runtime-ceiling') {
+        const prepared = await prepareRuntimeCeilingReview(
+          request,
+          runtime,
+          session,
+          fields,
+          input.resourceReservationId,
+        );
+        if (isResponse(prepared)) return prepared;
+        fields = prepared;
+      }
       let targetRef: string | undefined;
+      let providerChange: ProviderChangeSummary | undefined;
       if (input.kind === 'policy-activation-renewal') {
         const selection = z
           .strictObject({
@@ -708,6 +801,8 @@ export async function mutateTransactionWorkbench(request: NextRequest) {
           .strictObject({
             targetRef: moduleResourceRefSchema,
             expectedRevision: z.string().regex(/^[1-9][0-9]{0,19}$/u),
+            replacementDigest: digestSchema.optional(),
+            renewalAuthorization: providerRenewalAuthorizationSchema.optional(),
           })
           .parse(fields);
         const response = await fetch(
@@ -732,11 +827,19 @@ export async function mutateTransactionWorkbench(request: NextRequest) {
           provider.providerProfileId !== selection.targetRef ||
           provider.participantId !== `urn:openpc:participant:${session.participantId}` ||
           provider.revision !== selection.expectedRevision ||
-          provider.state === 'RETIRED'
+          provider.state === 'RETIRED' ||
+          (selection.renewalAuthorization &&
+            (!['QUALIFIED', 'ACTIVE'].includes(provider.state) ||
+              (selection.replacementDigest &&
+                selection.replacementDigest !== provider.behaviorFingerprint)))
         )
           return safeProblem('PC-RUNTIME-3007', request);
         targetRef = selection.targetRef;
-        fields = { ...selection, replacementDigest: provider.behaviorFingerprint };
+        fields = {
+          ...selection,
+          replacementDigest: selection.replacementDigest ?? provider.behaviorFingerprint,
+        };
+        providerChange = providerChangeSummary(fields, targetRef, provider);
       }
       if (input.kind === 'runtime-activation') {
         const selection = z
@@ -765,6 +868,18 @@ export async function mutateTransactionWorkbench(request: NextRequest) {
         fields = { ...selection, replacementDigest: target.replacementDigest };
       }
 
+      if (input.kind === 'policy-activation-recovery') {
+        const prepared = await prepareActivationRecoveryReview(request, runtime, session, fields);
+        if (isResponse(prepared)) return prepared;
+        targetRef = prepared.targetRef;
+        fields = prepared;
+      }
+      if (input.kind === 'module-upgrade') {
+        const prepared = await prepareModuleSuccessorReview(request, runtime, session, fields);
+        if (isResponse(prepared)) return prepared;
+        targetRef = prepared.targetRef;
+        fields = prepared;
+      }
       if (input.kind === 'module-install' || input.kind === 'module-enable') {
         const selection = z
           .strictObject({
@@ -1002,7 +1117,7 @@ export async function mutateTransactionWorkbench(request: NextRequest) {
       });
       const review: Review = {
         version: 1,
-        issuedAt: Date.now(),
+        ...newReviewLifetime(),
         ...actor(session),
         kind: input.kind,
         ...(targetRef ? { targetRef } : {}),
@@ -1019,6 +1134,7 @@ export async function mutateTransactionWorkbench(request: NextRequest) {
             candidateDigest,
             ...projection,
             authority: 'NONE',
+            ...(providerChange ? { providerChange } : {}),
             ...(input.kind === 'evidence-deletion-fact' ||
             input.kind === 'evidence-deletion-candidate'
               ? { factRetirement: factRetirementSummary(body) }
@@ -1089,10 +1205,55 @@ export async function mutateTransactionWorkbench(request: NextRequest) {
       return safeProblem('PC-RUNTIME-3007', request);
     return approveGovernanceRequest(runtime, session, input.approvalId, request);
   }
-  const review = openReview(input.reviewToken, runtime, session);
+  const review = openReview(
+    input.reviewToken,
+    runtime,
+    session,
+    input.command === 'CHECK_APPROVAL_REQUEST',
+  );
   if (!review) return safeProblem('PC-AUTH-0005', request);
+  if (input.command === 'CHECK_APPROVAL_REQUEST') {
+    if (!recoverableApprovalKinds.has(review.kind) || input.checkerId === session.principalId)
+      return safeProblem('PC-AUTH-0005', request);
+    const original = await lookupApprovalAttempt(
+      runtime,
+      session,
+      review,
+      input.checkerId,
+      request,
+      undefined,
+      review.kind === 'cigl-analysis',
+    );
+    if (isResponse(original)) return original;
+    return NextResponse.json(
+      {
+        ...original,
+        canContinue: reviewIsCurrent(review) && ['NOT_OBSERVED', 'STAGED'].includes(original.state),
+      },
+      { headers: noStore },
+    );
+  }
   if (input.command === 'REQUEST_APPROVAL') {
     if (input.checkerId === session.principalId) return safeProblem('PC-AUTH-0005', request);
+    if (input.continueOriginal) {
+      if (!recoverableApprovalKinds.has(review.kind)) return safeProblem('PC-AUTH-0005', request);
+      const original = await lookupApprovalAttempt(
+        runtime,
+        session,
+        review,
+        input.checkerId,
+        request,
+        input.resourceReservationId,
+      );
+      if (isResponse(original)) return original;
+      if (original.state === 'FOUND')
+        return NextResponse.json(
+          { approvalId: original.approvalId, reconciled: true },
+          { headers: noStore },
+        );
+      if (!['NOT_OBSERVED', 'STAGED'].includes(original.state))
+        return safeProblem('PC-RUNTIME-3007', request);
+    }
     const staged = await sendCandidate(runtime, session, review, request, true);
     if (staged instanceof NextResponse) return staged;
     const proposal = await ownerJson(
@@ -1109,7 +1270,8 @@ export async function mutateTransactionWorkbench(request: NextRequest) {
     if (isResponse(proposal)) return proposal;
     if (
       (review.kind === 'provider-observation-renewal' ||
-        review.kind === 'policy-activation-renewal') &&
+        review.kind === 'policy-activation-renewal' ||
+        review.kind === 'policy-activation-recovery') &&
       (proposal.resourceRef !== review.targetRef ||
         proposal.expectedRevision !== review.body.expectedRevision)
     )
@@ -1136,6 +1298,25 @@ export async function mutateTransactionWorkbench(request: NextRequest) {
         item.actionIntentId === transactionOperation(review.kind).actionIntentId,
     );
     if (prior) {
+      // The public projection does not disclose the wallet approval reason, so
+      // an existing approval cannot be attributed to this exact review here.
+      if (review.kind === 'wallet-binding') return safeProblem('PC-RUNTIME-3007', request);
+      if (input.continueOriginal) {
+        const original = await lookupApprovalAttempt(
+          runtime,
+          session,
+          review,
+          input.checkerId,
+          request,
+          input.resourceReservationId,
+        );
+        if (isResponse(original)) return original;
+        if (original.state !== 'FOUND') return safeProblem('PC-RUNTIME-3007', request);
+        return NextResponse.json(
+          { approvalId: original.approvalId, reconciled: true },
+          { headers: noStore },
+        );
+      }
       if (prior.checkerSubjectRef !== `urn:openpc:resource:${input.checkerId}`)
         return safeProblem('PC-RUNTIME-3007', request);
       return NextResponse.json(
@@ -1156,15 +1337,14 @@ export async function mutateTransactionWorkbench(request: NextRequest) {
         'Idempotency-Key': `workbench-transaction-approval-${review.key}`,
         'X-OpenPC-Action-Intent-Digest': approvalCreateAction.digest,
       },
-      body: JSON.stringify({
-        actionIntentId: approvalCreateAction.id,
-        actionIntentDigest: approvalCreateAction.digest,
-        candidateDigest: digest(review.body),
-        resourceReservationId: input.resourceReservationId ?? review.resourceReservationId,
-        makerSubjectRef: `urn:openpc:resource:${session.principalId}`,
-        checkerSubjectRef: `urn:openpc:resource:${input.checkerId}`,
-        reason: review.reason ?? review.body.reason,
-      }),
+      body: JSON.stringify(
+        approvalSubmission(
+          review,
+          session.principalId,
+          input.checkerId,
+          input.resourceReservationId,
+        ),
+      ),
     }).catch(() => undefined);
     const operation = await ownerJson(response, publicOperationSchema, request);
     if (isResponse(operation)) return operation;
@@ -1179,7 +1359,8 @@ export async function mutateTransactionWorkbench(request: NextRequest) {
     state.approval.makerSubjectRef !== `urn:openpc:resource:${session.principalId}` ||
     state.candidate.candidateDigest !== digest(review.body) ||
     ((review.kind === 'provider-observation-renewal' ||
-      review.kind === 'policy-activation-renewal') &&
+      review.kind === 'policy-activation-renewal' ||
+      review.kind === 'policy-activation-recovery') &&
       state.candidate.resourceRef !== review.targetRef) ||
     state.kind !== review.kind
   )
@@ -1200,7 +1381,7 @@ export async function mutateTransactionWorkbench(request: NextRequest) {
   )
     return safeProblem('PC-RUNTIME-3007', request);
   if (
-    contractRegistrationKinds.has(state.kind)
+    contractRegistrationKinds.has(state.kind) || state.kind === 'module-upgrade'
       ? state.candidate.makerSessionMatches !== true
       : state.candidate.makerSessionMatches === false
   )

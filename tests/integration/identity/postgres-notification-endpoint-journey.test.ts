@@ -1,4 +1,3 @@
-import { tmpdir } from 'node:os';
 import { assertNotificationRoutingInstallationCases } from './notification-routing-installation-cases.js';
 import { createPrivateKey, generateKeyPairSync, X509Certificate } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -1355,7 +1354,7 @@ async function joinedNotificationVerification({
     verificationStats(): { calls: number; receipts: number };
     close(): Promise<void>;
   };
-  const gatewayUrl = new URL('../local-runtime/notification-gateway-fixture.mjs', import.meta.url);
+  const gatewayUrl = new URL('../runtime-fixtures/notification-gateway-fixture.mjs', import.meta.url);
   const { createNotificationGatewayFixture } = (await import(gatewayUrl.href)) as {
     createNotificationGatewayFixture(options: {
       tls: { ca: Buffer; cert: Buffer; key: Buffer };
@@ -1541,7 +1540,13 @@ async function joinedNotificationVerification({
     };
   };
   try {
-    root = await mkdtemp(join(process.env.OPENPC_PNC_TMP_ROOT ?? tmpdir(), 'notification-joined-'));
+    root = await mkdtemp(
+      join(
+        process.env.OPENPC_PNC_TMP_ROOT ??
+          join(import.meta.dirname, '../../../../Agents/tmp'),
+        'notification-joined-',
+      ),
+    );
     outbound = await runtimeSnapshotTlsFixture('urn:openpc:test:notification-joined-gateway');
     const privateDer = createPrivateKey(outbound.privateKey).export({
       format: 'der',

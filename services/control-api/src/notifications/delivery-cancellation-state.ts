@@ -1237,7 +1237,6 @@ export async function publishNotificationDeliveryCancellation(
   }
 }
 
-/** Leased production entry; original API remains available to existing owners. */
 export function prepareNotificationCancellationSigningLeased(
   lease: unknown,
   pool: Pool,
@@ -1256,7 +1255,6 @@ export function prepareNotificationCancellationSigningLeased(
   );
 }
 
-/** Leased production entry; original API remains available to existing owners. */
 export function publishNotificationDeliveryCancellationLeased(
   lease: unknown,
   pool: Pool,

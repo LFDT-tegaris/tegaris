@@ -23,6 +23,7 @@ import { createLocalIdentityRuntimeCryptoAdapter } from '../domain/identity-runt
 import {
   authenticateRootExpiryPendingAncestry,
   readCurrentRootExpiryPendingAncestry,
+  readCurrentPlatformRecoveryRootAncestry,
 } from './root-expiry-recovery-ancestry.js';
 
 // Real custody/COSE/canonical codecs over a mocked SQL transport. Installed
@@ -445,4 +446,83 @@ it('keeps original consumption freshness historical and denies changed current R
       f.verifier,
     ),
   ).rejects.toThrow();
+});
+
+async function coreBridgeFixture(failure?: string) {
+  const f = await fixture();
+  f.query.mockImplementation(async (text: string, args: unknown[] = []) => {
+    if (text.includes('platform_scope_pending_root_ancestry(')) {
+      const ancestry = structuredClone(f.rootAncestry);
+      if (failure === 'partial') ancestry.receipts.shift();
+      if (failure === 'gap') ancestry.receipts[1]!.predecessorEpoch = '99';
+      if (failure === 'cycle') ancestry.receipts[1]!.recoveryId = ancestry.receipts[0]!.recoveryId;
+      return { rowCount: 1, rows: [{ ancestry: failure === 'native missing' ? null : ancestry }] };
+    }
+    if (text.includes('platform_scope_pending_root_bridge_current('))
+      return {
+        rowCount: 1,
+        rows: [
+          {
+            revision: failure === 'head revision' ? '99' : f.rootAncestry.rootRevision,
+            bridge: failure !== 'native false',
+          },
+        ],
+      };
+    if (failure === 'foreign trust' && text.includes('from control.root_expiry_recovery_trust'))
+      return { rowCount: 0, rows: [] };
+    if (failure === 'missing outbox' && text.includes('from control.outbox_event'))
+      return { rowCount: 0, rows: [] };
+    if (failure === 'proof missing' && text.includes('from control.root_expiry_recovery_proof')) {
+      const result = await f.originalQuery(text, args);
+      return { rowCount: 3, rows: result.rows.slice(0, 3) };
+    }
+    if (failure === 'forged COSE' && text.includes('from control.root_expiry_recovery_case')) {
+      const result = await f.originalQuery(text, args);
+      return { rowCount: 1, rows: [{ ...result.rows[0], evidence_cose: Buffer.from('forged') }] };
+    }
+    return f.originalQuery(text, args);
+  });
+  return f;
+}
+it('authenticates the complete Core historical bridge with real P256 and COSE before returning metadata', async () => {
+  const f = await coreBridgeFixture();
+  const verify = vi.fn(f.verifier.verifyCanonicalAssertion);
+  const result = await readCurrentPlatformRecoveryRootAncestry(f.client, f.binding, f.pending, {
+    verifyCanonicalAssertion: verify,
+  });
+  expect(result).toEqual({
+    pending: f.pending,
+    rootEpoch: f.rootAncestry.rootEpoch,
+    rootRevision: f.rootAncestry.rootRevision,
+    rootDigest: f.rootAncestry.rootDigest,
+    rootAncestry: f.rootAncestry,
+  });
+  expect(verify).toHaveBeenCalledTimes(2);
+  expect(
+    f.query.mock.calls.every(
+      ([text]) => !/\b(?:insert|update|delete)\s+(?:into\s+)?control\./iu.test(text),
+    ),
+  ).toBe(true);
+});
+it.each([
+  'native missing',
+  'partial',
+  'gap',
+  'cycle',
+  'head revision',
+  'native false',
+  'foreign trust',
+  'missing outbox',
+  'proof missing',
+  'forged COSE',
+])('rejects %s at the owning Core bridge without effects', async (failure) => {
+  const f = await coreBridgeFixture(failure);
+  await expect(
+    readCurrentPlatformRecoveryRootAncestry(f.client, f.binding, f.pending, f.verifier),
+  ).rejects.toThrow();
+  expect(
+    f.query.mock.calls.every(
+      ([text]) => !/\b(?:insert|update|delete)\s+(?:into\s+)?control\./iu.test(text),
+    ),
+  ).toBe(true);
 });

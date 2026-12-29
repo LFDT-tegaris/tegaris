@@ -29,8 +29,16 @@ pub enum Profile {
     RouteWitnessSet,
     MrpcProfile,
     InvocationProfile,
+    PtvAdmissionCandidate,
+    PtvJournalSource,
 }
 impl Profile {
+    pub fn schema_id(self) -> u64 {
+        self.schema()
+    }
+    pub fn schema_version(self) -> u64 {
+        self.version()
+    }
     fn schema(self) -> u64 {
         match self {
             Self::Capsule => 2001,
@@ -51,6 +59,12 @@ impl Profile {
             Self::RouteWitnessSet => 2021,
             Self::MrpcProfile => 2014,
             Self::InvocationProfile => 3121,
+            Self::PtvJournalSource => {
+                u64::from(pc_runtime_types::ptv_fact_schema::PTV_JOURNAL_SOURCE_SCHEMA_ID)
+            }
+            Self::PtvAdmissionCandidate => {
+                u64::from(pc_runtime_types::ptv_fact_schema::PTV_CANDIDATE_SCHEMA_ID)
+            }
         }
     }
     fn version(self) -> u64 {
@@ -63,6 +77,8 @@ impl Profile {
             | Self::IdentityProfile
             | Self::InvocationProfile
             | Self::ChainAnchor => 2,
+            Self::PtvJournalSource => 1,
+            Self::PtvAdmissionCandidate => pc_runtime_types::ptv_fact_schema::PTV_SCHEMA_MAJOR,
             Self::AuthorityArtifact
             | Self::ActivationToken
             | Self::DecisionInput
@@ -74,6 +90,8 @@ impl Profile {
     fn purpose(self) -> &'static str {
         match self {
             Self::Capsule => "pc.cose.runtime-activation-capsule.v3",
+            Self::PtvJournalSource => pc_runtime_types::ptv_fact_schema::PTV_JOURNAL_SOURCE_PURPOSE,
+            Self::PtvAdmissionCandidate => pc_runtime_types::ptv_fact_schema::PTV_CANDIDATE_PURPOSE,
             Self::ActivationToken => "openpc:activation-token:v1",
             Self::Receipt | Self::Ack => "pc.cose.target-activation-receipt.v3",
             Self::FreshnessLease => "pc.cose.revocation-freshness-lease.v2",

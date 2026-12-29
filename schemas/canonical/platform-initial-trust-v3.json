@@ -1,0 +1,33 @@
+{
+  "typeName": "PlatformInitialTrustV3",
+  "ownerLane": "LANE-IDENTITY",
+  "purpose": "openpc:platform-initial-trust:v3",
+  "purposeCode": 1008,
+  "schemaId": 22506,
+  "schemaVersion": "3.0.0",
+  "encoding": "PC-CBOR-1 deterministic map with all listed keys required and no other keys",
+  "fields": [
+    [1, "purpose", "purpose text"],
+    [2, "schemaId", "unsigned integer"],
+    [3, "schemaVersion", "semantic version text"],
+    [4, "schemaDigest", "32-byte SHA-256 of this canonical definition"],
+    [5, "installationId", "UUID bytes"],
+    [6, "participantId", "UUID bytes"],
+    [7, "privacyDomainId", "UUID bytes"],
+    [8, "platformContextId", "UUID bytes"],
+    [9, "issuer", "OIDC issuer URL"],
+    [10, "audience", "OIDC audience"],
+    [11, "origin", "browser origin"],
+    [12, "operators", "two distinct principal IDs, display names and OIDC subjects"],
+    [13, "actionIntentIds", "initial provisioning action projection"],
+    [14, "issuedAtMs", "unsigned milliseconds"],
+    [15, "expiresAtMs", "unsigned milliseconds"],
+    [16, "signerKeyId", "32-byte SHA-256"],
+    [17, "resourceScope", "initial Participant-provisioning scope"],
+    [18, "controlPolicySignerKeyId", "32-byte SHA-256"],
+    [19, "authorityClass", "PLATFORM_SUPER_ADMIN"],
+    [20, "platformGrantSignerKeyId", "32-byte SHA-256"],
+    [21, "platformAuthorityModel", "REGISTERED_PLATFORM_ADMIN_V1"]
+  ],
+  "scope": "The two named operators may hold Platform administration authority for exact registered operations subject to current Platform bounds and independent approval. The Participant-provisioning action projection is a separate ceiling. This trust conveys no Participant-internal or runtime authority."
+}

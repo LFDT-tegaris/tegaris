@@ -18,11 +18,9 @@ COPY services/policy-compiler/ services/policy-compiler/
 COPY services/runtime-agent/ services/runtime-agent/
 COPY services/subquery-adapter/ services/subquery-adapter/
 COPY services/thegraph-adapter/ services/thegraph-adapter/
-ARG OPENPC_CARGO_BUILD_JOBS=1
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/workspace/target \
-    case "$OPENPC_CARGO_BUILD_JOBS" in [1-8]) ;; *) exit 64 ;; esac && \
-    cargo build --release --locked --jobs "$OPENPC_CARGO_BUILD_JOBS" -p openpc-fact-service --bin local_runtime && \
+    --mount=type=cache,target=/workspace/target,sharing=locked \
+    cargo build --release --locked --jobs 1 -p openpc-fact-service --bin local_runtime && \
     cp /workspace/target/release/local_runtime /openpc-fact-local-runtime
 
 FROM docker.io/library/debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171

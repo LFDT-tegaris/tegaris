@@ -1,3 +1,4 @@
+import { moduleSuccessorGuardSql } from './module-successor-guards.mjs';
 /** Lifecycle effects require the shared signed business commit. */
 // These are the actual M2 observation producers, including empty statements and
 // future inserts. The declaration and reader share this single catalogue.
@@ -74,6 +75,7 @@ const modulePolicyReferenceWriteFenceSql =
   );
 export const moduleLifecycleGuardSql = `
 ${modulePolicyReferenceWriteFenceSql}
+${moduleSuccessorGuardSql}
 CREATE OR REPLACE FUNCTION openpc.deployment_module_generation(participant uuid,privacy uuid)
 RETURNS bytea LANGUAGE sql STABLE SECURITY INVOKER SET search_path=pg_catalog AS $$
  WITH RECURSIVE nodes AS (
@@ -81,7 +83,7 @@ RETURNS bytea LANGUAGE sql STABLE SECURITY INVOKER SET search_path=pg_catalog AS
   FROM control.module_installation m JOIN control.module_version v USING(module_version_id)
   JOIN control.module_configuration_generation c USING(module_installation_id)
   WHERE m.participant_id=participant AND m.privacy_domain_id=privacy
-   AND c.participant_id=participant AND c.privacy_domain_id=privacy AND v.release_payload_cbor IS NOT NULL
+   AND c.participant_id=participant AND c.privacy_domain_id=privacy AND c.active AND v.release_payload_cbor IS NOT NULL
  ), closure(id) AS (
   SELECT module_installation_id FROM nodes WHERE module_id IN ('pc.transaction.delivery','pc.deployment.governance')
   UNION
@@ -94,13 +96,13 @@ RETURNS bytea LANGUAGE sql STABLE SECURITY INVOKER SET search_path=pg_catalog AS
  SELECT CASE WHEN
   (SELECT count(*) FROM nodes WHERE module_id IN ('pc.transaction.delivery','pc.deployment.governance'))=2
   AND (SELECT count(DISTINCT module_id) FROM nodes WHERE module_id IN ('pc.transaction.delivery','pc.deployment.governance'))=2
-  AND NOT EXISTS(SELECT 1 FROM selected WHERE state<>'ENABLED' OR NOT active OR generation<>1
+  AND NOT EXISTS(SELECT 1 FROM selected WHERE state<>'ENABLED' OR NOT active OR generation<1
    OR active_manifest_digest IS DISTINCT FROM manifest_digest OR lifecycle_evaluation_digest IS NULL
-   OR NOT EXISTS(SELECT 1 FROM control.audit_occurrence a JOIN control.evidence_record e USING(participant_id,privacy_domain_id,receipt_id)
-    WHERE a.participant_id=participant AND a.privacy_domain_id=privacy AND a.aggregate_id=selected.module_installation_id
-     AND a.operation_id=selected.lifecycle_operation_id AND a.catalog_operation_id='MOD-OP-ENABLE'
-     AND a.after_revision=selected.aggregate_version AND a.after_existence=1 AND a.receipt_digest=sha256(a.receipt_cbor)
-     AND e.receipt_digest=a.receipt_digest))
+   OR NOT openpc.module_enabled_provenance(participant,privacy,module_installation_id,aggregate_version,lifecycle_operation_id,
+    jsonb_build_object('0',module_id,'1',semantic_version,'2',openpc.business_bytes(manifest_digest),
+     '3',openpc.business_bytes(admission_dependency_digest),'4',openpc.business_bytes(configuration_digest),
+     '5','ENABLED','6',1,'7',generation,'8',1,'9',openpc.business_bytes(lifecycle_evaluation_digest),
+     '10',openpc.business_bytes(manifest_digest))))
   AND NOT EXISTS(SELECT 1 FROM selected consumer JOIN control.module_dependency d ON d.consumer_module_version_id=consumer.module_version_id
    WHERE NOT EXISTS(SELECT 1 FROM selected provider JOIN control.module_capability capability ON capability.module_version_id=provider.module_version_id
     WHERE provider.module_id=d.provider_module_id AND provider.semantic_version=d.semantic_version
@@ -187,6 +189,17 @@ CREATE OR REPLACE FUNCTION openpc.guard_module_initial_transition()
 RETURNS trigger LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $$
 BEGIN
  IF TG_TABLE_NAME='module_installation' THEN
+  IF OLD.state='ENABLED' AND NEW.state='ENABLED' AND OLD.module_version_id<>NEW.module_version_id THEN
+   IF to_jsonb(NEW)-ARRAY['module_version_id','desired_manifest_digest','admission_dependency_digest','aggregate_version','active_manifest_digest','lifecycle_evaluation_digest','lifecycle_operation_id','authority_epoch','delegation_epoch','updated_at']
+     IS DISTINCT FROM to_jsonb(OLD)-ARRAY['module_version_id','desired_manifest_digest','admission_dependency_digest','aggregate_version','active_manifest_digest','lifecycle_evaluation_digest','lifecycle_operation_id','authority_epoch','delegation_epoch','updated_at']
+    OR NEW.aggregate_version<>OLD.aggregate_version+1 OR NEW.lifecycle_operation_id IS NULL
+    OR NEW.lifecycle_operation_id IS NOT DISTINCT FROM OLD.lifecycle_operation_id OR NEW.lifecycle_evaluation_digest IS NULL
+    OR OLD.active_manifest_digest IS DISTINCT FROM OLD.desired_manifest_digest
+    OR NEW.active_manifest_digest IS DISTINCT FROM NEW.desired_manifest_digest
+    OR NEW.desired_manifest_digest=OLD.desired_manifest_digest
+   THEN RAISE EXCEPTION 'DATA-6021-MODULE-SUCCESSOR-UPDATE'; END IF;
+   RETURN NEW;
+  END IF;
   IF to_jsonb(NEW)-ARRAY['state','aggregate_version','active_manifest_digest','lifecycle_evaluation_digest','lifecycle_operation_id','authority_epoch','delegation_epoch','updated_at']
     IS DISTINCT FROM to_jsonb(OLD)-ARRAY['state','aggregate_version','active_manifest_digest','lifecycle_evaluation_digest','lifecycle_operation_id','authority_epoch','delegation_epoch','updated_at']
    OR NEW.aggregate_version<>OLD.aggregate_version+1 OR NEW.lifecycle_operation_id IS NULL
@@ -206,12 +219,25 @@ CREATE OR REPLACE FUNCTION openpc.check_module_initial_commit()
 RETURNS trigger LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $$
 DECLARE operation uuid; receipt control.audit_occurrence%ROWTYPE;
 BEGIN
+ IF TG_TABLE_NAME='module_configuration_generation' AND TG_OP='INSERT' AND to_jsonb(NEW)->>'generation'='1' THEN RETURN NULL; END IF;
  SELECT lifecycle_operation_id INTO STRICT operation FROM control.module_installation
   WHERE participant_id=NEW.participant_id AND privacy_domain_id=NEW.privacy_domain_id
     AND module_installation_id=NEW.module_installation_id;
  SELECT * INTO STRICT receipt FROM control.audit_occurrence WHERE participant_id=NEW.participant_id
-  AND privacy_domain_id=NEW.privacy_domain_id AND operation_id=operation AND aggregate_id=NEW.module_installation_id
-  AND aggregate_type='module-registration' AND catalog_operation_id IN ('MOD-OP-INSTALL','MOD-OP-ENABLE','MOD-OP-DISABLE');
+  AND privacy_domain_id=NEW.privacy_domain_id AND operation_id=operation
+  AND (aggregate_id=NEW.module_installation_id OR catalog_operation_id='MOD-OP-UPGRADE')
+  AND aggregate_type='module-registration' AND catalog_operation_id IN ('MOD-OP-INSTALL','MOD-OP-ENABLE','MOD-OP-DISABLE','MOD-OP-UPGRADE');
+ IF receipt.catalog_operation_id='MOD-OP-UPGRADE' THEN
+  IF NOT EXISTS(SELECT 1 FROM control.module_successor_transition t,
+    LATERAL jsonb_array_elements(openpc.business_cbor(t.members_cbor)) member
+   WHERE t.participant_id=NEW.participant_id AND t.privacy_domain_id=NEW.privacy_domain_id AND t.operation_id=operation
+    AND member->'1'=openpc.business_uuid(NEW.module_installation_id)
+    AND (TG_TABLE_NAME<>'module_configuration_generation' OR
+     to_jsonb(NEW)->>'generation' IN (member->>'8',member->>'9')))
+  THEN RAISE EXCEPTION 'DATA-6021-MODULE-SUCCESSOR-MEMBERSHIP'; END IF;
+  PERFORM openpc.check_module_successor_state(receipt);
+  RETURN NULL;
+ END IF;
  PERFORM openpc.check_module_lifecycle_state(receipt);
  RETURN NULL;
 END $$;
@@ -225,7 +251,7 @@ DROP TRIGGER IF EXISTS module_initial_commit ON control.module_installation;
 CREATE CONSTRAINT TRIGGER module_initial_commit AFTER UPDATE ON control.module_installation
  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION openpc.check_module_initial_commit();
 DROP TRIGGER IF EXISTS module_generation_commit ON control.module_configuration_generation;
-CREATE CONSTRAINT TRIGGER module_generation_commit AFTER UPDATE ON control.module_configuration_generation
+CREATE CONSTRAINT TRIGGER module_generation_commit AFTER INSERT OR UPDATE ON control.module_configuration_generation
  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION openpc.check_module_initial_commit();
 DROP TRIGGER IF EXISTS module_evaluation_commit ON control.module_lifecycle_evaluation;
 CREATE CONSTRAINT TRIGGER module_evaluation_commit AFTER INSERT ON control.module_lifecycle_evaluation

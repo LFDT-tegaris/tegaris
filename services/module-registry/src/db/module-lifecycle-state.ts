@@ -8,6 +8,23 @@ import type { MutationContext } from '../../../control-api/src/configuration/per
 import type { AdmissionState } from './module-admission-state.js';
 import { ContractError } from '../domain/errors.js';
 
+export function moduleLifecycleProjection(state: AdmissionState): Map<number, CborValue> {
+  const projection = new Map<number, CborValue>([
+    [0, state.moduleId],
+    [1, state.semanticVersion],
+    [2, state.manifestDigest],
+    [3, state.dependencyDigest],
+    [4, state.configurationDigest],
+    [5, state.state],
+    [6, state.activeManifestDigest === null ? 0n : 1n],
+    [7, BigInt(state.generation)],
+    [8, state.active ? 1n : 0n],
+  ]);
+  if (state.evaluationDigest) projection.set(9, state.evaluationDigest);
+  if (state.activeManifestDigest) projection.set(10, state.activeManifestDigest);
+  return projection;
+}
+
 export function bindModuleLifecycleTransition(
   context: MutationContext,
   before: AdmissionState,
@@ -48,19 +65,7 @@ export function bindModuleLifecycleTransition(
   )
     throw new ContractError('PC-MODULE-7003');
   const bind = (state: AdmissionState) => {
-    const projection = new Map<number, CborValue>([
-      [0, state.moduleId],
-      [1, state.semanticVersion],
-      [2, state.manifestDigest],
-      [3, state.dependencyDigest],
-      [4, state.configurationDigest],
-      [5, state.state],
-      [6, state.activeManifestDigest === null ? 0n : 1n],
-      [7, BigInt(state.generation)],
-      [8, state.active ? 1n : 0n],
-    ]);
-    if (state.evaluationDigest) projection.set(9, state.evaluationDigest);
-    if (state.activeManifestDigest) projection.set(10, state.activeManifestDigest);
+    const projection = moduleLifecycleProjection(state);
     const revision = BigInt(state.revision);
     const preimage = transitionStatePreimage(
       {

@@ -150,10 +150,10 @@ export type WorkloadInstanceAdmissionReadback = z.infer<
   typeof workloadInstanceAdmissionReadbackSchema
 >;
 
-/** Pure typed state encoding only. ABSENT must be an explicit AUTHORITATIVE
- * scoped absence/reservation result, never undefined, a hidden row or an empty
- * query. PRESENT must be actual durable original readback. This function cannot
- * authenticate either; absent installation keeps the future composition closed. */
+/** Encodes a snapshot without authenticating its source. ABSENT requires an
+ * authoritative reservation for this scope. A missing value, hidden row or
+ * empty query is insufficient. PRESENT requires the original stored record.
+ * Admission stays closed until the authoritative source is installed. */
 export function bindWorkloadInstanceAdmissionSnapshot(
   scope: {
     readonly participantId: string;

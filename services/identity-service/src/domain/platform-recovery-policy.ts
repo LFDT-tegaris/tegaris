@@ -16,7 +16,7 @@ import {
   recoveryLifetimeSettings,
 } from './platform-recovery-lifetimes.js';
 import { canonicalAuthorizationDigest } from '../contracts/authorization.js';
-import { assertUneffectedRecoverySuccessor } from './platform-recovery-uneffected.js';
+import { localRootExpiryPendingAncestryWitness } from '../contracts/local-root-expiry-recovery.js';
 
 export class PlatformRecoveryError extends Error {
   constructor() {
@@ -46,8 +46,6 @@ export interface PlatformRecoverySource {
   readonly pendingReplacementId: string | null;
   /** Present only after owner verification of the closed, expired, uneffected predecessor. */
   readonly recoverySupersession?: PlatformRecoveryIntent['supersession'];
-  /** Authenticated wholly uneffected preparation from a different expired enrollment. */
-  readonly uneffectedPreparation?: PlatformRecoveryIntent['preparation'];
   /** Authenticated historical source for exactly the same already-effected handoff. */
   readonly recoveryContinuation?: PlatformRecoveryContinuation;
   readonly continuationPreparation?: PlatformRecoveryIntent['preparation'];
@@ -63,12 +61,7 @@ export interface PlatformRecoverySource {
     readonly rootEpoch: string;
     readonly rootRevision: string;
     readonly rootDigest: string;
-    readonly receipt?: {
-      readonly recoveryId: string;
-      readonly enrollmentId: string;
-      readonly activationOperationId: string;
-      readonly receiptDigest: string;
-    };
+    readonly rootAncestry?: import('../contracts/local-root-expiry-recovery.js').LocalRootExpiryPendingAncestry;
   };
   /** Exact persisted case and linked WITHDRAWING successor, read after PREPARE.
    * Never derived from a caller's proposed replacement or from the latest ID. */
@@ -134,31 +127,6 @@ export function assertPlatformRecoveryIntent(
   const from = Date.parse(intent.validFrom);
   const until = Date.parse(intent.validUntil);
   const preparation = intent.preparation;
-  if (enrollment.schemaVersion === 2 && enrollment.uneffectedPredecessor) {
-    if (!source.uneffectedPreparation) throw new PlatformRecoveryError();
-    try {
-      assertUneffectedRecoverySuccessor(
-        intent,
-        source.uneffectedPreparation,
-        source.rootExpiryPendingBridge,
-      );
-    } catch {
-      throw new PlatformRecoveryError();
-    }
-  } else if (source.uneffectedPreparation) throw new PlatformRecoveryError();
-  const completion =
-    enrollment.schemaVersion === 3 ? enrollment.source.activatedHandoff : undefined;
-  if (
-    intent.completionSourceDigest !==
-    (completion ? canonicalAuthorizationDigest(completion) : undefined)
-  )
-    throw new PlatformRecoveryError();
-  const closed = enrollment.schemaVersion === 4 ? enrollment.source.closedApproval : undefined;
-  if (
-    intent.closedApprovalSourceDigest !==
-    (closed ? canonicalAuthorizationDigest(closed) : undefined)
-  )
-    throw new PlatformRecoveryError();
   if (enrollment.schemaVersion === 4) {
     assertPendingAdministrationExpiryRenewal(intent, source);
   } else if (
@@ -170,8 +138,7 @@ export function assertPlatformRecoveryIntent(
     source.approvalContinuation ||
     source.approvalContinuationPreparation ||
     (intent.supersession === undefined
-      ? (!completion && preparation.supersedes !== undefined) ||
-        source.recoverySupersession !== undefined
+      ? preparation.supersedes !== undefined || source.recoverySupersession !== undefined
       : !source.recoverySupersession ||
         canonicalAuthorizationDigest(intent.supersession) !==
           canonicalAuthorizationDigest(source.recoverySupersession) ||
@@ -197,7 +164,7 @@ export function assertPlatformRecoveryIntent(
       canonicalAuthorizationDigest(preparation) !==
         canonicalAuthorizationDigest(source.continuationPreparation) ||
       intent.supersession ||
-      (!completion && preparation.supersedes)
+      preparation.supersedes
     )
       throw new PlatformRecoveryError();
   } else if (continuation || source.recoveryContinuation || source.continuationPreparation) {
@@ -349,15 +316,21 @@ export function assertPendingAdministrationExpiryRenewal(
   const original = source.expiryPreparation;
   const witness = source.pendingExpiry;
   const bridge = source.rootExpiryPendingBridge;
-  if (
-    witness?.schemaVersion === 2 &&
-    (intent.approvalContinuation ||
-      intent.closedApprovalSourceDigest ||
-      source.approvalContinuation ||
-      source.approvalContinuationPreparation)
-  )
-    throw new PlatformRecoveryError();
-
+  const ancestry = bridge?.rootAncestry
+    ? localRootExpiryPendingAncestryWitness.safeParse({
+        pending: bridge.pending,
+        rootAncestry: bridge.rootAncestry,
+      })
+    : undefined;
+  const exactRootHistory = bridge?.rootAncestry
+    ? ancestry?.success === true &&
+      ancestry.data.rootAncestry.rootEpoch === bridge.rootEpoch &&
+      ancestry.data.rootAncestry.rootRevision === bridge.rootRevision &&
+      ancestry.data.rootAncestry.rootDigest === bridge.rootDigest
+    : !!original &&
+      !!bridge &&
+      BigInt(bridge.rootEpoch) === BigInt(original.predecessorEpoch) + 1n &&
+      BigInt(bridge.rootRevision) === BigInt(original.expectedRootRevision) + 1n;
   const exactBridge =
     !!original &&
     !!bridge &&
@@ -369,8 +342,7 @@ export function assertPendingAdministrationExpiryRenewal(
     bridge.pending.expectedRootRevision === original.expectedRootRevision &&
     bridge.pending.predecessorDigest === original.predecessorDigest &&
     bridge.pending.preparationDigest === canonicalAuthorizationDigest(original) &&
-    BigInt(bridge.rootEpoch) === BigInt(original.predecessorEpoch) + 1n &&
-    BigInt(bridge.rootRevision) === BigInt(original.expectedRootRevision) + 1n;
+    exactRootHistory;
   if (
     enrollment.schemaVersion !== 4 ||
     !original ||

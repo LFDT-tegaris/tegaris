@@ -1181,6 +1181,44 @@ fn no_effect_requires_expired_exact_preparation_and_preserves_activation_proof()
     assert_eq!(proof.capsule().digest().unwrap(), second);
     assert_eq!(proof.signed_capsule(), f.signed());
     assert_eq!(proof.predecessor_receipt(), first_receipt);
+    // A newer failed local suspension may still retain this older preparation.
+    // Resolve its authenticated capsule identity; never relabel it as new work.
+    assert!(
+        agent
+            .expired_preparation_no_effect_for_predecessor(
+                &first,
+                &f.capsule.policy_bundle_digest,
+                99
+            )
+            .unwrap()
+            .is_none()
+    );
+    let retained = agent
+        .expired_preparation_no_effect_for_predecessor(&first, &f.capsule.policy_bundle_digest, 100)
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.capsule().capsule_id, f.capsule.capsule_id);
+    assert_eq!(retained.signed_capsule(), proof.signed_capsule());
+    assert_eq!(retained.predecessor_receipt(), proof.predecessor_receipt());
+    assert!(
+        agent
+            .expired_preparation_no_effect_for_predecessor(
+                &first,
+                &Digest::of(b"foreign-policy"),
+                100
+            )
+            .is_err()
+    );
+    assert!(
+        agent
+            .expired_preparation_no_effect_for_predecessor(
+                &Digest::of(b"foreign-predecessor"),
+                &f.capsule.policy_bundle_digest,
+                100
+            )
+            .unwrap()
+            .is_none()
+    );
     assert!(
         agent
             .expired_preparation_no_effect(
@@ -1705,5 +1743,232 @@ fn freshness_signer_target_time_and_profile_substitution_have_no_effect() {
     assert_eq!(
         agent.install_freshness_lease(&f.signer.sign_freshness_lease(&successor).unwrap(), 3),
         Err(RuntimeError::RuntimeUnavailable)
+    );
+}
+
+#[test]
+fn retained_preparation_retry_preserves_exact_signed_bytes_across_restart() {
+    let f = Fixture::new();
+    let agent = f.open(4096);
+    assert!(
+        agent
+            .retained_preparation_for_retry(&f.capsule, &f.artifacts, 3)
+            .unwrap()
+            .is_none()
+    );
+    let signed = f.signed();
+    let digest = agent
+        .prepare_capsule(signed.clone(), f.artifacts.clone(), 3)
+        .unwrap();
+    drop(agent);
+    let agent = f.open(4096);
+    let mut candidate = f.capsule.clone();
+    candidate.issued_at_ns = 4;
+    candidate.not_before_ns = 5;
+    candidate.hard_expiry_ns += 100;
+    let (retained, actual_signed) = agent
+        .retained_preparation_for_retry(&candidate, &f.artifacts, 6)
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained, f.capsule);
+    assert_eq!(actual_signed, signed);
+    assert_eq!(
+        agent
+            .prepare_capsule(actual_signed, f.artifacts.clone(), 6)
+            .unwrap(),
+        digest
+    );
+    assert!(agent.with_active_capsule(|c, _| c.digest()).is_err());
+    assert!(
+        agent
+            .retained_preparation_for_retry(&candidate, &f.artifacts, f.capsule.hard_expiry_ns)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn retained_preparation_retry_rejects_changed_authority_or_artifact_closure() {
+    let f = Fixture::new();
+    let agent = f.open(4096);
+    agent
+        .prepare_capsule(f.signed(), f.artifacts.clone(), 3)
+        .unwrap();
+    for field in [
+        "target",
+        "capsule",
+        "generation",
+        "predecessor",
+        "policy",
+        "expiry",
+        "future",
+    ] {
+        let mut candidate = f.capsule.clone();
+        match field {
+            "target" => candidate.target_runtime_id.push('x'),
+            "capsule" => candidate.capsule_id = uuid::Uuid::now_v7().to_string(),
+            "generation" => candidate.generation += 1,
+            "predecessor" => candidate.previous_capsule_digest = Some(Digest::of(b"foreign")),
+            "policy" => candidate.policy_bundle_digest = Digest::of(b"foreign"),
+            "expiry" => candidate.hard_expiry_ns -= 1,
+            "future" => candidate.not_before_ns = 7,
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            agent.retained_preparation_for_retry(&candidate, &f.artifacts, 6),
+            Err(RuntimeError::GenerationMismatch),
+            "{field}"
+        );
+    }
+    assert_eq!(
+        agent.retained_preparation_for_retry(&f.capsule, &BTreeMap::new(), 6),
+        Err(RuntimeError::GenerationMismatch)
+    );
+    assert!(agent.replay_canonical_receipts().unwrap().is_empty());
+}
+
+#[test]
+fn host_release_is_exact_no_effect_and_never_rewrites_or_activates_original() {
+    struct Release(Digest);
+    impl ArtifactAdmission for Release {
+        fn validate(&self, c: &ArtifactComponent, b: &[u8]) -> RuntimeResult<()> {
+            ReceiptAdmission.validate(c, b)
+        }
+        fn release_failed_preparation(
+            &self,
+            _: &RuntimeCapsule,
+            signed: &Digest,
+            _: Option<&crate::target_disposition::RetainedDispositionCustody>,
+            now: u64,
+        ) -> RuntimeResult<bool> {
+            Ok(signed == &self.0 && (10..20).contains(&now))
+        }
+    }
+    let mut f = Fixture::new();
+    let agent = f.open(10000);
+    let initial = agent
+        .prepare_capsule(f.signed(), f.artifacts.clone(), 2)
+        .unwrap();
+    let token = |digest: Digest, previous: Option<Digest>, issued: u64| RuntimeActivationToken {
+        token_id: uuid::Uuid::now_v7().to_string(),
+        target_runtime_id: f.capsule.target_runtime_id.clone(),
+        occurrence_id: "separate-governed-work".into(),
+        desired_generation_digest: digest,
+        xds_version_digest: Digest::of(b"actual-xds"),
+        expected_previous_generation_digest: previous,
+        issued_at_ns: issued,
+        expires_at_ns: 90,
+    };
+    let initial_token = f
+        .signer
+        .sign_activation_token(&token(initial.clone(), None, 2))
+        .unwrap();
+    agent
+        .activate_capsule_authorized(&initial_token, 3)
+        .unwrap();
+
+    f.capsule.capsule_id = "terminal-unstarted-preparation".into();
+    f.capsule.previous_capsule_digest = Some(initial.clone());
+    f.capsule.generation += 1;
+    f.capsule.lifecycle_mode = 2;
+    let original = f.signed();
+    let original_capsule = f.capsule.clone();
+    let old = agent
+        .prepare_capsule(original.clone(), f.artifacts.clone(), 5)
+        .unwrap();
+    f.capsule.capsule_id = "independently-governed-successor".into();
+    assert_eq!(
+        agent.prepare_capsule(f.signed(), f.artifacts.clone(), 10),
+        Err(RuntimeError::GenerationMismatch)
+    );
+    assert!(
+        agent
+            .expired_preparation_no_effect_for_predecessor(
+                &initial,
+                &f.capsule.policy_bundle_digest,
+                10
+            )
+            .unwrap()
+            .is_none()
+    );
+    drop(agent);
+    let agent = RuntimeAgent::open_canonical(
+        f.trust(),
+        &f.signer.verifier().public_key_bytes(),
+        [27; 32],
+        8,
+        10000,
+        &f.directory,
+        Arc::new(Release(Digest::of(&original))),
+    )
+    .unwrap();
+    assert!(
+        agent
+            .expired_preparation_no_effect_for_predecessor(
+                &initial,
+                &f.capsule.policy_bundle_digest,
+                9
+            )
+            .unwrap()
+            .is_none()
+    );
+    let proof = agent
+        .expired_preparation_no_effect_for_predecessor(
+            &initial,
+            &f.capsule.policy_bundle_digest,
+            10,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(proof.signed_capsule(), original);
+    assert_eq!(
+        proof.capsule().hard_expiry_ns,
+        original_capsule.hard_expiry_ns
+    );
+    assert!(original_capsule.hard_expiry_ns > 10);
+    assert!(
+        agent
+            .retained_preparation_for_retry(&f.capsule, &f.artifacts, 10)
+            .unwrap()
+            .is_none()
+    );
+    let mut wrong = f.capsule.clone();
+    wrong.previous_capsule_digest = Some(Digest::of(b"foreign-predecessor"));
+    assert_eq!(
+        agent.prepare_capsule(
+            f.signer.sign_capsule(&wrong).unwrap(),
+            f.artifacts.clone(),
+            10
+        ),
+        Err(RuntimeError::GenerationMismatch)
+    );
+    assert_eq!(
+        agent.active_canonical_generation().unwrap().unwrap().0,
+        initial
+    );
+    let successor = agent
+        .prepare_capsule(f.signed(), f.artifacts.clone(), 10)
+        .unwrap();
+    assert_ne!(old, successor);
+    let obsolete = f
+        .signer
+        .sign_activation_token(&token(old, Some(initial.clone()), 5))
+        .unwrap();
+    assert_eq!(
+        agent.activate_capsule_authorized(&obsolete, 11),
+        Err(RuntimeError::GenerationMismatch)
+    );
+    assert_eq!(
+        agent.active_canonical_generation().unwrap().unwrap().0,
+        initial
+    );
+    let fresh = f
+        .signer
+        .sign_activation_token(&token(successor.clone(), Some(initial), 10))
+        .unwrap();
+    agent.activate_capsule_authorized(&fresh, 11).unwrap();
+    assert_eq!(
+        agent.active_canonical_generation().unwrap().unwrap().0,
+        successor
     );
 }

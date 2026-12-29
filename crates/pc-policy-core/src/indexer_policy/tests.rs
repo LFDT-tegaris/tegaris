@@ -9,6 +9,7 @@ pub(super) const WORKLOAD: &str = "urn:openpc:workload:018f0000-0000-7000-8000-0
 
 pub(super) fn rpc_policies() -> Vec<RpcSurfacePolicy> {
     vec![RpcSurfacePolicy {
+        event_scope: None,
         schema_version: "1.0.0".into(),
         participant_id: PARTICIPANT.into(),
         privacy_domain_id: PRIVACY.into(),

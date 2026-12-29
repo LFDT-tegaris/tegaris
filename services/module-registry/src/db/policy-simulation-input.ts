@@ -1,3 +1,4 @@
+import { loadWithdrawalSimulationSource } from './event-withdrawal-simulation.js';
 import type { PoolClient } from 'pg';
 import { readWorkloadPolicyPrediction } from '../../../identity-service/src/domain/workload-policy-prediction.js';
 
@@ -16,6 +17,11 @@ import { loadPolicyDeploymentInputs } from './deployment-policy-inputs.js';
 import { loadPolicyIndexerInputs } from './indexer-policy-inputs.js';
 import { loadPolicyVisibilityInputs } from './visibility-policy-inputs.js';
 import { resolveContractSimulationAuthority } from './policy-simulation-authority.js';
+import { readDeploymentSimulationContext } from './deployment-simulation-context.js';
+import { prepareHumanContractSimulation } from '../domain/human-contract-simulation.js';
+import { prepareHumanEventSimulation } from '../domain/human-event-simulation.js';
+import { resolveEventSimulationSample } from '../domain/event-simulation-sample.js';
+import { readSimulationClock } from './policy-simulation-clock.js';
 
 function stableSnapshot(value: PolicyFactSnapshot | null) {
   if (value === null) return null;
@@ -55,13 +61,28 @@ export async function materializePolicySimulation(
   const deployments = await loadPolicyDeploymentInputs(client, document);
   const indexerInputs = await loadPolicyIndexerInputs(client, document);
   const visibilityInputs = await loadPolicyVisibilityInputs(client, document);
-  const evaluatedAtMs = Number(
-    (
-      await client.query<{ now: string }>(
-        `select floor(extract(epoch from clock_timestamp())*1000)::text as now`,
-      )
-    ).rows[0]!.now,
-  );
+  const withdrawalSource =
+    'visibilityPolicyId' in request
+      ? await loadWithdrawalSimulationSource(client, document, actor)
+      : undefined;
+  const evaluatedAtMs = await readSimulationClock(client);
+  const human =
+    'contractMethodPolicyId' in request && request.humanIdentitySubjectId !== undefined
+      ? await prepareHumanContractSimulation(client, {
+          document,
+          admitted,
+          visibilityInputs,
+          request,
+          evaluatedAtMs,
+        })
+      : 'visibilityPolicyId' in request && request.humanIdentitySubjectId !== undefined
+        ? await prepareHumanEventSimulation(client, {
+            document,
+            request,
+            evaluatedAtMs,
+            withdrawalSource,
+          })
+        : undefined;
   const selectedSource =
     'indexerProfileId' in request
       ? document.indexerPolicies?.find(
@@ -74,14 +95,17 @@ export async function materializePolicySimulation(
     throw new ContractError('PC-POLICY-2003', 'simulation source reference unavailable');
   const selectedVisibility =
     'visibilityPolicyId' in request
-      ? document.visibilityPolicies?.find(
+      ? (withdrawalSource?.document ?? document).visibilityPolicies?.find(
           (policy) => policy.policyId === request.visibilityPolicyId,
         )
       : undefined;
   if ('visibilityPolicyId' in request && selectedVisibility === undefined)
     throw new ContractError('PC-POLICY-2003', 'simulation visibility reference unavailable');
   const selectedContractAuthority =
-    'contractMethodPolicyId' in request && request.workloadId && request.assignmentId
+    human === undefined &&
+    'contractMethodPolicyId' in request &&
+    request.workloadId &&
+    request.assignmentId
       ? await resolveContractSimulationAuthority(
           client,
           actor.participantId,
@@ -91,11 +115,28 @@ export async function materializePolicySimulation(
           evaluatedAtMs,
         )
       : undefined;
+  const deploymentContext =
+    'deploymentPolicyId' in request
+      ? request.workloadId && request.runtimeTargetId
+        ? await readDeploymentSimulationContext(
+            client,
+            actor.participantId,
+            privacyDomainId,
+            request.runtimeTargetId,
+          )
+        : (() => {
+            throw new ContractError(
+              'PC-POLICY-2003',
+              'deployment workload and target context required',
+            );
+          })()
+      : undefined;
   const predictedWorkload =
     selectedSource?.workloadId ??
     (selectedVisibility?.subject.kind === 'WORKLOAD'
       ? selectedVisibility.subject.workloadId
-      : selectedContractAuthority?.workloadId);
+      : (selectedContractAuthority?.workloadId ??
+        ('deploymentPolicyId' in request ? request.workloadId : undefined)));
   const prediction =
     predictedWorkload === undefined
       ? undefined
@@ -107,37 +148,46 @@ export async function materializePolicySimulation(
           evaluatedAtMs,
         );
   let snapshots: readonly (PolicyFactSnapshot | null)[];
+  const factSubject = human?.actor.humanIdentitySubjectId ?? predictedWorkload ?? actor.principalId;
   try {
-    snapshots = await facts.read(document, predictedWorkload ?? actor.principalId);
+    snapshots = await facts.read(document, factSubject);
   } catch {
     throw new ContractError('PC-POLICY-2003', 'required fact owner unavailable');
   }
   const semantic = simulateContractSemantics(
     document,
     admitted,
-    {
+    human?.actor ?? {
       participantId: actor.participantId,
       privacyDomainId,
       principalId: selectedContractAuthority?.principalId ?? actor.principalId,
-      workloadId: selectedContractAuthority?.workloadId,
+      workloadId:
+        selectedContractAuthority?.workloadId ??
+        ('deploymentPolicyId' in request ? request.workloadId : undefined),
       assignmentId: selectedContractAuthority?.assignmentId ?? actor.assignmentId,
       roles: selectedContractAuthority ? [selectedContractAuthority.roleId] : (actor.roleIds ?? []),
       authorityDigest:
         selectedContractAuthority?.authorityDigest ?? pcCbor1(actor).digest.toString('hex'),
     },
-    request,
+    'visibilityPolicyId' in request
+      ? resolveEventSimulationSample(document, request, visibilityInputs, withdrawalSource)
+      : request,
     snapshots,
     deployments,
     evaluatedAtMs,
     indexerInputs,
     prediction?.input,
     visibilityInputs,
+    deploymentContext,
+    human?.prediction,
+    human?.recipientPredictions,
+    withdrawalSource,
   );
   const factIdentity = pcCbor1(snapshots.map(stableSnapshot));
   // Read once more after evaluation: a concurrent reorg, readiness loss or
   // freshness expiry must invalidate this simulation before persistence.
   try {
-    const current = await facts.read(document, predictedWorkload ?? actor.principalId);
+    const current = await facts.read(document, factSubject);
     if (!pcCbor1(current.map(stableSnapshot)).digest.equals(factIdentity.digest))
       throw new Error('fact owner changed');
   } catch {
@@ -158,13 +208,7 @@ export async function materializePolicySimulation(
   )
     throw new ContractError('PC-POLICY-2003', 'visibility publication changed');
   if (prediction !== undefined && predictedWorkload !== undefined) {
-    const now = Number(
-      (
-        await client.query<{ now: string }>(
-          `select floor(extract(epoch from clock_timestamp())*1000)::text as now`,
-        )
-      ).rows[0]!.now,
-    );
+    const now = await readSimulationClock(client);
     const current = await readWorkloadPolicyPrediction(
       client,
       actor.participantId,
@@ -180,6 +224,28 @@ export async function materializePolicySimulation(
         BigInt(now) * 1_000_000n >= prediction.nextTransitionNs)
     )
       throw new ContractError('PC-POLICY-2003', 'simulation workload authority changed');
+  }
+  if (
+    withdrawalSource !== undefined &&
+    !pcCbor1(await loadWithdrawalSimulationSource(client, document, actor)).digest.equals(
+      pcCbor1(withdrawalSource).digest,
+    )
+  )
+    throw new ContractError('PC-POLICY-2003', 'Withdrawal simulation context changed');
+  if (human !== undefined) await human.revalidate(await readSimulationClock(client));
+  if (
+    deploymentContext !== undefined &&
+    'deploymentPolicyId' in request &&
+    request.runtimeTargetId
+  ) {
+    const current = await readDeploymentSimulationContext(
+      client,
+      actor.participantId,
+      privacyDomainId,
+      request.runtimeTargetId,
+    );
+    if (current.sourceDigest !== deploymentContext.sourceDigest)
+      throw new ContractError('PC-POLICY-2003', 'deployment simulation target changed');
   }
   const { factGenerationDigest, ...evaluation } = semantic;
   return { factDigest: Buffer.from(factGenerationDigest, 'hex'), evaluation };

@@ -8,6 +8,7 @@
     "drizzle.config.ts",
     "src/**/*.ts",
     "vitest.config.ts",
-    "../../tests/integration/local-runtime/signing-provider-*.ts"
+    "../../deploy/local/providers/*.ts",
+    "../../tests/integration/runtime-fixtures/signing-provider-*.ts"
   ]
 }

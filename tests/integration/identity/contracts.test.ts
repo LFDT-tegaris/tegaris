@@ -39,11 +39,15 @@ const expectedContractTypes = [
 const expectedOperationIds = [
   'ID-OP-PRINCIPAL-PROVISION',
   'ID-OP-PRINCIPAL-SUSPEND',
+  'ID-OP-PARTICIPANT-FIRST-ADMIN-ROTATE',
+  'ID-OP-PARTICIPANT-FIRST-ADMIN-REVOKE',
   'ID-OP-PARTICIPANT-CREATE',
   'ID-OP-PARTICIPANT-ACTIVATE',
   'ID-OP-ENVELOPE-CREATE',
   'ID-OP-ENVELOPE-ACTIVATE',
+  'ID-OP-ENVELOPE-REVOKE',
   'ID-OP-ASSIGNMENT-CREATE',
+  'ID-OP-ASSIGNMENT-NARROW-SCOPE',
   'ID-OP-ASSIGNMENT-REVOKE',
   'ID-OP-DELEGATION-ISSUE',
   'ID-OP-DELEGATION-REVOKE',
@@ -119,8 +123,8 @@ afterAll(async () => {
   await Promise.all([identityApp.close(), participantApp.close()]);
 });
 
-describe('I02 frozen contract denominator', () => {
-  it('exposes exactly 14 types, 23 operations, 58 states, 16 errors, and 8 events', () => {
+describe('Identity and Participant contracts', () => {
+  it('exposes the registered types, operations, states, errors and events', () => {
     const contractTypes = [...identityContractTypes, ...participantContractTypes];
     const operations = [...identityOperations, ...participantOperations];
     const stateCount = [
@@ -131,8 +135,8 @@ describe('I02 frozen contract denominator', () => {
 
     expect(contractTypes).toHaveLength(14);
     expect(new Set(contractTypes)).toHaveLength(14);
-    expect(operations).toHaveLength(23);
-    expect(new Set(operations.map(({ id }) => id))).toHaveLength(23);
+    expect(operations).toHaveLength(expectedOperationIds.length);
+    expect(new Set(operations.map(({ id }) => id))).toHaveLength(expectedOperationIds.length);
     expect(stateCount).toBe(58);
     expect(identityErrors).toHaveLength(16);
     expect(new Set(identityErrors.map(([id]) => id))).toHaveLength(16);
@@ -191,6 +195,20 @@ describe('I02 frozen contract denominator', () => {
       ),
     ).toEqual([
       {
+        id: 'ID-OP-PARTICIPANT-FIRST-ADMIN-ROTATE',
+        actionIntentId: 'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1',
+        stateMachine: 'PARTICIPANT',
+        allowedFromStates: ['PROVISIONING'],
+        successStates: ['PROVISIONING'],
+      },
+      {
+        id: 'ID-OP-PARTICIPANT-FIRST-ADMIN-REVOKE',
+        actionIntentId: 'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1',
+        stateMachine: 'PARTICIPANT',
+        allowedFromStates: ['PROVISIONING'],
+        successStates: ['PROVISIONING'],
+      },
+      {
         id: 'ID-OP-PARTICIPANT-CREATE',
         actionIntentId: 'ACT-PARTICIPANTS_CREATE_RESOURCE-V1',
         stateMachine: 'PARTICIPANT',
@@ -219,10 +237,24 @@ describe('I02 frozen contract denominator', () => {
         successStates: ['ACTIVE'],
       },
       {
+        id: 'ID-OP-ENVELOPE-REVOKE',
+        actionIntentId: 'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1',
+        stateMachine: 'AUTHORITY_ENVELOPE',
+        allowedFromStates: ['ACTIVE'],
+        successStates: ['REVOKED'],
+      },
+      {
         id: 'ID-OP-ASSIGNMENT-CREATE',
         actionIntentId: 'ACT-PARTICIPANT_CREATE_MEMBER-V1',
         stateMachine: 'ASSIGNMENT',
         allowedFromStates: [],
+        successStates: ['ACTIVE'],
+      },
+      {
+        id: 'ID-OP-ASSIGNMENT-NARROW-SCOPE',
+        actionIntentId: 'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1',
+        stateMachine: 'ASSIGNMENT',
+        allowedFromStates: ['ACTIVE'],
         successStates: ['ACTIVE'],
       },
       {

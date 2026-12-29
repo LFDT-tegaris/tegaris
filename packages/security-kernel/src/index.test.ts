@@ -103,7 +103,7 @@ function signedEnvelope(schemaId: number, purpose: string, payloadBytes = payloa
   ]);
 }
 
-describe('ES256/COSE verification', () => {
+describe('C17 ES256/COSE verification', () => {
   it('accepts the authoritative IEEE-P1363 vector and rejects mutation', () => {
     expect(
       encodeIdentityCredentialPayload({

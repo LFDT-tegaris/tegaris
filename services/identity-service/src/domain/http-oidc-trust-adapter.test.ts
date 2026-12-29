@@ -2,7 +2,7 @@ import { createHash, generateKeyPairSync } from 'node:crypto';
 import { createServer } from 'node:http';
 
 import { exportJWK, SignJWT } from 'jose';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import {
   createHttpOidcTrustAdapter,
@@ -26,9 +26,6 @@ const keys = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const publicJwk = { ...(await exportJWK(keys.publicKey)), kid: 'local-test-key', alg: 'RS256' };
 let issuer: string;
 let requestedDiscoveryPath: string | undefined;
-let discoveryRedirect = false;
-let tokenRedirect = false;
-let redirectReceiverRequests = 0;
 
 const server = createServer(async (request, response) => {
   const url = new URL(request.url ?? '/', issuer);
@@ -39,10 +36,6 @@ const server = createServer(async (request, response) => {
   if (request.method === 'GET' && url.pathname.includes('openid-configuration')) {
     requestedDiscoveryPath = request.url;
     if (request.url !== '/.well-known/openid-configuration') return send(404, {});
-    if (discoveryRedirect) {
-      response.writeHead(307, { location: `${issuer}/redirect-receiver` });
-      return response.end();
-    }
     return send(200, {
       issuer,
       authorization_endpoint: `${issuer}/authorize`,
@@ -57,10 +50,6 @@ const server = createServer(async (request, response) => {
     return send(200, { keys: [publicJwk] });
   }
   if (request.method === 'POST' && url.pathname === '/token') {
-    if (tokenRedirect) {
-      response.writeHead(307, { location: `${issuer}/redirect-receiver` });
-      return response.end();
-    }
     let body = '';
     for await (const chunk of request) body += chunk;
     const form = new URLSearchParams(body);
@@ -91,10 +80,6 @@ const server = createServer(async (request, response) => {
       .sign(keys.privateKey);
     return send(200, { token_type: 'Bearer', id_token: idToken });
   }
-  if (url.pathname === '/redirect-receiver') {
-    redirectReceiverRequests++;
-    return send(200, {});
-  }
   return send(404, {});
 });
 
@@ -112,71 +97,6 @@ afterAll(async () => {
 });
 
 describe('HTTP OIDC trust boundary', () => {
-  it.each(['token_endpoint', 'jwks_uri'] as const)(
-    'rejects an HTTPS issuer advertising an HTTP %s before code exchange',
-    async (endpoint) => {
-      const securedIssuer = 'https://idp.example/realms/tegaris';
-      const discovery = {
-        issuer: securedIssuer,
-        token_endpoint: `${securedIssuer}/token`,
-        jwks_uri: `${securedIssuer}/jwks`,
-        [endpoint]: `${issuer}/${endpoint}`,
-      };
-      const provider = vi.spyOn(globalThis, 'fetch');
-      provider.mockResolvedValue(
-        new Response(JSON.stringify(discovery), {
-          headers: { 'content-type': 'application/json' },
-        }),
-      );
-      try {
-        const adapter = createHttpOidcIdentityProofAdapter({ allowInsecureHttp: true });
-        expect(
-          await adapter.exchangeIdentityProof({
-            authorizationCode: 'authorization-code-long-enough',
-            codeVerifier,
-            issuer: securedIssuer,
-            clientId,
-            redirectUri,
-            expectedNonceDigest: `sha256:${createHash('sha256').update(nonce).digest('hex')}`,
-          }),
-        ).toBeUndefined();
-        expect(provider).toHaveBeenCalledTimes(1);
-        expect(provider.mock.calls[0]?.[0]?.toString()).toBe(
-          `${securedIssuer}/.well-known/openid-configuration`,
-        );
-        expect(provider.mock.calls[0]?.[1]).toMatchObject({ redirect: 'error' });
-      } finally {
-        provider.mockRestore();
-      }
-    },
-  );
-
-  it.each(['discovery', 'token'] as const)(
-    'does not forward identity traffic through a %s redirect',
-    async (endpoint) => {
-      discoveryRedirect = endpoint === 'discovery';
-      tokenRedirect = endpoint === 'token';
-      redirectReceiverRequests = 0;
-      try {
-        const adapter = createHttpOidcIdentityProofAdapter({ allowInsecureHttp: true });
-        expect(
-          await adapter.exchangeIdentityProof({
-            authorizationCode: 'authorization-code-long-enough',
-            codeVerifier,
-            issuer,
-            clientId,
-            redirectUri,
-            expectedNonceDigest: `sha256:${createHash('sha256').update(nonce).digest('hex')}`,
-          }),
-        ).toBeUndefined();
-        expect(redirectReceiverRequests).toBe(0);
-      } finally {
-        discoveryRedirect = false;
-        tokenRedirect = false;
-      }
-    },
-  );
-
   it('verifies an exact transaction nonce without trusting provider membership hints', async () => {
     const adapter = createHttpOidcIdentityProofAdapter({ allowInsecureHttp: true });
     const input = {

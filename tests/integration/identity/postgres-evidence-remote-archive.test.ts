@@ -51,7 +51,7 @@ interface ExternalArchive {
   counts: { puts: number; holds: number };
   close(): Promise<void>;
 }
-const fixtureUrl = new URL('../local-runtime/evidence-remote-archive-fixture.mjs', import.meta.url);
+const fixtureUrl = new URL('../runtime-fixtures/evidence-remote-archive-fixture.mjs', import.meta.url);
 const { startRemoteArchiveFixture } = (await import(fixtureUrl.href)) as {
   startRemoteArchiveFixture(options: {
     root: string;

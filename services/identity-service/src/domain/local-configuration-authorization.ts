@@ -1,3 +1,7 @@
+import {
+  selectCommittedConfigurationStepUp,
+  supportsConfigurationCommittedStepUp,
+} from '../db/configuration-step-up-replay.js';
 import { stepUpOnlyConfigurationOperations } from './configuration-step-up-admission.js';
 import { selectConfigurationStepUp, type StepUpRow } from './local-configuration-step-up.js';
 import { currentMutationCandidateSql } from '../db/mutation-candidate-fence.js';
@@ -62,16 +66,25 @@ export async function authorizeLocalConfigurationMutation(
   identityRuntimeCrypto: IdentityRuntimeCryptoAdapter,
 ) {
   const session = await kernel.sessionSnapshot(input.sessionToken);
+  const registeredOperation = controlMutationForAction(
+    input.actionIntentId,
+    input.catalogOperationId,
+  );
+  if (!registeredOperation) throw new IdentityKernelError('PC-IDENTITY-1005');
   const authority = await authorizeLocalPolicyAction(pool, kernel, {
     sessionToken: input.sessionToken,
     privacyDomainId: input.privacyDomainId,
     actionIntentId: input.actionIntentId,
     catalogOperationId: input.catalogOperationId,
     resourceId: input.resourceId,
-    stagedMutation: {
-      candidateDigest: input.candidateDigest,
-      expectedRevision: input.expectedRevision,
-    },
+    ...(registeredOperation.makerCheckerRequired
+      ? {
+          stagedMutation: {
+            candidateDigest: input.candidateDigest,
+            expectedRevision: input.expectedRevision,
+          },
+        }
+      : {}),
     stepUpRequired: false,
   });
   if (input.catalogOperationId === 'ID-OP-WORKLOAD-ISSUE')
@@ -316,7 +329,17 @@ export async function authorizeLocalConfigurationMutation(
           )
         )
           throw new IdentityKernelError('PC-IDENTITY-1009');
-        if (history !== undefined) {
+        const configurationHistory =
+          historyInput !== undefined &&
+          proof.consumedOperationId !== null &&
+          supportsConfigurationCommittedStepUp(operation.catalogOperationId)
+            ? await selectCommittedConfigurationStepUp(client, {
+                ...historyInput,
+                operationId: proof.consumedOperationId,
+                aggregateType: operation.aggregateType,
+              })
+            : undefined;
+        if (history !== undefined || configurationHistory !== undefined) {
           await authorizeLocalPolicyAction(pool, kernel, {
             sessionToken: input.sessionToken,
             privacyDomainId: input.privacyDomainId,
@@ -330,24 +353,26 @@ export async function authorizeLocalConfigurationMutation(
             stepUpRequired: true,
           });
         }
-        stepUp = await selectConfigurationStepUp(client, {
-          participantId: session.participantId,
-          privacyDomainId: input.privacyDomainId,
-          principalId: session.principalId,
-          sessionId: session.sessionId,
-          actionIntentId: input.actionIntentId,
-          candidateDigest,
-          consumedOperationId: proof.consumedOperationId,
-          ...(history === undefined || historyInput === undefined
-            ? {}
-            : {
-                committedHistory: {
-                  ...historyInput,
-                  assertionBindingDigest: history.assertionBindingDigest,
-                  operationId: history.operationId,
-                },
-              }),
-        });
+        stepUp =
+          configurationHistory ??
+          (await selectConfigurationStepUp(client, {
+            participantId: session.participantId,
+            privacyDomainId: input.privacyDomainId,
+            principalId: session.principalId,
+            sessionId: session.sessionId,
+            actionIntentId: input.actionIntentId,
+            candidateDigest,
+            consumedOperationId: proof.consumedOperationId,
+            ...(history === undefined || historyInput === undefined
+              ? {}
+              : {
+                  committedHistory: {
+                    ...historyInput,
+                    assertionBindingDigest: history.assertionBindingDigest,
+                    operationId: history.operationId,
+                  },
+                }),
+          }));
         if (input.catalogOperationId === 'ID-OP-WORKLOAD-ISSUE')
           console.info(
             JSON.stringify({

@@ -42,7 +42,7 @@ const ALL_TARGET_STATES: [TargetState; 15] = [
 ];
 
 impl TargetState {
-    /// Exact transitions from the authenticated generation state machine.
+    /// Exact transition relation from the authenticated C17 generation state machine.
     #[must_use]
     pub const fn allows_transition_to(self, next: Self) -> bool {
         matches!(

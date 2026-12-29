@@ -12,6 +12,10 @@ use serde_json::Value;
 
 type CompileResult<T> = Result<T, String>;
 
+mod event_predicates;
+pub mod explorer_abi;
+pub use event_predicates::{EventPredicateInput, encode_event_predicates, validate_event_topics};
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AdmittedArgumentRule {
@@ -24,6 +28,14 @@ pub struct AdmittedArgumentRule {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AdmittedContractPolicy {
+    #[serde(skip)]
+    pub(crate) ptv_source: Option<crate::semantics::PtvSourceReference>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ptv_fact_admission_profile: Option<crate::ptv::PtvFactAdmissionProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ptv_recipient_policy: Option<crate::ptv::PtvRecipientPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_binding_revision: Option<String>,
     pub asset_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_binding_id: Option<String>,
@@ -140,15 +152,55 @@ pub fn event_fields(abi: &Value, signature: &str) -> CompileResult<Vec<String>> 
 }
 
 pub fn event_topic(abi: &Value, signature: &str) -> CompileResult<String> {
-    use sha3::{Digest as _, Keccak256};
     event_fields(abi, signature)?;
-    Ok(format!(
+    Ok(signature_topic(signature))
+}
+
+fn signature_topic(signature: &str) -> String {
+    use sha3::{Digest as _, Keccak256};
+    format!(
         "0x{}",
         Keccak256::digest(signature.as_bytes())
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>()
-    ))
+    )
+}
+
+/// Resolve positions from the bound ABI, never from an author's claimed layout.
+pub fn event_indexed_positions(abi: &Value, signature: &str) -> CompileResult<Vec<u8>> {
+    event_fields(abi, signature)?;
+    for item in abi.as_array().ok_or("visibility event ABI rejected")? {
+        let Ok(event) = serde_json::from_value::<AbiEvent>(item.clone()) else {
+            continue;
+        };
+        if event.item_type != "event" {
+            continue;
+        }
+        let types = event
+            .inputs
+            .iter()
+            .map(canonical_type)
+            .collect::<CompileResult<Vec<_>>>()?;
+        if format!("{}({})", event.name, types.join(",")) != signature {
+            continue;
+        }
+        // Anonymous event discrimination is not supported by this runtime.
+        // Reject at compilation rather than accepting an unusable policy.
+        if event._anonymous {
+            return Err("anonymous event visibility unsupported".into());
+        }
+        let count = event
+            .inputs
+            .iter()
+            .filter(|input| input._indexed == Some(true))
+            .count();
+        if count >= crate::visibility_policy::EVM_LOG_TOPIC_COUNT {
+            return Err("event topic layout rejected".into());
+        }
+        return Ok((1..=count as u8).collect());
+    }
+    Err("visibility event ABI rejected".into())
 }
 
 pub fn validate_event_payload(
@@ -226,6 +278,33 @@ pub fn validate_event_payload(
         return Ok(());
     }
     Err(invalid())
+}
+
+/// Resolve a source record through its exact admitted ABI, including known
+/// events that have no visibility grant. Unknown/ambiguous topics are integrity
+/// failures, rather than an invented authorized-empty result.
+pub fn event_signature_for_topic(abi: &Value, topic: &str) -> CompileResult<String> {
+    let mut selected = None;
+    for item in abi.as_array().ok_or("visibility event ABI rejected")? {
+        let Ok(event) = serde_json::from_value::<AbiEvent>(item.clone()) else {
+            continue;
+        };
+        if event.item_type != "event" || event._anonymous {
+            continue;
+        }
+        let types = event
+            .inputs
+            .iter()
+            .map(canonical_type)
+            .collect::<CompileResult<Vec<_>>>()?;
+        let signature = format!("{}({})", event.name, types.join(","));
+        if signature_topic(&signature) == topic {
+            if selected.replace(signature).is_some() {
+                return Err("ambiguous event signature".into());
+            }
+        }
+    }
+    selected.ok_or_else(|| "unknown event signature".into())
 }
 
 #[derive(Clone, Debug)]
@@ -470,7 +549,17 @@ fn rule_path(path: &str, inputs: &[AbiNode]) -> CompileResult<(Vec<PathSegment>,
         .ok_or_else(|| "contract argument path rejected".to_owned())?;
     let mut segments = vec![PathSegment::Input(root)];
     let tail = &path[root_end + 1..];
-    for segment in tail.split('.').filter(|segment| !segment.is_empty()) {
+    if !tail.is_empty() && !tail.starts_with('.') {
+        return Err("contract argument path rejected".into());
+    }
+    for segment in tail
+        .strip_prefix('.')
+        .into_iter()
+        .flat_map(|tail| tail.split('.'))
+    {
+        if segment.is_empty() {
+            return Err("contract argument path rejected".into());
+        }
         if let Some(index) = segment
             .strip_prefix('[')
             .and_then(|value| value.strip_suffix(']'))
@@ -482,11 +571,16 @@ fn rule_path(path: &str, inputs: &[AbiNode]) -> CompileResult<(Vec<PathSegment>,
                 .ok_or_else(|| "contract argument array path rejected".to_owned())?;
             segments.push(PathSegment::Index(index));
         } else {
-            let index = node
+            let matches = node
                 .fields
                 .iter()
-                .position(|field| field.name.as_deref() == Some(segment))
-                .ok_or_else(|| "contract argument tuple path rejected".to_owned())?;
+                .enumerate()
+                .filter(|(_, field)| field.name.as_deref() == Some(segment))
+                .collect::<Vec<_>>();
+            if matches.len() != 1 {
+                return Err("contract argument tuple path rejected".into());
+            }
+            let index = matches[0].0;
             node = &node.fields[index];
             segments.push(PathSegment::Field(index));
         }
@@ -622,6 +716,43 @@ pub(crate) fn compile_admitted_contract_policies_with_facts(
     workload_id: &str,
     required_facts: &[crate::semantics::FactReference],
 ) -> CompileResult<Option<CompiledContractPolicyBundle>> {
+    let actor_scope = admitted
+        .first()
+        .filter(|_| {
+            admitted
+                .iter()
+                .any(|policy| policy.ptv_recipient_policy.is_some())
+        })
+        .map(
+            |first| crate::invocation::InvocationActorScope::Participant {
+                participant_id: first.tenant_id.clone(),
+                privacy_domain_id: first.privacy_domain_id.clone(),
+            },
+        );
+    compile_admitted_contract_policies_for_scope(
+        admitted,
+        rpc_policies,
+        policy_generation_digest,
+        if actor_scope.is_some() {
+            ""
+        } else {
+            workload_id
+        },
+        required_facts,
+        actor_scope.as_ref(),
+    )
+}
+pub(crate) fn compile_admitted_contract_policies_for_scope(
+    admitted: &[AdmittedContractPolicy],
+    rpc_policies: &[RpcSurfacePolicy],
+    policy_generation_digest: &Digest,
+    workload_id: &str,
+    required_facts: &[crate::semantics::FactReference],
+    actor_scope: Option<&crate::invocation::InvocationActorScope>,
+) -> CompileResult<Option<CompiledContractPolicyBundle>> {
+    if actor_scope.is_some() != workload_id.is_empty() {
+        return Err("Ambiguous compilation actor scope".into());
+    }
     if !required_facts.is_empty() {
         crate::semantics::validate_fact_references(required_facts)?;
     }
@@ -641,6 +772,16 @@ pub(crate) fn compile_admitted_contract_policies_with_facts(
             return Err("admitted contract policy rejected".into());
         }
         let (_function, inputs) = function(policy)?;
+        if policy.ptv_recipient_policy.is_some() != policy.ptv_fact_admission_profile.is_some()
+            || (policy.ptv_recipient_policy.is_some() && policy.effect != "WRITE")
+        {
+            return Err("Incomplete PTV method admission".into());
+        }
+        if let Some(recipient_policy) = &policy.ptv_recipient_policy {
+            recipient_policy
+                .validate(&policy.tenant_id)
+                .map_err(|_| "PTV recipient policy rejected".to_owned())?;
+        }
         let (rpc_method, request_class) = match policy.effect.as_str() {
             "READ" => ("eth_call", RequestClass::Read),
             "WRITE" => ("eth_sendRawTransaction", RequestClass::Write),
@@ -661,8 +802,13 @@ pub(crate) fn compile_admitted_contract_policies_with_facts(
         required_roles.sort();
         required_roles.dedup();
         configurations.push(InvocationConfigurationAssetV1 {
+            ptv_source: policy.ptv_source.clone(),
+            actor_scope: actor_scope.cloned(),
+            ptv_recipient_policy: policy.ptv_recipient_policy.clone(),
+            ptv_fact_admission_profile: policy.ptv_fact_admission_profile.clone(),
             asset_id: policy.asset_id.clone(),
             runtime_binding_id: policy.runtime_binding_id.clone(),
+            runtime_binding_revision: policy.runtime_binding_revision.clone(),
             transaction_policy: policy.transaction_policy.clone(),
             tenant_id: policy.tenant_id.clone(),
             privacy_domain_id: policy.privacy_domain_id.clone(),
@@ -721,6 +867,7 @@ pub(crate) fn compile_admitted_contract_policies_with_facts(
     }
     let configuration_cbor =
         encode_active_invocation_configuration(&ActiveInvocationConfigurationV1 {
+            participant_scope: None,
             workload_scope: None,
             visibility_resources: Vec::new(),
             deployment_policies: Vec::new(),
@@ -736,7 +883,7 @@ pub(crate) fn compile_admitted_contract_policies_with_facts(
             indexer_policies: Vec::new(),
             deployment_policies: Vec::new(),
             required_facts: required_facts.to_vec(),
-            schema_version: "1.0".into(),
+            schema_version: crate::invocation::generation_schema_for(rpc_policies, &[]).into(),
             rpc_policies: rpc_policies.to_vec(),
             root_asset_ids: policies
                 .iter()
@@ -797,6 +944,7 @@ pub(crate) mod tests {
 
     pub(crate) fn rpc_policy() -> RpcSurfacePolicy {
         RpcSurfacePolicy {
+            event_scope: None,
             schema_version: "1.0.0".into(),
             participant_id: "018f0000-0000-7000-8000-000000000101".into(),
             privacy_domain_id: "018f0000-0000-7000-8000-000000000201".into(),

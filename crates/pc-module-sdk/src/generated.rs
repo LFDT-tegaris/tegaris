@@ -35,6 +35,7 @@ pub const MODULE_IDS: &[&str] = &[
     "pc.policy.state-read",
     "pc.runtime",
     "pc.transaction.delivery",
+    "pc.privacy-explorer",
 ];
 
 pub const INSTALL_ORDER: &[&str] = &[
@@ -71,9 +72,106 @@ pub const INSTALL_ORDER: &[&str] = &[
     "pc.policy.invocation-capability",
     "pc.policy.runtime-guard",
     "pc.policy.dynamic-event-ordering",
+    "pc.privacy-explorer",
 ];
 
-pub const MODULE_COUNT: usize = 33;
-pub const INSTALL_DAG_NODE_COUNT: usize = 33;
-pub const INSTALL_DAG_EDGE_COUNT: usize = 69;
+pub const INSTALL_EDGES: &[(&str, &str, &str)] = &[
+    ("INSTALL-pc.foundation.kernel-BEFORE-pc.config.assets", "pc.foundation.kernel", "pc.config.assets"),
+    ("INSTALL-pc.foundation.kernel-BEFORE-pc.identity", "pc.foundation.kernel", "pc.identity"),
+    ("INSTALL-pc.config.assets-BEFORE-pc.identity", "pc.config.assets", "pc.identity"),
+    ("INSTALL-pc.identity-BEFORE-pc.participant.governance", "pc.identity", "pc.participant.governance"),
+    ("INSTALL-pc.foundation.kernel-BEFORE-pc.module.framework", "pc.foundation.kernel", "pc.module.framework"),
+    ("INSTALL-pc.config.assets-BEFORE-pc.module.framework", "pc.config.assets", "pc.module.framework"),
+    ("INSTALL-pc.identity-BEFORE-pc.module.framework", "pc.identity", "pc.module.framework"),
+    ("INSTALL-pc.participant.governance-BEFORE-pc.policy.lifecycle", "pc.participant.governance", "pc.policy.lifecycle"),
+    ("INSTALL-pc.module.framework-BEFORE-pc.policy.lifecycle", "pc.module.framework", "pc.policy.lifecycle"),
+    ("INSTALL-pc.policy.lifecycle-BEFORE-pc.policy.compiler-distributor", "pc.policy.lifecycle", "pc.policy.compiler-distributor"),
+    ("INSTALL-pc.module.framework-BEFORE-pc.policy.compiler-distributor", "pc.module.framework", "pc.policy.compiler-distributor"),
+    ("INSTALL-pc.foundation.kernel-BEFORE-pc.runtime", "pc.foundation.kernel", "pc.runtime"),
+    ("INSTALL-pc.identity-BEFORE-pc.runtime", "pc.identity", "pc.runtime"),
+    ("INSTALL-pc.participant.governance-BEFORE-pc.runtime", "pc.participant.governance", "pc.runtime"),
+    ("INSTALL-pc.policy.compiler-distributor-BEFORE-pc.runtime", "pc.policy.compiler-distributor", "pc.runtime"),
+    ("INSTALL-pc.runtime-BEFORE-pc.multi-rpc", "pc.runtime", "pc.multi-rpc"),
+    ("INSTALL-pc.config.assets-BEFORE-pc.multi-rpc", "pc.config.assets", "pc.multi-rpc"),
+    ("INSTALL-pc.module.framework-BEFORE-pc.indexing.dedicated-policy", "pc.module.framework", "pc.indexing.dedicated-policy"),
+    ("INSTALL-pc.config.assets-BEFORE-pc.indexing.dedicated-policy", "pc.config.assets", "pc.indexing.dedicated-policy"),
+    ("INSTALL-pc.foundation.kernel-BEFORE-pc.fact-bridge", "pc.foundation.kernel", "pc.fact-bridge"),
+    ("INSTALL-pc.identity-BEFORE-pc.fact-bridge", "pc.identity", "pc.fact-bridge"),
+    ("INSTALL-pc.config.assets-BEFORE-pc.fact-bridge", "pc.config.assets", "pc.fact-bridge"),
+    ("INSTALL-pc.foundation.kernel-BEFORE-pc.evidence", "pc.foundation.kernel", "pc.evidence"),
+    ("INSTALL-pc.identity-BEFORE-pc.evidence", "pc.identity", "pc.evidence"),
+    ("INSTALL-pc.foundation.kernel-BEFORE-pc.observability", "pc.foundation.kernel", "pc.observability"),
+    ("INSTALL-pc.runtime-BEFORE-pc.transaction.delivery", "pc.runtime", "pc.transaction.delivery"),
+    ("INSTALL-pc.multi-rpc-BEFORE-pc.transaction.delivery", "pc.multi-rpc", "pc.transaction.delivery"),
+    ("INSTALL-pc.evidence-BEFORE-pc.transaction.delivery", "pc.evidence", "pc.transaction.delivery"),
+    ("INSTALL-pc.policy.lifecycle-BEFORE-pc.deployment.governance", "pc.policy.lifecycle", "pc.deployment.governance"),
+    ("INSTALL-pc.runtime-BEFORE-pc.deployment.governance", "pc.runtime", "pc.deployment.governance"),
+    ("INSTALL-pc.evidence-BEFORE-pc.deployment.governance", "pc.evidence", "pc.deployment.governance"),
+    ("INSTALL-pc.fact-bridge-BEFORE-pc.external-decision-facts", "pc.fact-bridge", "pc.external-decision-facts"),
+    ("INSTALL-pc.identity-BEFORE-pc.external-decision-facts", "pc.identity", "pc.external-decision-facts"),
+    ("INSTALL-pc.policy.lifecycle-BEFORE-pc.policy.rpc-surface", "pc.policy.lifecycle", "pc.policy.rpc-surface"),
+    ("INSTALL-pc.runtime-BEFORE-pc.policy.rpc-surface", "pc.runtime", "pc.policy.rpc-surface"),
+    ("INSTALL-pc.policy.lifecycle-BEFORE-pc.policy.contract-method", "pc.policy.lifecycle", "pc.policy.contract-method"),
+    ("INSTALL-pc.runtime-BEFORE-pc.policy.contract-method", "pc.runtime", "pc.policy.contract-method"),
+    ("INSTALL-pc.config.assets-BEFORE-pc.policy.contract-method", "pc.config.assets", "pc.policy.contract-method"),
+    ("INSTALL-pc.policy.contract-method-BEFORE-pc.policy.argument-guard", "pc.policy.contract-method", "pc.policy.argument-guard"),
+    ("INSTALL-pc.policy.contract-method-BEFORE-pc.policy.state-read", "pc.policy.contract-method", "pc.policy.state-read"),
+    ("INSTALL-pc.fact-bridge-BEFORE-pc.policy.state-read", "pc.fact-bridge", "pc.policy.state-read"),
+    ("INSTALL-pc.policy.lifecycle-BEFORE-pc.policy.event-visibility", "pc.policy.lifecycle", "pc.policy.event-visibility"),
+    ("INSTALL-pc.runtime-BEFORE-pc.policy.event-visibility", "pc.runtime", "pc.policy.event-visibility"),
+    ("INSTALL-pc.policy.event-visibility-BEFORE-pc.policy.dynamic-event-visibility", "pc.policy.event-visibility", "pc.policy.dynamic-event-visibility"),
+    ("INSTALL-pc.fact-bridge-BEFORE-pc.policy.dynamic-event-visibility", "pc.fact-bridge", "pc.policy.dynamic-event-visibility"),
+    ("INSTALL-pc.policy.lifecycle-BEFORE-pc.policy.ptv", "pc.policy.lifecycle", "pc.policy.ptv"),
+    ("INSTALL-pc.runtime-BEFORE-pc.policy.ptv", "pc.runtime", "pc.policy.ptv"),
+    ("INSTALL-pc.policy.argument-guard-BEFORE-pc.policy.runtime-guard", "pc.policy.argument-guard", "pc.policy.runtime-guard"),
+    ("INSTALL-pc.policy.state-read-BEFORE-pc.policy.runtime-guard", "pc.policy.state-read", "pc.policy.runtime-guard"),
+    ("INSTALL-pc.policy.contract-method-BEFORE-pc.policy.cigl", "pc.policy.contract-method", "pc.policy.cigl"),
+    ("INSTALL-pc.fact-bridge-BEFORE-pc.policy.cigl", "pc.fact-bridge", "pc.policy.cigl"),
+    ("INSTALL-pc.policy.lifecycle-BEFORE-pc.policy.simulation-guard", "pc.policy.lifecycle", "pc.policy.simulation-guard"),
+    ("INSTALL-pc.runtime-BEFORE-pc.policy.simulation-guard", "pc.runtime", "pc.policy.simulation-guard"),
+    ("INSTALL-pc.policy.rpc-surface-BEFORE-pc.policy.invocation-capability", "pc.policy.rpc-surface", "pc.policy.invocation-capability"),
+    ("INSTALL-pc.policy.contract-method-BEFORE-pc.policy.invocation-capability", "pc.policy.contract-method", "pc.policy.invocation-capability"),
+    ("INSTALL-pc.transaction.delivery-BEFORE-pc.policy.invocation-capability", "pc.transaction.delivery", "pc.policy.invocation-capability"),
+    ("INSTALL-pc.runtime-BEFORE-pc.policy.execution-path-observation", "pc.runtime", "pc.policy.execution-path-observation"),
+    ("INSTALL-pc.evidence-BEFORE-pc.policy.execution-path-observation", "pc.evidence", "pc.policy.execution-path-observation"),
+    ("INSTALL-pc.fact-bridge-BEFORE-pc.policy.relationship-facts", "pc.fact-bridge", "pc.policy.relationship-facts"),
+    ("INSTALL-pc.policy.lifecycle-BEFORE-pc.policy.relationship-facts", "pc.policy.lifecycle", "pc.policy.relationship-facts"),
+    ("INSTALL-pc.policy.dynamic-event-visibility-BEFORE-pc.policy.dynamic-event-ordering", "pc.policy.dynamic-event-visibility", "pc.policy.dynamic-event-ordering"),
+    ("INSTALL-pc.fact-bridge-BEFORE-pc.policy.dynamic-event-ordering", "pc.fact-bridge", "pc.policy.dynamic-event-ordering"),
+    ("INSTALL-pc.deployment.governance-BEFORE-pc.policy.deployment", "pc.deployment.governance", "pc.policy.deployment"),
+    ("INSTALL-pc.policy.lifecycle-BEFORE-pc.policy.deployment", "pc.policy.lifecycle", "pc.policy.deployment"),
+    ("INSTALL-pc.external-decision-facts-BEFORE-pc.policy.external-decision", "pc.external-decision-facts", "pc.policy.external-decision"),
+    ("INSTALL-pc.policy.lifecycle-BEFORE-pc.policy.external-decision", "pc.policy.lifecycle", "pc.policy.external-decision"),
+    ("INSTALL-pc.policy.lifecycle-BEFORE-pc.policy.selective-disclosure", "pc.policy.lifecycle", "pc.policy.selective-disclosure"),
+    ("INSTALL-pc.evidence-BEFORE-pc.policy.selective-disclosure", "pc.evidence", "pc.policy.selective-disclosure"),
+    ("INSTALL-pc.identity-BEFORE-pc.policy.selective-disclosure", "pc.identity", "pc.policy.selective-disclosure"),
+    ("INSTALL-pc.external-decision-facts-BEFORE-pc.privacy-explorer", "pc.external-decision-facts", "pc.privacy-explorer"),
+    ("INSTALL-pc.policy.selective-disclosure-BEFORE-pc.privacy-explorer", "pc.policy.selective-disclosure", "pc.privacy-explorer"),
+    ("INSTALL-pc.runtime-BEFORE-pc.privacy-explorer", "pc.runtime", "pc.privacy-explorer"),
+];
+
+pub const PRIVACY_EXPLORER_MODULE_ID: &str = "pc.privacy-explorer";
+pub const PRIVACY_EXPLORER_REQUIRED_MODULE_IDS: &[&str] = &[
+    "pc.external-decision-facts",
+    "pc.policy.selective-disclosure",
+    "pc.runtime",
+];
+pub const PRIVACY_EXPLORER_CONTRACT_METHODS_MODULE_IDS: &[&str] = &[
+    "pc.policy.contract-method",
+    "pc.policy.argument-guard",
+];
+pub const PRIVACY_EXPLORER_HISTORICAL_EVENTS_MODULE_IDS: &[&str] = &[
+    "pc.policy.event-visibility",
+];
+pub const PRIVACY_EXPLORER_DYNAMIC_EVENTS_MODULE_IDS: &[&str] = &[
+    "pc.policy.dynamic-event-visibility",
+    "pc.policy.dynamic-event-ordering",
+];
+pub const PRIVACY_EXPLORER_NAMED_TRANSACTIONS_MODULE_IDS: &[&str] = &[
+    "pc.policy.ptv",
+];
+
+pub const MODULE_COUNT: usize = 34;
+pub const INSTALL_DAG_NODE_COUNT: usize = 34;
+pub const INSTALL_DAG_EDGE_COUNT: usize = 72;
 pub const INSTALL_DAG_CYCLE_POLICY: &str = "FORBIDDEN";

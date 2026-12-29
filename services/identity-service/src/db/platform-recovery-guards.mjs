@@ -1,44 +1,18 @@
-import {
-  platformRecoveryCompletionAdmissionSql,
-  platformRecoveryCompletionAssignmentReadSql,
-} from './platform-recovery-completion-guards.mjs';
-import { platformRecoveryActivatedHandoffSourceSql } from './platform-recovery-activated-handoff-guards.mjs';
-import {
-  platformRecoveryClosedApprovalLinkSql,
-  platformRecoveryClosedApprovalSourceSql,
-} from './platform-recovery-closed-approval-guards.mjs';
 import { discoveryCertificateRecoveryResumeActions } from '../domain/discovery-certificate-recovery.js';
 import { platformRecoveryContinuationLeaseActions } from '../domain/platform-recovery-lease.js';
-import {
-  platformRecoveryUneffectedSourceSql,
-  platformRecoveryUneffectedIntentSql,
-} from './platform-recovery-uneffected-guards.mjs';
 
 import { mfaChallenges } from './schema/participants.js';
-import {
-  approvalRequests,
-  idempotencyRecords,
-  mutationCandidates,
-  mutationEvidence,
-  outboxEvents,
-} from './schema/workflow.js';
-import { authorityEnvelopes, assignments } from './schema/authority.js';
-import { identityEnvelopeProposals } from './schema/identity-envelope-proposal.js';
+import { idempotencyRecords, mutationEvidence, outboxEvents } from './schema/workflow.js';
 import { platformRecoveryApprovalOwnerReadDefinitions } from './schema/platform-recovery-source.js';
 const historyOwnerDefinitions = [
-  approvalRequests,
   mfaChallenges,
   idempotencyRecords,
   mutationEvidence,
   outboxEvents,
-  authorityEnvelopes,
-  assignments,
-  identityEnvelopeProposals,
-  mutationCandidates,
 ].flatMap(platformRecoveryApprovalOwnerReadDefinitions);
 if (
-  historyOwnerDefinitions.length !== 15 ||
-  new Set(historyOwnerDefinitions.map((x) => x.functionName)).size !== 15
+  historyOwnerDefinitions.length !== 5 ||
+  new Set(historyOwnerDefinitions.map((x) => x.functionName)).size !== 5
 )
   throw new Error('Incomplete private history owner definitions');
 
@@ -49,25 +23,6 @@ const continuationSourceActions = platformRecoveryContinuationLeaseActions
   .map((action) => "'" + action + "'")
   .join(',');
 
-// Preserve UUID::text equality, including rejection of noncanonical strings,
-// while allowing native UUID indexes to select the exact identity before RLS.
-const canonicalUuidSql = (expression) =>
-  `CASE WHEN ${expression} ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN (${expression})::uuid ELSE NULL END`;
-
-export const platformRecoveryPendingActivationReceiptSql = `CREATE OR REPLACE FUNCTION openpc.platform_recovery_pending_activation_receipt_current(p_participant uuid,p_privacy uuid,p_key text,p_envelope text)
-RETURNS boolean LANGUAGE plpgsql STABLE SECURITY INVOKER
-SET search_path=pg_catalog,control SET row_security=on AS $$
-BEGIN
- RETURN EXISTS(SELECT 1 FROM control.mutation_candidate activation
-  WHERE activation.participant_id=p_participant AND activation.privacy_domain_id=p_privacy
-   AND activation.resource_id::text=p_envelope
-   AND activation.catalog_operation_id='ID-OP-ENVELOPE-ACTIVATE'
-   AND activation.idempotency_key=p_key);
-END $$;
-REVOKE ALL ON FUNCTION openpc.platform_recovery_pending_activation_receipt_current(uuid,uuid,text,text) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION openpc.platform_recovery_pending_activation_receipt_current(uuid,uuid,text,text) TO openpc_control_owner;
-`;
-
 /** A new policy must parse before its final guard is projected. Scalar inputs
  * avoid both missing composite types at bootstrap and row-alias shadowing. */
 export const platformRecoveryContinuationRootPreambleSql =
@@ -77,20 +32,11 @@ RETURNS boolean LANGUAGE plpgsql STABLE SECURITY INVOKER SET search_path=pg_cata
 BEGIN RETURN false; END $$;
 REVOKE ALL ON FUNCTION openpc.platform_recovery_continuation_root_matches(uuid,uuid,numeric,numeric) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION openpc.platform_recovery_continuation_root_matches(uuid,uuid,numeric,numeric) TO openpc_control_owner;
-` +
-  `CREATE OR REPLACE FUNCTION openpc.platform_recovery_pending_activation_receipt_current(p_participant uuid,p_privacy uuid,p_key text,p_envelope text)
-RETURNS boolean LANGUAGE plpgsql STABLE SECURITY INVOKER
-SET search_path=pg_catalog,control SET row_security=on AS $$
-BEGIN RETURN false; END $$;
-REVOKE ALL ON FUNCTION openpc.platform_recovery_pending_activation_receipt_current(uuid,uuid,text,text) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION openpc.platform_recovery_pending_activation_receipt_current(uuid,uuid,text,text) TO openpc_control_owner;
-` +
-  historyOwnerDefinitions.map((x) => x.preamble).join('\n');
+` + historyOwnerDefinitions.map((x) => x.preamble).join('\n');
 
 /** Durable immutability and phase transitions; application proof verification remains mandatory. */
 export const platformRecoveryGuardsSql =
   historyOwnerDefinitions.map((x) => x.body).join('\n') +
-  platformRecoveryPendingActivationReceiptSql +
   `
 -- Historical witness visibility may be reached from a Root row-lock policy.
 -- Keep this leaf in a separate invoker statement so that PostgreSQL does not
@@ -110,21 +56,20 @@ GRANT EXECUTE ON FUNCTION openpc.platform_recovery_continuation_root_matches(uui
 -- source bytes, never a grant or a receipt-signature verifier.
 CREATE OR REPLACE FUNCTION openpc.platform_recovery_source_root_current(source control.platform_recovery_enrollment)
 RETURNS boolean LANGUAGE plpgsql STABLE SECURITY INVOKER SET search_path=pg_catalog,control SET row_security=on AS $$
-DECLARE source_recovery control.root_expiry_recovery_case;
 BEGIN
- IF NOT EXISTS(SELECT 1 FROM control.platform_context root
+ RETURN EXISTS(SELECT 1 FROM control.platform_context root
   WHERE root.platform_context_id=source.platform_context_id AND root.owner_participant_id=source.participant_id
-   AND root.state='ACTIVE' AND root.authority_epoch=source.root_epoch AND root.row_version=source.root_revision) THEN RETURN false; END IF;
- IF (source.source_purpose='EXPIRED_REPLACEMENT' AND source.expired_replacement_id IS NOT NULL AND source.root_expiry_recovery_id IS NULL
-     AND source.document->>'schemaVersion'='1' AND NOT (source.document ? 'source')) IS TRUE THEN
-  RETURN EXISTS(SELECT 1 FROM control.platform_scope_replacement replacement
+   AND root.state='ACTIVE' AND root.authority_epoch=source.root_epoch AND root.row_version=source.root_revision
+   AND ((source.source_purpose='EXPIRED_REPLACEMENT' AND source.expired_replacement_id IS NOT NULL AND source.root_expiry_recovery_id IS NULL
+     AND source.document->>'schemaVersion'='1' AND NOT (source.document ? 'source')
+     AND EXISTS(SELECT 1 FROM control.platform_scope_replacement replacement
       JOIN control.platform_envelope_scope_successor scope ON scope.replacement_id=replacement.replacement_id
-       AND scope.platform_context_id=source.platform_context_id AND scope.platform_authority_epoch=source.root_epoch
+       AND scope.platform_context_id=root.platform_context_id AND scope.platform_authority_epoch=root.authority_epoch
        AND scope.admission_digest=source.root_digest
       WHERE replacement.replacement_id=source.expired_replacement_id AND replacement.participant_id=source.participant_id
-       AND replacement.privacy_domain_id=source.privacy_domain_id AND replacement.platform_context_id=source.platform_context_id
-       AND replacement.state='COMMITTED');
- ELSIF (source.source_purpose IN ('ROOT_EXPIRY_RECOVERY','ROOT_EXPIRY_RECOVERY_CONTINUATION','PENDING_ADMINISTRATION_EXPIRY_RECOVERY') AND source.expired_replacement_id IS NULL AND source.root_expiry_recovery_id IS NOT NULL
+       AND replacement.privacy_domain_id=source.privacy_domain_id AND replacement.platform_context_id=root.platform_context_id
+       AND replacement.state='COMMITTED'))
+    OR (source.source_purpose IN ('ROOT_EXPIRY_RECOVERY','ROOT_EXPIRY_RECOVERY_CONTINUATION','PENDING_ADMINISTRATION_EXPIRY_RECOVERY') AND source.expired_replacement_id IS NULL AND source.root_expiry_recovery_id IS NOT NULL
      AND current_setting('openpc.local_qa_runtime',true) IS NOT DISTINCT FROM '1'
      AND source.document->>'schema' IN ('pc.identity.platform-recovery-enrollment','pc.identity.discovery-certificate-recovery-enrollment')
      AND ((source.source_purpose='ROOT_EXPIRY_RECOVERY' AND source.document->>'schemaVersion'='2')
@@ -133,22 +78,18 @@ BEGIN
        OR (source.source_purpose='PENDING_ADMINISTRATION_EXPIRY_RECOVERY' AND source.document->>'schema'='pc.identity.platform-recovery-enrollment'
          AND source.document->>'schemaVersion'='4' AND jsonb_typeof(source.document#>'{source,pendingExpiry}')='object'))
      AND source.document->>'assurance'='LOCAL_QA_VIRTUAL_AUTHENTICATOR'
-     AND source.document#>>'{source,kind}'='ROOT_EXPIRY_RECOVERY' AND NOT (source.document ? 'expiredReplacementId')) IS TRUE THEN
-  FOR source_recovery IN SELECT recovery.* FROM control.root_expiry_recovery_case recovery
+     AND source.document#>>'{source,kind}'='ROOT_EXPIRY_RECOVERY' AND NOT (source.document ? 'expiredReplacementId')
+     AND EXISTS(SELECT 1 FROM control.root_expiry_recovery_case recovery
+      JOIN control.root_expiry_recovery_scope scope ON scope.recovery_id=recovery.recovery_id
+       AND scope.owner_participant_id=recovery.participant_id AND scope.installation_privacy_domain_id=recovery.privacy_domain_id
+       AND scope.activation_operation_id=recovery.operation_id AND scope.platform_context_id=root.platform_context_id
+       AND scope.platform_authority_epoch=root.authority_epoch AND scope.admission_digest=source.root_digest
       WHERE recovery.recovery_id=source.root_expiry_recovery_id AND recovery.participant_id=source.participant_id
        AND recovery.privacy_domain_id=source.privacy_domain_id AND recovery.state='COMPLETED'
        AND source.document#>>'{source,recoveryId}'=recovery.recovery_id::text
        AND source.document#>>'{source,enrollmentId}'=recovery.enrollment_id::text
        AND source.document#>>'{source,activationOperationId}'=recovery.operation_id::text
-       AND source.document#>>'{source,receiptDigest}'='sha256:'||encode(recovery.evidence_digest,'hex') LOOP
-   IF EXISTS(SELECT 1 FROM control.root_expiry_recovery_scope scope WHERE scope.recovery_id=source_recovery.recovery_id
-       AND scope.owner_participant_id=source_recovery.participant_id AND scope.installation_privacy_domain_id=source_recovery.privacy_domain_id
-       AND scope.activation_operation_id=source_recovery.operation_id AND scope.platform_context_id=source.platform_context_id
-       AND scope.platform_authority_epoch=source.root_epoch AND scope.admission_digest=source.root_digest) THEN RETURN true; END IF;
-  END LOOP;
-  RETURN false;
- END IF;
- RETURN false;
+       AND source.document#>>'{source,receiptDigest}'='sha256:'||encode(recovery.evidence_digest,'hex')))));
 END $$;
 REVOKE ALL ON FUNCTION openpc.platform_recovery_source_root_current(control.platform_recovery_enrollment) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION openpc.platform_recovery_source_root_current(control.platform_recovery_enrollment)
@@ -161,7 +102,7 @@ RETURNS boolean LANGUAGE sql STABLE SECURITY INVOKER SET search_path=pg_catalog,
   source.source_purpose IN ('ROOT_EXPIRY_RECOVERY','ROOT_EXPIRY_RECOVERY_CONTINUATION','PENDING_ADMINISTRATION_EXPIRY_RECOVERY')
   AND jsonb_array_length(source.document#>'{source,originalAdministrators}')=2
   AND EXISTS(SELECT 1 FROM control.root_expiry_recovery_enrollment original
-    WHERE original.enrollment_id=${canonicalUuidSql("coalesce(source.document#>>'{source,ancestorReceipts,-1,enrollmentId}',source.document#>>'{source,enrollmentId}')")}
+    WHERE original.enrollment_id::text=coalesce(source.document#>>'{source,ancestorReceipts,-1,enrollmentId}',source.document#>>'{source,enrollmentId}')
      AND original.participant_id=source.participant_id AND original.privacy_domain_id=source.privacy_domain_id
      AND original.document->'administratorPrincipalIds'=source.document->'administratorPrincipalIds'
   AND NOT EXISTS(SELECT 1 FROM jsonb_array_elements(source.document#>'{source,originalAdministrators}') declared
@@ -170,14 +111,14 @@ RETURNS boolean LANGUAGE sql STABLE SECURITY INVOKER SET search_path=pg_catalog,
        AND envelope.authority_envelope_id=assignment.authority_envelope_id
       JOIN control.principal principal ON principal.participant_id=assignment.participant_id AND principal.principal_id=assignment.principal_id
       JOIN control.authority_role role ON role.participant_id=assignment.participant_id AND role.role_id=assignment.role_id
-      WHERE assignment.participant_id=source.participant_id AND assignment.assignment_id=${canonicalUuidSql("declared->>'assignmentId'")}
-       AND envelope.authority_envelope_id=${canonicalUuidSql("declared->>'envelopeId'")} AND principal.principal_id=${canonicalUuidSql("declared->>'principalId'")}
+      WHERE assignment.participant_id=source.participant_id AND assignment.assignment_id::text=declared->>'assignmentId'
+       AND envelope.authority_envelope_id::text=declared->>'envelopeId' AND principal.principal_id::text=declared->>'principalId'
        AND envelope.principal_id=assignment.principal_id AND assignment.state='ACTIVE' AND envelope.state='ACTIVE'
        AND principal.state='ACTIVE' AND principal.kind='PLATFORM_OPERATOR' AND role.state='ACTIVE'
        AND envelope.representation='LEGACY' AND envelope.platform_context_id=source.platform_context_id
        AND envelope.platform_authority_epoch=(original.document->>'rootEpoch')::numeric AND assignment.delegation_epoch=envelope.delegation_epoch
        AND assignment.row_version::text=declared->>'assignmentRevision' AND envelope.row_version::text=declared->>'envelopeRevision'
-       AND role.authority_role_id=${canonicalUuidSql("declared->>'roleId'")} AND role.row_version::text=declared->>'expectedRoleRevision'
+       AND role.authority_role_id::text=declared->>'roleId' AND role.row_version::text=declared->>'expectedRoleRevision'
        AND declared->>'roleDigest'='sha256:'||encode(sha256(convert_to(openpc.signing_canonical_json(jsonb_build_object(
         'domain','pc.identity.envelope-role-binding.v1','participantId',source.participant_id::text,
         'role',jsonb_build_object('roleId',role.role_id,'version',role.row_version::text,'actions',role.action_intent_ids,
@@ -207,14 +148,6 @@ BEGIN
     OR (enrollment.source_purpose='ROOT_EXPIRY_RECOVERY_CONTINUATION'
      AND enrollment.document->>'schema'='pc.identity.platform-recovery-enrollment'
      AND enrollment.document->>'schemaVersion'='3'
-     AND enrollment.document->>'assurance'='LOCAL_QA_VIRTUAL_AUTHENTICATOR'
-     AND current_setting('openpc.local_qa_runtime',true) IS NOT DISTINCT FROM '1'
-     AND openpc.current_action_intent_id() IN (${continuationSourceActions}))
-    OR (enrollment.source_purpose='ROOT_EXPIRY_RECOVERY'
-     AND enrollment.document->>'schema'='pc.identity.platform-recovery-enrollment'
-     AND enrollment.document->>'schemaVersion'='2'
-     AND enrollment.document#>>'{uneffectedPredecessor,schema}'='pc.identity.platform-expired-uneffected-recovery'
-     AND enrollment.document#>>'{uneffectedPredecessor,schemaVersion}'='1'
      AND enrollment.document->>'assurance'='LOCAL_QA_VIRTUAL_AUTHENTICATOR'
      AND current_setting('openpc.local_qa_runtime',true) IS NOT DISTINCT FROM '1'
      AND openpc.current_action_intent_id() IN (${continuationSourceActions}))
@@ -289,8 +222,6 @@ CREATE TRIGGER platform_recovery_enrollment_guard BEFORE INSERT OR UPDATE OR DEL
  FOR EACH ROW EXECUTE FUNCTION openpc.guard_platform_recovery_enrollment();
 
 -- A new recovery request may supersede only the independently governed expired, uneffected handoff.
-${platformRecoveryUneffectedSourceSql}
-${platformRecoveryUneffectedIntentSql}
 CREATE OR REPLACE FUNCTION openpc.platform_recovery_supersession_current(participant uuid,enrollment uuid,link jsonb,preparation jsonb)
 RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,control SET row_security=on AS $$
  SELECT EXISTS(SELECT 1 FROM control.platform_recovery_case original
@@ -328,7 +259,7 @@ RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,
       OR EXISTS(SELECT 1 FROM control.authority_envelope e WHERE e.participant_id=participant AND e.authority_envelope_id::text=admin->>'envelopeId')
       OR EXISTS(SELECT 1 FROM control.assignment assignment WHERE assignment.participant_id=participant AND assignment.assignment_id::text=admin->>'assignmentId')
       OR EXISTS(SELECT 1 FROM control.identity_envelope_proposal proposal WHERE proposal.participant_id=participant AND proposal.envelope_id::text=admin->>'envelopeId'))
- ) OR openpc.platform_recovery_uneffected_supersession_current(participant,enrollment,link,preparation)
+ )
 $$;
 REVOKE ALL ON FUNCTION openpc.platform_recovery_supersession_current(uuid,uuid,jsonb,jsonb) FROM PUBLIC;
 
@@ -342,23 +273,7 @@ RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,
    AND original.recovery_id::text=link->>'recoveryId' AND original.enrollment_id::text=link->>'enrollmentId'
   JOIN control.platform_recovery_enrollment old_source ON old_source.participant_id=original.participant_id
    AND old_source.privacy_domain_id=original.privacy_domain_id AND old_source.enrollment_id=original.enrollment_id
-   AND ((NOT (fresh.document#>'{source}' ? 'activatedHandoff')
-      AND old_source.source_purpose='ROOT_EXPIRY_RECOVERY' AND old_source.document->>'schemaVersion'='2')
-    OR (fresh.document#>>'{source,activatedHandoff,schemaVersion}'='1'
-      AND old_source.source_purpose='PENDING_ADMINISTRATION_EXPIRY_RECOVERY'
-      AND old_source.document->>'schemaVersion'='4'
-      AND old_source.document#>>'{source,pendingExpiry,schemaVersion}'='2'
-      AND NOT (old_source.document#>'{source}' ? 'closedApproval')
-      AND NOT (original.intent ?| ARRAY['completionSourceDigest','approvalContinuation','closedApprovalSourceDigest'])
-      AND original.intent->'pendingExpiry'=old_source.document#>'{source,pendingExpiry}'
-      AND 'sha256:'||encode(old_source.document_digest,'hex')=fresh.document#>>'{source,activatedHandoff,predecessorEnrollmentDigest}'
-      AND (fresh.document#>'{source,activatedHandoff}')-ARRAY['schemaVersion','predecessorEnrollmentDigest','administrators']='{}'::jsonb
-      AND fresh.document->'recoveryPrincipal'=old_source.document->'recoveryPrincipal'
-      AND fresh.document->'custodians'=old_source.document->'custodians'
-      AND ((fresh.document->'source')-ARRAY['continuation','activatedHandoff'])=((old_source.document->'source')-'pendingExpiry')
-      AND original.intent#>'{preparation,supersedes}'=jsonb_build_object(
-        'replacementId',old_source.document#>>'{source,pendingExpiry,preparation,replacementId}',
-        'expectedRevision','1','successorDigest',old_source.document#>>'{source,pendingExpiry,preparation,successorDigest}')))
+   AND old_source.source_purpose='ROOT_EXPIRY_RECOVERY' AND old_source.document->>'schemaVersion'='2'
    AND old_source.document->>'schema'='pc.identity.platform-recovery-enrollment'
    AND old_source.document_digest=original.enrollment_digest AND old_source.row_version=original.enrollment_revision
   JOIN control.platform_scope_replacement r ON r.participant_id=original.participant_id
@@ -402,7 +317,7 @@ RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,
    AND octet_length(original.activation_cose)>0 AND jsonb_array_length(original.lease_bindings)=2
    AND original.intent_digest=sha256(convert_to(openpc.signing_canonical_json(original.intent),'UTF8'))
    AND NOT (original.intent ? 'continuation') AND NOT (original.intent ? 'supersession')
-   AND (NOT (r.candidate ? 'supersedes') OR fresh.document#>>'{source,activatedHandoff,schemaVersion}'='1') AND r.state='WITHDRAWING' AND r.row_version=1 AND r.superseded_by IS NULL
+   AND NOT (r.candidate ? 'supersedes') AND r.state='WITHDRAWING' AND r.row_version=1 AND r.superseded_by IS NULL
    AND r.commit_operation_id IS NULL AND r.platform_context_id=fresh.platform_context_id
    AND r.predecessor_epoch=fresh.root_epoch AND r.expected_root_revision=fresh.root_revision AND r.predecessor_digest=fresh.root_digest
    AND r.candidate=preparation AND r.candidate_digest=sha256(convert_to(openpc.signing_canonical_json(preparation),'UTF8'))
@@ -439,91 +354,63 @@ REVOKE ALL ON FUNCTION openpc.platform_recovery_continuation_current(uuid,uuid,j
 GRANT EXECUTE ON FUNCTION openpc.platform_recovery_continuation_current(uuid,uuid,jsonb,jsonb)
  TO openpc_control_owner,openpc_control_runtime,openpc_control_platform_runtime;
 
-${platformRecoveryCompletionAdmissionSql}
-${platformRecoveryCompletionAssignmentReadSql}
-
-${platformRecoveryActivatedHandoffSourceSql}
-
 -- Distinct exact expired-partial witness; generic supersession/continuation remain unchanged.
 CREATE OR REPLACE FUNCTION openpc.platform_recovery_pending_expiry_source_current(participant uuid,enrollment uuid,link jsonb,preparation jsonb)
-RETURNS boolean LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,control SET row_security=on AS $$
-#variable_conflict use_column
-DECLARE fresh control.platform_recovery_enrollment; original control.platform_recovery_case; old_source control.platform_recovery_enrollment; r control.platform_scope_replacement; m control.mutation_candidate; a control.approval_request; evidence control.mutation_evidence; committed control.idempotency_record; p control.identity_envelope_proposal; e control.authority_envelope; created control.mutation_candidate; issuing control.authority_envelope; historical_case control.platform_recovery_case; creation_approval control.approval_request; creation_evidence control.mutation_evidence; creation_receipt control.idempotency_record; activation control.mutation_candidate; activation_approval control.approval_request;
- plan jsonb; administrator_ordinal bigint; witness record; approved_proposal_matched boolean;
-BEGIN
-IF EXISTS(SELECT 1 FROM control.platform_recovery_enrollment fresh
- WHERE fresh.enrollment_id=enrollment AND fresh.participant_id=participant
-  AND fresh.document#>>'{source,pendingExpiry,schemaVersion}'='2') THEN
- RETURN openpc.platform_recovery_activated_expiry_source_current(participant,enrollment,link,preparation);
-END IF;
-FOR fresh IN SELECT fresh.* FROM control.platform_recovery_enrollment fresh WHERE fresh.enrollment_id=enrollment AND fresh.participant_id=participant LOOP
- FOR original IN SELECT original.* FROM control.platform_recovery_case original WHERE original.participant_id=fresh.participant_id
+RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,control SET row_security=on AS $$
+ SELECT EXISTS(SELECT 1 FROM control.platform_recovery_enrollment fresh
+  JOIN control.platform_recovery_case original ON original.participant_id=fresh.participant_id
    AND original.privacy_domain_id=fresh.privacy_domain_id
-   AND original.recovery_id=CASE WHEN (link->>'recoveryId') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN (link->>'recoveryId')::uuid ELSE NULL::uuid END AND original.enrollment_id=CASE WHEN (link->>'enrollmentId') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN (link->>'enrollmentId')::uuid ELSE NULL::uuid END LOOP
-  FOR old_source IN SELECT old_source.* FROM control.platform_recovery_enrollment old_source WHERE old_source.participant_id=original.participant_id
+   AND original.recovery_id=CASE WHEN (link->>'recoveryId') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN (link->>'recoveryId')::uuid ELSE NULL::uuid END AND original.enrollment_id=CASE WHEN (link->>'enrollmentId') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN (link->>'enrollmentId')::uuid ELSE NULL::uuid END
+  JOIN control.platform_recovery_enrollment old_source ON old_source.participant_id=original.participant_id
    AND old_source.privacy_domain_id=original.privacy_domain_id AND old_source.enrollment_id=original.enrollment_id
    AND old_source.source_purpose='ROOT_EXPIRY_RECOVERY' AND old_source.document->>'schemaVersion'='2'
    AND old_source.document->>'schema'='pc.identity.platform-recovery-enrollment'
-   AND old_source.document_digest=original.enrollment_digest AND old_source.row_version=original.enrollment_revision LOOP
-   FOR r IN SELECT r.* FROM control.platform_scope_replacement r WHERE r.participant_id=original.participant_id
-   AND r.privacy_domain_id=original.privacy_domain_id AND r.candidate=original.intent->'preparation' LOOP
-    FOR m IN SELECT m.* FROM control.mutation_candidate m WHERE m.participant_id=r.participant_id AND m.privacy_domain_id=r.privacy_domain_id
+   AND old_source.document_digest=original.enrollment_digest AND old_source.row_version=original.enrollment_revision
+  JOIN control.platform_scope_replacement r ON r.participant_id=original.participant_id
+   AND r.privacy_domain_id=original.privacy_domain_id AND r.candidate=original.intent->'preparation'
+  JOIN control.mutation_candidate m ON m.participant_id=r.participant_id AND m.privacy_domain_id=r.privacy_domain_id
    AND m.mutation_candidate_id=r.prepare_candidate_id AND m.candidate_document=r.candidate AND m.candidate_digest=r.candidate_digest
    AND m.catalog_operation_id='ID-OP-PLATFORM-SCOPE-PREPARE' AND m.action_intent_id='ACT-PARTICIPANTS_UPDATE_RESOURCE-V1'
-   AND m.resource_id=r.replacement_id AND m.expected_revision=0 AND m.state='CONSUMED' AND m.consumed_operation_id=r.prepare_operation_id LOOP
-     FOR a IN SELECT a.* FROM control.approval_request a WHERE a.participant_id=m.participant_id AND a.privacy_domain_id=m.privacy_domain_id
+   AND m.resource_id=r.replacement_id AND m.expected_revision=0 AND m.state='CONSUMED' AND m.consumed_operation_id=r.prepare_operation_id
+  JOIN control.approval_request a ON a.participant_id=m.participant_id AND a.privacy_domain_id=m.privacy_domain_id
    AND a.subject_type='CONFIGURATION_CANDIDATE' AND a.subject_id=m.mutation_candidate_id AND a.subject_digest=m.candidate_digest
    AND a.subject_version=m.expected_revision AND a.approval_request_id=r.prepare_approval_id AND a.state='APPROVED'
-   AND a.maker_principal_id=m.maker_principal_id AND a.maker_principal_id<>a.checker_principal_id LOOP
-      FOR evidence IN SELECT evidence.* FROM control.mutation_evidence evidence WHERE evidence.participant_id=m.participant_id AND evidence.privacy_domain_id=m.privacy_domain_id
+   AND a.maker_principal_id=m.maker_principal_id AND a.maker_principal_id<>a.checker_principal_id
+  JOIN control.mutation_evidence evidence ON evidence.participant_id=m.participant_id AND evidence.privacy_domain_id=m.privacy_domain_id
    AND evidence.operation_id=r.prepare_operation_id AND evidence.catalog_operation_id=m.catalog_operation_id
    AND evidence.action_intent_id=m.action_intent_id AND evidence.aggregate_type='platform-scope-replacement'
    AND evidence.aggregate_id=r.replacement_id AND evidence.candidate_digest=m.candidate_digest
    AND evidence.principal_id=m.maker_principal_id AND evidence.checker_principal_id=a.checker_principal_id
    AND evidence.approval_request_id=a.approval_request_id AND evidence.evidence_digest=sha256(evidence.evidence_cbor)
-   AND octet_length(evidence.cose_sign1)>0 AND evidence.mfa_challenge_id IS NOT NULL AND evidence.webauthn_assertion_binding_digest IS NOT NULL LOOP
-       <<matched_receipt>>
-       FOR committed IN SELECT committed.* FROM control.idempotency_record committed WHERE committed.participant_id=evidence.participant_id
+   AND octet_length(evidence.cose_sign1)>0 AND evidence.mfa_challenge_id IS NOT NULL AND evidence.webauthn_assertion_binding_digest IS NOT NULL
+  JOIN control.idempotency_record committed ON committed.participant_id=evidence.participant_id
    AND committed.privacy_domain_id=evidence.privacy_domain_id AND committed.operation_id=evidence.operation_id
    AND committed.terminal_state='COMMITTED' AND committed.principal_id=evidence.principal_id
    AND committed.catalog_operation_id=evidence.catalog_operation_id AND committed.action_intent_id=evidence.action_intent_id
    AND committed.idempotency_key=m.idempotency_key AND committed.input_digest=m.candidate_digest
    AND committed.webauthn_assertion_binding_digest=evidence.webauthn_assertion_binding_digest
    AND committed.result_payload->>'replacementId'=r.replacement_id::text
-   AND committed.result_payload->>'successorDigest'='sha256:'||encode(r.successor_digest,'hex') LOOP
-        IF (fresh.enrollment_id=enrollment) IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (fresh.participant_id=participant) IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (openpc.matches_participant(participant)) IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (openpc.matches_privacy(fresh.privacy_domain_id)) IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (current_setting('openpc.local_qa_runtime',true) IS NOT DISTINCT FROM '1') IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (fresh.source_purpose='PENDING_ADMINISTRATION_EXPIRY_RECOVERY') IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (fresh.document->>'schemaVersion'='4') IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (fresh.document->>'schema'='pc.identity.platform-recovery-enrollment') IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (fresh.document->>'assurance'='LOCAL_QA_VIRTUAL_AUTHENTICATOR') IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (fresh.state='ACTIVE') IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (fresh.row_version=1) IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (fresh.valid_from<=clock_timestamp()) IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (fresh.valid_until>clock_timestamp()) IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (old_source.document->>'assurance'='LOCAL_QA_VIRTUAL_AUTHENTICATOR') IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (old_source.state='ACTIVE') IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (fresh.platform_context_id=old_source.platform_context_id) IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (((fresh.root_epoch=old_source.root_epoch AND fresh.root_revision=old_source.root_revision AND fresh.root_digest=old_source.root_digest)
+   AND committed.result_payload->>'successorDigest'='sha256:'||encode(r.successor_digest,'hex')
+  WHERE fresh.enrollment_id=enrollment AND fresh.participant_id=participant
+   AND openpc.matches_participant(participant) AND openpc.matches_privacy(fresh.privacy_domain_id)
+   AND current_setting('openpc.local_qa_runtime',true) IS NOT DISTINCT FROM '1'
+   AND fresh.source_purpose='PENDING_ADMINISTRATION_EXPIRY_RECOVERY' AND fresh.document->>'schemaVersion'='4'
+   AND fresh.document->>'schema'='pc.identity.platform-recovery-enrollment' AND fresh.document->>'assurance'='LOCAL_QA_VIRTUAL_AUTHENTICATOR'
+   AND fresh.state='ACTIVE' AND fresh.row_version=1 AND fresh.valid_from<=clock_timestamp() AND fresh.valid_until>clock_timestamp()
+   AND old_source.document->>'assurance'='LOCAL_QA_VIRTUAL_AUTHENTICATOR' AND old_source.state='ACTIVE'
+   AND fresh.platform_context_id=old_source.platform_context_id
+   AND ((fresh.root_epoch=old_source.root_epoch AND fresh.root_revision=old_source.root_revision AND fresh.root_digest=old_source.root_digest)
     OR (old_source.root_epoch=r.predecessor_epoch AND old_source.root_revision=r.expected_root_revision AND old_source.root_digest=r.predecessor_digest
-      AND openpc.platform_scope_pending_root_bridge_current(r,fresh.root_epoch,fresh.root_revision,fresh.root_digest)))) IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (fresh.document->'administratorPrincipalIds'=old_source.document->'administratorPrincipalIds') IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (openpc.platform_recovery_source_root_current(fresh)) IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (openpc.platform_recovery_original_administrators_current(fresh)) IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (original.state='EXPIRED') IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (original.valid_until<=fresh.valid_from) IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (original.activation_operation_id IS NOT NULL) IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (original.activation_evidence_digest=sha256(original.activation_evidence_cbor)) IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (octet_length(original.activation_cose)>0) IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (jsonb_array_length(original.lease_bindings)=2) IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (original.intent_digest=sha256(convert_to(openpc.signing_canonical_json(original.intent),'UTF8'))) IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (NOT (original.intent ? 'continuation')) IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (NOT (original.intent ? 'supersession')) IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (NOT (r.candidate ? 'supersedes')) IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF ((
+      AND openpc.platform_scope_pending_root_bridge_current(r,fresh.root_epoch,fresh.root_revision,fresh.root_digest)))
+   AND fresh.document->'administratorPrincipalIds'=old_source.document->'administratorPrincipalIds'
+   AND openpc.platform_recovery_source_root_current(fresh)
+   AND openpc.platform_recovery_original_administrators_current(fresh)
+   AND original.state='EXPIRED' AND original.valid_until<=fresh.valid_from
+   AND original.activation_operation_id IS NOT NULL AND original.activation_evidence_digest=sha256(original.activation_evidence_cbor)
+   AND octet_length(original.activation_cose)>0 AND jsonb_array_length(original.lease_bindings)=2
+   AND original.intent_digest=sha256(convert_to(openpc.signing_canonical_json(original.intent),'UTF8'))
+   AND NOT (original.intent ? 'continuation') AND NOT (original.intent ? 'supersession')
+   AND NOT (r.candidate ? 'supersedes') AND (
      (r.state='WITHDRAWING' AND r.row_version=1 AND r.superseded_by IS NULL)
      OR (r.state='SUPERSEDED' AND r.row_version=2 AND r.superseded_by IS NOT NULL
        AND EXISTS(SELECT 1 FROM control.platform_scope_replacement successor WHERE successor.replacement_id=r.superseded_by
@@ -533,93 +420,88 @@ FOR fresh IN SELECT fresh.* FROM control.platform_recovery_enrollment fresh WHER
           OR openpc.platform_scope_pending_root_bridge_current(r,successor.predecessor_epoch,successor.expected_root_revision,successor.predecessor_digest))
          AND successor.state='WITHDRAWING' AND successor.row_version=1
          AND successor.candidate->'supersedes'=jsonb_build_object('replacementId',r.replacement_id::text,'expectedRevision','1',
-           'successorDigest','sha256:'||encode(r.successor_digest,'hex')))))) IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (r.commit_operation_id IS NULL) IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (r.platform_context_id=fresh.platform_context_id) IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (((r.predecessor_epoch=fresh.root_epoch AND r.expected_root_revision=fresh.root_revision AND r.predecessor_digest=fresh.root_digest)
-    OR openpc.platform_scope_pending_root_bridge_current(r,fresh.root_epoch,fresh.root_revision,fresh.root_digest))) IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (r.candidate=preparation) IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (r.candidate_digest=sha256(convert_to(openpc.signing_canonical_json(preparation),'UTF8'))) IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (r.successor_digest=sha256(r.successor_preimage)) IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (link=fresh.document#>'{source,pendingExpiry,preparation}') IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (link=jsonb_build_object('schema','pc.identity.platform-pending-recovery-continuation','schemaVersion',1,
+           'successorDigest','sha256:'||encode(r.successor_digest,'hex')))))
+   AND r.commit_operation_id IS NULL AND r.platform_context_id=fresh.platform_context_id
+   AND ((r.predecessor_epoch=fresh.root_epoch AND r.expected_root_revision=fresh.root_revision AND r.predecessor_digest=fresh.root_digest)
+    OR openpc.platform_scope_pending_root_bridge_current(r,fresh.root_epoch,fresh.root_revision,fresh.root_digest))
+   AND r.candidate=preparation AND r.candidate_digest=sha256(convert_to(openpc.signing_canonical_json(preparation),'UTF8'))
+   AND r.successor_digest=sha256(r.successor_preimage)
+   AND link=fresh.document#>'{source,pendingExpiry,preparation}'
+   AND link=jsonb_build_object('schema','pc.identity.platform-pending-recovery-continuation','schemaVersion',1,
      'enrollmentId',original.enrollment_id::text,'recoveryId',original.recovery_id::text,'intentDigest','sha256:'||encode(original.intent_digest,'hex'),
      'activationOperationId',original.activation_operation_id::text,'activationReceiptDigest','sha256:'||encode(original.activation_evidence_digest,'hex'),
      'replacementId',r.replacement_id::text,'preparationCandidateId',r.prepare_candidate_id::text,
      'preparationDigest','sha256:'||encode(r.candidate_digest,'hex'),'preparationOperationId',r.prepare_operation_id::text,
-     'preparationApprovalId',r.prepare_approval_id::text,'expectedRevision','1','successorDigest','sha256:'||encode(r.successor_digest,'hex'))) IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (EXISTS(SELECT 1 FROM jsonb_array_elements(original.lease_bindings) b
+     'preparationApprovalId',r.prepare_approval_id::text,'expectedRevision','1','successorDigest','sha256:'||encode(r.successor_digest,'hex'))
+   AND EXISTS(SELECT 1 FROM jsonb_array_elements(original.lease_bindings) b
     WHERE b->>'envelopeId'=m.maker_authority_envelope_id::text AND b->>'assignmentId'=m.maker_assignment_id::text
-     AND b->>'principalId'=m.maker_principal_id::text AND b->>'principalEpoch'=m.maker_principal_epoch::text)) IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (EXISTS(SELECT 1 FROM control.outbox_event event WHERE event.participant_id=evidence.participant_id
+     AND b->>'principalId'=m.maker_principal_id::text AND b->>'principalEpoch'=m.maker_principal_epoch::text)
+   AND EXISTS(SELECT 1 FROM control.outbox_event event WHERE event.participant_id=evidence.participant_id
     AND event.privacy_domain_id=evidence.privacy_domain_id AND event.aggregate_type=evidence.aggregate_type AND event.aggregate_id=evidence.aggregate_id
-    AND event.payload_cbor=evidence.evidence_cbor AND event.payload_digest=evidence.evidence_digest AND event.cose_sign1=evidence.cose_sign1)) IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (EXISTS(SELECT 1 FROM control.outbox_event event WHERE event.participant_id=original.participant_id
+    AND event.payload_cbor=evidence.evidence_cbor AND event.payload_digest=evidence.evidence_digest AND event.cose_sign1=evidence.cose_sign1)
+   AND EXISTS(SELECT 1 FROM control.outbox_event event WHERE event.participant_id=original.participant_id
     AND event.privacy_domain_id=original.privacy_domain_id AND event.aggregate_type='platform-recovery' AND event.aggregate_id=original.recovery_id
     AND event.event_type='openpc.identity.platform-recovery.activated.v1' AND event.aggregate_sequence=1
     AND event.payload_cbor=original.activation_evidence_cbor AND event.payload_digest=original.activation_evidence_digest
-    AND event.cose_sign1=original.activation_cose)) IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF ((SELECT count(*) FROM control.platform_recovery_proof p WHERE p.participant_id=original.participant_id
+    AND event.cose_sign1=original.activation_cose)
+   AND (SELECT count(*) FROM control.platform_recovery_proof p WHERE p.participant_id=original.participant_id
      AND p.privacy_domain_id=original.privacy_domain_id AND p.recovery_id=original.recovery_id
-     AND p.intent_digest=original.intent_digest AND p.verified_at<=original.activated_at)=4) IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (jsonb_array_length(r.candidate->'administrators')=2) IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (jsonb_array_length(fresh.document#>'{source,pendingExpiry,administrators}')=2) IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        FOR plan,administrator_ordinal IN SELECT value,ordinality FROM jsonb_array_elements(r.candidate->'administrators') WITH ORDINALITY LOOP
-         SELECT fresh.document#>'{source,pendingExpiry,administrators}'->(administrator_ordinal-1)::integer AS declared INTO witness;
-         IF ((plan#>>'{usable,validUntilNs}')::numeric>floor(extract(epoch FROM clock_timestamp())*1000000000)) THEN CONTINUE matched_receipt; END IF;
-         IF ((plan#>>'{grantable,validUntilNs}')::numeric>floor(extract(epoch FROM clock_timestamp())*1000000000)) THEN CONTINUE matched_receipt; END IF;
-         IF (witness.declared->>'principalId' IS DISTINCT FROM plan->>'principalId') THEN CONTINUE matched_receipt; END IF;
-         IF (witness.declared->>'envelopeId' IS DISTINCT FROM plan->>'envelopeId') THEN CONTINUE matched_receipt; END IF;
-         IF (witness.declared->>'assignmentId' IS DISTINCT FROM plan->>'assignmentId') THEN CONTINUE matched_receipt; END IF;
-         IF (EXISTS(SELECT 1 FROM control.assignment assigned WHERE assigned.participant_id=participant
-        AND assigned.assignment_id=CASE WHEN (plan->>'assignmentId') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN (plan->>'assignmentId')::uuid ELSE NULL::uuid END)) THEN CONTINUE matched_receipt; END IF;
-         IF (EXISTS(SELECT 1 FROM control.identity_envelope_activation activated WHERE activated.participant_id=participant
-        AND activated.envelope_id=CASE WHEN (plan->>'envelopeId') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN (plan->>'envelopeId')::uuid ELSE NULL::uuid END)) THEN CONTINUE matched_receipt; END IF;
-         IF (EXISTS(SELECT 1 FROM control.mutation_candidate prior_activation
+     AND p.intent_digest=original.intent_digest AND p.verified_at<=original.activated_at)=4
+   AND jsonb_array_length(r.candidate->'administrators')=2
+   AND jsonb_array_length(fresh.document#>'{source,pendingExpiry,administrators}')=2
+   AND NOT EXISTS(SELECT 1 FROM jsonb_array_elements(r.candidate->'administrators') WITH ORDINALITY old_admin(plan,n)
+    LEFT JOIN LATERAL(SELECT fresh.document#>'{source,pendingExpiry,administrators}'->(old_admin.n-1)::integer AS declared) witness ON true
+    WHERE (plan#>>'{usable,validUntilNs}')::numeric>floor(extract(epoch FROM clock_timestamp())*1000000000)
+      OR (plan#>>'{grantable,validUntilNs}')::numeric>floor(extract(epoch FROM clock_timestamp())*1000000000)
+      OR witness.declared->>'principalId' IS DISTINCT FROM plan->>'principalId'
+      OR witness.declared->>'envelopeId' IS DISTINCT FROM plan->>'envelopeId'
+      OR witness.declared->>'assignmentId' IS DISTINCT FROM plan->>'assignmentId'
+      OR EXISTS(SELECT 1 FROM control.assignment assigned WHERE assigned.participant_id=participant
+        AND assigned.assignment_id=CASE WHEN (plan->>'assignmentId') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN (plan->>'assignmentId')::uuid ELSE NULL::uuid END)
+      OR EXISTS(SELECT 1 FROM control.identity_envelope_activation activated WHERE activated.participant_id=participant
+        AND activated.envelope_id=CASE WHEN (plan->>'envelopeId') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN (plan->>'envelopeId')::uuid ELSE NULL::uuid END)
+      OR EXISTS(SELECT 1 FROM control.mutation_candidate prior_activation
         JOIN control.idempotency_record attempted ON attempted.participant_id=prior_activation.participant_id
           AND attempted.privacy_domain_id=prior_activation.privacy_domain_id
           AND attempted.catalog_operation_id=prior_activation.catalog_operation_id
           AND attempted.idempotency_key=prior_activation.idempotency_key
         WHERE prior_activation.participant_id=participant AND prior_activation.privacy_domain_id=fresh.privacy_domain_id
           AND prior_activation.resource_id=CASE WHEN (plan->>'envelopeId') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN (plan->>'envelopeId')::uuid ELSE NULL::uuid END
-          AND prior_activation.catalog_operation_id='ID-OP-ENVELOPE-ACTIVATE')) THEN CONTINUE matched_receipt; END IF;
-         CASE witness.declared#>>'{effect,state}'
-         WHEN 'ABSENT' THEN
-          IF (EXISTS(SELECT 1 FROM control.authority_envelope e WHERE e.participant_id=participant
-          AND e.authority_envelope_id=CASE WHEN (plan->>'envelopeId') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN (plan->>'envelopeId')::uuid ELSE NULL::uuid END)) THEN CONTINUE matched_receipt; END IF;
-          IF (EXISTS(SELECT 1 FROM control.identity_envelope_proposal p WHERE p.participant_id=participant
-          AND p.envelope_id=CASE WHEN (plan->>'envelopeId') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN (plan->>'envelopeId')::uuid ELSE NULL::uuid END)) THEN CONTINUE matched_receipt; END IF;
-          IF (EXISTS(SELECT 1 FROM control.mutation_candidate pending WHERE pending.participant_id=participant
-          AND pending.privacy_domain_id=fresh.privacy_domain_id AND pending.resource_id=CASE WHEN (plan->>'envelopeId') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN (plan->>'envelopeId')::uuid ELSE NULL::uuid END)) THEN CONTINUE matched_receipt; END IF;
-         WHEN 'APPROVED_PROPOSAL' THEN
-          approved_proposal_matched:=false;
-          <<proposal_match>>
-          FOR p IN SELECT p.* FROM control.identity_envelope_proposal p WHERE p.participant_id=participant AND p.privacy_domain_id=fresh.privacy_domain_id AND p.envelope_id=CASE WHEN (plan->>'envelopeId') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN (plan->>'envelopeId')::uuid ELSE NULL::uuid END LOOP
-           FOR e IN SELECT e.* FROM control.authority_envelope e WHERE e.participant_id=p.participant_id AND e.authority_envelope_id=p.envelope_id LOOP
-            FOR created IN SELECT created.* FROM control.mutation_candidate created WHERE created.participant_id=p.participant_id AND created.privacy_domain_id=p.privacy_domain_id
+          AND prior_activation.catalog_operation_id='ID-OP-ENVELOPE-ACTIVATE')
+      OR CASE witness.declared#>>'{effect,state}'
+       WHEN 'ABSENT' THEN EXISTS(SELECT 1 FROM control.authority_envelope e WHERE e.participant_id=participant
+          AND e.authority_envelope_id=CASE WHEN (plan->>'envelopeId') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN (plan->>'envelopeId')::uuid ELSE NULL::uuid END)
+        OR EXISTS(SELECT 1 FROM control.identity_envelope_proposal p WHERE p.participant_id=participant
+          AND p.envelope_id=CASE WHEN (plan->>'envelopeId') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN (plan->>'envelopeId')::uuid ELSE NULL::uuid END)
+        OR EXISTS(SELECT 1 FROM control.mutation_candidate pending WHERE pending.participant_id=participant
+          AND pending.privacy_domain_id=fresh.privacy_domain_id AND pending.resource_id=CASE WHEN (plan->>'envelopeId') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN (plan->>'envelopeId')::uuid ELSE NULL::uuid END)
+       WHEN 'APPROVED_PROPOSAL' THEN NOT EXISTS(
+        SELECT 1 FROM control.identity_envelope_proposal p
+        JOIN control.authority_envelope e ON e.participant_id=p.participant_id AND e.authority_envelope_id=p.envelope_id
+  JOIN control.mutation_candidate created ON created.participant_id=p.participant_id AND created.privacy_domain_id=p.privacy_domain_id
    AND created.mutation_candidate_id=p.create_candidate_id AND created.resource_id=p.envelope_id
    AND created.catalog_operation_id='ID-OP-ENVELOPE-CREATE' AND created.action_intent_id='ACT-PARTICIPANTS_UPDATE_RESOURCE-V1'
    AND created.state='CONSUMED' AND created.consumed_operation_id=p.create_operation_id AND created.maker_principal_id=p.maker_principal_id
-   AND created.expected_revision=0 AND created.candidate_digest=sha256(convert_to(openpc.signing_canonical_json(created.candidate_document),'UTF8')) LOOP
-             FOR issuing IN SELECT issuing.* FROM control.authority_envelope issuing WHERE issuing.participant_id=created.participant_id
-   AND issuing.authority_envelope_id=created.maker_authority_envelope_id AND issuing.representation='RECOVERY_V1' LOOP
-              FOR historical_case IN SELECT historical_case.* FROM control.platform_recovery_case historical_case WHERE historical_case.participant_id=issuing.participant_id
-   AND historical_case.privacy_domain_id=p.privacy_domain_id AND historical_case.recovery_id=issuing.recovery_case_id LOOP
-               FOR creation_approval IN SELECT creation_approval.* FROM control.approval_request creation_approval WHERE creation_approval.participant_id=created.participant_id
+   AND created.expected_revision=0 AND created.candidate_digest=sha256(convert_to(openpc.signing_canonical_json(created.candidate_document),'UTF8'))
+  JOIN control.authority_envelope issuing ON issuing.participant_id=created.participant_id
+   AND issuing.authority_envelope_id=created.maker_authority_envelope_id AND issuing.representation='RECOVERY_V1'
+  JOIN control.platform_recovery_case historical_case ON historical_case.participant_id=issuing.participant_id
+   AND historical_case.privacy_domain_id=p.privacy_domain_id AND historical_case.recovery_id=issuing.recovery_case_id
+  JOIN control.approval_request creation_approval ON creation_approval.participant_id=created.participant_id
    AND creation_approval.privacy_domain_id=created.privacy_domain_id AND creation_approval.approval_request_id=p.create_approval_id
    AND creation_approval.subject_type='CONFIGURATION_CANDIDATE' AND creation_approval.subject_id=created.mutation_candidate_id
    AND creation_approval.subject_digest=created.candidate_digest AND creation_approval.subject_version=0
    AND creation_approval.action_intent_id=created.action_intent_id AND creation_approval.maker_principal_id=created.maker_principal_id
-   AND creation_approval.state='APPROVED' AND creation_approval.checker_principal_id<>created.maker_principal_id LOOP
-                FOR creation_evidence IN SELECT creation_evidence.* FROM control.mutation_evidence creation_evidence WHERE creation_evidence.participant_id=created.participant_id
+   AND creation_approval.state='APPROVED' AND creation_approval.checker_principal_id<>created.maker_principal_id
+  JOIN control.mutation_evidence creation_evidence ON creation_evidence.participant_id=created.participant_id
    AND creation_evidence.privacy_domain_id=created.privacy_domain_id AND creation_evidence.operation_id=created.consumed_operation_id
    AND creation_evidence.catalog_operation_id=created.catalog_operation_id AND creation_evidence.action_intent_id=created.action_intent_id
    AND creation_evidence.principal_id=created.maker_principal_id AND creation_evidence.approval_request_id=p.create_approval_id
    AND creation_evidence.checker_principal_id=creation_approval.checker_principal_id
    AND creation_evidence.aggregate_type='authority-envelope' AND creation_evidence.aggregate_id=p.envelope_id
    AND creation_evidence.candidate_digest=created.candidate_digest AND creation_evidence.evidence_digest=sha256(creation_evidence.evidence_cbor)
-   AND octet_length(creation_evidence.cose_sign1)>0 AND creation_evidence.webauthn_assertion_binding_digest IS NOT NULL LOOP
-                 FOR creation_receipt IN SELECT creation_receipt.* FROM control.idempotency_record creation_receipt WHERE creation_receipt.participant_id=created.participant_id
+   AND octet_length(creation_evidence.cose_sign1)>0 AND creation_evidence.webauthn_assertion_binding_digest IS NOT NULL
+  JOIN control.idempotency_record creation_receipt ON creation_receipt.participant_id=created.participant_id
    AND creation_receipt.privacy_domain_id=created.privacy_domain_id AND creation_receipt.operation_id=created.consumed_operation_id
    AND creation_receipt.principal_id=created.maker_principal_id AND creation_receipt.action_intent_id=created.action_intent_id
    AND creation_receipt.catalog_operation_id=created.catalog_operation_id AND creation_receipt.idempotency_key=created.idempotency_key
@@ -627,100 +509,60 @@ FOR fresh IN SELECT fresh.* FROM control.platform_recovery_enrollment fresh WHER
    AND creation_receipt.terminal_state='COMMITTED' AND creation_receipt.result_payload->>'id'=p.envelope_id::text
    AND creation_receipt.result_payload->>'participantId'=p.target_participant_id::text
    AND creation_receipt.result_payload->>'semanticDigest'='sha256:'||encode(p.proposal_digest,'hex')
-   AND creation_receipt.webauthn_assertion_binding_digest=creation_evidence.webauthn_assertion_binding_digest LOOP
-                  FOR activation IN SELECT activation.* FROM control.mutation_candidate activation WHERE activation.participant_id=p.participant_id AND activation.privacy_domain_id=p.privacy_domain_id
+   AND creation_receipt.webauthn_assertion_binding_digest=creation_evidence.webauthn_assertion_binding_digest
+        JOIN control.mutation_candidate activation ON activation.participant_id=p.participant_id AND activation.privacy_domain_id=p.privacy_domain_id
           AND activation.mutation_candidate_id=CASE WHEN (witness.declared#>>'{effect,activationCandidateId}') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN (witness.declared#>>'{effect,activationCandidateId}')::uuid ELSE NULL::uuid END
           AND activation.resource_id=p.envelope_id AND activation.catalog_operation_id='ID-OP-ENVELOPE-ACTIVATE'
           AND activation.action_intent_id='ACT-PARTICIPANT_ACTIVATE_CONTEXT-V1' AND activation.consumed_operation_id IS NULL
           AND activation.state IN ('APPROVAL_REQUESTED','APPROVED') AND activation.attempt::text=witness.declared#>>'{effect,activationAttempt}'
           AND 'sha256:'||encode(activation.candidate_digest,'hex')=witness.declared#>>'{effect,activationCandidateDigest}'
           AND NOT EXISTS(SELECT 1 FROM control.mutation_candidate later WHERE later.participant_id=activation.participant_id
-            AND later.privacy_domain_id=activation.privacy_domain_id AND later.predecessor_candidate_id=activation.mutation_candidate_id) LOOP
-                   <<proposal_receipt>>
-                   FOR activation_approval IN SELECT activation_approval.* FROM control.approval_request activation_approval WHERE activation_approval.participant_id=activation.participant_id
+            AND later.privacy_domain_id=activation.privacy_domain_id AND later.predecessor_candidate_id=activation.mutation_candidate_id)
+        JOIN control.approval_request activation_approval ON activation_approval.participant_id=activation.participant_id
           AND activation_approval.privacy_domain_id=activation.privacy_domain_id AND activation_approval.subject_id=activation.mutation_candidate_id
           AND activation_approval.subject_digest=activation.candidate_digest
           AND activation_approval.approval_request_id=CASE WHEN (witness.declared#>>'{effect,activationApprovalId}') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN (witness.declared#>>'{effect,activationApprovalId}')::uuid ELSE NULL::uuid END
-          AND activation_approval.state IN ('OPEN','APPROVED') LOOP
-                    IF (p.participant_id=participant) IS NOT TRUE THEN CONTINUE proposal_receipt; END IF;
-                    IF (p.privacy_domain_id=fresh.privacy_domain_id) IS NOT TRUE THEN CONTINUE proposal_receipt; END IF;
-                    IF (p.envelope_id=CASE WHEN (plan->>'envelopeId') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN (plan->>'envelopeId')::uuid ELSE NULL::uuid END) IS NOT TRUE THEN CONTINUE proposal_receipt; END IF;
-                    IF (p.envelope_id=CASE WHEN (witness.declared#>>'{effect,proposalEnvelopeId}') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN (witness.declared#>>'{effect,proposalEnvelopeId}')::uuid ELSE NULL::uuid END) IS NOT TRUE THEN CONTINUE proposal_receipt; END IF;
-                    IF (p.target_participant_id=participant) IS NOT TRUE THEN CONTINUE proposal_receipt; END IF;
-                    IF (p.maker_principal_id=created.maker_principal_id) IS NOT TRUE THEN CONTINUE proposal_receipt; END IF;
-                    IF (historical_case.recovery_id=original.recovery_id) IS NOT TRUE THEN CONTINUE proposal_receipt; END IF;
-                    IF (EXISTS(SELECT 1 FROM jsonb_array_elements(historical_case.lease_bindings) binding
+          AND activation_approval.state IN ('OPEN','APPROVED')
+        WHERE p.participant_id=participant AND p.privacy_domain_id=fresh.privacy_domain_id AND p.envelope_id=CASE WHEN (plan->>'envelopeId') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN (plan->>'envelopeId')::uuid ELSE NULL::uuid END
+          AND p.envelope_id=CASE WHEN (witness.declared#>>'{effect,proposalEnvelopeId}') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN (witness.declared#>>'{effect,proposalEnvelopeId}')::uuid ELSE NULL::uuid END
+          AND p.target_participant_id=participant AND p.maker_principal_id=created.maker_principal_id
+          AND historical_case.recovery_id=original.recovery_id
+          AND EXISTS(SELECT 1 FROM jsonb_array_elements(historical_case.lease_bindings) binding
             WHERE binding->>'envelopeId'=created.maker_authority_envelope_id::text
               AND binding->>'assignmentId'=created.maker_assignment_id::text
               AND binding->>'principalId'=created.maker_principal_id::text
-              AND binding->>'principalEpoch'=created.maker_principal_epoch::text)) IS NOT TRUE THEN CONTINUE proposal_receipt; END IF;
-                    IF (EXISTS(SELECT 1 FROM control.outbox_event creation_event
+              AND binding->>'principalEpoch'=created.maker_principal_epoch::text)
+          AND EXISTS(SELECT 1 FROM control.outbox_event creation_event
             WHERE creation_event.participant_id=creation_evidence.participant_id
               AND creation_event.privacy_domain_id=creation_evidence.privacy_domain_id
               AND creation_event.aggregate_type=creation_evidence.aggregate_type AND creation_event.aggregate_id=creation_evidence.aggregate_id
               AND creation_event.payload_cbor=creation_evidence.evidence_cbor AND creation_event.payload_digest=creation_evidence.evidence_digest
               AND creation_event.cose_sign1=creation_evidence.cose_sign1
-              AND creation_event.webauthn_assertion_binding_digest=creation_evidence.webauthn_assertion_binding_digest)) IS NOT TRUE THEN CONTINUE proposal_receipt; END IF;
-                    IF (p.state='APPROVED') IS NOT TRUE THEN CONTINUE proposal_receipt; END IF;
-                    IF (p.row_version=3) IS NOT TRUE THEN CONTINUE proposal_receipt; END IF;
-                    IF (witness.declared#>>'{effect,proposalRevision}'='3') IS NOT TRUE THEN CONTINUE proposal_receipt; END IF;
-                    IF (p.proposal_digest=sha256(p.proposal_cbor)) IS NOT TRUE THEN CONTINUE proposal_receipt; END IF;
-                    IF ('sha256:'||encode(p.proposal_digest,'hex')=witness.declared#>>'{effect,proposalDigest}') IS NOT TRUE THEN CONTINUE proposal_receipt; END IF;
-                    IF (p.create_candidate_id=CASE WHEN (witness.declared#>>'{effect,createCandidateId}') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN (witness.declared#>>'{effect,createCandidateId}')::uuid ELSE NULL::uuid END) IS NOT TRUE THEN CONTINUE proposal_receipt; END IF;
-                    IF (p.create_operation_id=CASE WHEN (witness.declared#>>'{effect,createOperationId}') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN (witness.declared#>>'{effect,createOperationId}')::uuid ELSE NULL::uuid END) IS NOT TRUE THEN CONTINUE proposal_receipt; END IF;
-                    IF (p.create_approval_id=CASE WHEN (witness.declared#>>'{effect,createApprovalId}') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN (witness.declared#>>'{effect,createApprovalId}')::uuid ELSE NULL::uuid END) IS NOT TRUE THEN CONTINUE proposal_receipt; END IF;
-                    IF (created.candidate_document->>'platformScopeReplacementId'=r.replacement_id::text) IS NOT TRUE THEN CONTINUE proposal_receipt; END IF;
-                    IF (created.candidate_document->'usable'=plan->'usable') IS NOT TRUE THEN CONTINUE proposal_receipt; END IF;
-                    IF (created.candidate_document->'grantable'=plan->'grantable') IS NOT TRUE THEN CONTINUE proposal_receipt; END IF;
-                    IF (e.state='APPROVED') IS NOT TRUE THEN CONTINUE proposal_receipt; END IF;
-                    IF (e.representation='TYPED_V1') IS NOT TRUE THEN CONTINUE proposal_receipt; END IF;
-                    IF (e.row_version=3) IS NOT TRUE THEN CONTINUE proposal_receipt; END IF;
-                    IF (e.semantic_cbor=p.proposal_cbor) IS NOT TRUE THEN CONTINUE proposal_receipt; END IF;
-                    IF (e.semantic_digest=p.proposal_digest) IS NOT TRUE THEN CONTINUE proposal_receipt; END IF;
-                    IF (e.platform_context_id=r.platform_context_id) IS NOT TRUE THEN CONTINUE proposal_receipt; END IF;
-                    IF (e.platform_authority_epoch=r.predecessor_epoch+1) IS NOT TRUE THEN CONTINUE proposal_receipt; END IF;
-                    IF (e.valid_until<=clock_timestamp()) IS NOT TRUE THEN CONTINUE proposal_receipt; END IF;
-                    IF (cardinality(e.runtime_capability_ids)=0) IS NOT TRUE THEN CONTINUE proposal_receipt; END IF;
-                    IF (e.onward_delegation_depth=0) IS NOT TRUE THEN CONTINUE proposal_receipt; END IF;
-                    IF (e.maker_checker_required) IS NOT TRUE THEN CONTINUE proposal_receipt; END IF;
-                    IF (e.step_up_required) IS NOT TRUE THEN CONTINUE proposal_receipt; END IF;
-                    IF (NOT EXISTS(SELECT 1 FROM control.mutation_candidate effect WHERE effect.participant_id=p.participant_id
+              AND creation_event.webauthn_assertion_binding_digest=creation_evidence.webauthn_assertion_binding_digest)
+          AND p.state='APPROVED' AND p.row_version=3 AND witness.declared#>>'{effect,proposalRevision}'='3'
+          AND p.proposal_digest=sha256(p.proposal_cbor) AND 'sha256:'||encode(p.proposal_digest,'hex')=witness.declared#>>'{effect,proposalDigest}'
+          AND p.create_candidate_id=CASE WHEN (witness.declared#>>'{effect,createCandidateId}') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN (witness.declared#>>'{effect,createCandidateId}')::uuid ELSE NULL::uuid END
+          AND p.create_operation_id=CASE WHEN (witness.declared#>>'{effect,createOperationId}') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN (witness.declared#>>'{effect,createOperationId}')::uuid ELSE NULL::uuid END
+          AND p.create_approval_id=CASE WHEN (witness.declared#>>'{effect,createApprovalId}') ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN (witness.declared#>>'{effect,createApprovalId}')::uuid ELSE NULL::uuid END
+          AND created.candidate_document->>'platformScopeReplacementId'=r.replacement_id::text
+          AND created.candidate_document->'usable'=plan->'usable' AND created.candidate_document->'grantable'=plan->'grantable'
+          AND e.state='APPROVED' AND e.representation='TYPED_V1' AND e.row_version=3 AND e.semantic_cbor=p.proposal_cbor
+          AND e.semantic_digest=p.proposal_digest AND e.platform_context_id=r.platform_context_id
+          AND e.platform_authority_epoch=r.predecessor_epoch+1 AND e.valid_until<=clock_timestamp()
+          AND cardinality(e.runtime_capability_ids)=0 AND e.onward_delegation_depth=0 AND e.maker_checker_required AND e.step_up_required
+          AND NOT EXISTS(SELECT 1 FROM control.mutation_candidate effect WHERE effect.participant_id=p.participant_id
             AND effect.privacy_domain_id=p.privacy_domain_id AND effect.resource_id=p.envelope_id
-            AND effect.catalog_operation_id='ID-OP-ENVELOPE-ACTIVATE' AND effect.consumed_operation_id IS NOT NULL)) IS NOT TRUE THEN CONTINUE proposal_receipt; END IF;
-                    approved_proposal_matched:=true; EXIT proposal_match;
-                   END LOOP;
-                  END LOOP;
-                 END LOOP;
-                END LOOP;
-               END LOOP;
-              END LOOP;
-             END LOOP;
-            END LOOP;
-           END LOOP;
-          END LOOP;
-          IF NOT approved_proposal_matched THEN CONTINUE matched_receipt; END IF;
-         ELSE CONTINUE matched_receipt;
-         END CASE;
-        END LOOP;
-        IF ((SELECT count(*) FROM jsonb_array_elements(fresh.document#>'{source,pendingExpiry,administrators}') declared
-      WHERE declared#>>'{effect,state}'='APPROVED_PROPOSAL')=1) IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (((r.candidate#>>'{successorScope,validUntilNs}')::numeric>=floor(extract(epoch FROM fresh.valid_until)*1000000000)
-     OR openpc.platform_scope_pending_root_bridge_current(r,fresh.root_epoch,fresh.root_revision,fresh.root_digest))) IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        IF (EXISTS(SELECT 1 FROM control.root_expiry_recovery_scope parent
+            AND effect.catalog_operation_id='ID-OP-ENVELOPE-ACTIVATE' AND effect.consumed_operation_id IS NOT NULL)
+       ) ELSE true END)
+   AND (SELECT count(*) FROM jsonb_array_elements(fresh.document#>'{source,pendingExpiry,administrators}') declared
+      WHERE declared#>>'{effect,state}'='APPROVED_PROPOSAL')=1
+   AND ((r.candidate#>>'{successorScope,validUntilNs}')::numeric>=floor(extract(epoch FROM fresh.valid_until)*1000000000)
+     OR openpc.platform_scope_pending_root_bridge_current(r,fresh.root_epoch,fresh.root_revision,fresh.root_digest))
+   AND EXISTS(SELECT 1 FROM control.root_expiry_recovery_scope parent
       WHERE parent.platform_context_id=fresh.platform_context_id AND parent.platform_authority_epoch=fresh.root_epoch
        AND parent.admission_digest=fresh.root_digest
-       AND (openpc.business_cbor(parent.scope_cbor)->>'4')::numeric>=floor(extract(epoch FROM fresh.valid_until)*1000000000))) IS NOT TRUE THEN CONTINUE matched_receipt; END IF;
-        RETURN true;
-       END LOOP;
-      END LOOP;
-     END LOOP;
-    END LOOP;
-   END LOOP;
-  END LOOP;
- END LOOP;
-END LOOP;
-RETURN false;
-END;
+       AND (openpc.business_cbor(parent.scope_cbor)->>'4')::numeric>=floor(extract(epoch FROM fresh.valid_until)*1000000000))
+ )
 $$;
 REVOKE ALL ON FUNCTION openpc.platform_recovery_pending_expiry_source_current(uuid,uuid,jsonb,jsonb) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION openpc.platform_recovery_pending_expiry_source_current(uuid,uuid,jsonb,jsonb)
@@ -729,8 +571,6 @@ GRANT EXECUTE ON FUNCTION openpc.platform_recovery_pending_expiry_source_current
 -- A separate prospective case may adopt exactly one expired unconsumed
 -- PREPARE intent. Historical custody is data, never a resurrected grant.
 -- Historical signed receipts prove provenance, never a renewed grant.
-${platformRecoveryClosedApprovalLinkSql}
-
 CREATE OR REPLACE FUNCTION openpc.platform_recovery_pending_approval_history_current(
  p_participant uuid,p_enrollment uuid,p_recovery uuid,p_candidate uuid,p_approval uuid,p_receiving uuid)
 RETURNS boolean LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,control SET row_security=on AS $$
@@ -739,7 +579,7 @@ DECLARE source control.platform_recovery_enrollment; history control.platform_re
  visited_cases uuid[]:=ARRAY[]::uuid[]; visited_candidates uuid[]:=ARRAY[]::uuid[];
  later_candidate uuid; later_from timestamptz; later_witness jsonb; witness jsonb;
  selected_recovery uuid:=p_recovery; selected_candidate uuid:=p_candidate; selected_approval uuid:=p_approval;
- children integer; hop integer; closed jsonb; historical_enrollment uuid;
+ children integer; hop integer;
 BEGIN
  PERFORM openpc.assert_request_context(true);
  IF NOT openpc.matches_participant(p_participant)
@@ -749,12 +589,6 @@ BEGIN
    AND e.enrollment_id=p_enrollment AND e.source_purpose='PENDING_ADMINISTRATION_EXPIRY_RECOVERY'
    AND e.document->>'schemaVersion'='4' AND e.state='ACTIVE'
    AND e.valid_from<=clock_timestamp() AND e.valid_until>clock_timestamp();
- closed:=source.document#>'{source,closedApproval}';
- historical_enrollment:=CASE WHEN closed IS NULL THEN p_enrollment ELSE (closed->>'enrollmentId')::uuid END;
- IF closed IS NOT NULL AND (closed#>>'{approval,candidateId}' IS DISTINCT FROM p_candidate::text
-   OR closed#>>'{approval,approvalId}' IS DISTINCT FROM p_approval::text
-   OR openpc.platform_recovery_closed_approval_link_current(p_participant,p_enrollment,p_recovery) IS DISTINCT FROM true)
- THEN RETURN false; END IF;
  FOR hop IN 1..32 LOOP
   IF selected_recovery=ANY(visited_cases) OR selected_candidate=ANY(visited_candidates)
    OR selected_recovery=p_receiving THEN RETURN false; END IF;
@@ -762,16 +596,16 @@ BEGIN
   visited_candidates:=array_append(visited_candidates,selected_candidate);
   SELECT * INTO STRICT history FROM control.platform_recovery_case c
    WHERE c.participant_id=p_participant AND c.privacy_domain_id=source.privacy_domain_id
-    AND c.enrollment_id=historical_enrollment AND c.recovery_id=selected_recovery;
+    AND c.enrollment_id=p_enrollment AND c.recovery_id=selected_recovery;
   SELECT * INTO STRICT candidate FROM control.mutation_candidate m
    WHERE m.participant_id=p_participant AND m.privacy_domain_id=source.privacy_domain_id
     AND m.mutation_candidate_id=selected_candidate;
   SELECT * INTO STRICT approval FROM control.approval_request a
    WHERE a.participant_id=p_participant AND a.privacy_domain_id=source.privacy_domain_id
     AND a.approval_request_id=selected_approval;
-  IF (closed IS NULL AND (history.state IS DISTINCT FROM 'EXPIRED' OR history.valid_until>clock_timestamp()
+  IF history.state IS DISTINCT FROM 'EXPIRED' OR history.valid_until>clock_timestamp()
    OR (later_from IS NOT NULL AND history.valid_until>later_from)
-   OR history.enrollment_revision<>source.row_version OR history.enrollment_digest<>source.document_digest))
+   OR history.enrollment_revision<>source.row_version OR history.enrollment_digest<>source.document_digest
    OR history.intent->'pendingExpiry' IS DISTINCT FROM source.document#>'{source,pendingExpiry}'
    OR history.intent ? 'continuation' OR history.intent ? 'supersession'
    OR history.intent_digest<>sha256(convert_to(openpc.signing_canonical_json(history.intent),'UTF8'))
@@ -820,7 +654,6 @@ BEGIN
    'candidateDigest','sha256:'||encode(candidate.candidate_digest,'hex'),
    'businessKey',candidate.idempotency_key,'attempt',candidate.attempt::text);
   IF later_witness IS NOT NULL AND later_witness IS DISTINCT FROM witness THEN RETURN false; END IF;
-  IF closed IS NOT NULL AND closed->'approval' IS DISTINCT FROM witness THEN RETURN false; END IF;
   SELECT count(*) INTO children FROM control.mutation_candidate child WHERE child.participant_id=p_participant
    AND child.privacy_domain_id=source.privacy_domain_id AND child.predecessor_candidate_id=candidate.mutation_candidate_id;
   IF children>1 OR (later_candidate IS NOT NULL AND (children<>1 OR NOT EXISTS(
@@ -834,10 +667,6 @@ BEGIN
      AND child.predecessor_candidate_id=candidate.mutation_candidate_id
      AND receiving.representation='RECOVERY_V1' AND receiving.recovery_case_id=p_receiving)))
   THEN RETURN false; END IF;
-  IF closed IS NOT NULL THEN
-   RETURN NOT (history.intent ? 'approvalContinuation') AND candidate.predecessor_candidate_id IS NULL
-    AND candidate.predecessor_approval_id IS NULL AND candidate.resume_operation_id IS NULL AND candidate.attempt=1;
-  END IF;
   IF NOT (history.intent ? 'approvalContinuation') THEN
    RETURN candidate.predecessor_candidate_id IS NULL AND candidate.predecessor_approval_id IS NULL
     AND candidate.resume_operation_id IS NULL AND candidate.attempt=1
@@ -916,32 +745,23 @@ REVOKE ALL ON FUNCTION openpc.platform_recovery_pending_approval_history_current
 GRANT EXECUTE ON FUNCTION openpc.platform_recovery_pending_approval_history_current(uuid,uuid,uuid,uuid,uuid,uuid)
  TO openpc_control_owner,openpc_control_runtime,openpc_control_platform_runtime;
 
-${platformRecoveryClosedApprovalSourceSql}
-
 CREATE OR REPLACE FUNCTION openpc.platform_recovery_pending_approval_current(participant uuid,enrollment uuid,p_intent jsonb)
 RETURNS boolean LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,control SET row_security=on AS $$
 DECLARE previous control.platform_recovery_case; original control.mutation_candidate;
  approval control.approval_request; child control.mutation_candidate; witness jsonb;
- fresh_from timestamptz; fresh_until timestamptz; descendants integer; closed jsonb;
+ fresh_from timestamptz; fresh_until timestamptz; descendants integer;
 BEGIN
  PERFORM openpc.assert_request_context(true);
  IF NOT openpc.matches_participant(participant) OR NOT (p_intent ? 'pendingExpiry')
   OR p_intent ? 'continuation' OR p_intent ? 'supersession'
   OR current_setting('openpc.local_qa_runtime',true) IS DISTINCT FROM '1' THEN RETURN false; END IF;
- SELECT e.document#>'{source,closedApproval}' INTO STRICT closed FROM control.platform_recovery_enrollment e
-  WHERE e.participant_id=participant AND e.privacy_domain_id=openpc.current_privacy_domain_id() AND e.enrollment_id=enrollment;
  SELECT * INTO STRICT previous FROM control.platform_recovery_case c
   WHERE c.participant_id=participant AND c.privacy_domain_id=openpc.current_privacy_domain_id()
-   AND c.enrollment_id=CASE WHEN closed IS NULL THEN enrollment ELSE (closed->>'enrollmentId')::uuid END
-   AND c.recovery_id::text=p_intent#>>'{approvalContinuation,recoveryId}'
-   AND ((closed IS NULL AND c.state='EXPIRED' AND c.valid_until<=clock_timestamp())
-     OR (closed IS NOT NULL AND openpc.platform_recovery_closed_approval_link_current(participant,enrollment,c.recovery_id)))
+   AND c.enrollment_id=enrollment AND c.recovery_id::text=p_intent#>>'{approvalContinuation,recoveryId}'
+   AND c.state='EXPIRED' AND c.valid_until<=clock_timestamp()
    AND c.intent ? 'pendingExpiry';
  fresh_from:=(p_intent->>'validFrom')::timestamptz; fresh_until:=(p_intent->>'validUntil')::timestamptz;
- IF previous.recovery_id::text=p_intent->>'recoveryId'
-  OR (CASE WHEN closed IS NULL THEN previous.valid_until ELSE previous.updated_at END)>fresh_from
-  OR (CASE WHEN closed IS NULL THEN p_intent ? 'closedApprovalSourceDigest'
-    ELSE p_intent->>'closedApprovalSourceDigest' IS DISTINCT FROM 'sha256:'||encode(sha256(convert_to(openpc.signing_canonical_json(closed),'UTF8')),'hex') END)
+ IF previous.recovery_id::text=p_intent->>'recoveryId' OR previous.valid_until>fresh_from
   OR p_intent->'preparation' IS DISTINCT FROM previous.intent->'preparation'
   OR p_intent->'pendingExpiry' IS DISTINCT FROM previous.intent->'pendingExpiry'
   OR fresh_until<=fresh_from OR fresh_until<=clock_timestamp()
@@ -954,7 +774,7 @@ BEGIN
      AND e.source_purpose='PENDING_ADMINISTRATION_EXPIRY_RECOVERY' AND e.document->>'schemaVersion'='4'
      AND e.document->>'assurance'='LOCAL_QA_VIRTUAL_AUTHENTICATOR'
      AND e.state='ACTIVE' AND e.valid_from<=fresh_from AND e.valid_until>=fresh_until
-     AND (closed IS NOT NULL OR (e.row_version=previous.enrollment_revision AND e.document_digest=previous.enrollment_digest))
+     AND e.row_version=previous.enrollment_revision AND e.document_digest=previous.enrollment_digest
      AND p_intent->>'enrollmentRevision'=e.row_version::text
      AND p_intent->>'enrollmentDigest'='sha256:'||encode(e.document_digest,'hex')
      AND NOT EXISTS(SELECT 1 FROM jsonb_array_elements(e.document#>'{source,originalAdministrators}') a
@@ -1066,9 +886,6 @@ DECLARE source control.platform_recovery_enrollment; original control.platform_s
  from_ns numeric; until_ns numeric; parent_until numeric; administrator_ms numeric;
 BEGIN
  PERFORM openpc.assert_request_context(true);
- IF intent#>>'{pendingExpiry,schemaVersion}'='2' AND (intent ? 'approvalContinuation' OR intent ? 'closedApprovalSourceDigest') THEN
-  RETURN false;
- END IF;
  IF intent ? 'approvalContinuation' THEN
   RETURN openpc.platform_recovery_pending_approval_current(participant,enrollment,intent);
  END IF;
@@ -1147,25 +964,12 @@ CREATE OR REPLACE FUNCTION openpc.require_platform_recovery_continuation_enrollm
 RETURNS trigger LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $$
 DECLARE original_preparation jsonb;
 BEGIN
- IF NEW.source_purpose='ROOT_EXPIRY_RECOVERY' AND NEW.document ? 'uneffectedPredecessor' THEN
-  SELECT c.intent->'preparation' INTO STRICT original_preparation FROM control.platform_recovery_case c
-   WHERE c.participant_id=NEW.participant_id AND c.privacy_domain_id=NEW.privacy_domain_id
-    AND c.recovery_id::text=NEW.document#>>'{uneffectedPredecessor,recoveryId}'
-    AND c.enrollment_id::text=NEW.document#>>'{uneffectedPredecessor,enrollmentId}';
-  IF openpc.platform_recovery_uneffected_source_current(NEW.participant_id,NEW.enrollment_id,
-    NEW.document->'uneffectedPredecessor',original_preparation) IS DISTINCT FROM true
-  THEN RAISE EXCEPTION 'PC-AUTH-0005-PLATFORM-RECOVERY'; END IF;
-  RETURN NULL;
- END IF;
  IF NEW.source_purpose NOT IN ('ROOT_EXPIRY_RECOVERY_CONTINUATION','PENDING_ADMINISTRATION_EXPIRY_RECOVERY') THEN RETURN NULL; END IF;
  SELECT c.intent->'preparation' INTO STRICT original_preparation FROM control.platform_recovery_case c
   WHERE c.participant_id=NEW.participant_id AND c.privacy_domain_id=NEW.privacy_domain_id
    AND c.recovery_id::text=coalesce(NEW.document#>>'{source,continuation,recoveryId}',NEW.document#>>'{source,pendingExpiry,preparation,recoveryId}')
    AND c.enrollment_id::text=coalesce(NEW.document#>>'{source,continuation,enrollmentId}',NEW.document#>>'{source,pendingExpiry,preparation,enrollmentId}');
  IF NEW.source_purpose='PENDING_ADMINISTRATION_EXPIRY_RECOVERY' THEN
-  IF NEW.document#>'{source}' ? 'closedApproval' AND
-    openpc.platform_recovery_closed_approval_source_current(NEW.participant_id,NEW.enrollment_id,null::uuid) IS DISTINCT FROM true
-  THEN RAISE EXCEPTION 'PC-AUTH-0005-PLATFORM-RECOVERY'; END IF;
   IF openpc.platform_recovery_pending_expiry_source_current(NEW.participant_id,NEW.enrollment_id,
     NEW.document#>'{source,pendingExpiry,preparation}',original_preparation) IS DISTINCT FROM true
   THEN RAISE EXCEPTION 'PC-AUTH-0005-PLATFORM-RECOVERY'; END IF;
@@ -1173,9 +977,6 @@ BEGIN
  END IF;
  IF openpc.platform_recovery_continuation_current(NEW.participant_id,NEW.enrollment_id,
     NEW.document#>'{source,continuation}',original_preparation) IS DISTINCT FROM true
- THEN RAISE EXCEPTION 'PC-AUTH-0005-PLATFORM-RECOVERY'; END IF;
- IF NEW.document#>'{source}' ? 'activatedHandoff' AND
-  openpc.platform_recovery_completion_admission_current(NEW.participant_id,NEW.enrollment_id) IS DISTINCT FROM true
  THEN RAISE EXCEPTION 'PC-AUTH-0005-PLATFORM-RECOVERY'; END IF;
  RETURN NULL;
 END $$;
@@ -1192,22 +993,6 @@ BEGIN
  review:=TG_OP='UPDATE' AND NEW.reviewed_at IS NOT NULL AND OLD.reviewed_at IS NULL;
  IF TG_OP='DELETE' THEN RAISE EXCEPTION 'PC-AUTH-0005-PLATFORM-RECOVERY'; END IF;
  IF TG_OP='INSERT' THEN
-  IF EXISTS(SELECT 1 FROM control.platform_recovery_enrollment completion_source
-   WHERE completion_source.participant_id=NEW.participant_id AND completion_source.privacy_domain_id=NEW.privacy_domain_id
-    AND completion_source.enrollment_id=NEW.enrollment_id
-    AND CASE WHEN completion_source.document#>'{source}' ? 'activatedHandoff' THEN
-      NEW.intent->>'completionSourceDigest' IS DISTINCT FROM 'sha256:'||encode(sha256(convert_to(openpc.signing_canonical_json(completion_source.document#>'{source,activatedHandoff}'),'UTF8')),'hex')
-      OR NOT (NEW.intent ? 'continuation') OR NEW.intent ?| ARRAY['pendingExpiry','approvalContinuation','closedApprovalSourceDigest','supersession']
-     ELSE NEW.intent ? 'completionSourceDigest' END)
-  THEN RAISE EXCEPTION 'PC-AUTH-0005-PLATFORM-RECOVERY'; END IF;
-  IF EXISTS(SELECT 1 FROM control.platform_recovery_enrollment source_enrollment WHERE source_enrollment.participant_id=NEW.participant_id
-    AND source_enrollment.privacy_domain_id=NEW.privacy_domain_id AND source_enrollment.enrollment_id=NEW.enrollment_id
-    AND CASE WHEN source_enrollment.document#>'{source}' ? 'closedApproval' THEN
-      NEW.intent->>'closedApprovalSourceDigest' IS DISTINCT FROM
-        'sha256:'||encode(sha256(convert_to(openpc.signing_canonical_json(source_enrollment.document#>'{source,closedApproval}'),'UTF8')),'hex')
-      OR NEW.intent->'approvalContinuation' IS DISTINCT FROM source_enrollment.document#>'{source,closedApproval,approval}'
-     ELSE NEW.intent ? 'closedApprovalSourceDigest' END)
-  THEN RAISE EXCEPTION 'PC-AUTH-0005-PLATFORM-RECOVERY'; END IF;
   IF NEW.state<>'DRAFT' OR NEW.row_version<>1 OR NEW.activated_at IS NOT NULL
    OR NEW.intent_digest<>sha256(convert_to(openpc.signing_canonical_json(NEW.intent),'UTF8'))
    OR NEW.intent->>'recoveryId' IS DISTINCT FROM NEW.recovery_id::text

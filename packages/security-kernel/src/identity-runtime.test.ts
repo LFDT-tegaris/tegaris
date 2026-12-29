@@ -53,7 +53,7 @@ it('rejects alternate DER identities for the same Ed25519 key', () => {
   expect(verifyIdentityAuthContextAssertionCoseSign1Ed25519(extended, payload, cose)).toBe(false);
 });
 
-describe('identity runtime actor projection 3003@2', () => {
+describe('C17 identity runtime actor projection 3003@2', () => {
   const projection = {
     actorKeyDigest: Buffer.alloc(32, 1),
     actorKind: 1 as const,
@@ -174,7 +174,7 @@ function resignWith(
   ]);
 }
 
-describe('identity-runtime v2 auth-context assertion', () => {
+describe('C17 identity-runtime v2 auth-context assertion', () => {
   it('preserves a leading U+FEFF in the exact assertion bytes and signature', () => {
     const plain = encodeIdentityAuthContextAssertionPayload({ ...assertion, assertionId: 'a' });
     expect(plain.subarray(0, 4)).toEqual(Buffer.from('ac006161', 'hex'));

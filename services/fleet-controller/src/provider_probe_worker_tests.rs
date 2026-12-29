@@ -52,7 +52,13 @@ impl Database {
         let password = format!("local-probe-{nonce}");
         let directory = env::var_os("OPENPC_TEST_TMP_ROOT")
             .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .ancestors()
+                    .nth(3)
+                    .unwrap()
+                    .join("Agents/tmp")
+            })
             .join(&container);
         fs::create_dir_all(&directory).unwrap();
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
@@ -78,7 +84,7 @@ impl Database {
             "--memory", "768m", "--memory-swap", "768m", "--cpus", "1", "--pids-limit", "256",
             "--publish", "127.0.0.1::5432",
             "--volume", &format!("{}:/migrations/postgres:ro", root.join("migrations/postgres").display()),
-            "--volume", &format!("{}:/local/migrate.sh:ro", root.join("deploy/compose/local/migrate.sh").display()),
+            "--volume", &format!("{}:/local/migrate.sh:ro", root.join("tests/fixtures/installation/migrate.sh").display()),
             "--volume", &format!("{}:/run/secrets:ro", secrets.display()),
             "--env", &format!("POSTGRES_PASSWORD={password}"), "--env", "POSTGRES_DB=openpc_control",
             "docker.io/library/postgres:18.6@sha256:7341002d2b8c7c5bdd7542a671a95b36196c0b5b888daf454ae4fc33ba5346d7",

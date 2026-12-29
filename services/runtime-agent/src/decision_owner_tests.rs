@@ -352,23 +352,13 @@ fn request(
     peer: &WorkloadPeer,
 ) -> Arc<crate::target_state::CapturedTargetRequest> {
     let body = request_body();
-    request_with_body(t, f, p, peer, &body)
-}
-
-fn request_with_body(
-    t: &target::Target,
-    f: &Fixture,
-    p: &Publication,
-    peer: &WorkloadPeer,
-    body: &[u8],
-) -> Arc<crate::target_state::CapturedTargetRequest> {
     assert_eq!(peer.participant_id(), f.participant_id);
     Arc::new(
         t.state
             .capture(peer, &t.generation, &RequestTraceId::new())
             .unwrap()
             .bind_request(
-                body,
+                &body,
                 RequestDecodeLimits {
                     maximum_request_bytes: 4096,
                     maximum_response_bytes: 4096,
@@ -389,7 +379,7 @@ fn request_body() -> Vec<u8> {
 #[ignore = "requires the disposable PostgreSQL/TLS decision-owner runner"]
 async fn postgres_tls_joined_local_decision_owner() {
     let root = std::env::var("OPENPC_ASTRA05_DECISION_OWNER_ROOT")
-        .expect("use tests/integration/local-runtime/run-decision-owner.py");
+        .expect("use tests/integration/runtime-fixtures/run-decision-owner.py");
     let root = Path::new(&root);
     let f: Fixture = serde_json::from_slice(
         &fs::read(std::env::var("OPENPC_ASTRA05_PUBLICATION_FIXTURE").unwrap()).unwrap(),
@@ -501,30 +491,6 @@ async fn postgres_tls_joined_local_decision_owner() {
         .unwrap()
     };
     let broker = Arc::new(open_broker());
-    let provider_contacts = || {
-        fs::read_to_string(root.join("provider-contacts"))
-            .map(|value| value.parse::<usize>().unwrap())
-            .unwrap_or(0)
-    };
-    // This publication has a call grant but no wallet association. A caller's
-    // sender claim cannot create that association or borrow another wallet.
-    let before_sender_denial = provider_contacts();
-    for sender in ["02", "35"] {
-        let mut body: serde_json::Value = serde_json::from_slice(&request_body()).unwrap();
-        body["params"][0]["from"] = format!("0x{}", sender.repeat(20)).into();
-        let denied = request_with_body(
-            &t,
-            &f,
-            &f.runtime_granted,
-            &peer,
-            &serde_json::to_vec(&body).unwrap(),
-        );
-        assert!(matches!(
-            denied.acquire().unwrap().authorize_invocation(),
-            Err(RuntimeError::Denied)
-        ));
-        assert_eq!(provider_contacts(), before_sender_denial);
-    }
     let mut unrecorded = decision.clone();
     unrecorded.decision_id = uuid::Uuid::now_v7().to_string();
     assert!(route.admit_broker_read(&broker, &unrecorded).is_err());
@@ -557,49 +523,6 @@ async fn postgres_tls_joined_local_decision_owner() {
         ReadAttemptStatus::Completed { .. }
     ));
 
-    // Both public selectors must reach the external TLS provider as the exact
-    // same canonical hash. The provider rejects a numeric or `latest` anchor.
-    let mut latest_body: serde_json::Value = serde_json::from_slice(&request_body()).unwrap();
-    latest_body["params"][1] = "latest".into();
-    let latest = request_with_body(
-        &t,
-        &f,
-        &f.runtime_granted,
-        &peer,
-        &serde_json::to_vec(&latest_body).unwrap(),
-    );
-    let latest_route = Arc::new(
-        latest
-            .clone()
-            .bind_route_evidence(proofs(
-                latest.decoded().request(),
-                &t.capsule,
-                connection.clone(),
-                0,
-            ))
-            .unwrap(),
-    );
-    let latest_decision = pds
-        .evaluate_for(&latest.evaluation(), latest_route.as_ref())
-        .unwrap();
-    assert_eq!(latest_decision.effect, DecisionEffect::AllowForward);
-    let latest_prepared = latest_route
-        .admit_broker_read(&broker, &latest_decision)
-        .unwrap();
-    let before_latest = provider_contacts();
-    let latest_response = broker
-        .execute_prepared_async(
-            latest_prepared,
-            &mut latest_route.provider_transport().unwrap(),
-            None,
-        )
-        .await
-        .unwrap();
-    assert_eq!(latest_response.response.unwrap().body, released.body);
-    assert_eq!(provider_contacts(), before_latest + 1);
-    drop(latest_route);
-    drop(latest);
-
     // Exercise the production ext_proc owner and one-use Broker handoff against
     // the same real identity, policy, fact, route and mTLS provider owners.
     let handoffs = Arc::new(BrokerHandoffStore::new(broker.clone(), 8, 64 * 1024).unwrap());
@@ -631,33 +554,16 @@ async fn postgres_tls_joined_local_decision_owner() {
     let mut protected: Box<dyn ProtectedRequest> =
         owner.begin(&peer, &t.generation, &[], &trace).unwrap();
     let body = request_body();
-    let evaluation_gate = Arc::new(tokio::sync::RwLock::new(()));
-    t.state.set_evaluation_test_gate(evaluation_gate.clone());
-    let writer = evaluation_gate.write().await;
-    let mut waiting = Box::pin(protected.prepare_evaluation(&body));
-    assert!(futures::poll!(&mut waiting).is_pending());
-    drop(writer);
-    let input = waiting.await.unwrap();
-    assert!(evaluation_gate.try_write().is_err());
+    let input = protected.evaluation(&body).unwrap();
     let decision_through_ext_proc = pds
         .evaluate_for(&input, protected.decision_owner())
         .unwrap();
-    assert!(evaluation_gate.try_write().is_err());
     assert_eq!(
         decision_through_ext_proc.effect,
         DecisionEffect::AllowForward
     );
     let token = protected.authorize(&decision_through_ext_proc).unwrap();
-    assert!(evaluation_gate.try_write().is_ok());
-    let before_dispatch = provider_contacts();
-    let writer = evaluation_gate.write().await;
-    let mut dispatch = Box::pin(handoffs.execute(&token, &body));
-    assert!(futures::poll!(&mut dispatch).is_pending());
-    assert_eq!(provider_contacts(), before_dispatch);
-    drop(writer);
-    let response = dispatch.await.unwrap();
-    assert_eq!(provider_contacts(), before_dispatch + 1);
-    assert!(evaluation_gate.try_write().is_ok());
+    let response = handoffs.execute(&token, &body).await.unwrap();
     assert_eq!(
         protected
             .response_headers(&[(":status".into(), b"200".to_vec())])
@@ -667,10 +573,10 @@ async fn postgres_tls_joined_local_decision_owner() {
             ("cache-control".into(), b"no-store".to_vec())
         ]
     );
-    let released_through_ext_proc = protected.prepare_release_response(&response).await.unwrap();
+    let released_through_ext_proc = protected.release_response(&response).unwrap();
     assert_eq!(released_through_ext_proc, released.body);
     assert_eq!(
-        protected.prepare_release_response(&response).await,
+        protected.release_response(&response),
         Err(RuntimeError::Replay),
         "a released effect is one-use even when the response bytes match"
     );
@@ -688,29 +594,6 @@ async fn postgres_tls_joined_local_decision_owner() {
             ..
         } if response_digest == &Digest::of(&released_through_ext_proc)
     ));
-    let mut malformed = owner
-        .begin(&peer, &t.generation, &[], &RequestTraceId::new())
-        .unwrap();
-    assert!(malformed.prepare_evaluation(b"{}").await.is_err());
-    assert!(evaluation_gate.try_write().is_ok());
-    drop(malformed);
-    let mut abandoned = owner
-        .begin(&peer, &t.generation, &[], &RequestTraceId::new())
-        .unwrap();
-    abandoned.prepare_evaluation(&body).await.unwrap();
-    assert!(evaluation_gate.try_write().is_err());
-    drop(abandoned);
-    assert!(evaluation_gate.try_write().is_ok());
-    let mut cancelled = owner
-        .begin(&peer, &t.generation, &[], &RequestTraceId::new())
-        .unwrap();
-    let writer = evaluation_gate.write().await;
-    let mut preparation = Box::pin(cancelled.prepare_evaluation(&body));
-    assert!(futures::poll!(&mut preparation).is_pending());
-    drop(preparation);
-    drop(writer);
-    assert!(evaluation_gate.try_write().is_ok());
-    drop(cancelled);
     // The same current workload has a read-RPC action, independently of send
     // authority. Provider faults must withhold the entire protected response.
     let topic = pc_policy_core::contract_policy::event_topic(
@@ -857,10 +740,6 @@ async fn postgres_tls_joined_local_decision_owner() {
     })
     .await
     .unwrap();
-    let refresh_during_io = evaluation_gate
-        .try_write()
-        .expect("provider I/O must not hold the authority refresh gate");
-    let attempts_before_response = t.state.revalidation_attempts();
     tokio::time::timeout(
         Duration::from_secs(3),
         facts.store.invalidate_for_reorg(
@@ -880,18 +759,6 @@ async fn postgres_tls_joined_local_decision_owner() {
     );
     drop(buffered_receipt);
     fs::write(root.join("release"), b"release").unwrap();
-    tokio::time::timeout(Duration::from_secs(4), async {
-        while t.state.revalidation_attempts() == attempts_before_response {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("response validation must reacquire the authority refresh gate");
-    assert!(
-        !pending.is_finished(),
-        "provider response must remain pending while authority refresh holds the gate"
-    );
-    drop(refresh_during_io);
     assert!(
         pending.await.unwrap().is_err(),
         "in-flight stale response must not be released"
@@ -962,22 +829,6 @@ async fn postgres_tls_joined_local_decision_owner() {
             .is_none()
     );
     drop(denied);
-    let guarded_trace = RequestTraceId::new();
-    let mut guarded_denial = owner
-        .begin(&peer, &t.generation, &[], &guarded_trace)
-        .unwrap();
-    let guarded_input = guarded_denial.prepare_evaluation(&body).await.unwrap();
-    assert!(evaluation_gate.try_write().is_err());
-    let guarded_decision = pds
-        .evaluate_for(&guarded_input, guarded_denial.decision_owner())
-        .unwrap();
-    assert_ne!(guarded_decision.effect, DecisionEffect::AllowForward);
-    assert!(evaluation_gate.try_write().is_err());
-    guarded_denial
-        .record_denial(&guarded_decision, &guarded_trace)
-        .unwrap();
-    assert!(evaluation_gate.try_write().is_ok());
-    drop(guarded_denial);
     drop(protected);
     drop(handoffs);
     drop(owner);

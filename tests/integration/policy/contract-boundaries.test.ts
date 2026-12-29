@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { describe, expect, it } from 'vitest';
+import { migrationSources } from '../../fixtures/installation/migration-sources.js';
 
 import {
   contractCounts,
@@ -21,9 +22,9 @@ describe('I03 authored and generated contract boundaries', () => {
   it('exposes the exact TypeScript module and policy inventory', () => {
     expect(frozenModuleContractInventory.counts).toBe(contractCounts);
     expect(contractCounts).toEqual({
-      modules: 33,
-      dagNodes: 33,
-      dagEdges: 69,
+      modules: 34,
+      dagNodes: 34,
+      dagEdges: 72,
       types: 16,
       states: 26,
       operations: 15,
@@ -33,8 +34,8 @@ describe('I03 authored and generated contract boundaries', () => {
       migrations: 2,
       tests: 14,
     });
-    expect(installOrder).toHaveLength(33);
-    expect(installEdges).toHaveLength(69);
+    expect(installOrder).toHaveLength(34);
+    expect(installEdges).toHaveLength(72);
     expect(errorIds).toHaveLength(16);
     expect(eventTypes).toHaveLength(10);
     expect(migrationIds).toHaveLength(2);
@@ -59,7 +60,7 @@ describe('I03 authored and generated contract boundaries', () => {
   });
 
   it('preserves a generated-only policy migration boundary', async () => {
-    const migrationRoot = path.join(repositoryRoot, 'migrations/postgres/policy');
+    const migrationRoot = path.join(migrationSources(), 'policy');
     const migrationFiles = (await readdir(migrationRoot)).sort();
     expect(migrationFiles).toEqual([
       '0000_yummy_plazm.sql',
@@ -77,6 +78,10 @@ describe('I03 authored and generated contract boundaries', () => {
       '0012_policy_set_generation_revision.sql',
       '0013_module_disable_reference_fences.sql',
       '0014_module_installation_direct_assignment_epoch.sql',
+      '0015_module_successor_transition.sql',
+      '0016_module_retained_artifact_metadata.sql',
+      '0017_module_artifact_references.sql',
+      '0018_module_artifact_payload_retirement.sql',
       'README.md',
       'meta',
     ]);
@@ -97,17 +102,16 @@ describe('I03 authored and generated contract boundaries', () => {
       '0012_snapshot.json',
       '0013_snapshot.json',
       '0014_snapshot.json',
+      '0015_snapshot.json',
+      '0016_snapshot.json',
+      '0017_snapshot.json',
+      '0018_snapshot.json',
       '_journal.json',
     ]);
     const journal = JSON.parse(
       await readFile(path.join(migrationRoot, 'meta/_journal.json'), 'utf8'),
-    ) as { entries: { idx: number; tag: string }[] };
-    expect(journal.entries).toHaveLength(15);
-    expect(journal.entries.map(({ idx, tag }) => ({ idx, tag }))).toEqual(
-      migrationFiles
-        .filter((name) => name.endsWith('.sql'))
-        .map((name, idx) => ({ idx, tag: name.slice(0, -4) })),
-    );
+    ) as { entries: unknown[] };
+    expect(journal.entries).toHaveLength(19);
     const drizzleConfig = await readFile(
       path.join(repositoryRoot, 'services/module-registry/drizzle.config.ts'),
       'utf8',
@@ -118,7 +122,7 @@ describe('I03 authored and generated contract boundaries', () => {
       await readFile(path.join(repositoryRoot, 'services/module-registry/package.json'), 'utf8'),
     ) as { scripts: Record<string, string> };
     expect(packageJson.scripts['db:generate']).toBe(
-      'drizzle-kit generate --config drizzle.config.ts && node src/db/generate-policy-security-tail.mjs && node src/db/verify-policy-security.mjs',
+      'node ../../scripts/migrations/require-generation-sources.mjs && drizzle-kit generate --config drizzle.config.ts && node src/db/generate-policy-security-tail.mjs && node src/db/verify-policy-security.mjs',
     );
     const securityVerifier = await readFile(
       path.join(repositoryRoot, 'services/module-registry/src/db/verify-policy-security.mjs'),

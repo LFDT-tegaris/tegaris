@@ -106,6 +106,7 @@ impl TargetFactFixture {
     }
     fn input(&self) -> openpc_fleet_controller::target_disposition::OriginalTargetActivation<'_> {
         openpc_fleet_controller::target_disposition::OriginalTargetActivation {
+            policy_lineage: None,
             peer: &self.peer,
             capsule: &self.original.capsule,
             signed_token: &self.original.activation_token,
@@ -218,6 +219,7 @@ async fn native_fact_confirmation_matches_original_rows_and_rejects_changed_cust
             _ => unreachable!(),
         }
         let original = openpc_fleet_controller::target_disposition::OriginalTargetActivation {
+            policy_lineage: None,
             peer: &peer,
             capsule: &capsule,
             signed_token: &token,
@@ -425,6 +427,7 @@ async fn native_fact_restore_follows_three_real_unstarted_worker_failures() {
     store
         .publish_fact_unstarted_restore(
             OriginalTargetActivation {
+            policy_lineage: None,
                 peer: &peer,
                 capsule: &original.capsule,
                 signed_token: &original.activation_token,

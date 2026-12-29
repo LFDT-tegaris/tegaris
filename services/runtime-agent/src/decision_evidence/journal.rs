@@ -7,8 +7,11 @@ use std::{collections::BTreeSet, path::Path};
 
 mod capacity;
 mod sealed;
+mod segmented;
 #[cfg(test)]
 mod tests;
+mod view_fence;
+mod working_set;
 pub use sealed::{EvidenceAdmissionReceipt, EvidenceSpoolBinding};
 use sealed::{SealedChain, SealedRecord};
 
@@ -22,6 +25,8 @@ pub(super) struct SealedDecisionJournal {
     state: Journal,
     legacy_ids: BTreeSet<String>,
     key: ring::aead::LessSafeKey,
+    directory: std::path::PathBuf,
+    working: Option<working_set::WorkingState>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -65,6 +70,9 @@ impl TransitionRecord {
                     DecisionEvidenceStatus::Committed {
                         committed_at_ns, ..
                     } => committed_at_ns.to_string(),
+                    DecisionEvidenceStatus::EventReadAggregate {
+                        finalized_at_ns, ..
+                    } => finalized_at_ns.to_string(),
                     DecisionEvidenceStatus::Released { released_at_ns, .. }
                     | DecisionEvidenceStatus::SourceReadReleased { released_at_ns, .. }
                     | DecisionEvidenceStatus::OperationStatusReleased { released_at_ns, .. } => {
@@ -194,6 +202,17 @@ impl TransitionRecord {
                         view.decision_digest = Some(decision_digest.clone());
                         view.response_digest = Some(response_digest.clone());
                     }
+                    DecisionEvidenceStatus::EventReadAggregate {
+                        effect,
+                        pc_code,
+                        response_digest,
+                        ..
+                    } => {
+                        view.phase = "EVENT_READ_AGGREGATE";
+                        view.decision_effect = Some(*effect);
+                        view.pc_code = Some(pc_code.clone());
+                        view.response_digest = response_digest.clone();
+                    }
                     DecisionEvidenceStatus::OperationStatusReleased {
                         operation_id,
                         authority_binding_digest,
@@ -220,6 +239,27 @@ struct SourceRecord<'a> {
     record: &'a SealedRecord,
 }
 
+pub(super) fn segmented_exists(directory: &Path) -> RuntimeResult<bool> {
+    match std::fs::symlink_metadata(directory.join(format!("{}.json", working_set::NAME))) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(RuntimeError::RuntimeUnavailable),
+    }
+}
+
+fn read_view_fence(directory: &Path) -> RuntimeResult<Option<view_fence::ViewFence>> {
+    match std::fs::symlink_metadata(directory.join(view_fence::NAME)) {
+        Ok(_) => view_fence::ViewFence::acquire(directory, false).map(Some),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::symlink_metadata(directory.join(format!("{}.json", working_set::NAME))) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                _ => Err(RuntimeError::RuntimeUnavailable),
+            }
+        }
+        Err(_) => Err(RuntimeError::RuntimeUnavailable),
+    }
+}
+
 /// A read-only atomic snapshot never claims the serving writer lock, performs
 /// recovery, advances an export checkpoint, or rewrites a legacy file.
 pub fn read_spool_for_export(
@@ -229,12 +269,17 @@ pub fn read_spool_for_export(
     after_sequence: u64,
     prior_source_digest: Option<&Digest>,
 ) -> RuntimeResult<Vec<SpoolExportRecord>> {
+    let view = read_view_fence(directory)?;
     binding.validate()?;
-    let chain = LocalJournal::<SealedChain>::read_committed(directory, "sealed-decisions")?;
     let key = ring::aead::LessSafeKey::new(
         ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, &key)
             .map_err(|_| RuntimeError::InvalidInput)?,
     );
+    if view.is_some()
+        && let Some(working) = working_set::WorkingState::read_committed(directory, binding, &key)? {
+        return working.export(directory, &key, after_sequence, prior_source_digest);
+    }
+    let chain = LocalJournal::<SealedChain>::read_committed(directory, "sealed-decisions")?;
     if &chain.binding != binding
         || after_sequence > chain.records.len() as u64
         || (after_sequence == 0) != prior_source_digest.is_none()
@@ -345,15 +390,38 @@ pub fn read_spool_snapshot(
     binding: &EvidenceSpoolBinding,
     key: [u8; 32],
 ) -> RuntimeResult<serde_json::Value> {
+    let view = read_view_fence(directory)?;
     binding.validate()?;
-    let chain = LocalJournal::<SealedChain>::read_committed(directory, "sealed-decisions")?;
-    if &chain.binding != binding {
-        return Err(RuntimeError::TargetIdentity);
-    }
     let key = ring::aead::LessSafeKey::new(
         ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, &key)
             .map_err(|_| RuntimeError::InvalidInput)?,
     );
+    if view.is_some()
+        && let Some(working) = working_set::WorkingState::read_committed(directory, binding, &key)? {
+        let mut result =
+            serde_json::to_value(&working.state).map_err(|_| RuntimeError::InvalidInput)?;
+        result["legacyUnverifiedRecordIds"] = serde_json::json!([]);
+        result["snapshotScope"] = serde_json::json!("ACTIVE_WORKING_SET");
+        result["preservedV1Digest"] = serde_json::to_value(&working.manifest.predecessor_v1_digest)
+            .map_err(|_| RuntimeError::InvalidInput)?;
+        result["lastSequence"] = serde_json::json!(working.manifest.last_sequence.to_string());
+        result["archivedThroughSequence"] = serde_json::json!(
+            working
+                .manifest
+                .archive
+                .as_ref()
+                .map_or(0, |a| a.through_sequence)
+                .to_string()
+        );
+        result["evidenceCapacity"] = serde_json::to_value(working.capacity(&working.state)?)
+            .map_err(|_| RuntimeError::InvalidInput)?;
+        result["capacityUnit"] = serde_json::json!("BYTES");
+        return Ok(result);
+    }
+    let chain = LocalJournal::<SealedChain>::read_committed(directory, "sealed-decisions")?;
+    if &chain.binding != binding {
+        return Err(RuntimeError::TargetIdentity);
+    }
     chain.verify_genesis(&key)?;
     let mut state = legacy_state(directory, &chain)?;
     let legacy_ids = state.records.keys().cloned().collect();
@@ -365,10 +433,90 @@ pub fn read_spool_snapshot(
 }
 
 impl DecisionJournal {
+    pub(super) fn enable_segmented(
+        &mut self,
+        profile: pc_runtime_types::evidence_storage::EvidenceStorageProfile,
+    ) -> RuntimeResult<()> {
+        let Self::Sealed(journal) = self else {
+            return Err(RuntimeError::InvalidAuthorization);
+        };
+        let _view = view_fence::ViewFence::acquire(&journal.directory, true)?;
+        profile.validate()?;
+        let path = journal
+            .directory
+            .join(format!("{}.json", working_set::NAME));
+        let mut working = match std::fs::symlink_metadata(path) {
+            Ok(_) => {
+                let encoded = LocalJournal::<working_set::EncryptedWorkingState>::read_committed(
+                    &journal.directory,
+                    working_set::NAME,
+                )?;
+                let working = encoded.open(&journal.key)?;
+                if working.manifest.binding != journal.disk.state()?.binding {
+                    return Err(RuntimeError::TargetIdentity);
+                }
+                working
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                working_set::WorkingState::from_v1(
+                    &mut journal.disk,
+                    &journal.state,
+                    &journal.legacy_ids,
+                    profile.clone(),
+                )?
+            }
+            Err(_) => return Err(RuntimeError::RuntimeUnavailable),
+        };
+        working.manifest.profile = profile;
+        working.validate_retained(&journal.directory, &journal.key)?;
+        working.persist(&mut journal.disk, &journal.key)?;
+        journal.disk.reconcile_immutable_blobs(
+            &working
+                .manifest
+                .segments
+                .iter()
+                .map(|segment| segment.content_digest.clone())
+                .collect(),
+        )?;
+        journal.state = working.state.clone();
+        journal.working = Some(working);
+        Ok(())
+    }
+
+    pub(super) fn acknowledge_archive(
+        &mut self,
+        acknowledgement: &crate::decision_evidence::acknowledgement::VerifiedArchiveCheckpoint,
+        now_ns: u64,
+    ) -> RuntimeResult<()> {
+        let Self::Sealed(journal) = self else {
+            return Err(RuntimeError::InvalidAuthorization);
+        };
+        let working = journal
+            .working
+            .as_ref()
+            .ok_or(RuntimeError::InvalidAuthorization)?;
+        let _view = view_fence::ViewFence::acquire(&journal.directory, true)?;
+        let next = working.acknowledge_and_reclaim(
+            &mut journal.disk,
+            &journal.directory,
+            &journal.key,
+            acknowledgement,
+            now_ns,
+        )?;
+        journal.state = next.state.clone();
+        journal.working = Some(next);
+        Ok(())
+    }
+
     pub(super) fn capacity(
         &self,
         decision_capacity: usize,
     ) -> RuntimeResult<pc_runtime_types::EvidenceCapacity> {
+        if let Self::Sealed(journal) = self
+            && let Some(working) = &journal.working
+        {
+            return working.capacity(&journal.state);
+        }
         capacity::read(self, decision_capacity)
     }
 
@@ -377,6 +525,11 @@ impl DecisionJournal {
         next: &Journal,
         decision_capacity: usize,
     ) -> RuntimeResult<pc_runtime_types::EvidenceCapacity> {
+        if let Self::Sealed(journal) = self
+            && let Some(working) = &journal.working
+        {
+            return working.capacity(next);
+        }
         capacity::projected(self, next, decision_capacity)
     }
 
@@ -446,6 +599,8 @@ impl DecisionJournal {
             state: recovered.ok_or(RuntimeError::RuntimeUnavailable)?,
             legacy_ids,
             key,
+            directory: directory.to_owned(),
+            working: None,
         })))
     }
 
@@ -472,6 +627,11 @@ impl DecisionJournal {
 
     pub(super) fn receipt(&self, id: &str) -> RuntimeResult<Option<EvidenceAdmissionReceipt>> {
         self.state()?;
+        if let Self::Sealed(journal) = self
+            && let Some(working) = &journal.working
+        {
+            return working.receipt(&journal.directory, id);
+        }
         Ok(match self {
             Self::Sealed(journal) => journal
                 .disk
@@ -489,6 +649,18 @@ impl DecisionJournal {
         match self {
             Self::Legacy(journal) => journal.commit(next),
             Self::Sealed(journal) => {
+                if let Some(working) = &journal.working {
+                    let _view = view_fence::ViewFence::acquire(&journal.directory, true)?;
+                    let next = working.commit_changes(
+                        &mut journal.disk,
+                        &journal.directory,
+                        &journal.key,
+                        next,
+                    )?;
+                    journal.state = next.state.clone();
+                    journal.working = Some(next);
+                    return Ok(());
+                }
                 let mut chain = journal.disk.state()?.clone();
                 if next.version != journal.state.version
                     || next.target_id != journal.state.target_id
@@ -544,6 +716,27 @@ impl DecisionJournal {
         let Self::Sealed(journal) = self else {
             return Err(RuntimeError::InvalidAuthorization);
         };
+        if let Some(working) = &journal.working {
+            let _view = view_fence::ViewFence::acquire(&journal.directory, true)?;
+            let transition = Transition {
+                decision_id: uuid::Uuid::now_v7().to_string(),
+                previous_record_digest: None,
+                record: TransitionRecord::PreAdmissionDenial {
+                    capsule_digest,
+                    boundary: boundary.into(),
+                    pc_code: pc_code.into(),
+                    trace_id: trace.map(str::to_owned),
+                    observed_at_ns: now_ns,
+                },
+            };
+            journal.working = Some(working.commit_denial(
+                &mut journal.disk,
+                &journal.directory,
+                &journal.key,
+                &transition,
+            )?);
+            return Ok(());
+        }
         let mut chain = journal.disk.state()?.clone();
         let id = uuid::Uuid::now_v7().to_string();
         let transition = Transition {

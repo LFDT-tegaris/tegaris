@@ -7,7 +7,8 @@ pub const MAX_RAW_TRANSACTION_BYTES: usize = 131_072;
 pub const MAX_CALLDATA_BYTES: usize = 32_768;
 pub const MAX_ACCESS_LIST_ADDRESSES: usize = 128;
 pub const MAX_ACCESS_LIST_STORAGE_KEYS: usize = 1_024;
-pub const MAX_TRANSACTION_DEADLINE_MS: u64 = 10_000;
+// Leave room inside the independent, strictly less-than-60-second Identity assertion.
+pub const MAX_TRANSACTION_DEADLINE_MS: u64 = 50_000;
 
 /// JSON uses exact hexadecimal strings; admitted CBOR uses fixed 32-byte values.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

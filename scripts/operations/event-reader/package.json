@@ -1,0 +1,12 @@
+{
+  "name": "@openpc/event-reader",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "dependencies": {
+    "esbuild": "0.28.2",
+    "ethers": "6.13.5",
+    "ws": "8.22.1",
+    "zod": "4.3.6"
+  }
+}

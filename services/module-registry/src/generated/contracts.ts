@@ -34,8 +34,34 @@ export const moduleIds = [
   "pc.policy.simulation-guard",
   "pc.policy.state-read",
   "pc.runtime",
-  "pc.transaction.delivery"
+  "pc.transaction.delivery",
+  "pc.privacy-explorer"
 ] as const;
+
+export const privacyExplorerModuleId = "pc.privacy-explorer" as const;
+
+export const privacyExplorerRequiredModuleIds = [
+  "pc.external-decision-facts",
+  "pc.policy.selective-disclosure",
+  "pc.runtime"
+] as const;
+
+export const privacyExplorerFeatureModuleIds = {
+  "contractMethods": [
+    "pc.policy.contract-method",
+    "pc.policy.argument-guard"
+  ],
+  "historicalEvents": [
+    "pc.policy.event-visibility"
+  ],
+  "dynamicEvents": [
+    "pc.policy.dynamic-event-visibility",
+    "pc.policy.dynamic-event-ordering"
+  ],
+  "namedTransactions": [
+    "pc.policy.ptv"
+  ]
+} as const;
 
 export const installOrder = [
   "pc.foundation.kernel",
@@ -70,7 +96,8 @@ export const installOrder = [
   "pc.policy.dynamic-event-visibility",
   "pc.policy.invocation-capability",
   "pc.policy.runtime-guard",
-  "pc.policy.dynamic-event-ordering"
+  "pc.policy.dynamic-event-ordering",
+  "pc.privacy-explorer"
 ] as const;
 
 export const installEdges = [
@@ -487,6 +514,24 @@ export const installEdges = [
     "from": "pc.identity",
     "relation": "REQUIRED_INSTALL_BEFORE",
     "to": "pc.policy.selective-disclosure"
+  },
+  {
+    "edgeId": "INSTALL-pc.external-decision-facts-BEFORE-pc.privacy-explorer",
+    "from": "pc.external-decision-facts",
+    "relation": "REQUIRED_INSTALL_BEFORE",
+    "to": "pc.privacy-explorer"
+  },
+  {
+    "edgeId": "INSTALL-pc.policy.selective-disclosure-BEFORE-pc.privacy-explorer",
+    "from": "pc.policy.selective-disclosure",
+    "relation": "REQUIRED_INSTALL_BEFORE",
+    "to": "pc.privacy-explorer"
+  },
+  {
+    "edgeId": "INSTALL-pc.runtime-BEFORE-pc.privacy-explorer",
+    "from": "pc.runtime",
+    "relation": "REQUIRED_INSTALL_BEFORE",
+    "to": "pc.privacy-explorer"
   }
 ] as const;
 
@@ -617,9 +662,9 @@ export const testIds = [
 ] as const;
 
 export const contractCounts = {
-  "modules": 33,
-  "dagNodes": 33,
-  "dagEdges": 69,
+  "modules": 34,
+  "dagNodes": 34,
+  "dagEdges": 72,
   "types": 16,
   "states": 26,
   "operations": 15,

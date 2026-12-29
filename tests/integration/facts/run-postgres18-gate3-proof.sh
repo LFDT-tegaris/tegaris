@@ -5,7 +5,7 @@ phase=admission
 trap 'status=$?; printf "FACT_STORE_FAILURE|phase=%s|line=%s|status=%s\n" "$phase" "$LINENO" "$status" >&2' ERR
 
 readonly repository_root="$(git rev-parse --show-toplevel)"
-source "$repository_root/scripts/maintenance/local-runtime-images.sh"
+source "$repository_root/scripts/maintenance/integration-resources.sh"
 openpc_require_execution database
 if [[ ${1:-} == --admission ]]; then
   [[ $# == 1 && -n ${OPENPC_FACT_ADMISSION_TEST_INPUT_FILE:-} ]] || {
@@ -25,11 +25,6 @@ if [[ ${1:-} == --delivery && $# == 1 ]]; then delivery_only=true; shift; fi
 retirement_owner_only=false
 if [[ ${1:-} == --retirement-owner && $# == 1 ]]; then retirement_owner_only=true; shift; fi
 [[ $# == 0 ]] || { echo 'Usage: run-postgres18-gate3-proof.sh [--admission|--artifact|--semantics|--retirement-owner|--delivery]' >&2; exit 64; }
-readonly policy_reader_secret_root="${OPENPC_TEST_ROOT:-${OPENPC_LOCAL_RUNTIME_TMP_ROOT:?Owned runtime scratch directory is required}}"
-[[ -d $policy_reader_secret_root && -w $policy_reader_secret_root ]] || {
-  echo 'Fact-store scratch must be an existing writable directory.' >&2
-  exit 64
-}
 readonly container_name="openpc-i05-gate3-postgres-${$}"
 readonly postgres_password="openpc_i05_gate3_local_only"
 readonly postgres_image="docker.io/library/postgres:18.6@sha256:7341002d2b8c7c5bdd7542a671a95b36196c0b5b888daf454ae4fc33ba5346d7"
@@ -87,7 +82,10 @@ apply_fact_migration() {
   # Direct psql callers must preserve that same atomic installation boundary.
   "${psql[@]}" --single-transaction "$@" <"$path" >/dev/null
 }
-apply_fact_migration "${repository_root}/migrations/postgres/facts/0001_fact_bridge_integrity.sql"
+first_migration="${repository_root}/migrations/postgres/facts/0001_fact_bridge_integrity.sql"
+first_digest="$(sha256sum < "$first_migration")"
+apply_fact_migration "$first_migration"
+printf 'MIGRATION|%s|%s\n' "${first_migration##*/}" "${first_digest%% *}"
 apply_fact_migration "${repository_root}/migrations/postgres/facts/0002_policy_fact_reader.sql"
 apply_fact_migration "${repository_root}/migrations/postgres/facts/0003_runtime_decision_fence.sql"
 "${psql[@]}" <<SQL >/dev/null
@@ -115,7 +113,7 @@ readonly host_port="$(docker inspect --format '{{(index (index .NetworkSettings.
 readonly database_url="postgresql://openpc_i05_gate3_runtime:${postgres_password}@127.0.0.1:${host_port}/openpc_facts"
 readonly admin_database_url="postgresql://postgres:${postgres_password}@127.0.0.1:${host_port}/openpc_facts"
 readonly reader_database_url="postgresql://openpc_i05_policy_reader:${postgres_password}@127.0.0.1:${host_port}/openpc_facts"
-policy_reader_secret="$(mktemp "${policy_reader_secret_root}/fact-reader-password.XXXXXXXX")"
+policy_reader_secret="$(mktemp "${OPENPC_TEST_ROOT:-${OPENPC_LOCAL_RUNTIME_TMP_ROOT:?}}/fact-reader-password.XXXXXXXX")"
 printf '%s' "$postgres_password" > "$policy_reader_secret"
 export POLICY_FACT_DATABASE_HOST=127.0.0.1 POLICY_FACT_DATABASE_PORT="$host_port"
 export POLICY_FACT_DATABASE_NAME=openpc_facts POLICY_FACT_DATABASE_USER=openpc_i05_policy_reader
@@ -131,7 +129,7 @@ apply_fact_migration "${repository_root}/migrations/postgres/facts/0008_source_w
 apply_fact_migration "${repository_root}/migrations/postgres/facts/0009_canonical_reorg_lineage.sql"
 if [[ $artifact_only == true ]]; then
   phase=populated-upgrade
-  # The retained predecessor already contains the recovery implementation. Populate
+  # The retained ASTRA-09 draft already contains the recovery owner. Populate
   # that exact predecessor before exercising its newly added operation binding.
   python3 - "${repository_root}/migrations/postgres/facts/0010_signed_reorg_replacement.sql" <<'PYSQL' | "${psql[@]}" --single-transaction >/dev/null
 import sys

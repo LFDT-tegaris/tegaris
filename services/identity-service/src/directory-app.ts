@@ -1,4 +1,5 @@
 import type { FastifyInstance } from 'fastify';
+import { boundedReadMap } from './bounded-read-map.js';
 import type { IdentityRouteHelpers } from './identity-route-helpers.js';
 import { z } from 'zod';
 import {
@@ -114,6 +115,64 @@ export function registerDirectoryRoutes(
       const actor = await helpers.authenticate(request.headers.cookie);
       const authority = await helpers.authorizeRead(actor, privacy(request.headers), connectorId);
       return { effect: await kernel.directoryConnectorReadback(actor, connectorId, authority) };
+    } catch (error) {
+      return helpers.problem(reply, error);
+    }
+  });
+  app.get('/v1/identity/directory-proposal-summaries', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    try {
+      const query = z
+        .strictObject({
+          digests: z.string().min(1).max(3600),
+          approvalRequestIds: z.string().min(1).max(1900),
+        })
+        .parse(request.query);
+      const digests = query.digests.split(','),
+        ids = query.approvalRequestIds.split(',');
+      if (
+        digests.length > 50 ||
+        ids.length !== digests.length ||
+        new Set(ids).size !== ids.length ||
+        digests.some(
+          (v) =>
+            !z
+              .string()
+              .regex(/^sha256:[0-9a-f]{64}$/u)
+              .safeParse(v).success,
+        ) ||
+        ids.some((v) => !z.uuid().safeParse(v).success)
+      )
+        throw new IdentityKernelError('PC-IDENTITY-1009');
+      const actor = await helpers.authenticate(request.headers.cookie),
+        privacyDomainId = privacy(request.headers);
+      const results = await boundedReadMap(
+        digests.map((digest, i) => ({ digest, approvalRequestId: ids[i]! })),
+        async ({ digest, approvalRequestId }) => {
+          try {
+            const resourceId = await kernel.resolveDirectoryProposalResource(
+              actor,
+              privacyDomainId,
+              digest,
+              { approvalRequestId },
+            );
+            const authority = await helpers.authorizeRead(actor, privacyDomainId, resourceId);
+            return await kernel.directoryProposalSummary(
+              actor,
+              resourceId,
+              authority,
+              digest,
+              approvalRequestId,
+            );
+          } catch (error) {
+            if (error instanceof IdentityKernelError && error.code === 'PC-IDENTITY-1008')
+              return undefined;
+            throw error;
+          }
+        },
+      );
+      const items = results.filter((item) => item !== undefined);
+      return { items };
     } catch (error) {
       return helpers.problem(reply, error);
     }

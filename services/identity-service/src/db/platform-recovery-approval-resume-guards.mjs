@@ -42,8 +42,6 @@ BEGIN
   OR fresh.state IS DISTINCT FROM 'ACTIVE' OR fresh.activated_at IS NULL
   OR fresh.intent->>'schema' IS DISTINCT FROM 'pc.identity.platform-recovery-intent'
   OR NOT fresh.intent ? 'continuation'
-  OR fresh.intent ? 'completionSourceDigest'
-  OR new_enrollment.document#>'{source}' ? 'activatedHandoff'
   OR openpc.platform_recovery_continuation_current(n.participant_id,fresh.enrollment_id,
     fresh.intent->'continuation',fresh.intent->'preparation') IS DISTINCT FROM true
   OR new_envelope.representation IS DISTINCT FROM 'RECOVERY_V1'

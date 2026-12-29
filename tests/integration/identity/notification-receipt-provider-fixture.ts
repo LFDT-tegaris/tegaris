@@ -208,7 +208,7 @@ export type NotificationReceiptFixtureFault =
 export type NotificationCompletionFixtureBoundary = 'BODY' | 'SIGN' | 'LOOKUP' | 'PERSISTED';
 /** Only the external provider is simulated. Actual TLS peers and canonical native
  * signatures are used; original results/revocation are fsynced and survive a
- * fixture restart. This is not OpenPC dispatch/Identity/PG acceptance. */
+ * fixture restart. This is not Tegaris dispatch/Identity/PG acceptance. */
 export async function createNotificationReceiptProviderFixture<
   T extends NotificationReceiptProviderTrust | NotificationCompletionDispositionProviderTrust,
 >(config: {

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Atomic target-local preparation, activation journal and receipt replay.
+mod request_peer;
 
 use std::sync::Mutex;
 
@@ -26,6 +27,7 @@ pub struct ArtifactBundle {
 
 mod activation;
 mod activation_token;
+mod allocation;
 pub mod target_disposition;
 pub use activation_token::RuntimeActivationToken;
 pub mod authority_artifact;
@@ -36,6 +38,7 @@ mod cose;
 mod custody_tests;
 #[cfg(test)]
 mod durability_tests;
+pub mod event_session;
 pub mod ext_proc;
 pub mod ext_proc_server;
 pub mod ext_proc_wire;
@@ -56,13 +59,16 @@ mod workload_peer;
 pub use workload_peer::WorkloadPeer;
 pub mod broker_handoff;
 pub mod broker_server;
+pub mod data_refresh;
 pub mod decision_evidence;
 pub mod fact_custody;
 pub mod fact_lease;
 pub mod mrpc_custody;
+pub mod privacy_explorer;
 pub mod protected_target;
 pub mod provider_response;
 pub mod provider_transport;
+pub mod ptv_custody;
 pub mod request_decode;
 pub mod request_route;
 mod request_trace;
@@ -77,6 +83,8 @@ pub use emergency::{EmergencyDenyOverlay, encode_emergency_deny_keys};
 mod journal;
 pub use freshness::{ActiveCapsuleLease, RevocationFreshnessLease};
 mod receipt;
+mod receipt_capacity;
+pub use receipt_capacity::ReceiptReplayCapacity;
 #[cfg(test)]
 mod wire_tests;
 pub use capsule::{ArtifactComponent, RuntimeCapsule};
@@ -98,6 +106,7 @@ pub struct RuntimeAgent {
     target_id: String,
     legacy: Option<LegacyOwner>,
     capacity: usize,
+    receipt_capacity: ReceiptReplayCapacity,
     artifact_capacity_bytes: u64,
     journal: Mutex<JournalStore>,
     wire: Option<activation::WireOwner>,
@@ -108,6 +117,10 @@ pub struct RuntimeAgent {
 }
 
 impl RuntimeAgent {
+    pub fn artifact_capacity_bytes(&self) -> u64 {
+        self.artifact_capacity_bytes
+    }
+
     /// Component-only volatile owner. Deployed targets must use `open`.
     pub fn new(
         target_id: impl Into<String>,
@@ -207,6 +220,10 @@ impl RuntimeAgent {
                 )?,
             }),
             capacity,
+            receipt_capacity: ReceiptReplayCapacity::new(
+                capacity,
+                receipt_capacity::MAXIMUM_RECEIPT_REPLAY_BYTES,
+            )?,
             artifact_capacity_bytes,
             journal: Mutex::new(store),
             wire: None,

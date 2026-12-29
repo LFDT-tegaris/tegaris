@@ -19,7 +19,7 @@ import {
 import { localOperationId as id } from '../../../services/identity-service/src/domain/local-operation-id.js';
 import { runtimeSourceLogin } from '../../../packages/security-kernel/src/runtime-source-identity.js';
 import { factConsumerDatabaseRoleSql } from '../../../services/control-api/src/fact-consumers/database-role-sql.mjs';
-import { installInitialFleetFailureSigner } from '../local-runtime/fact-failure-bootstrap.js';
+import { installInitialFleetFailureSigner } from '../runtime-fixtures/fact-failure-bootstrap.js';
 
 const adminUrl = process.env.OPENPC_I02_ADMIN_DATABASE_URL;
 const workerUrl = process.env.OPENPC_DEPLOYMENT_COMPILATION_DATABASE_URL;

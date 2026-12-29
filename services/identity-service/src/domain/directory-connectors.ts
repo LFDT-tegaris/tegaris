@@ -1,5 +1,6 @@
 import type { PoolClient } from 'pg';
 import type { DirectoryConnectorCandidate } from '../contracts/directory-operations.js';
+import { onboardingErrors } from '../../../../packages/security-kernel/src/onboarding-identifiers.js';
 import { IdentityKernelError } from './identity-errors.js';
 import { readPrincipal } from './principal-lifecycle.js';
 
@@ -147,6 +148,27 @@ export async function mutateDirectoryConnector(
         : change.mutation === 'RESUME'
           ? 'ACTIVE'
           : current.state;
+  const nextFreshness =
+    change.mutation === 'CONFIGURE'
+      ? change.externalGroupFreshnessSeconds
+      : current.externalGroupFreshnessSeconds;
+  if (
+    (current.state === 'ACTIVE' && next !== 'ACTIVE') ||
+    nextFreshness < current.externalGroupFreshnessSeconds
+  ) {
+    // The database trigger otherwise advances the whole Participant epoch,
+    // invalidating unrelated bootstrap grants and sessions.
+    const assignedGroups = await client.query(
+      `select 1 from control.directory_group_mapping mapping
+       join control.assignment assignment on assignment.participant_id=mapping.participant_id
+         and assignment.authority_group_id=mapping.authority_group_id
+       where mapping.participant_id=$1 and mapping.connector_id=$2
+         and assignment.state in ('ACTIVE','SUSPENDED') limit 1`,
+      [participantId, change.connectorId],
+    );
+    if (assignedGroups.rowCount !== 0)
+      throw new IdentityKernelError(onboardingErrors.unavailableAuthority);
+  }
   return record(
     (
       await client.query<ConnectorRow>(
@@ -161,9 +183,7 @@ export async function mutateDirectoryConnector(
           change.mutation === 'CONFIGURE'
             ? change.massChangeThreshold
             : current.massChangeThreshold,
-          change.mutation === 'CONFIGURE'
-            ? change.externalGroupFreshnessSeconds
-            : current.externalGroupFreshnessSeconds,
+          nextFreshness,
           operationId,
         ],
       )

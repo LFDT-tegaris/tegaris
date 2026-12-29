@@ -72,6 +72,40 @@ impl WorkloadPolicyPrediction {
         privacy_domain_id: &str,
         resource: &str,
     ) -> Result<(String, Vec<String>), String> {
+        self.roles_matching(workload_id, participant_id, |permission, now| {
+            permission.permits(
+                privacy_domain_id,
+                "ACT-RUNTIME_READ_RPC-V1",
+                resource,
+                "LOW",
+                now,
+            )
+        })
+    }
+
+    /// Advisory capability prediction using the same permission graph as
+    /// runtime admission. It creates neither an identity nor an invocation
+    /// authorization. The owner resolves resource and risk from current data.
+    pub fn runtime_roles_for(
+        &self,
+        workload_id: &str,
+        participant_id: &str,
+        privacy_domain_id: &str,
+        resource: &str,
+        capability: crate::invocation_capability::InvocationCapability,
+        risk: &str,
+    ) -> Result<(String, Vec<String>), String> {
+        self.roles_matching(workload_id, participant_id, |permission, now| {
+            permission.permits_runtime(privacy_domain_id, capability, resource, risk, now)
+        })
+    }
+
+    fn roles_matching(
+        &self,
+        workload_id: &str,
+        participant_id: &str,
+        permits: impl Fn(&crate::identity_source::Permission, u64) -> bool,
+    ) -> Result<(String, Vec<String>), String> {
         let now = number(&self.evaluated_at_ns)?;
         let credential_expiry = number(&self.credential_valid_until_ns)?;
         let principal =
@@ -99,15 +133,7 @@ impl WorkloadPolicyPrediction {
         if now >= credential_expiry {
             return Ok((principal.id, vec![]));
         }
-        match graph.select(&principal, |permission| {
-            permission.permits(
-                privacy_domain_id,
-                "ACT-RUNTIME_READ_RPC-V1",
-                resource,
-                "LOW",
-                now,
-            )
-        }) {
+        match graph.select(&principal, |permission| permits(permission, now)) {
             Ok(selected) => Ok((principal.id, selected.roles.into_iter().collect())),
             Err(RuntimeError::Denied) => Ok((principal.id, vec![])),
             Err(_) => Err("simulation authority source rejected".into()),
@@ -151,6 +177,7 @@ pub fn evaluate_indexer_simulation(
     } else {
         Some(
             ValidatedInvocationAuthorization::try_new(InvocationAuthorization {
+                actor_subject: None,
                 participant_id: policy.participant_id.clone(),
                 privacy_domain_id: policy.privacy_domain_id.clone(),
                 workload_id: policy.workload_id.clone(),

@@ -1,3 +1,5 @@
+import { onboardingActions, onboardingOperations } from './onboarding-identifiers.js';
+
 /** Participant mutations admitted by the shared identity authorization owner. */
 export const participantMutationOperations = Object.freeze(
   (
@@ -11,15 +13,20 @@ export const participantMutationOperations = Object.freeze(
       ['ID-OP-PARTICIPANT-SHRINK', 'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1', 'participant', 'UPDATE'],
       ['ID-OP-PARTICIPANT-ARCHIVE', 'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1', 'participant', 'UPDATE'],
       ['ID-OP-PARTICIPANT-RESTORE', 'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1', 'participant', 'UPDATE'],
-      ['ID-OP-PARTICIPANT-CREATE', 'ACT-PARTICIPANTS_CREATE_RESOURCE-V1', 'participant', 'CREATE'],
       [
-        'ID-OP-PARTICIPANT-FIRST-ADMIN-ROTATE',
+        onboardingOperations.createParticipant,
+        onboardingActions.createParticipant,
+        'participant',
+        'CREATE',
+      ],
+      [
+        onboardingOperations.rotateInitialAdministrator,
         'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1',
         'participant',
         'UPDATE',
       ],
       [
-        'ID-OP-PARTICIPANT-FIRST-ADMIN-REVOKE',
+        onboardingOperations.revokeInitialAdministrator,
         'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1',
         'participant',
         'UPDATE',
@@ -45,8 +52,24 @@ export const participantMutationOperations = Object.freeze(
         'participant',
         'UPDATE',
       ],
-      ['ID-OP-ASSIGNMENT-CREATE', 'ACT-PARTICIPANT_CREATE_MEMBER-V1', 'principal', 'CREATE'],
-      ['ID-OP-ASSIGNMENT-REVOKE', 'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1', 'participant', 'UPDATE'],
+      [
+        onboardingOperations.createAssignment,
+        onboardingActions.createMember,
+        'principal',
+        'CREATE',
+      ],
+      [
+        onboardingOperations.narrowAssignmentScope,
+        onboardingActions.updateParticipant,
+        'participant',
+        'UPDATE',
+      ],
+      [
+        onboardingOperations.revokeAssignment,
+        onboardingActions.updateParticipant,
+        'participant',
+        'UPDATE',
+      ],
       ['ID-OP-DELEGATION-ISSUE', 'ACT-PARTICIPANT_CREATE_MEMBER-V1', 'principal', 'CREATE'],
       ['ID-OP-DELEGATION-REVOKE', 'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1', 'participant', 'UPDATE'],
       ['ID-OP-GROUP-CREATE', 'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1', 'participant', 'UPDATE'],
@@ -73,8 +96,18 @@ export const participantMutationOperations = Object.freeze(
       ['ID-OP-GROUP-MEMBER-ADD', 'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1', 'participant', 'UPDATE'],
       ['ID-OP-GROUP-MEMBER-REMOVE', 'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1', 'participant', 'UPDATE'],
       ['ID-OP-GROUP-RETIRE', 'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1', 'participant', 'UPDATE'],
-      ['ID-OP-ROLE-CREATE', 'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1', 'participant', 'UPDATE'],
-      ['ID-OP-ROLE-ARCHIVE', 'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1', 'participant', 'UPDATE'],
+      [
+        onboardingOperations.createRole,
+        onboardingActions.updateParticipant,
+        'participant',
+        'UPDATE',
+      ],
+      [
+        onboardingOperations.archiveRole,
+        onboardingActions.updateParticipant,
+        'participant',
+        'UPDATE',
+      ],
     ] as const
   ).map(([catalogOperationId, actionIntentId, resourceType, operationClass]) =>
     Object.freeze({

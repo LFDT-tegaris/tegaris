@@ -7,6 +7,7 @@ import {
 import type { PoolClient } from 'pg';
 import type { MutationContext } from '../../../control-api/src/configuration/persistence/types.js';
 import { ContractError } from '../domain/errors.js';
+import { currentModuleConfigurationJoinSql } from './current-module-configuration.js';
 
 export interface AdmissionState {
   moduleId: string;
@@ -33,7 +34,7 @@ export async function readModuleAdmissionState(client: PoolClient, context: Muta
       installation.lifecycle_evaluation_digest as "evaluationDigest"
      from control.module_installation installation
      join control.module_version version using(module_version_id)
-     join control.module_configuration_generation configuration using(module_installation_id)
+     ${currentModuleConfigurationJoinSql}
      where installation.participant_id=$1 and installation.privacy_domain_id=$2
        and installation.module_installation_id=$3
        and configuration.participant_id=installation.participant_id

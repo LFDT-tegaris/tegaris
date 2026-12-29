@@ -1,7 +1,7 @@
 //! Identity-owned permission records shared by runtime admission and advisory
 //! policy simulation. Callers must resolve and authenticate their source: these
 //! parsers and predicates alone never establish an authenticated workload.
-use crate::identity_context::RuntimeTargetProfileBinding;
+use crate::identity_envelope::{DomainUuid, Wire};
 use crate::invocation_capability::InvocationCapability;
 use pc_runtime_types::{RuntimeError, RuntimeResult};
 use serde_json::{Map, Value};
@@ -175,16 +175,10 @@ pub struct Permission {
     privacy: BTreeSet<String>,
     actions: BTreeSet<String>,
     capabilities: BTreeSet<InvocationCapability>,
-    runtime_scope: Option<RuntimeScope>,
     resources: BTreeSet<String>,
     risks: BTreeSet<String>,
     approval: bool,
     step_up: bool,
-}
-#[derive(Clone)]
-struct RuntimeScope {
-    target_profiles: BTreeSet<String>,
-    data_classes: BTreeSet<String>,
 }
 impl Permission {
     pub fn parse(value: &Value) -> RuntimeResult<Self> {
@@ -219,6 +213,9 @@ impl Permission {
                 ]);
                 if value.contains_key("group_scope") {
                     expected.push("group_scope");
+                }
+                if value.contains_key("runtime_role_scope") {
+                    expected.push("runtime_role_scope");
                 }
                 (
                     string(value, "assignment_id")?,
@@ -275,13 +272,14 @@ impl Permission {
                     ]);
                     match string(value, "representation")? {
                         "TYPED_V1" => {
-                            if !field(value, "principal_id")?.is_null()
-                                || string(value, "issuer_participant_id")?
-                                    != string(value, "participant_id")?
-                                || !strings(value, "privacy_domain_ids")?
-                                    .contains(string(value, "issuer_privacy_domain_id")?)
-                            {
+                            // The Identity source owner verifies the actual signed
+                            // cross-Participant proposal and current Platform ceiling.
+                            // Its issuer context need not be the target's context.
+                            if !field(value, "principal_id")?.is_null() {
                                 return Err(RuntimeError::InvalidAuthorization);
+                            }
+                            for key in ["issuer_participant_id", "issuer_privacy_domain_id"] {
+                                DomainUuid(string(value, key)?.into()).encode_value()?;
                             }
                             ""
                         }
@@ -310,38 +308,6 @@ impl Permission {
         if value.contains_key("runtime_capability_ids") {
             expected.push("runtime_capability_ids");
         }
-        let capabilities = capabilities(value)?;
-        let unresolved_runtime_scope = value.get("representation")
-            == Some(&Value::from("TYPED_V1"))
-            && !capabilities.is_empty();
-        let runtime_scope = if unresolved_runtime_scope {
-            expected.push("runtime_scope");
-            let scope = object(field(value, "runtime_scope")?)?;
-            keys(scope, &["data_classes", "target_profile_ids"])?;
-            let dimension = |key| {
-                let dimensions = field(scope, key)?
-                    .as_array()
-                    .filter(|v| v.len() <= 4096)
-                    .ok_or(RuntimeError::InvalidInput)?;
-                let mut seen = BTreeSet::new();
-                for dimension in dimensions {
-                    let dimension = dimension
-                        .as_str()
-                        .filter(|v| !v.is_empty() && v.len() <= 1024)
-                        .ok_or(RuntimeError::InvalidInput)?;
-                    if !seen.insert(dimension.to_owned()) {
-                        return Err(RuntimeError::InvalidInput);
-                    }
-                }
-                Ok(seen)
-            };
-            Some(RuntimeScope {
-                target_profiles: dimension("target_profile_ids")?,
-                data_classes: dimension("data_classes")?,
-            })
-        } else {
-            None
-        };
         keys(value, &expected)?;
         if unsigned(value, "row_version")? == 0 {
             return Err(RuntimeError::InvalidInput);
@@ -364,6 +330,30 @@ impl Permission {
         } else {
             (true, u64::MAX)
         };
+        let runtime_role_active = if let Some(raw) = value.get("runtime_role_scope") {
+            let scope = object(raw)?;
+            keys(
+                scope,
+                &[
+                    "role_id",
+                    "role_class",
+                    "state",
+                    "row_version",
+                    "runtime_capability_ids",
+                ],
+            )?;
+            if string(scope, "role_class")? != "RUNTIME"
+                || Some(string(scope, "role_id")?) != role
+                || unsigned(scope, "row_version")? == 0
+                || !strings(value, "action_intent_ids")?.is_empty()
+                || !capabilities(value)?.is_subset(&capabilities(scope)?)
+            {
+                return Err(RuntimeError::InvalidAuthorization);
+            }
+            string(scope, "state")? == "ACTIVE"
+        } else {
+            true
+        };
         Ok(Self {
             id: id.into(),
             principal: principal.into(),
@@ -375,6 +365,7 @@ impl Permission {
             epoch: unsigned(value, "delegation_epoch")?,
             depth,
             active: group_active
+                && runtime_role_active
                 && string(value, "state")? == "ACTIVE"
                 && boolean(value, "valid_now")?,
             start,
@@ -387,8 +378,7 @@ impl Permission {
             },
             privacy: strings(value, "privacy_domain_ids")?,
             actions: strings(value, "action_intent_ids")?,
-            capabilities,
-            runtime_scope,
+            capabilities: capabilities(value)?,
             resources: strings(value, "resource_ids")?,
             risks: strings(value, "risk_classes")?,
             approval: boolean(value, "maker_checker_required")?,
@@ -426,35 +416,8 @@ impl Permission {
         risk: &str,
         now: u64,
     ) -> bool {
-        // A legacy caller without target-profile custody cannot resolve typed
-        // scope. It must use the authenticated projection-bound method below.
-        self.runtime_scope.is_none()
-            && self.capabilities.contains(&capability)
+        self.capabilities.contains(&capability)
             && self.permits_context(privacy, resource, risk, now)
-    }
-    pub fn permits_runtime_for_profile(
-        &self,
-        privacy: &str,
-        capability: InvocationCapability,
-        resource: &str,
-        risk: &str,
-        now: u64,
-        profile: &RuntimeTargetProfileBinding,
-    ) -> bool {
-        // These classes come from the supported route owner's exact forms.
-        // Unknown forms remain closed until their owning route is implemented.
-        let data_class = match capability {
-            InvocationCapability::CallResultDisclosure => Some("STATE_CALL"),
-            InvocationCapability::SignedTransactionSubmission => Some("transaction"),
-            _ => None,
-        };
-        profile.matches_context(&self.participant, privacy)
-            && self.capabilities.contains(&capability)
-            && self.permits_context(privacy, resource, risk, now)
-            && self.runtime_scope.as_ref().is_none_or(|scope| {
-                scope.target_profiles.contains(profile.profile_id())
-                    && data_class.is_some_and(|class| scope.data_classes.contains(class))
-            })
     }
     fn permits_context(&self, privacy: &str, resource: &str, risk: &str, now: u64) -> bool {
         self.active
@@ -462,10 +425,29 @@ impl Permission {
             && now < self.end
             && now < self.group_fresh_until
             && self.privacy.contains(privacy)
-            && (self.resources.contains(resource) || self.resources.contains("*"))
+            && (self.resources.contains(resource)
+                || self.resources.contains("*")
+                || (crate::semantics::uuid_v7(resource)
+                    && self
+                        .resources
+                        .contains(&format!("urn:openpc:resource:{resource}"))))
             && self.risks.contains(risk)
             && !self.approval
             && !self.step_up
+    }
+    /// Scope eligibility for separately governed disclosure/recipient policy.
+    /// This does not grant any invocation capability or administrative action.
+    pub fn permits_scope(&self, privacy: &str, resource: &str, risk: &str, now: u64) -> bool {
+        self.permits_context(privacy, resource, risk, now)
+    }
+    /// Authentication issuance can be bounded by current runtime membership
+    /// without granting any resource, risk, action or invocation permission.
+    pub fn permits_wallet_authentication(&self, privacy: &str, now: u64) -> bool {
+        self.active
+            && self.start <= now
+            && now < self.end
+            && now < self.group_fresh_until
+            && self.privacy.contains(privacy)
     }
     pub fn subset_of(&self, parent: &Self) -> bool {
         self.participant == parent.participant
@@ -552,119 +534,21 @@ mod capability_tests {
             "valid_from":"time", "valid_until":"time", "semantic_digest":"digest",
             "privacy_domain_ids":["privacy"], "action_intent_ids":[],
             "runtime_capability_ids":["CALL_RESULT_DISCLOSURE"],
-            "runtime_scope":{"data_classes":["STATE_CALL"],"target_profile_ids":["devnet-rpc-v1"]},
             "resource_ids":["*"], "risk_classes":["LOW"],
             "maker_checker_required":false, "step_up_required":false,
             "onward_delegation_depth":0, "state":"ACTIVE",
             "valid_from_ns":"100", "valid_until_ns":"1000", "valid_now":true
         });
         assert!(Permission::parse(&envelope).is_ok());
-        assert!(!Permission::parse(&envelope).unwrap().permits_runtime(
-            "privacy",
-            InvocationCapability::CallResultDisclosure,
-            "resource",
-            "LOW",
-            150,
-        ));
-        let context = crate::identity_context::RuntimeIdentityContext {
-            participant_id: "018f0000-0000-7000-8000-000000000101".into(),
-            privacy_domain_id: "018f0000-0000-7000-8000-000000000201".into(),
-            target_runtime_id: "018f0000-0000-7000-8000-000000000902".into(),
-        };
-        let profile = RuntimeTargetProfileBinding::from_projection(&json!({
-            "binding_id":"018f0000-0000-7000-8000-000000000903",
-            "participant_id":context.participant_id,
-            "privacy_domain_id":context.privacy_domain_id,
-            "runtime_target_id":context.target_runtime_id,
-            "target_profile_id":"devnet-rpc-v1",
-            "binding_digest":"sha256:8aa9f53cde6159c76a028c910ac010aaf2ab278d744f306c674c49ec2373f195",
-        }), &context).unwrap();
-        let mut scoped = envelope.clone();
-        scoped["participant_id"] = json!(context.participant_id);
-        scoped["issuer_participant_id"] = json!(context.participant_id);
-        scoped["issuer_privacy_domain_id"] = json!(context.privacy_domain_id);
-        scoped["privacy_domain_ids"] = json!([context.privacy_domain_id]);
-        assert!(
-            Permission::parse(&scoped)
-                .unwrap()
-                .permits_runtime_for_profile(
-                    &context.privacy_domain_id,
-                    InvocationCapability::CallResultDisclosure,
-                    "resource",
-                    "LOW",
-                    150,
-                    &profile,
-                )
-        );
-        assert!(
-            !Permission::parse(&envelope)
-                .unwrap()
-                .permits_runtime_for_profile(
-                    "privacy",
-                    InvocationCapability::CallResultDisclosure,
-                    "resource",
-                    "LOW",
-                    150,
-                    &profile,
-                )
-        );
-        for scope in [
-            json!({"data_classes":[],"target_profile_ids":["devnet-rpc-v1"]}),
-            json!({"data_classes":["STATE_CALL"],"target_profile_ids":[]}),
-            json!({"data_classes":["METADATA"],"target_profile_ids":["devnet-rpc-v1"]}),
-            json!({"data_classes":["STATE_CALL"],"target_profile_ids":["foreign"]}),
-        ] {
-            let mut changed = scoped.clone();
-            changed["runtime_scope"] = scope;
-            assert!(
-                !Permission::parse(&changed)
-                    .unwrap()
-                    .permits_runtime_for_profile(
-                        &context.privacy_domain_id,
-                        InvocationCapability::CallResultDisclosure,
-                        "resource",
-                        "LOW",
-                        150,
-                        &profile,
-                    )
-            );
-        }
         for (key, invalid) in [
             ("principal_id", json!("principal")),
             ("issuer_participant_id", json!("foreign")),
             ("issuer_privacy_domain_id", json!("foreign")),
             ("representation", json!("UNKNOWN")),
-            ("runtime_scope", json!(null)),
-            (
-                "runtime_scope",
-                json!({"data_classes":[],"target_profile_ids":["devnet-rpc-v1","devnet-rpc-v1"]}),
-            ),
-            (
-                "runtime_scope",
-                json!({"data_classes":["STATE_CALL"],"target_profile_ids":["devnet-rpc-v1"],"target_runtime_id":"native-uuid"}),
-            ),
         ] {
             let mut changed = envelope.clone();
             changed[key] = invalid;
             assert!(Permission::parse(&changed).is_err(), "{key}");
-        }
-        let mut omitted = envelope.clone();
-        omitted.as_object_mut().unwrap().remove("runtime_scope");
-        assert!(Permission::parse(&omitted).is_err());
-        for scope in [
-            json!({"data_classes":[],"target_profile_ids":[]}),
-            json!({"data_classes":["STATE_CALL"],"target_profile_ids":["foreign-target"]}),
-            json!({"data_classes":["STATE_CALL"],"target_profile_ids":["018f0000-0000-7000-8000-000000000902"]}),
-        ] {
-            let mut changed = envelope.clone();
-            changed["runtime_scope"] = scope;
-            assert!(!Permission::parse(&changed).unwrap().permits_runtime(
-                "privacy",
-                InvocationCapability::CallResultDisclosure,
-                "resource",
-                "LOW",
-                150,
-            ));
         }
     }
 

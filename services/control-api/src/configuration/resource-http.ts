@@ -1,4 +1,24 @@
+import {
+  bindingEventDefinitionsSchema,
+  bindingMethodDefinitionsSchema,
+} from './contract-abi/binding-definitions.js';
+import { policyActivationRecoveryOperation } from '@openpc/security-kernel';
+import { PolicyActivationRecoveryRepository } from '../../../module-registry/src/db/policy-activation-recovery-store.js';
+import { recoverPolicyActivationSchema } from '../../../module-registry/src/policy-activation-recovery-contract.js';
 import { NotificationRepository } from '../notifications/repository.js';
+import { RuntimeCeilingRepository } from './runtime-ceiling/repository.js';
+import {
+  admitRuntimeCeilingSchema,
+  runtimeCeilingViewSchema,
+  runtimeCeilingOperation,
+  runtimeCeilingSourceSchema,
+} from './runtime-ceiling/contract.js';
+import {
+  participantAdministrativeReadActions,
+  contractReadActions,
+  policySetDraftOperation,
+} from '@openpc/security-kernel';
+import { deploymentContextResponseSchema } from './deployment/context-contract.js';
 import {
   createNotificationSchema,
   acknowledgeNotificationSchema,
@@ -8,7 +28,7 @@ import { ExplorerProfileRepository } from './privacy-explorer/profile-repository
 import {
   createExplorerProfileSchema,
   revokeExplorerProfileSchema,
-  explorerProfileResponseSchema,
+  registeredProfileResponseSchema,
 } from './privacy-explorer/profile-contract.js';
 import {
   commonHeaders,
@@ -32,18 +52,17 @@ import {
   abiArtifactResponseSchema,
   argumentRuleVersionResponseSchema,
   contractMethodPolicyResponseSchema,
-  createAbiArtifactSchema,
+  contractMethodSummaryResponseSchema,
+  contractMethodSimulationSummaryResponseSchema,
   createArgumentRuleVersionSchema,
   createContractMethodPolicySchema,
-  createLogicalContractSchema,
-  createRuntimeBindingSchema,
   logicalContractResponseSchema,
   runtimeBindingResponseSchema,
 } from './contract-assets.js';
 import { sha256 } from './digest.js';
 import { listRequest, nextCursor, type ListRequest, type PageResult } from './pagination.js';
 import type { ReadContext } from './persistence/scoped-read.js';
-import { ConfigurationRepositoryError } from './persistence/types.js';
+import { ConfigurationRepositoryError, configurationErrorCodes } from './persistence/types.js';
 import { configurationProblem } from './problem.js';
 import {
   claimWorkItemSchema,
@@ -76,6 +95,7 @@ import {
 } from './resource-contracts.js';
 import { IndexingRepository } from './repositories/indexing.js';
 import { ContractAssetRepository } from './repositories/contract-assets.js';
+import { runtimeBindingCatalogueRecordSchema } from './contract-abi/catalogue-query.js';
 import { DeploymentPolicyRepository } from './deployment/policy-repository.js';
 import { DeploymentIntentRepository } from './deployment/intent-repository.js';
 import { NativeValueAuthorizationRepository } from './native-value/repository.js';
@@ -116,11 +136,6 @@ import {
 import { OperationRepository } from './repositories/operations.js';
 import { ProviderProfileRepository } from './repositories/provider-profiles.js';
 import { RuntimeTargetRepository } from './repositories/runtime-targets.js';
-import { RuntimeTargetProfileBindingRepository } from './runtime-profile/repository.js';
-import {
-  createRuntimeTargetProfileBindingSchema,
-  runtimeTargetProfileBindingResponseSchema,
-} from './runtime-profile/contract.js';
 import { WorkItemRepository } from './repositories/work-items.js';
 import { PolicySetRepository } from '../../../module-registry/src/db/policy-set-store.js';
 import { PolicyActivationRenewalRepository } from '../../../module-registry/src/db/policy-activation-renewal-store.js';
@@ -134,17 +149,22 @@ function read(
   options: ResourceApiOptions,
   resourceType: string,
   actionIntentId: string,
-  fetch: (context: ReadContext, request?: ListRequest) => Promise<unknown>,
+  fetch: (context: ReadContext, request?: ListRequest, includeAbi?: boolean) => Promise<unknown>,
   responseSchema: z.ZodType,
   filterFields: ReadonlySet<string> = new Set(),
   authorizationScope: 'RESOURCE' | 'COLLECTION' = 'RESOURCE',
   responseShape: 'RESOURCE_OR_PAGE' | 'SINGLE' = 'RESOURCE_OR_PAGE',
+  allowAbiDetails = false,
+  containsOnlyFields: ReadonlySet<string> = new Set(),
 ) {
   return async (request: FastifyRequest, reply: FastifyReply) => {
     // Reads are bound to live actor/context authority, including error paths.
     reply.header('Cache-Control', 'no-store');
     const sessionToken = token(request);
-    const parsed = scopedReadSchema.safeParse(request.query);
+    const query = { ...(request.query as Record<string, unknown>) };
+    const includeAbi = allowAbiDetails && query.include === 'abi';
+    if (includeAbi) delete query.include;
+    const parsed = scopedReadSchema.safeParse(query);
     const pathId = (request.params as { readonly id?: string }).id;
     if (sessionToken === undefined) {
       return configurationProblem(reply, request, new ConfigurationRepositoryError('PC-AUTH-0003'));
@@ -168,6 +188,10 @@ function read(
         'indexer-profiles',
         'projection-plans',
         'policy-sets',
+        'contract-runtime-bindings',
+        'abi-artifacts',
+        'logical-contract-assets',
+        'contract-method-policies',
       ]).has(resourceType) &&
       pathId === undefined &&
       responseShape === 'RESOURCE_OR_PAGE' &&
@@ -184,10 +208,9 @@ function read(
       return configurationProblem(reply, request, new ConfigurationRepositoryError('PC-DATA-6004'));
     }
     try {
-      if (
-        (pathId !== undefined || responseShape === 'SINGLE') &&
-        Object.keys(request.query as Readonly<Record<string, unknown>>).length !== 0
-      ) {
+      if (parsed.data.chainId !== undefined && !filterFields.has('chainId'))
+        throw new ConfigurationRepositoryError(configurationErrorCodes.invalidInput);
+      if ((pathId !== undefined || responseShape === 'SINGLE') && Object.keys(query).length !== 0) {
         throw new ConfigurationRepositoryError('PC-DATA-6004');
       }
       const authorization = await options.authorizer.authorize({
@@ -206,6 +229,7 @@ function read(
             : {}),
           participantId: headers.participantId,
           query: parsed.data,
+          ...(includeAbi ? { includeAbi } : {}),
         }),
         makerCheckerRequired: false,
         stepUpRequired: false,
@@ -226,6 +250,7 @@ function read(
               authorization.privacyDomainId,
               resourceType,
               filterFields,
+              containsOnlyFields,
             )
           : undefined;
       const collectionRequest =
@@ -244,7 +269,7 @@ function read(
               }
             : requestedPage;
       const context = { authorization, actionIntentId, resourceType, resourceId };
-      const response = await fetch(context, collectionRequest);
+      const response = await fetch(context, collectionRequest, includeAbi);
       const wireResponse = responseSchema.parse(
         collectionRequest === undefined
           ? response
@@ -315,12 +340,79 @@ const page = <T>(
 });
 
 export function registerResourceRoutes(app: FastifyInstance, options: ResourceApiOptions): void {
-  const policySets = new PolicySetRepository(options.pool, options.identityRuntimeVerifier);
+  const runtimeCeilings = new RuntimeCeilingRepository(
+    options.pool,
+    options.identityRuntimeVerifier,
+    options.businessEvidence,
+  );
+  app.post(
+    '/api/v1/runtime-ceilings/proposals',
+    governedResourceProposal(
+      options,
+      runtimeCeilingOperation.catalogOperationId,
+      admitRuntimeCeilingSchema,
+    ),
+  );
+  app.post(
+    '/api/v1/runtime-ceilings',
+    governedResourceMutation(
+      options,
+      runtimeCeilingOperation.catalogOperationId,
+      admitRuntimeCeilingSchema,
+      (context, body) => runtimeCeilings.admit(context, body),
+    ),
+  );
+  app.get(
+    '/api/v1/runtime-ceilings/context/:id',
+    read(
+      options,
+      'participant',
+      'ACT-PARTICIPANTS_READ_RESOURCE-V1',
+      (context) => runtimeCeilings.source(context),
+      runtimeCeilingSourceSchema,
+    ),
+  );
+  app.get(
+    '/api/v1/runtime-ceilings/context/:id/current/:participant/:privacy',
+    (request, reply) => {
+      const target = z
+        .object({ participant: z.uuidv7(), privacy: z.uuidv7() })
+        .safeParse(request.params);
+      if (!target.success)
+        return configurationProblem(
+          reply,
+          request,
+          new ConfigurationRepositoryError('PC-DATA-6004'),
+        );
+      return read(
+        options,
+        'participant',
+        'ACT-PARTICIPANTS_READ_RESOURCE-V1',
+        (context) => runtimeCeilings.current(context, target.data),
+        runtimeCeilingViewSchema,
+      )(request, reply);
+    },
+  );
+  app.get(
+    '/api/v1/runtime-ceilings/:id',
+    read(
+      options,
+      'participant',
+      'ACT-PARTICIPANTS_READ_RESOURCE-V1',
+      (context) => runtimeCeilings.read(context),
+      runtimeCeilingViewSchema,
+    ),
+  );
+  const policySets = new PolicySetRepository(
+    options.pool,
+    options.identityRuntimeVerifier,
+    options.moduleReleaseVerifier,
+  );
   app.post(
     '/api/v1/policy-sets',
     governedResourceMutation(
       options,
-      'CFG-OP-CREATE-POLICY-SET',
+      policySetDraftOperation.catalogOperationId,
       createPolicySetSchema,
       (context, body) => policySets.create(context, body),
     ),
@@ -330,7 +422,7 @@ export function registerResourceRoutes(app: FastifyInstance, options: ResourceAp
     read(
       options,
       'policy-sets',
-      'ACT-POLICY_SETS_READ_COLLECTION-V1',
+      participantAdministrativeReadActions.policySets,
       (context, request) => policySets.list(context, request!),
       collectionResponseSchema(policySetResponseSchema),
       new Set(['state', 'name']),
@@ -341,7 +433,7 @@ export function registerResourceRoutes(app: FastifyInstance, options: ResourceAp
     read(
       options,
       'policy-sets',
-      'ACT-POLICY_SETS_READ_RESOURCE-V1',
+      participantAdministrativeReadActions.policySet,
       (context) => policySets.get(context),
       policySetResponseSchema,
     ),
@@ -423,6 +515,28 @@ export function registerResourceRoutes(app: FastifyInstance, options: ResourceAp
       'CFG-OP-RENEW-POLICY-ACTIVATION',
       renewPolicyActivationSchema,
       (context, body) => renewals.renew(context, body),
+    ),
+  );
+  const recoveries = new PolicyActivationRecoveryRepository(
+    options.pool,
+    options.identityRuntimeVerifier,
+    options.businessEvidence,
+  );
+  app.post(
+    '/api/v1/policy-activation-recoveries/:id/proposals',
+    governedResourceProposal(
+      options,
+      policyActivationRecoveryOperation.catalogOperationId,
+      recoverPolicyActivationSchema,
+    ),
+  );
+  app.post(
+    '/api/v1/policy-activation-recoveries/:id',
+    governedResourceMutation(
+      options,
+      policyActivationRecoveryOperation.catalogOperationId,
+      recoverPolicyActivationSchema,
+      (context, body) => recoveries.recover(context, body),
     ),
   );
   if (options.factArtifacts)
@@ -547,6 +661,7 @@ export function registerResourceRoutes(app: FastifyInstance, options: ResourceAp
   const explorerProfiles = new ExplorerProfileRepository(
     options.pool,
     options.identityRuntimeVerifier,
+    options.moduleReleaseVerifier,
   );
   app.post(
     '/api/v1/privacy-explorer-profiles/proposals',
@@ -589,7 +704,7 @@ export function registerResourceRoutes(app: FastifyInstance, options: ResourceAp
       'privacy-explorer-profile',
       'ACT-PRIVACY_EXPLORER_PROFILES_READ_RESOURCE-V1',
       (context) => explorerProfiles.get(context),
-      explorerProfileResponseSchema,
+      registeredProfileResponseSchema,
     ),
   );
   app.post(
@@ -687,10 +802,6 @@ export function registerResourceRoutes(app: FastifyInstance, options: ResourceAp
     options.businessEvidence,
   );
   const runtime = new RuntimeTargetRepository(options.pool, options.identityRuntimeVerifier);
-  const runtimeProfiles = new RuntimeTargetProfileBindingRepository(
-    options.pool,
-    options.identityRuntimeVerifier,
-  );
   const operations = new OperationRepository(options.pool);
   const notifications = new NotificationRepository(
     options.pool,
@@ -704,30 +815,6 @@ export function registerResourceRoutes(app: FastifyInstance, options: ResourceAp
   );
 
   app.post(
-    '/api/v1/abi-artifacts/proposals',
-    governedResourceProposal(options, 'CFG-OP-CREATE-ABI-ARTIFACT', createAbiArtifactSchema),
-  );
-  app.post(
-    '/api/v1/logical-contract-assets/proposals',
-    governedResourceProposal(
-      options,
-      'CFG-OP-CREATE-LOGICAL-CONTRACT',
-      createLogicalContractSchema,
-    ),
-  );
-  app.post(
-    '/api/v1/contract-runtime-bindings/proposals',
-    governedResourceProposal(options, 'CFG-OP-CREATE-RUNTIME-BINDING', createRuntimeBindingSchema),
-  );
-  app.post(
-    '/api/v1/typed-argument-rule-versions/proposals',
-    governedResourceProposal(
-      options,
-      'CFG-OP-CREATE-ARGUMENT-RULES',
-      createArgumentRuleVersionSchema,
-    ),
-  );
-  app.post(
     '/api/v1/contract-method-policies/proposals',
     governedResourceProposal(
       options,
@@ -736,66 +823,88 @@ export function registerResourceRoutes(app: FastifyInstance, options: ResourceAp
     ),
   );
   app.get(
-    '/api/v1/abi-artifacts',
+    '/api/v1/contract-method-policies/summaries',
     read(
       options,
-      'abi-artifact',
-      'ACT-ABI_ARTIFACTS_READ_RESOURCE-V1',
-      (context, request) => contracts.listAbiArtifacts(context, request!),
-      collectionResponseSchema(abiArtifactResponseSchema),
+      'contract-method-policies',
+      contractReadActions.methods,
+      (context, request) => contracts.listContractMethodPolicySummaries(context, request!),
+      collectionResponseSchema(contractMethodSummaryResponseSchema),
+      new Set(['runtimeBindingId', 'canonicalSignature', 'state']),
+      'COLLECTION',
+    ),
+  );
+  app.get(
+    '/api/v1/contract-method-policies/simulation-summaries',
+    read(
+      options,
+      'contract-method-policies',
+      contractReadActions.methods,
+      (context, request) =>
+        contracts.listContractMethodPolicySimulationSummaries(context, request!),
+      collectionResponseSchema(contractMethodSimulationSummaryResponseSchema),
+      new Set(['runtimeBindingId', 'canonicalSignature', 'state']),
+      'COLLECTION',
+    ),
+  );
+  app.get(
+    '/api/v1/abi-artifacts/summaries',
+    read(
+      options,
+      'abi-artifacts',
+      contractReadActions.abis,
+      (context, request) => contracts.listAbiArtifacts(context, request!, true),
+      collectionResponseSchema(abiArtifactResponseSchema.omit({ canonicalAbi: true })),
       new Set(['abiDigest']),
+      'COLLECTION',
+    ),
+  );
+  app.get(
+    '/api/v1/contract-runtime-bindings/summaries',
+    read(
+      options,
+      'contract-runtime-bindings',
+      contractReadActions.bindings,
+      (context, request) => contracts.listRuntimeBindings(context, request!, true),
+      collectionResponseSchema(
+        runtimeBindingCatalogueRecordSchema.omit({ transactionPolicy: true }),
+      ),
+      new Set([
+        'chainId',
+        'contractAddress',
+        'logicalContractId',
+        'abiArtifactId',
+        'state',
+        'displayName',
+      ]),
+      'COLLECTION',
+      'RESOURCE_OR_PAGE',
+      false,
+      new Set(['displayName']),
     ),
   );
   app.get(
     '/api/v1/logical-contract-assets',
     read(
       options,
-      'logical-contract-asset',
-      'ACT-LOGICAL_CONTRACT_ASSETS_READ_RESOURCE-V1',
+      'logical-contract-assets',
+      contractReadActions.logicalContracts,
       (context, request) => contracts.listLogicalContracts(context, request!),
       collectionResponseSchema(logicalContractResponseSchema),
-      new Set(['logicalName', 'displayName']),
-    ),
-  );
-  app.get(
-    '/api/v1/contract-runtime-bindings',
-    read(
-      options,
-      'contract-runtime-binding',
-      'ACT-CONTRACT_RUNTIME_BINDINGS_READ_RESOURCE-V1',
-      (context, request) => contracts.listRuntimeBindings(context, request!),
-      collectionResponseSchema(runtimeBindingResponseSchema),
-      new Set(['state', 'networkId', 'chainId', 'contractAddress', 'logicalContractId']),
+      new Set(['displayName', 'logicalName']),
+      'COLLECTION',
     ),
   );
   app.get(
     '/api/v1/contract-method-policies',
     read(
       options,
-      'contract-method-policy',
-      'ACT-CONTRACT_METHOD_POLICIES_READ_RESOURCE-V1',
+      'contract-method-policies',
+      contractReadActions.methods,
       (context, request) => contracts.listContractMethodPolicies(context, request!),
       collectionResponseSchema(contractMethodPolicyResponseSchema),
-      new Set(['state', 'effect', 'canonicalSignature', 'runtimeBindingId']),
-    ),
-  );
-  app.get(
-    '/api/v1/abi-artifacts/:id',
-    read(
-      options,
-      'abi-artifact',
-      'ACT-ABI_ARTIFACTS_READ_RESOURCE-V1',
-      (context) => contracts.getAbiArtifact(context),
-      abiArtifactResponseSchema,
-    ),
-  );
-  app.post(
-    '/api/v1/abi-artifacts',
-    governedResourceMutation(
-      options,
-      'CFG-OP-CREATE-ABI-ARTIFACT',
-      createAbiArtifactSchema,
-      (context, body) => contracts.createAbiArtifact(context, body),
+      new Set(['runtimeBindingId', 'canonicalSignature', 'state']),
+      'COLLECTION',
     ),
   );
   app.get(
@@ -803,18 +912,9 @@ export function registerResourceRoutes(app: FastifyInstance, options: ResourceAp
     read(
       options,
       'logical-contract-asset',
-      'ACT-LOGICAL_CONTRACT_ASSETS_READ_RESOURCE-V1',
+      contractReadActions.logicalContract,
       (context) => contracts.getLogicalContract(context),
       logicalContractResponseSchema,
-    ),
-  );
-  app.post(
-    '/api/v1/logical-contract-assets',
-    governedResourceMutation(
-      options,
-      'CFG-OP-CREATE-LOGICAL-CONTRACT',
-      createLogicalContractSchema,
-      (context, body) => contracts.createLogicalContract(context, body),
     ),
   );
   app.get(
@@ -822,23 +922,49 @@ export function registerResourceRoutes(app: FastifyInstance, options: ResourceAp
     read(
       options,
       'contract-runtime-binding',
-      'ACT-CONTRACT_RUNTIME_BINDINGS_READ_RESOURCE-V1',
+      contractReadActions.binding,
       (context) => contracts.getRuntimeBinding(context),
       runtimeBindingResponseSchema,
     ),
   );
-  app.post(
-    '/api/v1/contract-runtime-bindings',
-    governedResourceMutation(
+  app.get(
+    '/api/v1/contract-runtime-bindings/:id/methods',
+    read(
       options,
-      'CFG-OP-CREATE-RUNTIME-BINDING',
-      createRuntimeBindingSchema,
-      (context, body) =>
-        contracts.createRuntimeBinding(context, {
-          ...body,
-          logicalContractId: idFromUrn(body.logicalContractId),
-          abiArtifactId: idFromUrn(body.abiArtifactId),
-        }),
+      'contract-runtime-binding',
+      contractReadActions.binding,
+      (context, _page, includeAbi) => contracts.getRuntimeBindingMethods(context, includeAbi),
+      bindingMethodDefinitionsSchema,
+      undefined,
+      'RESOURCE',
+      'SINGLE',
+      true,
+    ),
+  );
+  app.get(
+    '/api/v1/contract-runtime-bindings/:id/events',
+    read(
+      options,
+      'contract-runtime-binding',
+      contractReadActions.binding,
+      (context, _page, includeAbi) => contracts.getRuntimeBindingEvents(context, includeAbi),
+      bindingEventDefinitionsSchema,
+      undefined,
+      'RESOURCE',
+      'SINGLE',
+      true,
+    ),
+  );
+  app.get(
+    '/api/v1/contract-runtime-bindings',
+    read(
+      options,
+      'contract-runtime-bindings',
+      contractReadActions.bindings,
+      (context, request) => contracts.listRuntimeBindings(context, request!),
+      collectionResponseSchema(runtimeBindingCatalogueRecordSchema),
+      new Set(['chainId', 'contractAddress', 'state', 'logicalContractId', 'abiArtifactId']),
+      'COLLECTION',
     ),
   );
   app.get(
@@ -874,7 +1000,7 @@ export function registerResourceRoutes(app: FastifyInstance, options: ResourceAp
     read(
       options,
       'contract-method-policy',
-      'ACT-CONTRACT_METHOD_POLICIES_READ_RESOURCE-V1',
+      contractReadActions.method,
       (context) => contracts.getContractMethodPolicy(context),
       contractMethodPolicyResponseSchema,
     ),
@@ -1093,7 +1219,10 @@ export function registerResourceRoutes(app: FastifyInstance, options: ResourceAp
       options,
       'CFG-OP-UPDATE-PROVIDER-PROFILE',
       updateProviderProfileSchema,
-      (context, body) => providers.updateDigest(context, body.replacementDigest),
+      (context, body) =>
+        body.renewalAuthorization
+          ? providers.authorizeRenewal(context, body.replacementDigest, body.renewalAuthorization)
+          : providers.updateDigest(context, body.replacementDigest),
     ),
   );
   app.post(
@@ -1259,44 +1388,6 @@ export function registerResourceRoutes(app: FastifyInstance, options: ResourceAp
       runtimeTargetResponseSchema,
     ),
   );
-  app.get(
-    '/api/v1/runtime-target-profile-bindings',
-    read(
-      options,
-      'runtime-target-profile-binding',
-      'ACT-RUNTIME_TARGET_PROFILES_READ_RESOURCE-V1',
-      (context, request) => runtimeProfiles.list(context, request!),
-      collectionResponseSchema(runtimeTargetProfileBindingResponseSchema),
-      new Set(['targetProfileId', 'targetId']),
-    ),
-  );
-  app.get(
-    '/api/v1/runtime-target-profile-bindings/:id',
-    read(
-      options,
-      'runtime-target-profile-binding',
-      'ACT-RUNTIME_TARGET_PROFILES_READ_RESOURCE-V1',
-      (context) => runtimeProfiles.get(context),
-      runtimeTargetProfileBindingResponseSchema,
-    ),
-  );
-  app.post(
-    '/api/v1/runtime-target-profile-bindings/proposals',
-    governedResourceProposal(
-      options,
-      'CFG-OP-CREATE-RUNTIME-TARGET-PROFILE',
-      createRuntimeTargetProfileBindingSchema,
-    ),
-  );
-  app.post(
-    '/api/v1/runtime-target-profile-bindings',
-    governedResourceMutation(
-      options,
-      'CFG-OP-CREATE-RUNTIME-TARGET-PROFILE',
-      createRuntimeTargetProfileBindingSchema,
-      (context, body) => runtimeProfiles.create(context, body),
-    ),
-  );
   app.post(
     '/api/v1/runtime-targets',
     governedResourceMutation(
@@ -1314,6 +1405,16 @@ export function registerResourceRoutes(app: FastifyInstance, options: ResourceAp
       'ACT-RUNTIME_TARGETS_READ_RESOURCE-V1',
       (context) => runtime.activationCandidate(context),
       runtimeActivationCandidateResponseSchema,
+    ),
+  );
+  app.get(
+    '/api/v1/runtime-targets/:id/deployment-context',
+    read(
+      options,
+      'runtime-targets',
+      'ACT-RUNTIME_TARGETS_READ_RESOURCE-V1',
+      (context) => runtime.deploymentContext(context),
+      deploymentContextResponseSchema,
     ),
   );
   app.post(

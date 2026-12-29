@@ -57,6 +57,7 @@ impl ReservationRejection {
         Ok(ProjectionExpectation {
             target_runtime_id: context.target_runtime_id.clone(),
             owner: SubmissionOwner {
+                actor_subject: None,
                 participant_id: context.participant_id.clone(),
                 privacy_domain_id: context.privacy_domain_id.clone(),
                 actor_principal_id: context.actor_subject_id.clone(),

@@ -24,7 +24,12 @@ export interface BootstrapCustodyRow {
   candidate_membership_id: string | null;
   candidate_session_id: string | null;
   accepted_intent_digest: Buffer | null;
+  accepted_operation_id: string | null;
+  closed_at: Date | null;
   acceptance_result: unknown;
+  invitee_position: number | null;
+  invitee_state: string | null;
+  invitee_intent_digest: Buffer | null;
 }
 const denied = () => new IdentityKernelError('PC-AUTH-0002');
 const hash = (value: string | Buffer) => createHash('sha256').update(value).digest();
@@ -35,7 +40,15 @@ export async function readBootstrapCustody(
   invitationId: string,
 ) {
   const result = await client.query<BootstrapCustodyRow>(
-    `select *,participant_epoch::text,custody_generation::text from control.participant_bootstrap_custody where participant_id=$1 and invitation_id=$2`,
+    `select custody.*,custody.participant_epoch::text,custody.custody_generation::text,
+      invitee.position invitee_position,invitee.state invitee_state,invitee.intent_digest invitee_intent_digest,
+      coalesce(invitee.membership_id,custody.candidate_membership_id) candidate_membership_id,
+      coalesce(invitee.session_id,custody.candidate_session_id) candidate_session_id
+     from control.participant_bootstrap_custody custody
+     left join control.participant_bootstrap_invitee invitee on invitee.participant_id=custody.participant_id
+       and invitee.mandate_id=custody.mandate_id and invitee.invitation_id=$2 and invitee.state<>'CANCELLED'
+     where custody.participant_id=$1 and (invitee.invitation_id=$2 or
+       (custody.invitation_id=$2 and custody.candidate->'secondAdministrator' is null))`,
     [participantId, invitationId],
   );
   return result.rows[0];
@@ -52,7 +65,9 @@ export async function fenceBootstrapInvitation(
   if (!observed) return undefined;
   if (
     !['ACTIVE', 'CLAIM_PENDING'].includes(observed.state) ||
-    observed.candidate.privacyDomainId !== privacyDomainId
+    observed.candidate.privacyDomainId !== privacyDomainId ||
+    (observed.invitee_position !== null &&
+      !['INVITED', 'CLAIM_PENDING', 'READY'].includes(observed.invitee_state ?? ''))
   )
     throw denied();
   const authority = observed.issuance_authority;
@@ -119,10 +134,17 @@ export async function fenceBootstrapInvitation(
     participant: [{ id: participantId, write: true }],
   });
   const selected = await client.query<BootstrapCustodyRow>(
-    `select custody.*,custody.participant_epoch::text,custody.custody_generation::text
+    `select custody.*,custody.participant_epoch::text,custody.custody_generation::text,
+      invitee.position invitee_position,invitee.state invitee_state,invitee.intent_digest invitee_intent_digest,
+      coalesce(invitee.membership_id,custody.candidate_membership_id) candidate_membership_id,
+      coalesce(invitee.session_id,custody.candidate_session_id) candidate_session_id
     from control.participant_bootstrap_custody custody join control.participant participant on participant.participant_id=custody.participant_id
       and participant.state='PROVISIONING' and participant.authority_epoch=custody.participant_epoch and participant.root_privacy_domain_id=$3
-    where custody.participant_id=$1 and custody.invitation_id=$2 and custody.state in ('ACTIVE','CLAIM_PENDING') and custody.expires_at>clock_timestamp()
+    left join control.participant_bootstrap_invitee invitee on invitee.participant_id=custody.participant_id
+      and invitee.mandate_id=custody.mandate_id and invitee.invitation_id=$2 and invitee.state<>'CANCELLED'
+    where custody.participant_id=$1 and (invitee.invitation_id=$2 or
+      (custody.invitation_id=$2 and custody.candidate->'secondAdministrator' is null))
+      and custody.state in ('ACTIVE','CLAIM_PENDING') and custody.expires_at>clock_timestamp()
       and not exists(select 1 from control.principal where participant_id=$1 and state='ACTIVE')
       and not exists(select 1 from control.assignment where participant_id=$1 and state='ACTIVE') for update of custody`,
     [participantId, invitationId, privacyDomainId],
@@ -139,7 +161,23 @@ export async function startBootstrapAcceptanceSession(
   membershipId: string,
   principalEpoch: string,
 ) {
-  if (custody.state !== 'ACTIVE' || custody.candidate_membership_id !== null) throw denied();
+  if (
+    custody.state !== 'ACTIVE' ||
+    custody.candidate_membership_id !== null ||
+    (custody.invitee_position !== null && custody.invitee_state !== 'INVITED')
+  )
+    throw denied();
+  if (custody.invitee_position !== null) {
+    const duplicate = await client.query(
+      `select 1 from control.participant_bootstrap_invitee invitee
+       join control.participant_membership other_member on other_member.participant_id=invitee.participant_id and other_member.membership_id=invitee.membership_id
+       join control.participant_membership current_member on current_member.participant_id=invitee.participant_id and current_member.membership_id=$3
+       where invitee.participant_id=$1 and invitee.mandate_id=$2 and invitee.state<>'CANCELLED'
+         and other_member.identity_subject_id=current_member.identity_subject_id`,
+      [custody.participant_id, custody.mandate_id, membershipId],
+    );
+    if (duplicate.rowCount) throw denied();
+  }
   const sessionId = localOperationId();
   const token = `${custody.participant_id}.${sessionId}`;
   await client.query(
@@ -159,9 +197,22 @@ export async function startBootstrapAcceptanceSession(
       hash('first-administrator-ceremony'),
     ],
   );
-  await client.query(
-    `update control.participant_bootstrap_custody set state='CLAIM_PENDING',candidate_membership_id=$3,candidate_session_id=$4,row_version=row_version+1 where participant_id=$1 and mandate_id=$2 and state='ACTIVE'`,
-    [custody.participant_id, custody.mandate_id, membershipId, sessionId],
-  );
+  const changed =
+    custody.invitee_position === null
+      ? await client.query(
+          `update control.participant_bootstrap_custody set state='CLAIM_PENDING',candidate_membership_id=$3,candidate_session_id=$4,row_version=row_version+1 where participant_id=$1 and mandate_id=$2 and state='ACTIVE'`,
+          [custody.participant_id, custody.mandate_id, membershipId, sessionId],
+        )
+      : await client.query(
+          `update control.participant_bootstrap_invitee set state='CLAIM_PENDING',membership_id=$3,session_id=$4,row_version=row_version+1 where participant_id=$1 and mandate_id=$2 and position=$5 and state='INVITED'`,
+          [
+            custody.participant_id,
+            custody.mandate_id,
+            membershipId,
+            sessionId,
+            custody.invitee_position,
+          ],
+        );
+  if (changed.rowCount !== 1) throw denied();
   return { mandateId: custody.mandate_id, sessionToken: token, state: 'CLAIM_PENDING' as const };
 }

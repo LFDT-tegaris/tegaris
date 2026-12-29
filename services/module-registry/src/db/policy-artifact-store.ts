@@ -1,13 +1,15 @@
+import { fenceEventPolicyIdentity, assertEventPolicyIdentity } from './event-policy-identity.js';
 import { createHash } from 'node:crypto';
 
 import type { Pool, PoolClient } from 'pg';
 
 import {
   compilePolicySemantics,
+  policySemanticSchemaDigest,
   validatePolicySemantics,
   type PolicySemanticDocument,
 } from '../domain/policy-semantics.js';
-import { ContractError } from '../domain/errors.js';
+import { ContractError, policyErrors } from '../domain/errors.js';
 import { assertPolicyModuleBindings, loadPolicyContractInputs } from './policy-inputs.js';
 import { loadPolicyDeploymentInputs } from './deployment-policy-inputs.js';
 import { loadPolicyIndexerInputs } from './indexer-policy-inputs.js';
@@ -129,6 +131,11 @@ function prepareArtifact(input: AdmitPolicyArtifactInput): PreparedArtifact {
     const payload = decodePolicyArtifactPayload(input.payloadCbor);
     if (
       !canonical.bytes.equals(input.semanticCbor) ||
+      !policySemanticSchemaDigest(canonical.document.schemaVersion).equals(
+        input.policySchemaDigest,
+      ) ||
+      (canonical.document.eventComposition !== undefined &&
+        canonical.document.eventComposition.ownerPolicyId !== input.policyId) ||
       canonical.document.participantId !== input.participantId ||
       canonical.document.privacyDomainId !== input.privacyDomainId ||
       !canonical.digest.equals(semanticBytesDigest) ||
@@ -355,6 +362,7 @@ export async function createPolicyVersionInTransaction(
     throw new ContractError('PC-POLICY-2000', 'invalid policy version digest');
   }
   await setContext(client, input);
+  await fenceEventPolicyIdentity(client, input);
   const artifact = await client.query(
     `select artifact.*
        from control.policy_artifact artifact
@@ -378,6 +386,9 @@ export async function createPolicyVersionInTransaction(
     throw new ContractError('PC-POLICY-2001', 'admitted policy artifact not found');
   }
   const artifactRow = artifact.rows[0] as Record<string, unknown>;
+  const candidateBytes: unknown = artifact.rows[0]?.semantic_cbor;
+  if (!Buffer.isBuffer(candidateBytes)) throw new ContractError(policyErrors.invalidSemantics);
+  await assertEventPolicyIdentity(client, input, candidateBytes);
   const inserted = await client.query(
     `insert into control.policy_version
      (policy_id,participant_id,privacy_domain_id,version,schema_digest,semantic_cbor,

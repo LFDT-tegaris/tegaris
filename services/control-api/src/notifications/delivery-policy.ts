@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { digestSchema, uuidSchema } from '../configuration/resource-contracts.js';
 
-// Notification gateway retries: one initial send, then the five delays below.
+// C17 NotificationGatewayAdapterV1: one initial send plus these five delays.
 export const notificationRetryDelaysMs = Object.freeze([
   5000, 30000, 120000, 600000, 1800000,
 ] as const);

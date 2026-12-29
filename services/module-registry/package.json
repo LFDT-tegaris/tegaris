@@ -1,8 +1,8 @@
 {
   "name": "@openpc/module-registry",
   "version": "2.0.0-r1",
-  "license": "Apache-2.0",
   "private": true,
+  "license": "Apache-2.0",
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
@@ -10,13 +10,11 @@
   },
   "scripts": {
     "check": "tsc -p tsconfig.json --noEmit",
-    "test": "cargo build --jobs 2 -p openpc-policy-compiler --bin openpc-policy-evaluator --locked --offline && vitest run --config ../../tests/conformance/modules/vitest.config.ts && vitest run --config ../../tests/integration/policy/vitest.config.ts",
+    "test": "cargo build --jobs 2 -p openpc-policy-compiler --bin openpc-policy-evaluator --locked --offline && vitest run --config ../../tests/conformance/modules/portable.vitest.config.ts && vitest run --config ../../tests/integration/policy/vitest.config.ts",
     "generate": "node scripts/generate-module-contracts.mjs",
     "generate:check": "node scripts/generate-module-contracts.mjs --check",
-    "db:generate": "drizzle-kit generate --config drizzle.config.ts && node src/db/generate-policy-security-tail.mjs && node src/db/verify-policy-security.mjs",
-    "test:unit": "cargo build --jobs 2 -p openpc-policy-compiler --bin openpc-policy-evaluator --locked --offline && vitest run --config vitest.unit.config.ts",
-    "generate:public": "node scripts/generate-module-contracts.mjs --source-profile public-v2",
-    "generate:public:check": "node scripts/generate-module-contracts.mjs --source-profile public-v2 --check"
+    "db:generate": "node ../../scripts/migrations/require-generation-sources.mjs && drizzle-kit generate --config drizzle.config.ts && node src/db/generate-policy-security-tail.mjs && node src/db/verify-policy-security.mjs",
+    "test:unit": "cargo build --jobs 2 -p openpc-policy-compiler --bin openpc-policy-evaluator --locked --offline && vitest run --config vitest.unit.config.ts"
   },
   "dependencies": {
     "@openpc/participant-service": "workspace:*",

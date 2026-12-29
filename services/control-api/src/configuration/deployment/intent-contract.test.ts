@@ -46,6 +46,27 @@ describe('dedicated deployment intent input boundary', () => {
     }
   });
 
+  it('binds optional planned intent and submission IDs without changing omitted-ID bodies', () => {
+    const submission = {
+      actionIntentId: 'ACT-DEPLOYMENT_SUBMISSIONS_CREATE_RESOURCE-V1',
+      actionIntentDigest: digest,
+      reason: 'Submit an exact intent.',
+      deploymentIntentId: `urn:openpc:resource:${uuid}`,
+      signedTransaction: '0x02abcd',
+    };
+    for (const [schema, body] of [
+      [createDeploymentIntentSchema, input],
+      [createDeploymentSubmissionSchema, submission],
+    ] as const) {
+      expect(schema.parse(body)).toEqual(body);
+      expect(schema.parse({ ...body, resourceId: uuid })).toEqual({ ...body, resourceId: uuid });
+      expect(schema.safeParse({ ...body, resourceId: 'bad' }).success).toBe(false);
+      expect(
+        schema.safeParse({ ...body, resourceId: uuid.replace('-7000-', '-4000-') }).success,
+      ).toBe(false);
+    }
+  });
+
   it.each([
     ['/api/v1/deployment-intents', input],
     [

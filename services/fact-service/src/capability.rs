@@ -72,6 +72,22 @@ struct CapabilityFields<'a> {
 }
 
 impl CapabilityIssuer {
+    pub(crate) fn ptv_transaction(&self, material: &[u8], cose: &[u8]) -> MutationCapability {
+        let mut binding = material.to_vec();
+        binding.extend_from_slice(&pc_facts_core::sha256(cose));
+        self.issue_digest(
+            b"OPENPC_FACTSTORE_PTV_BIND_TRANSACTION_V1",
+            &pc_facts_core::sha256(&binding),
+        )
+    }
+    pub(crate) fn ptv_index(&self, material: &[u8], cose: &[u8]) -> MutationCapability {
+        let mut binding = material.to_vec();
+        binding.extend_from_slice(&pc_facts_core::sha256(cose));
+        self.issue_digest(
+            b"OPENPC_FACTSTORE_PTV_PUBLISH_INDEX_V1",
+            &pc_facts_core::sha256(&binding),
+        )
+    }
     pub(crate) fn new(secret: [u8; 32]) -> Self {
         Self {
             secret: Arc::new(CapabilitySecret(secret)),

@@ -103,7 +103,7 @@ impl RuntimeArtifactSourceWorker {
         tx: &mut Transaction<'_, Postgres>,
     ) -> SourceCustodyResult<()> {
         let row = sqlx::query("select openpc.assert_request_context(true),openpc.current_participant_id()=$1::text::uuid and openpc.current_privacy_domain_id()=$2::text::uuid scoped,pg_try_advisory_xact_lock(hashtextextended('evidence-lifecycle:'||$1,0)) acquired")
-            .bind(&self.participant).bind(&self.privacy).fetch_one(&mut **tx).await.map_err(super::control::unavailable)?;
+            .bind(&self.participant).bind(&self.privacy).fetch_one(&mut **tx).await.map_err(super::control::database_error)?;
         if !row
             .try_get::<bool, _>("scoped")
             .map_err(super::control::unavailable)?

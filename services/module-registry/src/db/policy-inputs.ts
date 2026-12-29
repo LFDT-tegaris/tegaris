@@ -1,8 +1,18 @@
+import { readPolicyModuleBinding } from './policy-module-binding-queries.js';
+import {
+  ptvFactAdmissionProfileSchema,
+  type PtvFactAdmissionProfile,
+} from '../../../control-api/src/configuration/ptv/fact-profile.js';
+import {
+  ptvRecipientPolicySchema,
+  type PtvRecipientPolicy,
+} from '../../../control-api/src/configuration/ptv/recipient-policy.js';
 import {
   transactionPolicySchema,
   type TransactionPolicy,
 } from '../../../control-api/src/configuration/transaction-policy.js';
 import type { PoolClient } from 'pg';
+import { assertAllocatedSignature } from '../../../control-api/src/configuration/platform-contract-catalogue/allocation-ceiling.js';
 
 import {
   assertAbiContainsFunction,
@@ -18,6 +28,9 @@ import type { PolicySemanticDocument } from '../domain/policy-semantics.js';
 export interface AdmittedContractInput {
   readonly assetId: string;
   readonly runtimeBindingId: string;
+  readonly runtimeBindingRevision: string;
+  readonly ptvRecipientPolicy: PtvRecipientPolicy | null;
+  readonly ptvFactAdmissionProfile: PtvFactAdmissionProfile | null;
   readonly transactionPolicy: TransactionPolicy | null;
   readonly policyVersion: string;
   readonly tenantId: string;
@@ -65,31 +78,7 @@ export async function assertPolicyModuleBindings(
   ]);
   const bindings = new Map(document.moduleBindings.map((binding) => [binding.moduleId, binding]));
   for (const binding of document.moduleBindings) {
-    const result = await client.query<{ manifest: Buffer }>(
-      `select version.release_manifest_json as manifest
-       from control.module_installation installation
-       join control.module_version version using(module_version_id)
-       join control.module_configuration_generation configuration using(module_installation_id)
-       where installation.participant_id=$1 and installation.privacy_domain_id=$2
-        and configuration.participant_id=installation.participant_id
-        and configuration.privacy_domain_id=installation.privacy_domain_id
-        and version.module_id=$3 and version.semantic_version=$4
-        and version.manifest_digest=$5 and configuration.configuration_digest=$6
-        and installation.state in ('ADMITTED','INSTALLED_DISABLED','ENABLED')
-        and installation.admission_dependency_digest is not null
-        and version.release_payload_cbor is not null
-        and ($7::boolean=false or (installation.state='ENABLED' and configuration.active=true
-          and installation.active_manifest_digest=version.manifest_digest))`,
-      [
-        document.participantId,
-        document.privacyDomainId,
-        binding.moduleId,
-        binding.semanticVersion,
-        Buffer.from(binding.manifestDigest.slice(7), 'hex'),
-        Buffer.from(binding.configurationDigest.slice(7), 'hex'),
-        requireActive,
-      ],
-    );
+    const result = await readPolicyModuleBinding(client, document, binding, requireActive);
     if (result.rowCount !== 1 || !Buffer.isBuffer(result.rows[0]?.manifest))
       throw new ContractError('PC-POLICY-2003', 'required policy module unavailable');
     const manifest = JSON.parse(result.rows[0]!.manifest.toString('utf8')) as {
@@ -111,8 +100,12 @@ export async function loadPolicyContractInputs(
   client: PoolClient,
   document: PolicySemanticDocument,
 ): Promise<readonly AdmittedContractInput[]> {
+  const references = document.contractPolicies.flatMap((reference) =>
+    reference.ptvSource ? [reference, reference.ptvSource] : [reference],
+  );
   const result = await client.query<AdmittedContractInput>(
     `select method.contract_method_policy_id::text as "assetId",binding.runtime_binding_id::text as "runtimeBindingId",
+      binding.revision::text as "runtimeBindingRevision",method.ptv_recipient_policy as "ptvRecipientPolicy",method.ptv_fact_admission_profile as "ptvFactAdmissionProfile",
       binding.transaction_policy as "transactionPolicy",method.revision::text as "policyVersion",
       method.participant_id::text as "tenantId",method.privacy_domain_id::text as "privacyDomainId",
       binding.chain_id as "chainId",binding.network_id as "networkId",binding.genesis_digest as "genesisDigest",
@@ -145,13 +138,13 @@ export async function loadPolicyContractInputs(
     [
       document.participantId,
       document.privacyDomainId,
-      document.contractPolicies.map((reference) => reference.contractMethodPolicyId),
+      references.map((reference) => reference.contractMethodPolicyId),
     ],
   );
-  if (result.rowCount !== document.contractPolicies.length)
+  if (result.rowCount !== references.length)
     throw new ContractError('PC-POLICY-2003', 'policy contract references unavailable');
   for (const row of result.rows) {
-    const reference = document.contractPolicies.find(
+    const reference = references.find(
       (reference) => reference.contractMethodPolicyId === row.assetId,
     );
     if (
@@ -162,9 +155,36 @@ export async function loadPolicyContractInputs(
     )
       throw new ContractError('PC-POLICY-2003', 'policy contract binding rejected');
     try {
+      await assertAllocatedSignature(
+        client,
+        {
+          participantId: document.participantId,
+          privacyDomainId: document.privacyDomainId,
+          runtimeBindingId: row.runtimeBindingId,
+        },
+        'METHOD',
+        row.canonicalSignature,
+      );
       if (row.transactionPolicy !== null) transactionPolicySchema.parse(row.transactionPolicy);
       assertAbiContainsFunction(row.canonicalAbi, row.canonicalSignature);
       assertArgumentRulesMatchAbi(row.canonicalAbi, row.canonicalSignature, row.rules);
+      if ((row.ptvRecipientPolicy === null) !== (row.ptvFactAdmissionProfile === null))
+        throw new Error('Missing PTV source profile');
+      if (row.ptvRecipientPolicy !== null) {
+        if (row.effect !== 'WRITE') throw new Error('PTV admission requires a write method');
+        const policy = ptvRecipientPolicySchema.parse(row.ptvRecipientPolicy);
+        const profile = ptvFactAdmissionProfileSchema.parse(row.ptvFactAdmissionProfile);
+        if (
+          profile.participantId !== row.tenantId ||
+          profile.privacyDomainId !== row.privacyDomainId ||
+          profile.chainId !== row.chainId ||
+          profile.networkId !== row.networkId ||
+          `sha256:${profile.genesisDigest}` !== row.genesisDigest
+        )
+          throw new Error('PTV source profile binding changed');
+        if (policy.namedSet && policy.namedSet.ownerParticipantId !== document.participantId)
+          throw new Error('Foreign PTV set');
+      }
     } catch {
       throw new ContractError('PC-POLICY-2003', 'policy ABI semantics rejected');
     }

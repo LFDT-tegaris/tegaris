@@ -1,3 +1,4 @@
+import { decodeEnvelopeProposal } from '@openpc/security-kernel';
 import type { PoolClient } from 'pg';
 import type { IdentityRuntimeVerifier } from '../../../identity-service/src/domain/identity-runtime-crypto.js';
 import {
@@ -105,7 +106,10 @@ export async function prepareEnvelopeSubmission(
     ...scope.authority,
     actionIntentId: 'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1',
     resourceId: proposal.envelopeId,
-    catalogOperationId: undefined,
+    catalogOperationId:
+      decodeEnvelopeProposal(proposal.bytes).issuance === 'PARTICIPANT_ROOT'
+        ? 'ID-OP-ENVELOPE-CREATE'
+        : undefined,
   };
   const stepUpBinding = {
     participantId: scope.participantId,
@@ -239,6 +243,10 @@ export async function prepareEnvelopeDecision(
     ...scope.authority,
     actionIntentId: 'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1',
     resourceId: proposal.envelopeId,
+    catalogOperationId:
+      decodeEnvelopeProposal(proposal.bytes).issuance === 'PARTICIPANT_ROOT'
+        ? 'ID-OP-ENVELOPE-CREATE'
+        : undefined,
   };
   const current = await fenceInitialEnvelopeProposal(client, scope, proposal, business, false);
   const proof = await captureEnvelopeActorEvidence(

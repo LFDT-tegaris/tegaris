@@ -98,10 +98,7 @@ integration(
           { mode: 0o600 },
         );
       await fixture.restartConfiguration();
-      const restarted = await fixture.read(path);
-      expect(restarted.status).toBe(read.status);
-      expect(restarted.body).toEqual(read.body);
-      expect(restarted.headers.get('etag')).toBe(read.headers.get('etag'));
+      expect(await fixture.read(path)).toEqual(read);
       expect(await prepared.commit()).toEqual(committed);
 
       const chain: CiglSettingsDefinition = {
@@ -118,10 +115,7 @@ integration(
       expect(
         (await fixture.read(`cigl-settings/${chainCreated.body.resourceRef}`)).body,
       ).toMatchObject({ definition: chain, state: 'STAGED', runtimePermission: 'NONE' });
-      const afterChainCreation = await fixture.read(path);
-      expect(afterChainCreation.status).toBe(read.status);
-      expect(afterChainCreation.body).toEqual(read.body);
-      expect(afterChainCreation.headers.get('etag')).toBe(read.headers.get('etag'));
+      expect(await fixture.read(path)).toEqual(read);
 
       // A correct document/digest and scoped SQL role cannot manufacture the
       // independent approval, consumed candidate and atomic publication receipt.

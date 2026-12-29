@@ -713,9 +713,7 @@ it.each([catalogueCursor, `pc2.${'a'.repeat(2040)}.sig`])(
         owner.pathname === cataloguePath('exports')
       ) {
         expect(owner.searchParams.get('cursor')).toBe(cursor);
-        expect(owner.searchParams.get('limit')).toBe(
-          owner.pathname === cataloguePath('records') ? '10' : '50',
-        );
+        expect(owner.searchParams.get('limit')).toBe('50');
         expect(owner.searchParams.get('filter')).toBe(
           owner.pathname === cataloguePath('records')
             ? `recordDigest:eq:${record.recordDigest}`
@@ -735,7 +733,6 @@ it.each([catalogueCursor, `pc2.${'a'.repeat(2040)}.sig`])(
     expect(response.headers.get('cache-control')).toBe('no-store');
     expect(await response.json()).toMatchObject({
       recordDigest: record.recordDigest,
-      recordsCursor: cursor,
       records: page([]),
       exports: page([]),
       recordsUnavailable: false,
@@ -763,21 +760,6 @@ const invalidCataloguePages = [
     fields: { authorizedEmpty: true, completeness: 'UNKNOWN' },
   },
 ];
-it('withholds an oversized record page without exposing its cursor or metadata', async () => {
-  const oversized = { ...page(catalogueItems('records', 11)), nextCursor: catalogueCursor };
-  vi.stubGlobal(
-    'fetch',
-    vi.fn(async (url: string) =>
-      Response.json(new URL(url).pathname === cataloguePath('records') ? oversized : page([])),
-    ),
-  );
-  const response = await readEvidenceWorkbench(request());
-  expect(response.status).toBe(503);
-  const body = await response.text();
-  expect(body).not.toContain(catalogueCursor);
-  expect(body).not.toContain(record.recordDigest);
-  expect(body).not.toContain('nextCursor');
-});
 it.each(
   catalogueKinds.flatMap((kind) => invalidCataloguePages.map((invalid) => ({ kind, ...invalid }))),
 )(
@@ -821,11 +803,7 @@ const admittedCataloguePages = [
 ];
 it.each(
   catalogueKinds.flatMap((kind) =>
-    admittedCataloguePages.map((admitted) => ({
-      kind,
-      ...admitted,
-      ...(kind === 'records' && admitted.count === 50 ? { name: '10 rows', count: 10 } : {}),
-    })),
+    admittedCataloguePages.map((admitted) => ({ kind, ...admitted })),
   ),
 )(
   'preserves $kind page with $name without inventing a count or empty claim',

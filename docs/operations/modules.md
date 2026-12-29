@@ -4,19 +4,42 @@ Use this guide to prepare the modules required by an application policy. It cove
 
 Module activation is one prerequisite for a policy journey. Workload credentials, authority assignments, contract definitions, policy publication and target activation have their own lifecycles. A healthy service or an active module does not establish that an application request is authorized.
 
+## Select a local package profile
+
+Choose the profile before creating the catalog for a new installation.
+
+| Profile            | Packages | Intended use                                                    |
+| ------------------ | -------: | --------------------------------------------------------------- |
+| `foundation`       |        6 | Core services for initial administration                        |
+| `ptv`              |       12 | Core and transaction visibility dependencies                    |
+| `normal-events`    |       13 | Local access, privacy and Event workflows                       |
+| `privacy-explorer` |       18 | Includes Explorer dependencies. Configure listeners separately. |
+
+Follow the [packaging sequence](../../deploy/local/onboarding.md#prepare-the-module-catalog).
+Use the signed Platform installation ID. Keep the returned package order,
+versions and manifest digests for registration. A package on disk does not
+indicate that it is enabled for a Participant.
+
+Configure the [receipt signer](../../deploy/local/README.md#configure-receipt-signers)
+before submitting the related operations. Verify the signer has been loaded
+by its consumers. Check registration, installation and enablement separately.
+If packaging stops partway through, reconcile the catalog before retrying.
+Refer to the [profile definitions](../../deploy/local/module-package-profile.ts)
+for the exact dependencies.
+
 ## Responsibilities and prerequisites
 
-Agree the required module set and its dependency closure for the selected release before submitting changes. Obtain the exact release evidence from the publisher; a module name and version alone are insufficient.
+Agree the required module set and its dependency closure for the selected release before submitting changes. Obtain the exact release evidence from the publisher. A module name and version alone are insufficient.
 
 | Responsibility       | Required preparation                                                                                            | Result to retain                                                           |
 | -------------------- | --------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
 | Release publisher    | Produce the artifact, manifest, configuration and signed release evidence through the selected release process. | Exact manifest digest, version, dependency identities and evidence bundle. |
-| Deployment operator  | Configure the deployment-owned release catalogue and its trusted publishers; verify compatibility and validity. | Catalogue/trust references, selected profile and artifact identities.      |
+| Deployment operator  | Configure the deployment-owned release catalogue and its trusted publishers. Verify compatibility and validity. | Catalogue/trust references, selected profile and artifact identities.      |
 | Requester            | Use the intended organization and privacy workspace with authority for the proposed operation.                  | Reviewed request, original operation and approval references.              |
 | Independent reviewer | Review the same immutable intent using a separate authorized account.                                           | Recorded decision and its exact approved inputs.                           |
 | Application owner    | Confirm enabled bindings, workload authority and the intended policy/runtime behavior.                          | Authoritative readback and allowed/denied request evidence.                |
 
-Before beginning, check the source/documentation revision, intended environment, organization and privacy workspace. Confirm that requester and reviewer can complete their required authenticator verification. Use the deployment's approved credential process; module setup does not renew an expired workload certificate or establish a new trust root.
+Before beginning, check the source/documentation revision, intended environment, organization and privacy workspace. Confirm that requester and reviewer can complete their required authenticator verification. Use the deployment's approved credential process. Module setup does not renew an expired workload certificate or establish a new trust root.
 
 ## Keep module identities distinct
 
@@ -35,7 +58,7 @@ The generated [module registry and manifests](../../policies/modules/README.md) 
 
 ## Prepare the publisher handoff
 
-For each selected release, obtain the following through the approved distribution channel:
+For each selected release, obtain the following through the approved distribution channel.
 
 1. The module name, exact version, final manifest digest and intended support/profile compatibility.
 2. The manifest and executable artifact, configuration bytes, software bill of materials, provenance and build receipt.
@@ -67,54 +90,19 @@ Changing catalogue or trust configuration is a deployment operation. Prepare it 
 
 ## Complete each governed request
 
-Registration, installation and activation each have their own reviewed intent and approval. For each operation:
+Select the same Participant and privacy domain in the two administrator profiles. Use **Configuration → Modules** and retain the dependency order printed by the packager. For every action, the Maker inspects the intended release and requests approval. The other administrator checks the exact proposal in **Module reviews**. The Maker submits the approved action using the original work. Read the operation and resulting resource before proceeding.
 
-1. As requester, enter its details and choose **Review request**. Inspect the exact inputs and resulting candidate before requesting approval.
-2. Select an independent reviewer, or enter the **Independent checker principal ID** if the workflow asks for it. Choose **Request approval** and retain the returned approval reference.
-3. The reviewer signs in with their own account and opens **Activity** for the same workflow. Use **Read approval and result** with the original approval reference. Inspect the operation, resource, candidate and intended effect, then use **Approve with security key** if the request should proceed.
-4. As the original requester, read the same approval and result. When the approved candidate is usable, choose **Execute approved request** and complete the required authenticator interaction.
-5. Read the original operation and resource after execution. Distinguish a successful command from the resource's resulting lifecycle state before starting the next operation.
+### Register the exact release
 
-Keep the requester's original sign-in session available. Execution can be bound to the session that prepared the request; signing in again or renewing the session is not evidence that an earlier candidate can execute in the new session. Follow the displayed original-request/readback procedure if the session changes. Do not replace a still-fresh approval or an uncertain operation with a duplicate request.
+Use the publisher’s module name, exact version and final manifest digest under support profile `R1`. Compare the available release with the intended installation. Retain the resulting resource reference and revision.
 
-## Register the exact release
+### Install the registered release
 
-In **Contracts & ABI**, choose **Create change**, then select **Register a module release**.
+Open the registered module and start installation against the current revision. Review any prerequisites and configuration identity before approval. Confirm the resulting module is installed. A stale revision requires a new read of the original resource and operation.
 
-1. Enter the publisher's **Module name**, **Exact version** and **Manifest digest**.
-2. Select the supported **Support profile**. The current console offers the contract value `R1`; selecting it does not establish that every product journey has passed release qualification.
-3. State the operational reason and choose **Review request**.
-4. Review the organization, privacy workspace, module identity, exact digest and proposed effect. Complete the normal request and independent approval sequence shown by the console.
-5. Read the original request and resulting resource. Retain its resource reference, current revision, operation reference and approval reference.
+### Enable the installed module
 
-Resolve the exact dependency closure in dependency order. A dependency must be available in the same intended scope with the required version and manifest digest. The service verifies releases and their dependencies; registration is not permission to ignore a missing or incompatible dependency.
-
-Registration readback should identify the intended release as **Registered**. This is not an installed or active module. Do not infer success solely from an approval decision, a submitted request or a resource reference displayed before the operation's effect is confirmed.
-
-## Install the registered release
-
-Use **Technical references** to read the registered module resource and its current revision. Then choose **Create change** and **Install a module release**.
-
-1. Enter the returned **Resource reference**, its current **Expected revision**, and the reason.
-2. Choose **Review request**. The console reads the release and binds the lifecycle input to its current identity, revision and manifest digest.
-3. Review the exact operation and complete its independent approval and authentication requirements.
-4. Read the original operation and the module resource again. Confirm **Installed** and retain the new revision.
-
-Installation leaves the module inactive. Use the new authoritative revision for the next operation; do not assume that the revision entered for installation remains current.
-
-If a review reports stale state or a revision conflict, inspect the current resource and the original request. Establish whether another authorized operation changed the resource before preparing a new request. Never change only the expected revision of an already approved intent.
-
-## Activate the installed module
-
-Activate required dependencies before their consumers. Re-read the selected installed module, then choose **Create change** and **Activate an installed module**.
-
-1. Enter its **Resource reference**, current **Expected revision**, and reason.
-2. Review the exact module and proposed activation.
-3. Complete the independent approval and required authenticator interaction.
-4. Read the original operation and the module resource. Confirm **Active**, the intended manifest identity and the new revision.
-5. Return to the policy/RPC workflow and reload its authorized configuration. Confirm that the required enabled module bindings are now available in this privacy workspace.
-
-An enabled binding includes the module identity, version, manifest digest and configuration digest. Use the current owner-provided bindings for policy authoring. Do not construct them from a directory listing or substitute another organization's configuration.
+Enable dependencies before their consumers. Select the installed revision, check the selected dependency releases and submit the governed enablement. The service calls this action activation. Read back the latest state and bindings. If a dependency has changed, inspect the approved release and its consumers before continuing with the next module.
 
 ## Interpret the result
 
@@ -129,15 +117,7 @@ These are module-resource states. They are different from the state of an operat
 
 ## Continue to the application policy
 
-Before creating an immutable policy version, confirm:
-
-1. Every required module binding is enabled in the selected privacy workspace with the intended configuration.
-2. The intended roles exist, and the proposed workload has the necessary current credential and governed role/capability assignments.
-3. The contract definition, ABI, deployed-network binding and method policies match the real test contract.
-4. The policy uses the exact owner-provided references and only methods supported by the selected runtime.
-5. A separate authorized reviewer can inspect the exact version and proposed release.
-
-Use the [console guide](../user-guide/README.md) for policy authoring and release, the [integration guide](../development/integration.md) for governed requests, and the [validation plan](../evaluation/README.md) for allowed/denied behavior and effect evidence.
+Check that the selected policy references the active module bindings. Reconcile incompatible versions or missing configuration before preparing an immutable version. For a first local installation, return to [inviting the member](../../deploy/local/onboarding.md#invite-the-member). Then follow the [console guide](../user-guide/README.md) to configure access.
 
 Module activation alone does not make an expired workload selectable or authorize RPC. Check the [certificate and workload identity guide](certificates.md) for credential validity, and inspect the workload's actual assignments and envelopes before changing access.
 
@@ -151,13 +131,15 @@ Module activation alone does not make an expired workload selectable or authoriz
 | A protected read is unavailable while signed in        | Check organization/privacy context, authority and any required existing-authenticator verification using the [troubleshooting guide](../user-guide/troubleshooting.md).                |
 | Registration succeeds but policy bindings remain empty | Confirm installation, activation and active configuration in the same privacy workspace. Registration by itself is insufficient.                                                       |
 | Bindings load but no workload can be selected          | Check the intended workload's current credential and the relevant assignment/capability requirements. Do not treat an active principal record as proof of a valid workload credential. |
-| A request times out or its result is unknown           | Preserve its original operation, approval and inputs. Read the original result before retrying; a new request identifier does not establish a new business intent.                     |
+| A request times out or its result is unknown           | Preserve its original operation, approval and inputs. Read the original result before retrying. A new request identifier does not establish a new business intent.                     |
 
 Keep private deployment paths, credentials, publisher private keys and confidential inputs out of public issue reports. Report a small synthetic reproduction, the selected revision, the failed step and a redacted request reference.
 
 ## Interface and verification references
 
-The module resource API exposes these routes; use the [interface reference](../reference/interfaces.md) for transport, authentication and request contracts. An operation body without its required authorization and approval context is not a complete request.
+Check the [module service routes](../../services/module-registry/src/public-module-http.ts) against the exact release before integrating a client. The console uses the label **Enable** for the service’s activation operation.
+
+The module resource API exposes these routes. Use the [interface reference](../reference/interfaces.md) for transport, authentication and request contracts. An operation body without its required authorization and approval context is not a complete request.
 
 | Task                               | Route                                         |
 | ---------------------------------- | --------------------------------------------- |

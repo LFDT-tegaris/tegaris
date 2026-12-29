@@ -116,24 +116,8 @@ BEGIN
   OR p_artifact_digest !~ '^sha256:[0-9a-f]{64}$' THEN
   RAISE EXCEPTION 'PC-AUTH-0005-INDEXER-PROVIDER';
  END IF;
- SELECT (extract(epoch from observation.valid_until)*1000000000)::bigint INTO STRICT expiry_ns
- FROM control.provider_profile provider
- JOIN control.provider_probe_observation observation ON observation.observation_id=provider.qualification_observation_id
-  AND observation.provider_profile_id=provider.provider_profile_id
-  AND observation.participant_id=provider.participant_id AND observation.privacy_domain_id=provider.privacy_domain_id
- JOIN control.configuration_work qualification ON qualification.resource_id=provider.provider_profile_id
-  AND qualification.participant_id=provider.participant_id AND qualification.privacy_domain_id=provider.privacy_domain_id
-  AND qualification.work_kind='PROVIDER_QUALIFICATION' AND qualification.state='COMPLETED'
- WHERE provider.provider_profile_id=p_provider_id AND provider.behavior_fingerprint=p_artifact_digest
-  AND openpc.matches_participant(provider.participant_id) AND openpc.matches_privacy(provider.privacy_domain_id)
-  AND provider.state IN ('QUALIFIED','ACTIVE') AND provider.revision=observation.observed_revision+2
-  AND observation.state='OBSERVED' AND observation.input_digest=provider.behavior_fingerprint
-  AND observation.observation_id::text=qualification.result_receipt->>'liveObservationId'
-  AND observation.observation_digest=qualification.result_receipt->>'liveObservationDigest'
-  AND observation.observation=qualification.result_receipt->'liveObservation'
-  AND qualification.result_receipt->>'artifactDigest'=provider.behavior_fingerprint
-  AND observation.valid_until>clock_timestamp()
- FOR SHARE OF provider,observation,qualification;
+ SELECT (extract(epoch from e.valid_until)*1000000000)::bigint INTO STRICT expiry_ns
+ FROM openpc.current_provider_evidence(p_provider_id,p_artifact_digest) e;
  RETURN expiry_ns;
 EXCEPTION WHEN NO_DATA_FOUND THEN RETURN NULL;
 END $$;

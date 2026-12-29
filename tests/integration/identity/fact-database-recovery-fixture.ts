@@ -1,3 +1,4 @@
+import { migrationSourceUrl } from '../../fixtures/installation/migration-sources.js';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { lstat, readFile, readdir, realpath } from 'node:fs/promises';
@@ -45,7 +46,7 @@ type Cluster = FactDatabaseRecoveryCase['source'];
 type Role = keyof Cluster['passwords'];
 export { privateRecoveryInput, recoveryDatabasePassword, recoveryPool };
 export async function currentFactMigrations() {
-  const directory = new URL('../../../migrations/postgres/facts/', import.meta.url);
+  const directory = migrationSourceUrl('facts/');
   const names = (await readdir(directory))
     .filter((name) => /^[0-9]{4}_[a-z0-9_]+\.sql$/u.test(name))
     .sort();
@@ -53,7 +54,7 @@ export async function currentFactMigrations() {
   const files = [
     [
       '/migrations/postgres/common-primitives.sql',
-      new URL('../../../migrations/postgres/common-primitives.sql', import.meta.url),
+      migrationSourceUrl('common-primitives.sql'),
     ] as const,
     ...names.map(
       (name) => ['/migrations/postgres/facts/' + name, new URL(name, directory)] as const,

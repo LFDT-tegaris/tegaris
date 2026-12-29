@@ -197,8 +197,8 @@ pub(crate) mod tests {
     pub(crate) fn forwarded() -> String {
         static VALUE: OnceLock<String> = OnceLock::new();
         VALUE.get_or_init(|| {
-            let root = std::env::temp_dir()
-                .join(format!("wc-{:016x}", uuid::Uuid::now_v7().as_u128() as u64));
+            let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3).unwrap().join("Agents/tmp")
+                .join(format!("wc-{}", std::process::id()));
             fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
             let uri = "urn:openpc:participant:019936ed-0000-7000-8000-000000000001:workload:019936ed-0000-7000-8000-000000000002";
             let output = Command::new("openssl").args(["req", "-new", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "1", "-subj", "/CN=runtime-component", "-addext", &format!("subjectAltName=URI:{uri}"), "-keyout"]).arg(root.join("key.pem")).arg("-out").arg(root.join("cert.pem")).output().unwrap();

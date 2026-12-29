@@ -1,0 +1,19 @@
+services:
+  frontend:
+    image: openpc-dev/admin-web:pilot
+    build:
+      context: ../..
+      dockerfile: apps/admin-web/Dockerfile
+      args:
+        NEXT_PUBLIC_BASE_PATH: /new-ui
+    environment:
+      PORT: '8090'
+      HOSTNAME: '0.0.0.0'
+    networks:
+      openpc-gateway:
+        aliases:
+          - openpc-pilot-ui
+networks:
+  openpc-gateway:
+    external: true
+    name: openpc-local_default

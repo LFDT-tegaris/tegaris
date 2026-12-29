@@ -11,11 +11,14 @@ pub(crate) struct ReadResponseContext<'a> {
     pub request: &'a RuntimeRequest,
     pub resource: &'a AdmittedVisibilityResource,
     pub resources: &'a [AdmittedVisibilityResource],
+    /// Schema-only receipt validation; standalone event reads use resources.
+    pub receipt_event_descriptors: &'a [AdmittedVisibilityResource],
     pub policies: &'a [VisibilityPolicy],
     pub required_facts: &'a [FactReference],
     pub authorization: &'a InvocationAuthorization,
     pub anchor: &'a ChainAnchor,
     pub decision: &'a VisibilityDecision,
+    pub ptv_transaction: Option<&'a openpc_fact_service::facts::FactRecord>,
 }
 
 pub(crate) fn filter(
@@ -43,6 +46,31 @@ pub(crate) fn filter(
     match &read.query {
         VisibilityReadQuery::Transaction { hash } => {
             let transaction = result.as_object_mut().ok_or_else(deny)?;
+            if let Some(record) = c.ptv_transaction {
+                // Reconstruct and hash the entire signed envelope, proving all
+                // signed fields rather than trusting provider hash/from labels.
+                let signed =
+                    openpc_multi_rpc::signed_transaction::SignedTransaction::from_rpc_response(
+                        &Value::Object(transaction.clone()),
+                    )
+                    .map_err(|_| deny())?;
+                let expected = format!(
+                    "0x{}",
+                    signed
+                        .hash()
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>()
+                );
+                if expected != *hash
+                    || record.identity.chain_anchor.transaction_index
+                        != Some(quantity(
+                            transaction.get("transactionIndex").ok_or_else(deny)?,
+                        )?)
+                {
+                    return Err(deny());
+                }
+            }
             validate_transaction(transaction)?;
             anchored(transaction, c.anchor)?;
             if text(transaction, "hash")? != hash
@@ -80,8 +108,12 @@ pub(crate) fn filter(
             let receipt = result.as_object().ok_or_else(deny)?;
             validate_receipt(receipt)?;
             anchored(receipt, c.anchor)?;
+            let index = quantity(&receipt["transactionIndex"])?;
             if text(receipt, "transactionHash")? != hash
                 || !text(receipt, "to")?.eq_ignore_ascii_case(&binding.contract_address)
+                || c.ptv_transaction.is_some_and(|record| {
+                    record.identity.chain_anchor.transaction_index != Some(index)
+                })
             {
                 return Err(deny());
             }
@@ -120,12 +152,7 @@ pub(crate) fn filter(
                 return Err(deny());
             }
             let logs = receipt["logs"].as_array().ok_or_else(deny)?;
-            validate_logs(
-                c,
-                logs,
-                Some((hash, quantity(&receipt["transactionIndex"])?)),
-                &condition,
-            )?;
+            validate_logs(c, logs, Some((hash, index)), &condition)?;
         }
         VisibilityReadQuery::Logs { topics, .. } => {
             if ![
@@ -155,6 +182,19 @@ pub(crate) fn filter(
                     return Err(deny());
                 }
             }
+            *result = Value::Array(validate_logs(c, logs, None, &condition)?);
+        }
+        VisibilityReadQuery::Events {
+            operation,
+            to_block_number,
+            ..
+        } => {
+            if *operation != pc_runtime_types::event::EventOperation::Read
+                || *to_block_number != read.block_number
+            {
+                return Err(deny());
+            }
+            let logs = result.as_array().ok_or_else(deny)?;
             *result = Value::Array(validate_logs(c, logs, None, &condition)?);
         }
     }
@@ -205,12 +245,42 @@ fn validate_logs(
         {
             return Err(deny());
         }
+        if receipt.is_none() {
+            use pc_policy_core::event_stream::{
+                AddressFilter, LogSelector,
+                record::{EventLog, EventReleaseContext, authorize_record},
+            };
+            let binding = c.resource.contract_binding.as_ref().ok_or_else(deny)?;
+            let read = c.request.visibility.as_ref().ok_or_else(deny)?;
+            let mut selector = LogSelector::for_query(&read.query)?;
+            selector.address = Some(AddressFilter::One(
+                binding.contract_address.to_ascii_lowercase(),
+            ));
+            let record: EventLog =
+                serde_json::from_value(Value::Object(log.clone())).map_err(|_| deny())?;
+            if authorize_record(
+                EventReleaseContext {
+                    runtime_binding_id: &read.runtime_binding_id,
+                    binding,
+                    resources: c.resources,
+                    policies: c.policies,
+                    required_facts: c.required_facts,
+                    authorization: c.authorization,
+                    selector: &selector,
+                },
+                &record,
+                |fact| condition(fact, tx, index),
+            )? {
+                visible.push(Value::Object(log.clone()));
+            }
+            continue;
+        }
         let topics = log["topics"]
             .as_array()
             .filter(|topics| !topics.is_empty() && topics.len() <= 4)
             .ok_or_else(deny)?;
         let topic = topics[0].as_str().ok_or_else(deny)?;
-        let mut resources = c.resources.iter().filter(|resource| {
+        let mut resources = c.receipt_event_descriptors.iter().filter(|resource| {
             let VisibilitySelector::Event {
                 event_signature, ..
             } = &resource.selector
@@ -230,14 +300,42 @@ fn validate_logs(
                         == Ok(topic)
             })
         });
-        let resource = resources.next().ok_or_else(deny)?;
+        let Some(resource) = resources.next() else {
+            // A whole PTV receipt covers its own contract's ungoverned logs.
+            // Other emitters require a separate admitted descriptor and grant.
+            let binding = c.resource.contract_binding.as_ref().ok_or_else(deny)?;
+            if !c.decision.whole_receipt
+                || c.ptv_transaction.is_none()
+                || !text(log, "address")?.eq_ignore_ascii_case(&binding.contract_address)
+            {
+                return Err(deny());
+            }
+            let signature = pc_policy_core::contract_policy::event_signature_for_topic(
+                &binding.canonical_abi,
+                topic,
+            )
+            .map_err(|_| deny())?;
+            // A missing descriptor must never bypass a configured restriction.
+            if c.policies.iter().any(|policy| {
+                matches!(&policy.selector, VisibilitySelector::Event {
+                    runtime_binding_id, event_signature, ..
+                } if runtime_binding_id == c.resource.selector.resource_id() && event_signature == &signature)
+            }) {
+                return Err(deny());
+            }
+            pc_policy_core::contract_policy::validate_event_payload(
+                &binding.canonical_abi,
+                &signature,
+                topics,
+                &log["data"],
+            )
+            .map_err(|_| deny())?;
+            continue;
+        };
         if resources.next().is_some()
             || resource.participant_id != c.authorization.participant_id
             || resource.privacy_domain_id != c.authorization.privacy_domain_id
         {
-            return Err(deny());
-        }
-        if receipt.is_none() && resource.selector != c.resource.selector {
             return Err(deny());
         }
         let binding = resource.contract_binding.as_ref().ok_or_else(deny)?;
@@ -255,19 +353,25 @@ fn validate_logs(
         )
         .map_err(|_| deny())?;
         let unavailable = std::cell::Cell::new(false);
-        let decision = evaluate_visibility(
+        let topic_words = topics
+            .iter()
+            .map(|topic| topic.as_str().map(str::to_owned).ok_or_else(deny))
+            .collect::<RuntimeResult<Vec<_>>>()?;
+        let decision = evaluate_receipt_event_visibility(
             c.policies,
             c.required_facts,
             &VisibilityRequest {
                 selector: &resource.selector,
                 mode: VisibilityMode::Static,
-                subject: &VisibilitySubject::Workload {
-                    workload_id: c.authorization.workload_id.clone(),
-                },
-                purpose: "EVENT_READ",
+                subject: &authenticated_visibility_subject(c.authorization)?,
+                purpose: EVENT_READ_PURPOSE,
                 roles: &c.authorization.roles,
             },
-            |fact| match condition(fact, tx, index) {
+            &EventRecord {
+                block_number: quantity(&log["blockNumber"])?,
+                topics: &topic_words,
+            },
+            |fact: &FactCondition| match condition(fact, tx, index) {
                 Ok(permitted) => permitted,
                 Err(_) => {
                     unavailable.set(true);
@@ -297,7 +401,7 @@ fn validate_logs(
         };
         if permitted {
             visible.push(Value::Object(log.clone()));
-        } else if receipt.is_some() {
+        } else {
             // A standard receipt is atomic. Event queries may return only
             // complete visible records, with no hidden count or placeholder.
             return Err(deny());
@@ -367,7 +471,8 @@ fn validate_transaction(transaction: &Map<String, Value>) -> RuntimeResult<()> {
     }
     for (key, value) in transaction {
         match key.as_str() {
-            "hash" | "blockHash" | "r" | "s" => hex(value, Some(32), false)?,
+            "hash" | "blockHash" => hex(value, Some(32), false)?,
+            "r" | "s" => signature_scalar::validate(value)?,
             "from" | "to" => hex(value, Some(20), false)?,
             "input" => hex(value, None, false)?,
             "accessList" => {
@@ -412,6 +517,9 @@ fn validate_transaction(transaction: &Map<String, Value>) -> RuntimeResult<()> {
     }
     Ok(())
 }
+
+#[path = "visibility_response/signature_scalar.rs"]
+mod signature_scalar;
 fn validate_receipt(receipt: &Map<String, Value>) -> RuntimeResult<()> {
     for (key, value) in receipt {
         match key.as_str() {
@@ -483,6 +591,8 @@ mod tests {
         };
         let policy = VisibilityPolicy {
             policy_id: "018f0000-0000-7000-8000-000000000193".into(),
+            owner_policy_id: None,
+            event_filter: None,
             selector: resource.selector.clone(),
             mode: VisibilityMode::Static,
             effect: RpcEffect::Allow,
@@ -571,7 +681,8 @@ mod tests {
                 ReadResponseContext {
                     request: &request,
                     resource: &receipt_resource,
-                    resources: std::slice::from_ref(&event),
+                    resources: &[],
+                    receipt_event_descriptors: std::slice::from_ref(&event),
                     policies,
                     required_facts: &[],
                     authorization: &actor,
@@ -643,6 +754,7 @@ mod tests {
                     request: &event_request,
                     resource: &event,
                     resources: std::slice::from_ref(&event),
+                    receipt_event_descriptors: &[],
                     policies: std::slice::from_ref(&conditional),
                     required_facts: std::slice::from_ref(&fact),
                     authorization: &actor,

@@ -5,8 +5,8 @@ use crate::{
     provider_probe_source,
     runtime_target::{
         GovernedOrBootstrapAdmission, GovernedOwnerTrust, TargetBootstrapManifest,
-        build_governed_runtime_owners, disposition::establish_target_disposition,
-        passthrough_admission, read_target_bootstrap, refresh_target_restrictions,
+        disposition::establish_target_disposition, passthrough_admission, read_target_bootstrap,
+        refresh_target_restrictions,
     },
 };
 use openpc_broker::BrokerService;
@@ -29,6 +29,7 @@ use openpc_runtime_agent::{
     ext_proc::{ExtProcLimits, ExtProcRequestOwner, ExtProcService},
     fact_lease::FactLeaseReader,
     ipc::{OwnedUnixListener, UnixSocketPolicy},
+    privacy_explorer::reader_owner::ExplorerProviderSource,
     protected_target::{ProtectedTargetAuthority, ProtectedTargetOwner, TargetTransportEvidence},
     request_decode::RequestDecodeLimits,
     request_route::{RequestRouteEvidence, RouteEvidenceTrust},
@@ -51,12 +52,18 @@ use std::{
 };
 
 type TargetResult<T> = Result<T, String>;
+mod connections;
+mod data_refresh;
+mod events;
+mod evidence_storage;
+mod ptv_delivery;
 mod source_only;
 
 // Process orchestration only. Authority remains in the installed Control
 // transport and RuntimeAgent; these outcomes never constitute a serving grant.
 pub(crate) mod lifecycle {
     use super::*;
+    use openpc_runtime_agent::target_disposition::DispositionReconciliation;
     use pc_runtime_types::target_disposition::TargetDispositionAction;
     use std::{future::Future, sync::Weak, time::Duration};
     use tokio::sync::{Notify, watch};
@@ -69,7 +76,7 @@ pub(crate) mod lifecycle {
         Withdrawn,
         DispositionUnavailable(RuntimeError),
         BootstrapUnavailable,
-        CustodyUnavailable,
+        CustodyUnavailable(String),
         BootstrapChanged,
         Cancelled,
     }
@@ -79,7 +86,7 @@ pub(crate) mod lifecycle {
                 Self::Withdrawn => "withdrawn",
                 Self::DispositionUnavailable(_) => "disposition_unavailable",
                 Self::BootstrapUnavailable => "bootstrap_unavailable",
-                Self::CustodyUnavailable => "custody_unavailable",
+                Self::CustodyUnavailable(_) => "custody_unavailable",
                 Self::BootstrapChanged => "bootstrap_changed",
                 Self::Cancelled => "cancelled",
             }
@@ -147,7 +154,8 @@ pub(crate) mod lifecycle {
                 eprintln!(
                     "{}",
                     serde_json::json!({"event":"runtime_target_fenced", "boundary":exit.boundary(),
-                        "pcCode": match &exit { Exit::DispositionUnavailable(error) => Some(error.pc_code()), _ => None }})
+                        "pcCode": match &exit { Exit::DispositionUnavailable(error) => Some(error.pc_code()), _ => None },
+                        "reason": match &exit { Exit::CustodyUnavailable(reason) => Some(reason.as_str()), _ => None }})
                 );
                 previous = Some(exit);
             }
@@ -178,16 +186,17 @@ pub(crate) mod lifecycle {
     pub(crate) async fn reconcile(
         agent: &RuntimeAgent,
         manifest: &TargetBootstrapManifest,
-        reconciliation: impl Future<Output = RuntimeResult<TargetDispositionAction>>,
+        reconciliation: impl Future<Output = RuntimeResult<DispositionReconciliation>>,
         stop: &mut watch::Receiver<bool>,
     ) -> Result<(), Exit> {
         let outcome = tokio::select! {
             biased;
             () = stopped(stop) => Err(Exit::Cancelled),
             result = reconciliation => match result {
-                Ok(TargetDispositionAction::Withdraw) => Err(Exit::Withdrawn),
+                Ok(DispositionReconciliation::Verified(TargetDispositionAction::Withdraw)) => Err(Exit::Withdrawn),
                 Err(error) => Err(Exit::DispositionUnavailable(error)),
-                Ok(TargetDispositionAction::Restore | TargetDispositionAction::ConfirmActivation) => {
+                Ok(DispositionReconciliation::Verified(TargetDispositionAction::Restore | TargetDispositionAction::ConfirmActivation))
+                | Ok(DispositionReconciliation::ObservationUnavailable) => {
                     if manifest.require_serving().is_err() || agent.with_active_capsule(|capsule, _| {
                         if capsule.target_runtime_id != manifest.target_runtime_id
                             || capsule.capsule_id != manifest.capsule_id
@@ -208,10 +217,23 @@ pub(crate) mod lifecycle {
         if let Err(exit) = outcome {
             return match agent.fence_target_disposition() {
                 Ok(()) => Err(exit),
-                Err(_) => Err(Exit::CustodyUnavailable),
+                Err(error) => Err(Exit::CustodyUnavailable(format!(
+                    "target disposition fence rejected: {error:?}"
+                ))),
             };
         }
         Ok(())
+    }
+
+    /// Withdrawal must reach its native ACK even when a separately delivered
+    /// serving restriction is stale. Restore/confirmation still requires that
+    /// restriction before any listener can open; failures remain fenced.
+    pub(crate) fn restrict_after_disposition(
+        disposition: Result<(), Exit>,
+        install: impl FnOnce() -> TargetResult<()>,
+    ) -> Result<(), Exit> {
+        disposition?;
+        install().map_err(Exit::CustodyUnavailable)
     }
 
     /// Independent of provider recovery: authority loss/cancellation must not
@@ -276,7 +298,7 @@ pub(crate) mod lifecycle {
     }
 }
 
-fn wall_clock_ns() -> RuntimeResult<u64> {
+pub(crate) fn wall_clock_ns() -> RuntimeResult<u64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
@@ -326,21 +348,23 @@ fn open_decision_evidence(
     use openpc_runtime_agent::decision_evidence::EvidenceSpoolBinding;
     let key = read_key(&config.evidence_key_file).map_err(|_| RuntimeError::RuntimeUnavailable)?;
     // Bootstrap verification owns scope authority; an encryption key does not.
-    DecisionEvidenceStore::open_sealed(
-        directory,
-        EvidenceSpoolBinding {
-            participant_id: manifest.participant_id.clone(),
-            privacy_domain_id: manifest.privacy_domain_id.clone(),
-            target_runtime_id: manifest.target_runtime_id.clone(),
-            spool_id: format!(
-                "{stream}:{}",
-                Digest::of(manifest.target_runtime_id.as_bytes()).as_str()
-            ),
-            key_id: format!("sha256:{}", Digest::of(key).as_str()),
-        },
-        key,
-        1024,
-    )
+    let binding = EvidenceSpoolBinding {
+        participant_id: manifest.participant_id.clone(),
+        privacy_domain_id: manifest.privacy_domain_id.clone(),
+        target_runtime_id: manifest.target_runtime_id.clone(),
+        spool_id: format!(
+            "{stream}:{}",
+            Digest::of(manifest.target_runtime_id.as_bytes()).as_str()
+        ),
+        key_id: format!("sha256:{}", Digest::of(key).as_str()),
+    };
+    if stream == "rpc"
+        && let Some(storage) = &config.evidence_storage
+    {
+        DecisionEvidenceStore::open_segmented(directory, binding, key, storage.profile.clone())
+    } else {
+        DecisionEvidenceStore::open_sealed(directory, binding, key, 1024)
+    }
 }
 
 /// Host-side diagnostics use the authenticated bootstrap scope and the same
@@ -377,6 +401,43 @@ pub fn evidence_snapshot_from_environment(stream: &str) -> TargetResult<()> {
     let value =
         read_spool_snapshot(&directory, &binding, key).map_err(|_| "evidence snapshot rejected")?;
     println!("{value}");
+    Ok(())
+}
+
+/// Explicit offline custody transition; target authority comes from the signed bootstrap.
+pub fn broker_journal_upgrade_from_environment(apply: bool) -> TargetResult<()> {
+    use std::io::Read;
+    let config = TargetConfig::read()?;
+    let manifest = read_target_bootstrap(
+        &config.bootstrap_directory,
+        &read_hex(&config.bootstrap_public_key_file, 256)?,
+    )?;
+    if manifest.target_runtime_id != config.target_id {
+        return Err("Broker upgrade target rejected".into());
+    }
+    let mut body = Vec::new();
+    std::io::stdin()
+        .take(262145)
+        .read_to_end(&mut body)
+        .map_err(|_| "Broker upgrade input unavailable")?;
+    if body.len() > 262144 {
+        return Err("Broker upgrade input rejected".into());
+    }
+    let value = openpc_multi_rpc::parse_strict_json(&body, 16)
+        .map_err(|_| "Broker upgrade input rejected")?;
+    let input = serde_json::from_value(value).map_err(|_| "Broker upgrade input rejected")?;
+    let result = openpc_broker::journal_upgrade::upgrade_journal(
+        &config.runtime_root.join("broker").join(&config.target_id),
+        &config.target_id,
+        1024,
+        &input,
+        apply,
+    )
+    .map_err(|_| "Broker upgrade custody rejected")?;
+    println!(
+        "{}",
+        serde_json::to_string(&result).map_err(|_| "Broker upgrade result rejected")?
+    );
     Ok(())
 }
 
@@ -420,11 +481,13 @@ fn decode_source<T: DeserializeOwned + serde::Serialize>(bytes: &[u8]) -> Target
 }
 
 struct TargetConfig {
+    artifact_capacity_bytes: u64,
     target_id: String,
     bootstrap_directory: PathBuf,
     bootstrap_public_key_file: PathBuf,
     agent_key_file: PathBuf,
     evidence_key_file: PathBuf,
+    evidence_storage: Option<evidence_storage::Configuration>,
     pds_key_file: PathBuf,
     anchor_key_file: PathBuf,
     witness_key_file: PathBuf,
@@ -443,12 +506,23 @@ struct TargetConfig {
 
 impl TargetConfig {
     fn read() -> TargetResult<Self> {
+        crate::runtime_receipts::deployment_receipt_capacity()?;
+        let evidence_key_file: PathBuf =
+            required("OPENPC_TARGET_EVIDENCE_ENCRYPTION_KEY_FILE")?.into();
+        let evidence_storage =
+            evidence_storage::Configuration::from_environment(&evidence_key_file)?;
         Ok(Self {
             target_id: required("OPENPC_TARGET_RUNTIME_ID")?,
+            artifact_capacity_bytes: required("OPENPC_TARGET_ARTIFACT_CAPACITY_BYTES")?
+                .parse::<u64>()
+                .ok()
+                .filter(|value| *value > 0)
+                .ok_or("invalid target artifact capacity")?,
             bootstrap_directory: required("OPENPC_TARGET_BOOTSTRAP_DIRECTORY")?.into(),
             bootstrap_public_key_file: required("OPENPC_TARGET_BOOTSTRAP_PUBLIC_KEY_FILE")?.into(),
             agent_key_file: required("OPENPC_TARGET_AGENT_SIGNING_SECRET_FILE")?.into(),
-            evidence_key_file: required("OPENPC_TARGET_EVIDENCE_ENCRYPTION_KEY_FILE")?.into(),
+            evidence_key_file,
+            evidence_storage,
             pds_key_file: required("OPENPC_TARGET_PDS_SIGNING_SECRET_FILE")?.into(),
             anchor_key_file: required("OPENPC_TARGET_ANCHOR_SIGNING_SECRET_FILE")?.into(),
             witness_key_file: required("OPENPC_TARGET_WITNESS_SIGNING_SECRET_FILE")?.into(),
@@ -520,12 +594,12 @@ impl BrokerServerEvidence for FileEvidence {
 }
 
 struct TargetAuthority {
-    recovery_routes: Vec<RecoveryRoute>,
+    routes: Arc<std::sync::RwLock<Arc<connections::Routes>>>,
     workload_header: &'static str,
-    capsule: RuntimeCapsule,
+    agent: Arc<RuntimeAgent>,
     witness_signer_id: String,
-    connection: Arc<ConnectionLease>,
     plan: HashPinnedCallProbePlan,
+    read_block_authority: openpc_multi_rpc::read_block_authority::ReadBlockAuthority,
     anchor: Signer,
     witness: Signer,
     witness_set: Signer,
@@ -533,50 +607,73 @@ struct TargetAuthority {
 
 struct RecoveryRoute {
     assignment: RoutingAssignment,
-    connection: Arc<ConnectionLease>,
+    connection: Arc<openpc_multi_rpc::provider_connection::HttpConnectionSnapshot>,
     plan: HashPinnedCallProbePlan,
 }
 
-fn shared_request_provider<'a>(
-    assignments: &[&'a RoutingAssignment],
-) -> TargetResult<&'a RoutingAssignment> {
-    let first = *assignments
-        .first()
-        .ok_or("target request routing assignment missing")?;
-    // This process uses one decoder/profile and one provider connection for
-    // requests. Several policy assignments can safely share that exact owner.
-    if assignments.iter().any(|assignment| {
-        assignment.provider_profile_id != first.provider_profile_id
-            || assignment.endpoint_id != first.endpoint_id
-    }) {
-        return Err("target request routes require one qualified provider connection".into());
-    }
-    Ok(first)
-}
-
 impl TargetAuthority {
+    fn request_capsule(&self, captured: &CapturedTargetRequest) -> RuntimeResult<RuntimeCapsule> {
+        Ok(captured.acquire()?.state().active().capsule().clone())
+    }
     fn request_assignment(
         &self,
         captured: &CapturedTargetRequest,
-    ) -> RuntimeResult<RoutingAssignment> {
+    ) -> RuntimeResult<(RoutingAssignment, connections::RequestProvider)> {
         let lease = captured.acquire()?;
         // Select through the live policy/routing owner. A shared provider
         // connection never substitutes another policy's routing assignment.
         let route = lease
             .state()
             .route_for_request(captured.decoded().request())?;
+        let provider = self.request_provider(&route.assignment)?;
         route.validate_connection(
-            self.connection
+            provider
+                .connection
                 .record()
                 .map_err(|_| RuntimeError::GenerationMismatch)?,
             wall_clock_ns()?,
         )?;
-        Ok(route.assignment.clone())
+        Ok((route.assignment.clone(), provider))
+    }
+
+    fn request_provider(
+        &self,
+        assignment: &RoutingAssignment,
+    ) -> RuntimeResult<connections::RequestProvider> {
+        let routes = self.routes()?;
+        if !routes.validity.contains(&assignment.valid_until_ns) {
+            return Err(RuntimeError::GenerationMismatch);
+        }
+        routes
+            .requests
+            .iter()
+            .find(|provider| {
+                provider.connection.record().is_ok_and(|record| {
+                    record.provider_id == assignment.provider_profile_id
+                        && record.endpoint_id == assignment.endpoint_id
+                })
+            })
+            .cloned()
+            .ok_or(RuntimeError::GenerationMismatch)
+    }
+
+    fn routes(&self) -> RuntimeResult<Arc<connections::Routes>> {
+        self.routes
+            .read()
+            .map(|routes| Arc::clone(&routes))
+            .map_err(|_| RuntimeError::RuntimeUnavailable)
     }
 
     fn recovery_evidence(&self, target: &ObservationTarget) -> RuntimeResult<RequestRouteEvidence> {
-        let route = self
-            .recovery_routes
+        let capsule = self
+            .agent
+            .with_active_capsule(|capsule, _| Ok(capsule.clone()))?;
+        let routes = self.routes()?;
+        if !routes.matches(&capsule) {
+            return Err(RuntimeError::GenerationMismatch);
+        }
+        let route = routes
+            .recovery
             .iter()
             .find(|route| {
                 route.assignment.runtime_binding_id == target.admission().runtime_binding_id
@@ -585,10 +682,13 @@ impl TargetAuthority {
         route_evidence(
             &Digest::parse(&target.command().immutable_request_digest)?,
             target.operation_digest(),
-            &self.capsule,
+            &capsule,
             &route.assignment,
             &self.witness_signer_id,
-            route.connection.clone(),
+            route
+                .connection
+                .acquire_lease()
+                .map_err(|_| RuntimeError::GenerationMismatch)?,
             &route.plan,
             None,
             &self.anchor,
@@ -599,6 +699,93 @@ impl TargetAuthority {
 }
 
 impl ProtectedTargetAuthority for TargetAuthority {
+    fn event_query_source(
+        &self,
+        original: &openpc_runtime_agent::target_state::CapturedEventRead,
+    ) -> RuntimeResult<openpc_runtime_agent::protected_target::EventReadSource> {
+        TargetAuthority::event_query_source(self, original)
+    }
+    fn event_read_route_evidence(
+        &self,
+        captured: &CapturedTargetRequest,
+        head: &openpc_multi_rpc::event_anchor::ObservedEventAnchor,
+    ) -> RuntimeResult<RequestRouteEvidence> {
+        let request = captured.decoded().request();
+        let (assignment, provider) = self.request_assignment(captured)?;
+        head.validate_read(
+            provider
+                .connection
+                .record()
+                .map_err(|_| RuntimeError::GenerationMismatch)?,
+            request,
+            wall_clock_ns()? / 1_000_000,
+        )?;
+        let selected = head.chain_anchor(
+            &assignment.chain_environment_id,
+            assignment.canonical_generation,
+        )?;
+        provider
+            .read_block_authority
+            .require_anchor(provider.plan.chain_id, &selected)?;
+        let operation = Digest::of(pc_runtime_types::canonical_bytes(&(
+            "openpc-target-route-v1",
+            &request.request_digest,
+            &assignment.runtime_binding_id,
+        ))?);
+        route_evidence(
+            &request.request_digest,
+            &operation,
+            &self.request_capsule(captured)?,
+            &assignment,
+            &self.witness_signer_id,
+            provider
+                .connection
+                .capture_lease()
+                .map_err(|_| RuntimeError::GenerationMismatch)?,
+            &provider.plan,
+            Some(ObservedRouteAnchor::EventRead(head)),
+            &self.anchor,
+            &self.witness,
+            &self.witness_set,
+        )
+    }
+    fn ptv_route_evidence(
+        &self,
+        captured: &CapturedTargetRequest,
+        observed: &openpc_multi_rpc::ptv_read::ObservedPtvReadAnchor,
+    ) -> RuntimeResult<RequestRouteEvidence> {
+        let request = captured.decoded().request();
+        let (assignment, provider) = self.request_assignment(captured)?;
+        observed.validate(
+            provider
+                .connection
+                .record()
+                .map_err(|_| RuntimeError::GenerationMismatch)?,
+            request,
+            wall_clock_ns()? / 1_000_000,
+        )?;
+        let operation = Digest::of(pc_runtime_types::canonical_bytes(&(
+            "openpc-target-ptv-route-v1",
+            &request.request_digest,
+            observed.digest(),
+        ))?);
+        route_evidence(
+            &request.request_digest,
+            &operation,
+            &self.request_capsule(captured)?,
+            &assignment,
+            &self.witness_signer_id,
+            provider
+                .connection
+                .acquire_lease()
+                .map_err(|_| RuntimeError::GenerationMismatch)?,
+            &provider.plan,
+            Some(ObservedRouteAnchor::Ptv(observed)),
+            &self.anchor,
+            &self.witness,
+            &self.witness_set,
+        )
+    }
     fn replacement_observation_evidence(
         &self,
         target: &ObservationTarget,
@@ -627,7 +814,7 @@ impl ProtectedTargetAuthority for TargetAuthority {
         captured: &CapturedTargetRequest,
     ) -> RuntimeResult<RequestRouteEvidence> {
         let request = captured.decoded().request();
-        let assignment = self.request_assignment(captured)?;
+        let (assignment, provider) = self.request_assignment(captured)?;
         let operation = Digest::of(pc_runtime_types::canonical_bytes(&(
             "openpc-target-route-v1",
             &request.request_digest,
@@ -636,11 +823,14 @@ impl ProtectedTargetAuthority for TargetAuthority {
         route_evidence(
             &request.request_digest,
             &operation,
-            &self.capsule,
+            &self.request_capsule(captured)?,
             &assignment,
             &self.witness_signer_id,
-            self.connection.clone(),
-            &self.plan,
+            provider
+                .connection
+                .acquire_lease()
+                .map_err(|_| RuntimeError::GenerationMismatch)?,
+            &provider.plan,
             None,
             &self.anchor,
             &self.witness,
@@ -651,8 +841,11 @@ impl ProtectedTargetAuthority for TargetAuthority {
         &self,
         captured: &CapturedTargetRequest,
     ) -> RuntimeResult<Arc<ConnectionLease>> {
-        self.request_assignment(captured)?;
-        Ok(self.connection.clone())
+        let (_, provider) = self.request_assignment(captured)?;
+        provider
+            .connection
+            .acquire_lease()
+            .map_err(|_| RuntimeError::GenerationMismatch)
     }
 
     fn submission_route_evidence(
@@ -661,7 +854,7 @@ impl ProtectedTargetAuthority for TargetAuthority {
         head: &openpc_multi_rpc::write_preflight::PreflightAnchor,
     ) -> RuntimeResult<RequestRouteEvidence> {
         let request = captured.decoded().request();
-        let assignment = self.request_assignment(captured)?;
+        let (assignment, provider) = self.request_assignment(captured)?;
         let operation = Digest::of(pc_runtime_types::canonical_bytes(&(
             "openpc-target-route-v1",
             &request.request_digest,
@@ -670,16 +863,88 @@ impl ProtectedTargetAuthority for TargetAuthority {
         route_evidence(
             &request.request_digest,
             &operation,
-            &self.capsule,
+            &self.request_capsule(captured)?,
             &assignment,
             &self.witness_signer_id,
-            self.connection.clone(),
-            &self.plan,
-            Some(head),
+            provider
+                .connection
+                .acquire_lease()
+                .map_err(|_| RuntimeError::GenerationMismatch)?,
+            &provider.plan,
+            Some(ObservedRouteAnchor::Signed(head)),
             &self.anchor,
             &self.witness,
             &self.witness_set,
         )
+    }
+
+    fn read_route_evidence(
+        &self,
+        captured: &CapturedTargetRequest,
+        head: &openpc_multi_rpc::cigl::read_observer::ObservedReadAnchor,
+    ) -> RuntimeResult<RequestRouteEvidence> {
+        let request = captured.decoded().request();
+        let (assignment, provider) = self.request_assignment(captured)?;
+        head.validate_request(
+            provider
+                .connection
+                .record()
+                .map_err(|_| RuntimeError::GenerationMismatch)?,
+            request,
+        )?;
+        let selected = head.chain_anchor(
+            &assignment.chain_environment_id,
+            assignment.canonical_generation,
+        )?;
+        // Source commitment belongs to the installed, qualified provider. Its
+        // explicit request bounds are independent of the qualification sample.
+        // Legacy sources retain exact number/hash/state-root admission.
+        provider.read_block_authority
+            .require_anchor(provider.plan.chain_id, &selected)
+            .inspect_err(|error| eprintln!("{}", serde_json::json!({
+                "event":"native_read_anchor_policy_rejected", "request_digest":request.request_digest,
+                "selected_block":selected.block_number.to_string(), "selected_hash":selected.block_hash,
+                "read_block_authority":provider.read_block_authority, "pcCode":error.pc_code()
+            })))?;
+        let operation = Digest::of(pc_runtime_types::canonical_bytes(&(
+            "openpc-target-route-v1",
+            &request.request_digest,
+            &assignment.runtime_binding_id,
+        ))?);
+        route_evidence(
+            &request.request_digest,
+            &operation,
+            &self.request_capsule(captured)?,
+            &assignment,
+            &self.witness_signer_id,
+            provider
+                .connection
+                .acquire_lease()
+                .map_err(|_| RuntimeError::GenerationMismatch)?,
+            &provider.plan,
+            Some(ObservedRouteAnchor::Read(head)),
+            &self.anchor,
+            &self.witness,
+            &self.witness_set,
+        )
+    }
+}
+
+enum ObservedRouteAnchor<'a> {
+    EventRead(&'a openpc_multi_rpc::event_anchor::ObservedEventAnchor),
+    Ptv(&'a openpc_multi_rpc::ptv_read::ObservedPtvReadAnchor),
+    Signed(&'a openpc_multi_rpc::write_preflight::PreflightAnchor),
+    Read(&'a openpc_multi_rpc::cigl::read_observer::ObservedReadAnchor),
+}
+
+impl ObservedRouteAnchor<'_> {
+    fn chain_anchor(&self, environment: &str, generation: u64) -> RuntimeResult<ChainAnchor> {
+        match self {
+            Self::EventRead(head) => head.chain_anchor(environment, generation),
+            Self::Ptv(head) => head.chain_anchor(environment, generation),
+            Self::Signed(head) => head.chain_anchor(environment, generation),
+            Self::Read(head) => head.chain_anchor(environment, generation),
+        }
     }
 }
 
@@ -692,7 +957,7 @@ fn route_evidence(
     witness_signer_id: &str,
     connection: Arc<ConnectionLease>,
     plan: &HashPinnedCallProbePlan,
-    observed: Option<&openpc_multi_rpc::write_preflight::PreflightAnchor>,
+    observed: Option<ObservedRouteAnchor<'_>>,
     anchor_signer: &Signer,
     witness_signer: &Signer,
     set_signer: &Signer,
@@ -791,13 +1056,17 @@ fn route_evidence(
 }
 
 async fn install_connection(
-    config: &TargetConfig,
+    provider_directory: &Path,
     registry: &ConnectionRegistry,
     provider: &ProviderCertification,
     profile: &pc_provider_api::ProviderProfileV1,
     participant_id: &str,
     privacy_domain_id: &str,
-) -> TargetResult<(ConnectionRecord, HashPinnedCallProbePlan)> {
+) -> TargetResult<(
+    ConnectionRecord,
+    HashPinnedCallProbePlan,
+    openpc_multi_rpc::read_block_authority::ReadBlockAuthority,
+)> {
     let prior = registry.readback(&provider.endpoint_id).await.ok();
     let expected_generation = prior
         .as_ref()
@@ -806,7 +1075,7 @@ async fn install_connection(
         .as_ref()
         .map_or(1, |record| record.resolution_generation.saturating_add(1));
     let prepared = provider_probe_source::prepare_matching_profile(
-        &config.provider_directory,
+        provider_directory,
         profile,
         participant_id,
         privacy_domain_id,
@@ -816,6 +1085,9 @@ async fn install_connection(
         return Err("target provider endpoint binding rejected".into());
     }
     let plan = prepared.plan.clone();
+    let read_block_authority = prepared.read_block_authority.clone().unwrap_or_else(|| {
+        openpc_multi_rpc::read_block_authority::ReadBlockAuthority::legacy(&plan)
+    });
     let record = registry
         .install(
             &provider.provider_profile_id,
@@ -827,11 +1099,16 @@ async fn install_connection(
     if record.configuration_digest != provider.connection_configuration_digest {
         return Err("target provider connection commitment rejected".into());
     }
-    Ok((record, plan))
+    Ok((record, plan, read_block_authority))
 }
 
-/// Invocation startup requires both listeners before the first request.
-/// Source-only custody has no Broker and requires signed request observation.
+/// Readiness requires the current signed target observation, not just sockets
+/// that can remain open while expired or superseded data fences requests.
+/// Invocation custody additionally requires the Broker listener.
+#[path = "runtime_target_service/profile_inspection.rs"]
+mod profile_inspection;
+pub use profile_inspection::inspect_from_environment as inspect_profile_from_environment;
+
 pub fn ready_from_environment() -> TargetResult<()> {
     use std::os::unix::fs::FileTypeExt;
     let config = TargetConfig::read()?;
@@ -848,9 +1125,6 @@ pub fn ready_from_environment() -> TargetResult<()> {
         || (!manifest.source_only && !socket(&config.broker_socket))
     {
         return Err("target listeners unavailable".into());
-    }
-    if !manifest.source_only {
-        return Ok(());
     }
     let public = RuntimeWireSigner::from_secret_bytes(read_key(&config.agent_key_file)?)
         .map_err(|_| "target readiness signer unavailable")?
@@ -872,8 +1146,11 @@ pub fn ready_from_environment() -> TargetResult<()> {
 
 fn open_active_agent(
     config: &TargetConfig,
-    manifest: &mut crate::runtime_target::TargetBootstrapManifest,
+    manifest: &crate::runtime_target::TargetBootstrapManifest,
 ) -> TargetResult<(Arc<RuntimeAgent>, RuntimeCapsule)> {
+    if manifest.artifact_capacity_bytes.is_some_and(|value| value != config.artifact_capacity_bytes) {
+        return Err("signed artifact capacity differs from target configuration".into());
+    }
     if manifest.target_runtime_id != config.target_id {
         return Err("target bootstrap identity rejected".into());
     }
@@ -892,7 +1169,7 @@ fn open_active_agent(
         },
     ));
     let agent = Arc::new(
-        RuntimeAgent::open_canonical(
+        RuntimeAgent::open_canonical_with_receipt_capacity(
             CapsuleTrust {
                 target_id: manifest.target_runtime_id.clone(),
                 fleet_id: manifest.fleet_id.clone(),
@@ -905,21 +1182,41 @@ fn open_active_agent(
             },
             &manifest.fleet_runtime_public_key,
             read_key(&config.agent_key_file)?,
-            64,
-            1024 * 1024,
+            crate::runtime_receipts::deployment_receipt_capacity()?,
+            config.artifact_capacity_bytes,
             &config.runtime_root.join("agent").join(&config.target_id),
             Arc::new(GovernedOrBootstrapAdmission {
                 governed: admission,
             }),
         )
-        .map_err(|error| format!("target runtime journal rejected: {}", error.pc_code()))?,
+        .map_err(|error| {
+            format!(
+                "target runtime journal rejected: {} ({error:?})",
+                error.pc_code()
+            )
+        })?,
     );
     let (active_digest, _, _) = agent
         .active_canonical_generation()
         .map_err(|_| "target active generation unavailable")?
         .ok_or("target active generation missing")?;
     if active_digest != manifest.capsule_digest {
+        if crate::runtime_target::recover_staged_refresh_bootstrap(
+            &config.bootstrap_directory,
+            &read_hex(&config.bootstrap_public_key_file, 256)?,
+            manifest,
+            &agent,
+        )? {
+            return Err("committed refresh bootstrap reconciled; retry current startup".into());
+        }
         return Err("target active generation bootstrap mismatch".into());
+    }
+    if agent
+        .data_refresh_lineage()
+        .map_err(|_| "target data lineage unavailable")?
+        != manifest.data_refresh
+    {
+        return Err("target data lineage bootstrap mismatch".into());
     }
     crate::runtime_target_observation::clear(&config.bootstrap_directory)
         .map_err(|_| "target previous observation retirement failed")?;
@@ -935,19 +1232,50 @@ fn open_active_agent(
     {
         return Err("target capsule bootstrap mismatch".into());
     }
-    if let Some(emergency) = manifest.emergency_delivery.take() {
-        emergency
-            .install(
-                &agent,
-                wall_clock_ns().map_err(|_| "target clock unavailable")?,
-            )
-            .map_err(|_| "target emergency delivery rejected")?;
-    }
     Ok((agent, capsule))
 }
 
 pub async fn run_from_environment() -> TargetResult<()> {
     run_from_environment_until(std::future::pending()).await
+}
+
+#[cfg(test)]
+mod disposition_restriction_order_tests {
+    use super::lifecycle::{self, Exit};
+    use pc_runtime_types::RuntimeError;
+    use std::cell::Cell;
+
+    #[test]
+    fn native_withdrawal_and_denial_never_depend_on_serving_restriction_installation() {
+        for disposition in [
+            Exit::Withdrawn,
+            Exit::DispositionUnavailable(RuntimeError::RuntimeUnavailable),
+        ] {
+            let called = Cell::new(false);
+            let expected = disposition.clone();
+            let result = lifecycle::restrict_after_disposition(Err(disposition), || {
+                called.set(true);
+                Err("stale serving restriction".into())
+            });
+            assert_eq!(result, Err(expected));
+            assert!(!called.get());
+        }
+    }
+
+    #[test]
+    fn restore_requires_restrictions_and_retains_fail_closed_rejection() {
+        let called = Cell::new(false);
+        let result = lifecycle::restrict_after_disposition(Ok(()), || {
+            called.set(true);
+            Err("expired or rolled-back signed restriction".into())
+        });
+        assert!(called.get());
+        assert!(matches!(result, Err(Exit::CustodyUnavailable(_))));
+        assert_eq!(
+            lifecycle::restrict_after_disposition(Ok(()), || Ok(())),
+            Ok(())
+        );
+    }
 }
 
 /// Cooperative cancellation signals the active serving session and awaits its
@@ -961,6 +1289,8 @@ pub async fn run_from_environment_until(
 async fn run_session_from_environment(
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> TargetResult<lifecycle::Attempt> {
+    openpc_multi_rpc::provider_probe_source::initialize_test_validity()?;
+    pc_runtime_types::workload_assertion_lifetime::milliseconds()?;
     if *stop.borrow() {
         return Ok(lifecycle::Attempt::closed(lifecycle::Exit::Cancelled));
     }
@@ -974,22 +1304,72 @@ async fn run_session_from_environment(
             ));
         }
     };
-    let (agent, capsule) = match open_active_agent(&config, &mut manifest) {
+    let (agent, capsule) = match open_active_agent(&config, &manifest) {
         Ok(opened) => opened,
-        Err(_) => {
+        Err(reason) => {
             return Ok(lifecycle::Attempt::closed(
-                lifecycle::Exit::CustodyUnavailable,
+                lifecycle::Exit::CustodyUnavailable(reason),
             ));
         }
     };
     let custody = Arc::downgrade(&agent);
-    let result = if let Err(exit) = lifecycle::reconcile(
+    let disposition = lifecycle::reconcile(
         &agent,
         &manifest,
-        establish_target_disposition(&agent, &manifest),
+        async {
+            establish_target_disposition(&agent, &manifest)
+                .await
+                .map(openpc_runtime_agent::target_disposition::DispositionReconciliation::Verified)
+        },
         &mut stop,
     )
-    .await
+    .await;
+    // Keep delivery payloads out of the installed manifest even when the
+    // disposition has already fenced serving. The retained data owner
+    // re-reads and verifies the signed delivery against this manifest.
+    let allocation = manifest.allocation_delivery.take();
+    let emergency = manifest.emergency_delivery.take();
+    let admission = lifecycle::restrict_after_disposition(disposition, || {
+        if let Some(allocation) = allocation {
+            agent
+                .install_allocation_overlay(
+                    &allocation.signed_overlay,
+                    &allocation.deny_keys,
+                    wall_clock_ns().map_err(|_| "target clock unavailable")?,
+                )
+                .map_err(|error| format!("target allocation delivery rejected: {error:?}"))?;
+        }
+        if let Some(emergency) = emergency {
+            emergency
+                .install(
+                    &agent,
+                    wall_clock_ns().map_err(|_| "target clock unavailable")?,
+                )
+                .map_err(|error| format!("target emergency delivery rejected: {error:?}"))?;
+        }
+        Ok(())
+    });
+    // Every invocation target carries refreshable Identity data. Retain
+    // only its authenticated installer; request admission remains fenced.
+    let retained_data_owner = matches!(&admission, Err(lifecycle::Exit::DispositionUnavailable(_)))
+        && agent.has_target_disposition_owner()
+        && !manifest.source_only;
+    let credential_refresh = matches!(
+        &admission,
+        Err(lifecycle::Exit::Withdrawn | lifecycle::Exit::DispositionUnavailable(_))
+    ) && agent.require_credential_refresh_withdrawal().is_ok()
+        && !manifest.source_only;
+    let result = if credential_refresh {
+        data_refresh::run_withdrawn(
+            &config,
+            &manifest,
+            &bootstrap_public,
+            agent.clone(),
+            &mut stop,
+        )
+        .await
+    } else if let Err(exit) = admission
+        && !retained_data_owner
     {
         Ok(exit)
     } else if manifest.source_only {
@@ -1020,6 +1400,15 @@ async fn run_invocation(
     capsule: RuntimeCapsule,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> TargetResult<lifecycle::Exit> {
+    let ptv_publisher = if capsule.artifact_components.iter().any(|component| {
+        component.component_id == openpc_fact_service::ptv_publication::PTV_INDEX_COMPONENT_ID
+    }) {
+        Some(ptv_delivery::PtvAdmissionPublisher::from_environment(
+            &config, &manifest,
+        )?)
+    } else {
+        None
+    };
     let fact_password = fs::read_to_string(&config.fact_database_password_file)
         .map_err(|_| "target fact database password unavailable")?;
     let fact_password = fact_password.trim();
@@ -1038,7 +1427,7 @@ async fn run_invocation(
         config.fact_database_port,
         config.fact_database_name
     );
-    let owners = build_governed_runtime_owners(
+    let owners = crate::runtime_target::build_governed_runtime_owners_with_lineage(
         GovernedOwnerTrust {
             participant_id: &manifest.participant_id,
             privacy_domain_id: &manifest.privacy_domain_id,
@@ -1055,124 +1444,65 @@ async fn run_invocation(
             != pc_runtime_types::Digest::of(
                 openpc_runtime_agent::indexer_custody::NO_FACT_PUBLICATION,
             ),
+        manifest.data_refresh.clone(),
         passthrough_admission,
     )?;
-    let routing: RoutingSnapshotSource = decode_source(&manifest.routing_source)?;
-    let certification: ProviderCertificationSource = decode_source(&manifest.certification_source)?;
-    let request_assignments = routing
-        .assignments
-        .iter()
-        .filter(|a| a.purpose != 4)
-        .collect::<Vec<_>>();
-    let assignment = shared_request_provider(&request_assignments)?;
-    // Separate write/observation pairs for the selected contract and deployment
-    // bindings remain bounded even when they share one qualified connection.
-    if routing.assignments.len() > 16 {
-        return Err("target route connection capacity rejected".into());
-    }
-    let provider = certification
-        .certifications
-        .iter()
-        .find(|candidate| {
-            candidate.provider_profile_id == assignment.provider_profile_id
-                && candidate.endpoint_id == assignment.endpoint_id
+    let installed_routes = agent
+        .with_active_capsule(|active, artifacts| {
+            connections::decode_routes(active, artifacts, &manifest)
         })
-        .ok_or("target provider certification unavailable")?;
-    let profile = openpc_multi_rpc::qualify_provider_profile(
-        &provider.provider_profile_cbor,
-        &format!("sha256:{}", provider.provider_artifact_digest.as_str()),
-    )
-    .map_err(|_| "target provider profile rejected")?;
-    let registry_directory = config
-        .runtime_root
-        .join("connections")
-        .join(&config.target_id);
-    secure_directory(
-        &registry_directory,
-        "target connection directory unavailable",
-    )?;
-    let registry = ConnectionRegistry::open(&registry_directory, &config.target_id, 8)
-        .map_err(|_| "target connection registry rejected")?;
-    let (request_record, plan) = install_connection(
-        &config,
-        &registry,
-        provider,
-        &profile,
-        &manifest.participant_id,
-        &manifest.privacy_domain_id,
-    )
-    .await?;
-    let mut endpoint_ids = std::collections::BTreeSet::from([assignment.endpoint_id.as_str()]);
-    let mut installed_recovery = Vec::new();
-    for recovery in routing.assignments.iter().filter(|a| a.purpose == 4) {
-        if recovery.endpoint_id == assignment.endpoint_id
-            && recovery.provider_profile_id == assignment.provider_profile_id
-            && recovery.endpoint_role == assignment.endpoint_role
-            && assignment.purpose == 3
-        {
-            // An original handed-off command can outlive its submission policy.
-            // Sharing the qualified connection does not install a request grant;
-            // select_observation still checks the original journal's provider pin.
-            installed_recovery.push((recovery.clone(), request_record.clone(), plan.clone()));
-            continue;
-        }
-        if !endpoint_ids.insert(recovery.endpoint_id.as_str()) {
-            return Err("target route endpoint ownership collision".into());
-        }
-        let provider = certification
-            .certifications
-            .iter()
-            .find(|c| {
-                c.provider_profile_id == recovery.provider_profile_id
-                    && c.endpoint_id == recovery.endpoint_id
-            })
-            .ok_or("target recovery certification unavailable")?;
-        let profile = openpc_multi_rpc::qualify_provider_profile(
-            &provider.provider_profile_cbor,
-            &format!("sha256:{}", provider.provider_artifact_digest.as_str()),
+        .map_err(|_| "target installed routing rejected")?;
+    let routes = Arc::new(
+        connections::Routes::prepare(
+            &config.target_id,
+            &config.provider_directory,
+            &config.runtime_root,
+            &manifest,
+            &capsule,
+            &installed_routes.0,
+            &installed_routes.1,
+            0,
         )
-        .map_err(|_| "target recovery profile rejected")?;
-        let (record, plan) = install_connection(
-            &config,
-            &registry,
-            provider,
-            &profile,
-            &manifest.participant_id,
-            &manifest.privacy_domain_id,
-        )
-        .await?;
-        installed_recovery.push((recovery.clone(), record, plan));
-    }
-    // Registry leases fence reconfiguration for the whole registry. Install
-    // the complete committed connection set before taking any read lease.
-    let connection = Arc::new(
-        registry
-            .acquire(
-                &provider.provider_profile_id,
-                &provider.endpoint_id,
-                request_record.dispatcher_generation,
-            )
-            .map_err(|_| "target request provider lease rejected")?,
+        .await?,
     );
-    let recovery_routes = installed_recovery
-        .into_iter()
-        .map(|(assignment, record, plan)| {
-            let connection = Arc::new(
-                registry
-                    .acquire(
-                        &assignment.provider_profile_id,
-                        &assignment.endpoint_id,
-                        record.dispatcher_generation,
-                    )
-                    .map_err(|_| "target recovery provider lease rejected")?,
-            );
-            Ok(RecoveryRoute {
-                assignment,
-                connection,
-                plan,
+    let request_providers = &routes.requests;
+    let has_events = !routes.events.is_empty();
+    // The shared decoder has conservative limits. Actual request route selection
+    // still checks its own exact qualified profile and connection at every fence.
+    let maximum_request_bytes = request_providers
+        .iter()
+        .map(|p| p.profile.limits.max_request_bytes)
+        .min()
+        .ok_or("target request limit missing")?;
+    let maximum_response_bytes = request_providers
+        .iter()
+        .map(|p| p.profile.limits.max_response_bytes)
+        .min()
+        .ok_or("target response limit missing")?;
+    let timeout_ms = request_providers
+        .iter()
+        .map(|p| p.profile.timeout_budget_millis)
+        .min()
+        .ok_or("target timeout missing")?;
+    let event_read_budget = request_providers
+        .iter()
+        .filter(|provider| {
+            provider.profile.method_data_classes.iter().any(|entry| {
+                entry.method == pc_runtime_types::event::LOGS_METHOD
+                    && entry.data_class == "EVENT_LOG"
             })
         })
-        .collect::<TargetResult<Vec<_>>>()?;
+        .map(|provider| provider.profile.timeout_budget_millis)
+        .max()
+        .map(pc_runtime_types::event::budget::EventReadBudget::from_profile)
+        .transpose()
+        .map_err(|_| "event request budget rejected")?;
+    let decoder_provider = request_providers
+        .iter()
+        .find(|p| p.profile.idempotency == pc_provider_api::IdempotencyClass::IdempotentRead)
+        .unwrap_or(&request_providers[0]);
+    let plan = decoder_provider.plan.clone();
+    let read_block_authority = decoder_provider.read_block_authority.clone();
     let anchor = Signer::from_secret_bytes(read_key(&config.anchor_key_file)?)
         .map_err(|_| "target anchor signer rejected")?;
     let witness = Signer::from_secret_bytes(read_key(&config.witness_key_file)?)
@@ -1185,7 +1515,7 @@ async fn run_invocation(
         open_decision_evidence(&config, &manifest, &evidence_directory, "rpc")
             .map_err(|_| "target decision evidence rejected")?,
     );
-    let state = TargetState::new(
+    let state = TargetState::new_with_ptv(
         manifest.protected_class_set_digest.clone(),
         manifest.privacy_domain_id.clone(),
         TargetStateOwners {
@@ -1215,20 +1545,29 @@ async fn run_invocation(
             .map_err(|_| "target route evidence trust rejected")?,
             evidence: evidence.clone(),
         },
+        owners.ptv.clone(),
     )
     .map_err(|_| "target state rejected")?;
-    let pds = Arc::new(
+    // The same signing/trust material serves both paths. Only HTTP event-query
+    // execution may use its qualified aggregate budget; ordinary RPC and socket
+    // commands retain their existing short-lived capabilities.
+    let make_pds = |maximum_lifetime_ms| {
         PolicyDecisionService::with_identity_trust(
             read_key(&config.pds_key_file)?,
-            5_000,
+            maximum_lifetime_ms,
             IdentityAssertionVerifier::new(
                 std::slice::from_ref(&manifest.identity_runtime_public_key),
-                60_000,
+                pc_runtime_types::workload_assertion_lifetime::milliseconds()?,
             )
             .map_err(|_| "target PDS identity trust rejected")?,
         )
-        .map_err(|_| "target PDS rejected")?,
-    );
+        .map(Arc::new)
+        .map_err(|_| "target PDS rejected".to_string())
+    };
+    let pds = make_pds(5_000)?;
+    let event_pds = event_read_budget
+        .map(|budget| make_pds(budget.work_ms()))
+        .transpose()?;
     let broker_directory = config.runtime_root.join("broker").join(&config.target_id);
     secure_directory(&broker_directory, "target Broker directory unavailable")?;
     let broker = Arc::new(
@@ -1241,10 +1580,17 @@ async fn run_invocation(
         .map_err(|_| "target Broker rejected")?,
     );
     let submissions = Arc::new(
-        openpc_broker::write_dispatch::SubmissionBroker::open(
+        openpc_broker::write_dispatch::SubmissionBroker::open_with_no_start_trust(
             broker.clone(),
             &config.target_id,
             &broker_directory,
+            &pc_runtime_types::PurposeSigner::from_secret_bytes(
+                openpc_multi_rpc::deployment::no_start::PURPOSE,
+                read_key(&config.agent_key_file)?,
+            )
+            .map_err(|_| "target closure trust rejected")?
+            .verifier()
+            .sec1_bytes(),
         )
         .map_err(|_| "target submission journal rejected")?,
     );
@@ -1258,16 +1604,34 @@ async fn run_invocation(
         decisions: evidence.clone(),
     });
     let authority = Arc::new(TargetAuthority {
-        recovery_routes,
+        routes: Arc::new(std::sync::RwLock::new(routes)),
         workload_header: "x-openpc-identity-assertion",
-        capsule,
+        agent: agent.clone(),
         witness_signer_id: manifest.authority_signer_id.clone(),
-        connection,
         plan,
+        read_block_authority,
         anchor,
         witness,
         witness_set,
     });
+    let event_factory = if !has_events {
+        None
+    } else {
+        Some(Arc::new(
+            openpc_runtime_agent::event_session::EventSessionFactory::new(
+                pds.clone(),
+                broker.clone(),
+                authority.clone(),
+                transport_evidence.clone(),
+                openpc_runtime_agent::event_session::EventSessionLimits {
+                    maximum_request_bytes: maximum_request_bytes as usize,
+                    maximum_response_bytes,
+                    timeout_ms,
+                },
+            )
+            .map_err(|_| "event session factory rejected")?,
+        ))
+    };
     let block_selector = format!("0x{:x}", authority.plan.block_number);
     let owner: Arc<dyn ExtProcRequestOwner> = Arc::new(
         ProtectedTargetOwner::new(
@@ -1277,12 +1641,21 @@ async fn run_invocation(
             authority.clone(),
             transport_evidence.clone(),
             RequestDecodeLimits {
-                maximum_request_bytes: profile.limits.max_request_bytes as usize,
-                maximum_response_bytes: profile.limits.max_response_bytes,
-                timeout_ms: profile.timeout_budget_millis,
+                maximum_request_bytes: maximum_request_bytes as usize,
+                maximum_response_bytes,
+                timeout_ms,
                 block_selector: &block_selector,
             },
         )
+        .map(|owner| match (&event_pds, event_read_budget) {
+            (Some(pds), Some(budget)) => owner.with_event_reads(pds.clone(), budget),
+            _ => owner,
+        })
+        .and_then(|owner| match &event_factory {
+            Some(factory) => owner.with_event_sockets(factory.clone()),
+            None => Ok(owner),
+        })
+        .and_then(|owner| owner.with_read_block_authority(authority.read_block_authority.clone()))
         .and_then(|owner| {
             owner.with_cigl_analysis_target(
                 &config.target_id,
@@ -1291,7 +1664,14 @@ async fn run_invocation(
         })
         .and_then(
             |owner| match env::var("OPENPC_MANAGED_DEPLOYMENT_ENABLED").as_deref() {
-                Ok("true") => owner.with_deployment_worker_key(&bootstrap_public),
+                Ok("true") => owner
+                    .with_deployment_worker_key(&bootstrap_public)
+                    .and_then(|owner| {
+                        owner.with_deployment_close_signer(
+                            read_key(&config.agent_key_file)
+                                .map_err(|_| RuntimeError::InvalidAuthorization)?,
+                        )
+                    }),
                 Ok("false") | Err(_) => Ok(owner),
                 _ => Err(RuntimeError::InvalidInput),
             },
@@ -1314,7 +1694,7 @@ async fn run_invocation(
         ExtProcLimits {
             headers: 128,
             header_bytes: 64 * 1024,
-            body_bytes: profile.limits.max_request_bytes as usize,
+            body_bytes: maximum_request_bytes as usize,
         },
     )
     .map_err(|_| "target ext-proc service rejected")?;
@@ -1336,7 +1716,11 @@ async fn run_invocation(
     )
     .await
     {
-        return Ok(exit);
+        if !(agent.has_target_disposition_owner()
+            && matches!(exit, lifecycle::Exit::DispositionUnavailable(_)))
+        {
+            return Ok(exit);
+        }
     }
     if refresh_target_restrictions(
         &agent,
@@ -1357,6 +1741,7 @@ async fn run_invocation(
         .map_err(|_| "target Broker socket rejected")?;
     let broker_evidence: Arc<dyn BrokerServerEvidence> = transport_evidence.clone();
     let recovery = async {
+        let mut ptv_cursor = 0;
         let mut projection =
             if env::var("OPENPC_MANAGED_DEPLOYMENT_ENABLED").as_deref() == Ok("true") {
                 Some(
@@ -1398,6 +1783,15 @@ async fn run_invocation(
             if let Some(publisher) = &mut projection {
                 publisher.publish_next(&submissions)?;
             }
+            if let Some(publisher) = &ptv_publisher {
+                if let Err(error) = publisher.drain_pending(&submissions, &mut ptv_cursor).await {
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({"event":"ptv_source_admission_pending",
+                        "targetId":config.target_id,"code":error.pc_code()})
+                    );
+                }
+            }
         }
         #[allow(unreachable_code)]
         Ok::<(), RuntimeError>(())
@@ -1405,19 +1799,105 @@ async fn run_invocation(
     tokio::pin!(recovery);
     let mut recovery_failure = None;
 
+    let mut data_session = if agent.has_target_disposition_owner() {
+        Some(
+            data_refresh::Session::start(
+                &config,
+                &manifest,
+                &bootstrap_public,
+                agent.clone(),
+                socket_policy,
+                Some(authority.routes.clone()),
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    let data_host = data_session.as_ref().map(|session| session.host.clone());
+
     let draining = Arc::new(tokio::sync::Notify::new());
-    lifecycle::drain(
+    let mut explorer_task = tokio::task::JoinSet::new();
+    if let Some(explorer) =
+        crate::runtime_explorer::deployment::read_approved_target(&manifest).await
+    {
+        let exact_target = wall_clock_ns()
+            .is_ok_and(|now| explorer.registration.require_current(now).is_ok())
+            && explorer.participant_id == manifest.participant_id
+            && explorer.privacy_domain_id == manifest.privacy_domain_id
+            && explorer.registration.target_id.to_string() == manifest.target_runtime_id;
+        if exact_target
+            && authority
+                .routes()
+                .is_ok_and(|routes| routes.explorer_provider(&capsule, &explorer).is_ok())
+        {
+            // Share the route owner updated by data_refresh, never the startup connection.
+            let live_routes = authority.routes.clone();
+            let approved = explorer.clone();
+            let provider: Arc<ExplorerProviderSource> = Arc::new(move |active| {
+                let routes = live_routes
+                    .read()
+                    .map_err(|_| RuntimeError::RuntimeUnavailable)?;
+                routes.explorer_provider(active, &approved)
+            });
+            let target = state.clone();
+            explorer_task.spawn(async move {
+                if explorer.serve(target, provider).await.is_err() {
+                    eprintln!("{}", r#"{"event":"privacy_explorer_listener_unavailable"}"#);
+                }
+            });
+        }
+    }
+    let server_result = lifecycle::drain(
         serve_protected_target(
             ext_proc,
             pds_listener,
             handoffs,
             broker_evidence,
             broker_listener,
-            profile.limits.max_request_bytes as usize,
+            maximum_request_bytes as usize,
             async {
+                let current = async {
+                    match &data_host {
+                        Some(host) => data_refresh::watch_current(&agent, host, &mut stop).await,
+                        None => {
+                            lifecycle::watch_current(
+                                &agent,
+                                &manifest,
+                                &config.bootstrap_directory,
+                                &bootstrap_public,
+                                &mut stop,
+                            )
+                            .await
+                        }
+                    }
+                };
+                let data_failed = async {
+                    match &mut data_session {
+                        Some(session) => session.failed().await,
+                        None => std::future::pending::<RuntimeResult<()>>().await,
+                    }
+                };
+                let evidence_maintenance = async {
+                    match &config.evidence_storage {
+                        Some(storage) => {
+                            let key = read_key(&config.evidence_key_file).map_err(|_| RuntimeError::RuntimeUnavailable)?;
+                            let binding = openpc_runtime_agent::decision_evidence::EvidenceSpoolBinding {
+                                participant_id: manifest.participant_id.clone(), privacy_domain_id: manifest.privacy_domain_id.clone(),
+                                target_runtime_id: manifest.target_runtime_id.clone(),
+                                spool_id: format!("rpc:{}", Digest::of(manifest.target_runtime_id.as_bytes()).as_str()),
+                                key_id: format!("sha256:{}", Digest::of(key).as_str()),
+                            };
+                            storage.run(&evidence, &binding).await
+                        }
+                        None => std::future::pending::<RuntimeResult<()>>().await,
+                    }
+                };
                 recovery_failure = Some(tokio::select! {
-                    result = lifecycle::watch_current(&agent, &manifest, &config.bootstrap_directory, &bootstrap_public, &mut stop) => result,
+                    result = current => result,
                     result = &mut recovery => result.and(Err(RuntimeError::RuntimeUnavailable)),
+                    result = data_failed => result.and(Err(RuntimeError::RuntimeUnavailable)),
+                    result = evidence_maintenance => result.and(Err(RuntimeError::RuntimeUnavailable)),
                 });
                 // Ensure every shutdown cause closes request admission before drain.
                 let _ = agent.fence_target_disposition();
@@ -1426,8 +1906,12 @@ async fn run_invocation(
         ),
         draining.clone(),
     )
-    .await?
-    .map_err(|error| format!("target server stopped: {}", error.pc_code()))?;
+    .await;
+    explorer_task.shutdown().await;
+    if let Some(session) = data_session {
+        session.shutdown().await?;
+    }
+    server_result?.map_err(|error| format!("target server stopped: {}", error.pc_code()))?;
     crate::runtime_target_observation::clear(&config.bootstrap_directory)
         .map_err(|_| "target stopped observation retirement failed")?;
     match recovery_failure {

@@ -445,7 +445,6 @@ export async function attachNotificationDeliverySigningObservation(
   });
 }
 
-/** Leased production entry; original API remains available to existing owners. */
 export function prepareNotificationDeliverySigningLeased(
   lease: unknown,
   pool: Pool,
@@ -464,7 +463,6 @@ export function prepareNotificationDeliverySigningLeased(
   );
 }
 
-/** Leased production entry; original API remains available to existing owners. */
 export function claimNotificationDeliverySigningLeased(
   lease: unknown,
   pool: Pool,

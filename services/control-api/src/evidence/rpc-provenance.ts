@@ -1,4 +1,5 @@
 import type { PoolClient } from 'pg';
+import { verifyRpcActivationBinding } from './rpc-activation.js';
 import { sha256 } from '../configuration/digest.js';
 import type { ProvenanceSource } from './deployment-provenance.js';
 import { rpcProvenance, type RpcProvenance } from './rpc-provenance-contract.js';
@@ -22,39 +23,6 @@ export function verifyRpcProjection(
   )
     throw fail();
   return parsed;
-}
-
-async function verifyActivationBinding(
-  client: PoolClient,
-  scope: Pick<EvidenceScope, 'participantId' | 'privacyDomainId'>,
-  projection: RpcProvenance,
-) {
-  const binding = projection.activation;
-  const result = await client.query(
-    `select 1 from control.runtime_activation_observation o join control.configuration_work w
-     on w.configuration_work_id=o.configuration_work_id and w.participant_id=o.participant_id
-      and w.privacy_domain_id=o.privacy_domain_id and w.runtime_target_id=o.runtime_target_id
-      and w.runtime_configuration_generation_id=o.runtime_configuration_generation_id
-      and w.operation_id=o.operation_id and w.execution_attempt_id=o.execution_attempt_id
-      and w.generation_digest=o.generation_digest and w.state='COMPLETED'
-     where o.participant_id=$1 and o.privacy_domain_id=$2 and o.runtime_target_id=$3
-      and o.capsule_digest=$4 and o.operation_id=$5 and o.execution_attempt_id=$6
-      and o.configuration_work_id=$7 and o.runtime_configuration_generation_id=$8 and o.generation_digest=$9
-      and 'sha256:'||encode(sha256(decode(o.activation_receipt->>'activationReceiptCoseHex','hex')),'hex')=$10`,
-    [
-      scope.participantId,
-      scope.privacyDomainId,
-      projection.targetRuntimeId,
-      projection.capsuleDigest,
-      binding.operationId,
-      binding.attemptId,
-      binding.configurationWorkId,
-      binding.generationId,
-      binding.generationDigest,
-      binding.receiptDigest,
-    ],
-  );
-  if (result.rowCount !== 1) throw fail();
 }
 
 export async function retainRpcProjections(
@@ -99,7 +67,7 @@ export async function retainRpcProjections(
       entry.provenance,
       digest,
     );
-    await verifyActivationBinding(client, scope, entry.provenance);
+    await verifyRpcActivationBinding(client, scope, entry.provenance);
     const retirement = await client.query<{ projection_digest: string }>(
       `select projection_digest from control.evidence_projection_retirement where participant_id=$1 and privacy_domain_id=$2
        and stream_id=$3 and record_id=$4 and data_class='NORMALIZED_JSON_PROJECTION'`,
@@ -142,6 +110,6 @@ export async function readRpcProvenance(
   if (selected.rowCount !== 1) throw fail();
   const row = selected.rows[0]!;
   const projection = verifyRpcProjection(record, row.projection, row.projection_digest);
-  await verifyActivationBinding(client, record, projection);
+  await verifyRpcActivationBinding(client, record, projection);
   return projection;
 }

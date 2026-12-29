@@ -4,6 +4,9 @@ select r.command_id::text, r.attempt_id::text, i.deployment_intent_id::text, i.r
  substring(r.intent_digest from 8) intent_digest,
  substring(r.prepared_record_digest from 8) preparation_digest,
  i.preparation_bytes, i.publication_bytes, i.execution_principal_id::text,
+ candidate.candidate_document->>'signedTransaction' signed_transaction,
+ encode(candidate.candidate_digest,'hex') candidate_digest,
+ envelope.signed_bytes handoff_bytes,
  i.execution_workload_id, i.actor_principal_id::text,
  latest.sequence::text, latest.signed_bytes, latest.result_digest,
  latest.created_at::text result_created_at, successor.command_id::text successor_command_id,
@@ -28,10 +31,12 @@ join control.mutation_candidate candidate on candidate.participant_id=r.particip
 left join lateral (select result.sequence,result.signed_bytes,result.result_digest,result.created_at
  from control.deployment_result result where result.command_id=r.command_id
  and result.participant_id=r.participant_id and result.privacy_domain_id=r.privacy_domain_id order by result.sequence desc limit 1) latest on true
+left join control.deployment_handoff_envelope envelope on envelope.command_id=r.command_id
+ and envelope.attempt_id=r.attempt_id and envelope.participant_id=r.participant_id and envelope.privacy_domain_id=r.privacy_domain_id
 left join control.contract_governance_association association on association.command_id=r.command_id
  and association.participant_id=r.participant_id and association.privacy_domain_id=r.privacy_domain_id
 left join control.deployment_result activation on activation.command_id=r.command_id and activation.sequence=association.activation_sequence
  and activation.participant_id=r.participant_id and activation.privacy_domain_id=r.privacy_domain_id
 left join control.deployment_address_reservation successor on successor.predecessor_command_id=r.command_id
  and successor.participant_id=r.participant_id and successor.privacy_domain_id=r.privacy_domain_id
-where r.command_id=$1::text::uuid and r.participant_id=$2::text::uuid and r.privacy_domain_id=$3::text::uuid and r.state='HANDOFF'
+where r.command_id=$1::text::uuid and r.participant_id=$2::text::uuid and r.privacy_domain_id=$3::text::uuid and r.state in ('HANDOFF','CLOSED_NO_START')

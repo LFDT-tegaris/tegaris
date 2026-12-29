@@ -51,7 +51,7 @@ pub(crate) fn capsule() -> RuntimeCapsule {
 #[test]
 fn capsule_lineage_uses_schema_bound_semantic_identity() {
     let capsule = capsule();
-    // Independently encoded with the archived reference CBOR implementation
+    // Independently encoded with the archived C17 reference CBOR implementation
     // and CANON-CONTRACT-001's envelope/domain, not this crate's codec.
     assert_eq!(
         capsule.digest().unwrap().as_str(),

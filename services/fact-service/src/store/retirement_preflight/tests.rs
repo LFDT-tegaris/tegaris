@@ -459,11 +459,17 @@ async fn reader_privileges_context_store_and_unavailable_fail_closed() {
     // trust, including rejected caller authority. No internal source is mocked.
     use std::io::Write;
     use std::process::{Command, Stdio};
-    let public_key = std::env::var_os("OPENPC_TEST_ROOT")
-        .or_else(|| std::env::var_os("OPENPC_TEST_TMP_ROOT"))
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join(format!("retirement-preflight-{}.sec1", Uuid::now_v7()));
+    let public_key = PathBuf::from(std::env::var("OPENPC_TEST_ROOT").unwrap_or_else(|_| {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("Agents/tmp")
+            .to_str()
+            .unwrap()
+            .to_owned()
+    }))
+    .join(format!("retirement-preflight-{}.sec1", Uuid::now_v7()));
     fs::write(&public_key, verifier.sec1_bytes()).unwrap();
     let invoke = |input: &[u8]| {
         let mut child = Command::new(std::env::var("OPENPC_POLICY_FACT_READER_BIN").unwrap())

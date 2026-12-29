@@ -61,7 +61,7 @@ export function createWebAuthnRegistrationAdapter(
   return {
     async options(input) {
       return generateRegistrationOptions({
-        rpName: 'OpenPC',
+        rpName: 'Tegaris',
         rpID: input.rpId,
         userID: Buffer.from(input.principalId, 'utf8'),
         userName: input.principalId,

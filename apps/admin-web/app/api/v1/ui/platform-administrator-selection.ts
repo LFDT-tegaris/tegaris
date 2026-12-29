@@ -10,12 +10,7 @@ import {
   participantAction,
   publicHeaders,
 } from './local-governance-api';
-import {
-  localOwnerFetch,
-  safeProblem,
-  type IdentitySession,
-  type LocalConfig,
-} from './local-runtime';
+import { safeProblem, type IdentitySession, type LocalConfig } from './local-runtime';
 
 /** Selector-only read through two authorized owners. Consumed preparation is
  * immutable provenance, while current pending readiness fences this handoff.
@@ -38,12 +33,12 @@ export async function readPendingAdministratorPreparation(
   if (!selected.checkerSubjectRef || selected.checkerSubjectRef === selected.makerSubjectRef)
     return safeProblem('PC-AUTH-0005', request);
   const candidate = await ownerJson(
-    await localOwnerFetch(
+    await fetch(
       `${runtime.publicApiUrl}/api/v1/approval-requests/${encodeURIComponent(selected.approvalRequestId)}/candidate`,
       {
         cache: 'no-store',
         headers: publicHeaders(runtime, session),
-        signal: request.signal,
+        signal: AbortSignal.timeout(15000),
       },
     ).catch(() => undefined),
     approvalCandidateResponseSchema,
@@ -98,7 +93,7 @@ export async function readPendingAdministrator(
   if (isResponse(prepared)) return prepared;
   const { plan, administrator: admin } = prepared;
   const readiness = await ownerJson(
-    await localOwnerFetch(
+    await fetch(
       `${runtime.publicApiUrl}/v1/platform-contexts/${plan.platformContextId}/scope-replacements/${plan.replacementId}/readiness`,
       {
         cache: 'no-store',
@@ -106,7 +101,7 @@ export async function readPendingAdministrator(
           ...publicHeaders(runtime, session),
           Authorization: `Bearer ${session.sessionToken}`,
         },
-        signal: request.signal,
+        signal: AbortSignal.timeout(15000),
       },
     ).catch(() => undefined),
     platformScopeReadinessSchema,

@@ -1,0 +1,132 @@
+{
+  "schemaVersion": "1.0",
+  "profileId": "I09-LOCAL-PERFORMANCE-CAPACITY-READINESS-V1",
+  "scope": "LOCAL_CONFIGURATION_AND_READINESS_SEPARATION_ONLY",
+  "settings": {
+    "runtime.local_artifact_capacity": {
+      "type": "POSITIVE_DECIMAL_BYTE_COUNT",
+      "acceptedFixtureValue": "1073741824",
+      "reusedConformanceCase": "C04-RT-CONFIG-RUNTIME_LOCAL_ARTIFACT_CAPACITY",
+      "invalidFixtureValue": "0"
+    },
+    "evidence.local_spool_capacity": {
+      "type": "POSITIVE_DECIMAL_BYTE_COUNT",
+      "acceptedFixtureValue": "1073741824",
+      "reusedConformanceCase": "C04-RT-CONFIG-EVIDENCE_LOCAL_SPOOL_CAPACITY",
+      "invalidFixtureValue": "0"
+    }
+  },
+  "assuranceSeparation": {
+    "architecture": "FROZEN_TARGETS_ONLY",
+    "referenceConformance": "REUSED_ACCEPTED_I04_CONFIGURATION_PROOFS",
+    "implementation": "LOCAL_SCHEMA_AND_FAIL_CLOSED_CONFIGURATION_ADMISSION_PROVEN",
+    "qualification": "NOT_PROVEN_OPEN",
+    "certification": "NOT_PROVEN_OPEN",
+    "sla": "NOT_PROVEN_OPEN",
+    "supportMaturity": "NOT_PROVEN_OPEN"
+  },
+  "localMeasurement": {
+    "owner": "tests/recovery/run-i09-local-readiness.mjs",
+    "result": "ONE_CANDIDATE_BOUND_EXTERNAL_TEMPORARY_JSON"
+  },
+  "resourceEnvelopes": [
+    {
+      "resource": "cpu_percent",
+      "hardLimit": 100,
+      "admissionHigh": 70,
+      "admissionCritical": 90,
+      "recoveryLow": 50,
+      "measurement": "PROCESS_CPU",
+      "owner": "i09-readiness",
+      "protectedPriorityOrder": 1,
+      "scaleAction": "SHED_ORDINARY_WORK"
+    },
+    {
+      "resource": "memory_bytes",
+      "hardLimit": 2147483648,
+      "admissionHigh": 1503238553,
+      "admissionCritical": 1932735283,
+      "recoveryLow": 1073741824,
+      "measurement": "PROCESS_RSS",
+      "owner": "i09-readiness",
+      "protectedPriorityOrder": 1,
+      "scaleAction": "SHED_ORDINARY_WORK"
+    },
+    {
+      "resource": "database_connections",
+      "hardLimit": 48,
+      "admissionHigh": 32,
+      "admissionCritical": 44,
+      "recoveryLow": 24,
+      "measurement": "PG_STAT_ACTIVITY",
+      "owner": "postgres",
+      "protectedPriorityOrder": 2,
+      "scaleAction": "PAUSE_NEW_WORK"
+    },
+    {
+      "resource": "work_queue_depth",
+      "hardLimit": 256,
+      "admissionHigh": 160,
+      "admissionCritical": 224,
+      "recoveryLow": 96,
+      "measurement": "BOUNDED_QUEUE",
+      "owner": "i09-readiness",
+      "protectedPriorityOrder": 3,
+      "scaleAction": "RETURN_OPS_OVERLOADED"
+    },
+    {
+      "resource": "otel_export_queue",
+      "hardLimit": 256,
+      "admissionHigh": 160,
+      "admissionCritical": 224,
+      "recoveryLow": 96,
+      "measurement": "COLLECTOR_QUEUE",
+      "owner": "otel-collector",
+      "protectedPriorityOrder": 7,
+      "scaleAction": "BOUNDED_DROP_WITH_COUNTER"
+    },
+    {
+      "resource": "local_artifact_bytes",
+      "hardLimit": 1073741824,
+      "admissionHigh": 751619276,
+      "admissionCritical": 966367641,
+      "recoveryLow": 536870912,
+      "measurement": "FILESYSTEM_BYTES",
+      "owner": "runtime",
+      "protectedPriorityOrder": 6,
+      "scaleAction": "DENY_NEW_ARTIFACT"
+    },
+    {
+      "resource": "local_evidence_bytes",
+      "hardLimit": 1073741824,
+      "admissionHigh": 858993459,
+      "admissionCritical": 1020054732,
+      "recoveryLow": 751619276,
+      "measurement": "FILESYSTEM_BYTES",
+      "owner": "evidence-spool",
+      "protectedPriorityOrder": 2,
+      "scaleAction": "PROTECTED_PATH_UNREADY"
+    },
+    {
+      "resource": "file_descriptors",
+      "hardLimit": 1024,
+      "admissionHigh": 716,
+      "admissionCritical": 921,
+      "recoveryLow": 512,
+      "measurement": "PROCESS_FD",
+      "owner": "i09-readiness",
+      "protectedPriorityOrder": 4,
+      "scaleAction": "PAUSE_NEW_CONNECTIONS"
+    }
+  ],
+  "workloads": [
+    "PROFILE_AUTHENTICATION",
+    "POSTGRES_MIGRATE_DUMP_RESTORE_VERIFY",
+    "OTLP_METRIC_LOG_TRACE_REDACTION",
+    "BOUNDED_QUEUE_BACKPRESSURE_AND_RECOVERY",
+    "KUBERNETES_OCI_ADMISSION",
+    "SUPPLY_CHAIN_GRAPH_AND_SIGNATURE_ADMISSION"
+  ],
+  "readiness": "PROFILE_BOUND_MEASUREMENT_REQUIRED",
+  "claimCeiling": "LOCAL_CONFIGURATION_TYPE_AND_FAILURE_BEHAVIOR_PROOF_ONLY; PERFORMANCE_QUALIFICATION_CERTIFICATION_SLA_AND_SUPPORT_MATURITY_NOT_PROVEN_OPEN"
+}

@@ -3,12 +3,14 @@ import { z } from 'zod';
 import { sha256 } from '../../control-api/src/configuration/digest.js';
 
 const digest = z.string().regex(/^sha256:[0-9a-f]{64}$/u);
+export const moduleCommandDigestSchema = digest;
 const uint64 = z
   .string()
   .regex(/^(0|[1-9][0-9]{0,19})$/u)
   .refine(
     (value) => /^(0|[1-9][0-9]{0,19})$/u.test(value) && BigInt(value) <= 18446744073709551615n,
   );
+export const moduleCommandRevisionSchema = uint64;
 export const moduleResourceRefSchema = z
   .string()
   .regex(
@@ -50,7 +52,7 @@ export const moduleLifecycleSchema = (
     targetRef: moduleResourceRefSchema,
   });
 
-/** Module update: the target identity is owned by the path/candidate binding. */
+/** C17 updateModule: target identity belongs to the path/candidate owner. */
 export const disableModuleSchema = z.strictObject({
   actionIntentId: z.literal('ACT-MODULES_UPDATE_RESOURCE-V1'),
   actionIntentDigest: digest,

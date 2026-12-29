@@ -504,6 +504,8 @@ export async function executeRootExpiryRecoveryCommand(
     return receipt(client, actor, enrollmentId, command.recoveryId, signer);
   }
   if (command.kind === 'PROVE') {
+    // Serialize with the original proof consumer before observing its durable receipt.
+    const original = await readCase(client, actor, enrollmentId, command.recoveryId);
     const prior = await client.query(
       `select p.assertion_evidence->'assertion' as assertion,p.session_id::text,p.session_epoch::text
       from control.root_expiry_recovery_proof p join control.root_expiry_recovery_challenge h on h.challenge_id=p.challenge_id and h.proof_id=p.proof_id
@@ -523,8 +525,7 @@ export async function executeRootExpiryRecoveryCommand(
       ],
     );
     if (prior.rowCount !== 0) {
-      const original = await readCase(client, actor, enrollmentId, command.recoveryId),
-        session = await readPlatformRecoverySession(client, actor, original.enrollment);
+      const session = await readPlatformRecoverySession(client, actor, original.enrollment);
       const row = prior.rows[0];
       if (
         prior.rowCount !== 1 ||

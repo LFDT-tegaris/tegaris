@@ -1,3 +1,4 @@
+import { factTypes } from '@openpc/security-kernel';
 import { z } from 'zod';
 import { encodeCanonicalCbor, type CanonicalCborValue } from '@openpc/security-kernel';
 import { participantUrnSchema, resourceUrnSchema } from '../configuration/resource-contracts.js';
@@ -14,7 +15,7 @@ export const evidenceHoldSelector = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('PROJECTION'), projectionId: resource }),
   z.strictObject({
     type: z.literal('FACT_TYPE_KEY'),
-    factType: z.enum(['CONTRACT_STATE_CALL', 'RELATIONSHIP', 'EXTERNAL_DECISION']),
+    factType: z.enum(factTypes),
     factProfileId: factProfile,
     factKeyDigest: digest.nullable(),
   }),

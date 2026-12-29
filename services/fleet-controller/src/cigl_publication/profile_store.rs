@@ -14,10 +14,180 @@ use pc_policy_core::cigl::profile::publication::{
 use pc_runtime_types::{Digest, PurposeSigner, RuntimeError, RuntimeResult, canonical_bytes};
 use serde_json::Value;
 use sqlx::{PgPool, Postgres, Row, Transaction, postgres::PgRow};
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
 
 #[cfg(test)]
 #[path = "profile_store_tests.rs"]
 mod tests;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum StoreOutcome {
+    Committed,
+    Deferred,
+    CommitUncertain,
+}
+
+// Empty claims are polled frequently. Bound diagnostics without hiding which
+// fence deferred the owner, and never log source payloads or credentials.
+static LAST_CLAIM_BUSY_LOG_MS: AtomicU64 = AtomicU64::new(0);
+
+async fn fenced_transaction<'a>(
+    pool: &'a PgPool,
+    participant: &str,
+    privacy: &str,
+    phase: &str,
+) -> RuntimeResult<Option<Transaction<'a, Postgres>>> {
+    let started = Instant::now();
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|_| RuntimeError::RuntimeUnavailable)?;
+    if let Err(error) = context(&mut tx, participant, privacy).await {
+        tx.rollback()
+            .await
+            .map_err(|_| RuntimeError::RuntimeUnavailable)?;
+        return Err(error);
+    }
+    if phase == "claim" {
+        let due: bool = sqlx::query_scalar("select exists(select 1 from control.configuration_work
+          where participant_id=$1::text::uuid and privacy_domain_id=$2::text::uuid
+            and work_kind='CIGL_PROFILE_COMPILATION'
+            and (state='PENDING' or (state='LEASED' and lease_until<clock_timestamp())
+              ))")
+            .bind(participant).bind(privacy).fetch_one(&mut *tx).await
+            .map_err(|_| RuntimeError::RuntimeUnavailable)?;
+        if !due {
+            tx.rollback().await.map_err(|_| RuntimeError::RuntimeUnavailable)?;
+            return Ok(None);
+        }
+    }
+    // Match the public source-fence order before statement triggers or rows.
+    // In particular, never own lifecycle while waiting for policy generation.
+    for (name, key, shared) in [
+        (
+            "module",
+            format!("module-admission:{participant}:{privacy}"),
+            true,
+        ),
+        (
+            "grants",
+            format!("openpc:cigl-grants:{participant}:{privacy}"),
+            false,
+        ),
+        (
+            "policy",
+            format!("openpc-policy-generations:{participant}:{privacy}"),
+            false,
+        ),
+        (
+            "lifecycle",
+            format!("evidence-lifecycle:{participant}"),
+            false,
+        ),
+    ] {
+        let query = if shared {
+            "select pg_try_advisory_xact_lock_shared(hashtextextended($1,0))"
+        } else {
+            "select pg_try_advisory_xact_lock(hashtextextended($1,0))"
+        };
+        let acquired = sqlx::query_scalar::<_, bool>(query)
+            .bind(key)
+            .fetch_one(&mut *tx)
+            .await;
+        match acquired {
+            Ok(true) => {}
+            Ok(false) => {
+                tx.rollback()
+                    .await
+                    .map_err(|_| RuntimeError::RuntimeUnavailable)?;
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                let previous = LAST_CLAIM_BUSY_LOG_MS.load(Ordering::Relaxed);
+                if phase != "claim"
+                    || (now.saturating_sub(previous) >= 30_000
+                        && LAST_CLAIM_BUSY_LOG_MS
+                            .compare_exchange(previous, now, Ordering::Relaxed, Ordering::Relaxed)
+                            .is_ok())
+                {
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({"boundary":"cigl_profile_store","phase":phase,
+                        "fence":name,"participantId":participant,"privacyDomainId":privacy,
+                        "disposition":"CONFIRMED_ROLLBACK_DEFERRED","elapsedMs":started.elapsed().as_millis()})
+                    );
+                }
+                return Ok(None);
+            }
+            Err(error) => {
+                let state = error
+                    .as_database_error()
+                    .and_then(|e| e.code())
+                    .map(|v| v.into_owned());
+                tx.rollback()
+                    .await
+                    .map_err(|_| RuntimeError::RuntimeUnavailable)?;
+                eprintln!(
+                    "{}",
+                    serde_json::json!({"boundary":"cigl_profile_store","phase":phase,
+                    "fence":name,"sqlstate":state,"disposition":"CONFIRMED_ROLLBACK_UNAVAILABLE"})
+                );
+                return Err(RuntimeError::RuntimeUnavailable);
+            }
+        }
+    }
+    if phase != "claim" {
+        eprintln!(
+            "{}",
+            serde_json::json!({"boundary":"cigl_profile_store","phase":phase,
+            "disposition":"FENCES_ACQUIRED","elapsedMs":started.elapsed().as_millis()})
+        );
+    }
+    Ok(Some(tx))
+}
+
+async fn commit_result(
+    tx: Transaction<'_, Postgres>,
+    pool: &PgPool,
+    work: &CompilationWork,
+    phase: &str,
+) -> RuntimeResult<StoreOutcome> {
+    if tx.commit().await.is_ok() {
+        eprintln!(
+            "{}",
+            serde_json::json!({"boundary":"cigl_profile_store","phase":phase,
+            "workId":work.work_id,"operationId":work.operation_id,"disposition":"COMMITTED"})
+        );
+        return Ok(StoreOutcome::Committed);
+    }
+    // A lost COMMIT response is not a rejected compilation. Observe the same
+    // queue identity; normal lease/terminal-state guards own its continuation.
+    let mut observed_state = None;
+    let mut read_rolled_back = false;
+    if let Ok(mut read) = pool.begin().await {
+        if context(&mut read, &work.participant_id, &work.privacy_domain_id)
+            .await
+            .is_ok()
+        {
+            observed_state = sqlx::query_scalar::<_, String>("select state from control.configuration_work where configuration_work_id=$1::text::uuid and operation_id=$2::text::uuid and participant_id=$3::text::uuid and privacy_domain_id=$4::text::uuid and work_kind='CIGL_PROFILE_COMPILATION'")
+                .bind(&work.work_id).bind(&work.operation_id).bind(&work.participant_id).bind(&work.privacy_domain_id)
+                .fetch_optional(&mut *read).await.ok().flatten();
+        }
+        read_rolled_back = read.rollback().await.is_ok();
+    }
+    eprintln!(
+        "{}",
+        serde_json::json!({"boundary":"cigl_profile_store","phase":phase,
+        "workId":work.work_id,"operationId":work.operation_id,
+        "observedState":observed_state,"readRolledBack":read_rolled_back,
+        "disposition":"COMMIT_UNCERTAIN_ORIGINAL_QUEUE_RECONCILIATION"})
+    );
+    Ok(StoreOutcome::CommitUncertain)
+}
 
 pub struct CompilationWork {
     pub work_id: String,
@@ -29,6 +199,7 @@ pub struct CompilationWork {
     pub profile_revision: u64,
     pub target_runtime_id: String,
     pub capsule_digest: Digest,
+    pub source_capsule_digest: Digest,
     pub review_digest: Digest,
     pub analysis_digest: Digest,
     pub policy_generation_digest: Digest,
@@ -72,11 +243,9 @@ pub async fn claim_next(
     privacy: &str,
     worker: &str,
 ) -> RuntimeResult<Option<CompilationWork>> {
-    let mut tx = pool
-        .begin()
-        .await
-        .map_err(|_| RuntimeError::RuntimeUnavailable)?;
-    context(&mut tx, participant, privacy).await?;
+    let Some(mut tx) = fenced_transaction(pool, participant, privacy, "claim").await? else {
+        return Ok(None);
+    };
     let row=sqlx::query(r#"with candidate as (
        select work.configuration_work_id from control.configuration_work work
        join control.cigl_profile_version version on version.configuration_work_id=work.configuration_work_id
@@ -90,10 +259,13 @@ pub async fn claim_next(
        from candidate where work.configuration_work_id=candidate.configuration_work_id returning work.*)
       select claimed.configuration_work_id::text,claimed.operation_id::text,claimed.attempt_count,
        version.profile_id::text,version.revision::text,analysis.analysis_id::text,analysis.runtime_target_id::text,
-       analysis.capsule_digest,analysis.review_digest,analysis.analysis_digest,analysis.policy_generation_digest
+       analysis.capsule_digest,target.active_generation_digest source_capsule_digest,
+       analysis.review_digest,analysis.analysis_digest,analysis.policy_generation_digest
       from claimed join control.cigl_profile_version version on version.configuration_work_id=claimed.configuration_work_id
       join control.cigl_analysis analysis on analysis.analysis_id=version.analysis_id
        and analysis.participant_id=claimed.participant_id and analysis.privacy_domain_id=claimed.privacy_domain_id
+      join control.runtime_target target on target.runtime_target_id=analysis.runtime_target_id
+       and target.participant_id=analysis.participant_id and target.privacy_domain_id=analysis.privacy_domain_id
       where analysis.state='REVIEWED' and analysis.revision=3"#)
         .bind(participant).bind(privacy).bind(worker).fetch_optional(&mut *tx).await.map_err(runtime_artifact_database_error);
     let row = match row {
@@ -106,7 +278,12 @@ pub async fn claim_next(
                 .map_err(|_| RuntimeError::RuntimeUnavailable)?;
             return Ok(None);
         }
-        Err(_) => return Err(RuntimeError::RuntimeUnavailable),
+        Err(_) => {
+            tx.rollback()
+                .await
+                .map_err(|_| RuntimeError::RuntimeUnavailable)?;
+            return Err(RuntimeError::RuntimeUnavailable);
+        }
     };
     let result = row
         .map(|row| {
@@ -122,6 +299,7 @@ pub async fn claim_next(
                     .map_err(|_| RuntimeError::InvalidInput)?,
                 target_runtime_id: text(&row, "runtime_target_id")?,
                 capsule_digest: digest(&row, "capsule_digest")?,
+                source_capsule_digest: digest(&row, "source_capsule_digest")?,
                 review_digest: digest(&row, "review_digest")?,
                 analysis_digest: digest(&row, "analysis_digest")?,
                 policy_generation_digest: digest(&row, "policy_generation_digest")?,
@@ -131,10 +309,32 @@ pub async fn claim_next(
                     .map_err(|_| RuntimeError::InvalidInput)?,
             })
         })
-        .transpose()?;
-    tx.commit()
-        .await
-        .map_err(|_| RuntimeError::RuntimeUnavailable)?;
+        .transpose();
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => {
+            tx.rollback()
+                .await
+                .map_err(|_| RuntimeError::RuntimeUnavailable)?;
+            return Err(error);
+        }
+    };
+    if tx.commit().await.is_err() {
+        eprintln!(
+            "{}",
+            serde_json::json!({"boundary":"cigl_profile_store","phase":"claim",
+            "workId":result.as_ref().map(|w|&w.work_id),"disposition":"COMMIT_UNCERTAIN_NO_LEASE_RETURNED"})
+        );
+        return Ok(None);
+    }
+    if let Some(work) = &result {
+        eprintln!(
+            "{}",
+            serde_json::json!({"boundary":"cigl_profile_store","phase":"claim",
+            "workId":work.work_id,"operationId":work.operation_id,
+            "attemptCount":work.attempt_count,"disposition":"CLAIM_COMMITTED"})
+        );
+    }
     Ok(result)
 }
 async fn require_lease(
@@ -155,12 +355,18 @@ pub async fn compile_and_commit(
     work: &CompilationWork,
     sources: &InstalledAnalysisSources<'_>,
     signer: &PurposeSigner,
-) -> RuntimeResult<()> {
-    let mut tx = pool
-        .begin()
-        .await
-        .map_err(|_| RuntimeError::RuntimeUnavailable)?;
-    context(&mut tx, &work.participant_id, &work.privacy_domain_id).await?;
+) -> RuntimeResult<StoreOutcome> {
+    let Some(mut tx) = fenced_transaction(
+        pool,
+        &work.participant_id,
+        &work.privacy_domain_id,
+        "compile",
+    )
+    .await?
+    else {
+        return Ok(StoreOutcome::Deferred);
+    };
+    let result: RuntimeResult<()> = async {
     require_lease(&mut tx, work).await?;
     let compiled = compile_reviewed_profile(
         &mut tx,
@@ -241,9 +447,15 @@ pub async fn compile_and_commit(
     let result = serde_json::json!({"state":"COMPILED","runtimePermission":"NONE","profileId":work.profile_id,
         "profileRevision":work.profile_revision.to_string(),"compilationReceiptDigest":format!("sha256:{}",Digest::of(signed).as_str())});
     finish_work(&mut tx, work, result, None).await?;
-    tx.commit()
-        .await
-        .map_err(|_| RuntimeError::RuntimeUnavailable)
+    Ok(())
+    }.await;
+    if let Err(error) = result {
+        tx.rollback()
+            .await
+            .map_err(|_| RuntimeError::RuntimeUnavailable)?;
+        return Err(error);
+    }
+    commit_result(tx, pool, work, "compile").await
 }
 
 async fn finish_work(
@@ -297,26 +509,60 @@ async fn finish_work(
     Ok(())
 }
 
-/// Only infrastructure unavailability gets a bounded retry. Stale/denied or
-/// malformed inputs fail once; no repeated compile can turn them into authority.
+/// Infrastructure unavailability and a verified data-only source change have
+/// the same bounded retry. New policy or authorization failures stay terminal.
 pub async fn fail_or_retry(
     pool: &PgPool,
     work: &CompilationWork,
     error: RuntimeError,
-) -> RuntimeResult<()> {
-    let mut tx = pool
-        .begin()
-        .await
-        .map_err(|_| RuntimeError::RuntimeUnavailable)?;
-    context(&mut tx, &work.participant_id, &work.privacy_domain_id).await?;
+) -> RuntimeResult<StoreOutcome> {
+    let Some(mut tx) = fenced_transaction(
+        pool,
+        &work.participant_id,
+        &work.privacy_domain_id,
+        "result",
+    )
+    .await?
+    else {
+        return Ok(StoreOutcome::Deferred);
+    };
+    let result: RuntimeResult<()> = async {
     require_lease(&mut tx, work).await?;
-    if error == RuntimeError::RuntimeUnavailable && work.attempt_count < 3 {
+    let refreshed = if matches!(error, RuntimeError::GenerationMismatch | RuntimeError::InvalidAuthorization)
+        && work.attempt_count < 3
+    {
+        sqlx::query_scalar::<_, bool>(r#"select exists (
+            select 1 from control.runtime_target target
+            where target.participant_id=$1::text::uuid and target.privacy_domain_id=$2::text::uuid
+              and target.runtime_target_id=$3::text::uuid and target.state='ACTIVE_MATCHED'
+              and target.active_generation_digest=target.desired_generation_digest
+              and target.active_generation_digest<>$4 and target.policy_generation_digest=$5
+              and openpc.cigl_capsules_share_source(target.runtime_target_id,$4,target.active_generation_digest)
+        )"#)
+            .bind(&work.participant_id)
+            .bind(&work.privacy_domain_id)
+            .bind(&work.target_runtime_id)
+            .bind(format!("sha256:{}", work.source_capsule_digest.as_str()))
+            .bind(format!("sha256:{}", work.policy_generation_digest.as_str()))
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|_| RuntimeError::RuntimeUnavailable)?
+    } else {
+        false
+    };
+    if (error == RuntimeError::RuntimeUnavailable || refreshed) && work.attempt_count < 3 {
         sqlx::query("update control.configuration_work set state='PENDING',lease_owner=null,lease_until=null,last_error_code='PC-FACT-4001',updated_at=clock_timestamp() where configuration_work_id=$1::text::uuid and state='LEASED' and lease_owner=$2")
             .bind(&work.work_id).bind(&work.worker_id).execute(&mut *tx).await.map_err(|_|RuntimeError::RuntimeUnavailable)?;
     } else {
         finish_work(&mut tx,work,serde_json::json!({"state":"FAILED","runtimePermission":"NONE","errorCode":error.pc_code()}),Some(error.pc_code())).await?;
     }
-    tx.commit()
-        .await
-        .map_err(|_| RuntimeError::RuntimeUnavailable)
+    Ok(())
+    }.await;
+    if let Err(error) = result {
+        tx.rollback()
+            .await
+            .map_err(|_| RuntimeError::RuntimeUnavailable)?;
+        return Err(error);
+    }
+    commit_result(tx, pool, work, "result").await
 }

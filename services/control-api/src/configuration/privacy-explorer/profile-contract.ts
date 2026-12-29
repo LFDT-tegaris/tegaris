@@ -1,18 +1,19 @@
+import { incomingReader } from './reader-registration.js';
 import { z } from 'zod';
 import { validateExplorerProfile } from '../../privacy-explorer/profile-registration.js';
 import { digestSchema, resourceUrnSchema } from '../resource-contracts.js';
 import type { PrivacyExplorerExportProfileV1 } from '../../contracts/privacy-explorer-adapter.js';
 
-export const explorerProfileDefinitionSchema = z
-  .unknown()
-  .transform((value, context): PrivacyExplorerExportProfileV1 => {
-    try {
-      return validateExplorerProfile(value);
-    } catch {
-      context.addIssue({ code: 'custom', message: 'Invalid Explorer export profile' });
-      return z.NEVER;
-    }
-  });
+const exportDefinition = z.unknown().transform((value, context): PrivacyExplorerExportProfileV1 => {
+  try {
+    return validateExplorerProfile(value);
+  } catch {
+    context.addIssue({ code: 'custom', message: 'Invalid Explorer export profile' });
+    return z.NEVER;
+  }
+});
+export const explorerProfileDefinitionSchema = z.union([incomingReader, exportDefinition]);
+
 const action = z.object({ actionIntentDigest: digestSchema, reason: z.string().min(1).max(1024) });
 export const createExplorerProfileSchema = action
   .extend({
@@ -26,7 +27,7 @@ export const revokeExplorerProfileSchema = action
     expectedRevision: z.string().regex(/^[1-9][0-9]{0,19}$/u),
   })
   .strict();
-export const explorerProfileResponseSchema = z.strictObject({
+export const registeredProfileResponseSchema = z.strictObject({
   registrationId: resourceUrnSchema,
   profile: explorerProfileDefinitionSchema,
   profileDigest: digestSchema,
@@ -37,4 +38,9 @@ export const explorerProfileResponseSchema = z.strictObject({
   revocationOperationId: z.uuid().nullable(),
   runtimePermission: z.literal('NONE_WITHOUT_ACTIVE_POLICY'),
   createdAt: z.iso.datetime(),
+});
+
+// Outbound consumers accept export profiles only.
+export const explorerProfileResponseSchema = registeredProfileResponseSchema.extend({
+  profile: exportDefinition,
 });

@@ -1,7 +1,7 @@
 use super::*;
 use crate::deployment::intent::{PreparationContext, PreparedDeploymentIntent};
 
-fn fixture() -> (
+pub(crate) fn fixture() -> (
     pc_policy_core::deployment_policy::AdmittedDeploymentPolicy,
     SignedTransaction,
     PreparationContext,
@@ -301,6 +301,45 @@ fn factory_intent_preserves_symbolic_create_and_exact_create2_identity() {
             restored.record_bytes().unwrap(),
             prepared.record_bytes().unwrap()
         );
+        // Factory historical custody uses the same immutable V1 handoff
+        // signature as direct creation; expiry permits proof-only inspection,
+        // never a fresh submission or a different factory/salt/child binding.
+        let command = "018f0000-0000-7000-8000-000000000711";
+        let attempt = "018f0000-0000-7000-8000-000000000712";
+        let binding = restored
+            .reservation_binding(publication, &signed, command, attempt, 1500)
+            .unwrap();
+        let worker =
+            pc_runtime_types::PurposeSigner::from_secret_bytes(custody::HANDOFF_PURPOSE, [21; 32])
+                .unwrap();
+        let envelope = worker
+            .sign(custody::DeploymentHandoff {
+                predecessor_command_id: None,
+                command_id: command.into(),
+                attempt_id: attempt.into(),
+                reservation_binding_digest: Digest::of(canonical_bytes(&binding).unwrap()),
+                publication_digest: Digest::of(
+                    canonical_bytes(&serde_json::to_value(publication).unwrap()).unwrap(),
+                ),
+                candidate_digest: Digest::of("factory candidate"),
+                authorization_evidence_digest: Digest::of("factory approval"),
+                workload_peer_binding_digest: Digest::of("factory peer"),
+                identity_vector_digest: Digest::of("factory identity"),
+                handoff_at_ms: 1500,
+                expires_at_ms: 1900,
+            })
+            .unwrap();
+        let original = crate::deployment::no_start::HistoricalHandoff::verify_expired(
+            &worker.verifier().sec1_bytes(),
+            &canonical_bytes(&envelope).unwrap(),
+            &restored,
+            publication,
+            &signed,
+            2000,
+        )
+        .unwrap();
+        assert_eq!(original.binding().transaction_hash, hex(signed.hash()));
+        assert_eq!(original.binding().command_id, command);
         let bound = restored
             .rebind_signed(publication, &context, &signed, 1500)
             .unwrap();
@@ -408,20 +447,41 @@ fn deployment_handoff_binds_worker_signature_and_exact_retained_reservation() {
     );
     assert!(verify(&proof, 2000).is_err());
     assert!(verify(&proof, 1099).is_err());
+    let historical = |proof: &pc_runtime_types::SignedEnvelope<DeploymentHandoff>, now| {
+        crate::deployment::no_start::HistoricalHandoff::verify_expired(
+            &signer.verifier().sec1_bytes(),
+            &canonical_bytes(proof).unwrap(),
+            &prepared,
+            &publication,
+            &transaction,
+            now,
+        )
+    };
+    assert!(
+        historical(&proof, 1999).is_err(),
+        "live original cannot close"
+    );
+    assert!(
+        historical(&proof, 2000).is_ok(),
+        "exact expired boundary is historical, not send authority"
+    );
     let mut tampered = proof.clone();
     tampered.claims.candidate_digest = Digest::of("changed bytes");
     assert!(verify(&tampered, 1101).is_err());
+    assert!(historical(&tampered, 2001).is_err());
     let other = PurposeSigner::from_secret_bytes(HANDOFF_PURPOSE, [22; 32])
         .unwrap()
         .sign(claims.clone())
         .unwrap();
     assert!(verify(&other, 1101).is_err());
+    assert!(historical(&other, 2001).is_err());
     let wrong_purpose =
         PurposeSigner::from_secret_bytes("openpc:runtime-target-bootstrap:v1", [21; 32])
             .unwrap()
             .sign(claims.clone())
             .unwrap();
     assert!(verify(&wrong_purpose, 1101).is_err());
+    assert!(historical(&wrong_purpose, 2001).is_err());
     for counterexample in 0..5 {
         let mut changed = claims.clone();
         match counterexample {
@@ -431,7 +491,9 @@ fn deployment_handoff_binds_worker_signature_and_exact_retained_reservation() {
             3 => changed.publication_digest = Digest::of("other publication"),
             _ => changed.expires_at_ms += 1,
         }
-        assert!(verify(&signer.sign(changed).unwrap(), 1101).is_err());
+        let changed = signer.sign(changed).unwrap();
+        assert!(verify(&changed, 1101).is_err());
+        assert!(historical(&changed, 2001).is_err());
     }
 }
 
@@ -695,4 +757,145 @@ fn intent_restore_rejects_tampering_expiry_and_other_creation_profiles() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn qa_preparation_limits_preserve_legacy_bytes_history_and_exact_expiry() {
+    use super::intent::{
+        MAX_PREPARATION_LIFETIME_MS, MAX_QA_PREPARATION_LIFETIME_MS,
+        preparation_lifetime_from_flags,
+    };
+    assert_eq!(
+        preparation_lifetime_from_flags(None, None, None).unwrap(),
+        MAX_PREPARATION_LIFETIME_MS
+    );
+    assert_eq!(
+        preparation_lifetime_from_flags(Some("1"), Some("1"), Some("LOCAL_QA_10X")).unwrap(),
+        MAX_QA_PREPARATION_LIFETIME_MS
+    );
+    for (local, fixture, profile) in [
+        (None, Some("1"), Some("LOCAL_QA_10X")),
+        (Some("1"), None, Some("LOCAL_QA_10X")),
+        (Some("0"), Some("1"), Some("LOCAL_QA_10X")),
+        (Some("1"), Some("1"), Some("unknown")),
+    ] {
+        assert!(preparation_lifetime_from_flags(local, fixture, profile).is_err());
+    }
+    let (publication, signed, mut context) = fixture();
+    let normal = PreparedDeploymentIntent::prepare_with_lifetime_limit(
+        &publication,
+        signed.unsigned().clone(),
+        context.clone(),
+        1000,
+        MAX_PREPARATION_LIFETIME_MS,
+    )
+    .unwrap();
+    let qa_legacy = PreparedDeploymentIntent::prepare_with_lifetime_limit(
+        &publication,
+        signed.unsigned().clone(),
+        context.clone(),
+        1000,
+        MAX_QA_PREPARATION_LIFETIME_MS,
+    )
+    .unwrap();
+    assert_eq!(
+        normal.record_bytes().unwrap(),
+        qa_legacy.record_bytes().unwrap()
+    );
+    context.expires_at_ms = context.issued_at_ms + MAX_QA_PREPARATION_LIFETIME_MS;
+    assert!(
+        PreparedDeploymentIntent::prepare_with_lifetime_limit(
+            &publication,
+            signed.unsigned().clone(),
+            context.clone(),
+            1000,
+            MAX_PREPARATION_LIFETIME_MS
+        )
+        .is_err()
+    );
+    let extended = PreparedDeploymentIntent::prepare_with_lifetime_limit(
+        &publication,
+        signed.unsigned().clone(),
+        context.clone(),
+        1000,
+        MAX_QA_PREPARATION_LIFETIME_MS,
+    )
+    .unwrap();
+    let original = extended.record_bytes().unwrap();
+    assert_eq!(
+        PreparedDeploymentIntent::restore(&original, &publication)
+            .unwrap()
+            .record_bytes()
+            .unwrap(),
+        original
+    );
+    assert!(
+        PreparedDeploymentIntent::prepare_with_lifetime_limit(
+            &publication,
+            signed.unsigned().clone(),
+            context.clone(),
+            context.expires_at_ms - 1,
+            MAX_QA_PREPARATION_LIFETIME_MS
+        )
+        .is_ok()
+    );
+    assert!(
+        PreparedDeploymentIntent::prepare_with_lifetime_limit(
+            &publication,
+            signed.unsigned().clone(),
+            context.clone(),
+            context.expires_at_ms,
+            MAX_QA_PREPARATION_LIFETIME_MS
+        )
+        .is_err()
+    );
+    context.expires_at_ms += 1;
+    assert!(
+        PreparedDeploymentIntent::prepare_with_lifetime_limit(
+            &publication,
+            signed.unsigned().clone(),
+            context,
+            1000,
+            MAX_QA_PREPARATION_LIFETIME_MS
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn handoff_v1_signatures_preserve_declared_claim_order() {
+    use crate::deployment::custody::{DeploymentHandoff, HANDOFF_PURPOSE};
+    use pc_runtime_types::{PurposeSigner, canonical_bytes};
+    let signer = PurposeSigner::from_secret_bytes(HANDOFF_PURPOSE, [21; 32]).unwrap();
+    for predecessor in [
+        None,
+        Some("018f0000-0000-7000-8000-000000000300".to_string()),
+    ] {
+        let claims = DeploymentHandoff {
+            predecessor_command_id: predecessor,
+            command_id: "018f0000-0000-7000-8000-000000000301".into(),
+            attempt_id: "018f0000-0000-7000-8000-000000000302".into(),
+            reservation_binding_digest: Digest::parse("11".repeat(32)).unwrap(),
+            publication_digest: Digest::parse("22".repeat(32)).unwrap(),
+            candidate_digest: Digest::parse("33".repeat(32)).unwrap(),
+            authorization_evidence_digest: Digest::parse("44".repeat(32)).unwrap(),
+            workload_peer_binding_digest: Digest::parse("55".repeat(32)).unwrap(),
+            identity_vector_digest: Digest::parse("66".repeat(32)).unwrap(),
+            handoff_at_ms: 1_700_000_000_000,
+            expires_at_ms: 1_700_000_059_999,
+        };
+        let bytes = canonical_bytes(&claims).unwrap();
+        let signed = signer.sign(claims.clone()).unwrap();
+        signer.verifier().verify(&signed).unwrap();
+        assert_eq!(signed.claims_digest, Digest::of(&bytes));
+        let sorted = canonical_bytes(&serde_json::to_value(&claims).unwrap()).unwrap();
+        assert_ne!(signed.claims_digest, Digest::of(sorted));
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.find("command_id\":").unwrap() < text.find("attempt_id\":").unwrap());
+        println!(
+            "HANDOFF_V1_VECTOR|{}|{}",
+            signed.claims_digest.as_str(),
+            text
+        );
+    }
 }

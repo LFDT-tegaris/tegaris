@@ -1231,7 +1231,18 @@ pub struct SubQueryCandidateBatchV1 {
 pub enum IdempotencyClass {
     IdempotentRead,
     GovernedWrite,
+    StatefulSession,
 }
+
+pub const STATEFUL_PROVIDER_PROFILE_VERSION: &str = crate::PROVIDER_PROFILE_V2_SCHEMA_VERSION;
+pub const WS_LOG_EVENT_DATA_CLASS: &str = "WS_LOG_EVENT";
+pub const EVENT_SESSION_METHOD_CLASSES: [(&str, &str); 5] = [
+    ("eth_subscribe", WS_LOG_EVENT_DATA_CLASS),
+    ("eth_unsubscribe", WS_LOG_EVENT_DATA_CLASS),
+    ("eth_chainId", "CHAIN_METADATA"),
+    ("net_version", "CHAIN_METADATA"),
+    ("eth_getBlockByNumber", "BLOCK_HEADER"),
+];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

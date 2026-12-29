@@ -162,7 +162,13 @@ impl Certificates {
     fn new() -> Self {
         let root = std::env::var_os("OPENPC_TEST_TMP_ROOT")
             .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .ancestors()
+                    .nth(3)
+                    .unwrap()
+                    .join("Agents/tmp")
+            });
         let path = root.join(format!("provider-tls-{}", uuid::Uuid::now_v7()));
         fs::create_dir_all(&path).unwrap();
         #[cfg(unix)]

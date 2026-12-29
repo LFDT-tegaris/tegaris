@@ -1,7 +1,10 @@
 /** Participant Governance owns initial controller generation and suspension.
  * The Control adapter supplies verified signed facts; neither caller-provided
  * association documents nor direct runtime-role writes can create authority. */
+import { deploymentNoStartGuardsSql } from '../../../control-api/src/configuration/deployment/no-start-guards.mjs';
+
 export const deploymentAssociationGuardsSql = `
+${deploymentNoStartGuardsSql}
 INSERT INTO control.action_intent(action_intent_id,resource_type,operation_class,risk_class,maker_checker_required,step_up_required,idempotency_required,existence_disclosure,payload_disclosure,evidence_class)
 VALUES('ACT-DEPLOYMENT_SUBMISSIONS_READ_RESOURCE-V1','deployment-submission','READ','STANDARD',false,false,false,'AUTHORIZED_ONLY','REDACTED','DEPLOYMENT_RESULT_READ') ON CONFLICT DO NOTHING;
 DO $$ BEGIN
@@ -29,6 +32,75 @@ $$;
 REVOKE ALL ON FUNCTION openpc.deployment_flat_document(jsonb) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION openpc.deployment_flat_document(jsonb) TO openpc_control_worker;
 
+-- Structural completion fence only. The native signature, original preparation
+-- and complete cross-checked traces are independently verified by the shared
+-- Rust owner before this worker can ingest a result. No JSON flag grants access.
+CREATE OR REPLACE FUNCTION openpc.deployment_constructor_result_valid(claims jsonb)
+RETURNS boolean LANGUAGE plpgsql IMMUTABLE STRICT SET search_path=pg_catalog AS $$
+DECLARE result jsonb:=claims->'constructorCigl'; expected jsonb; preflight jsonb; comparison jsonb; mined jsonb; inspected jsonb; factory boolean; expected_inspection text;
+BEGIN
+ IF jsonb_typeof(result) IS DISTINCT FROM 'object' OR result->>'schemaVersion' IS DISTINCT FROM 'PC-CONSTRUCTOR-CIGL-RESULT-1'
+  OR NOT result ?& ARRAY['schemaVersion','expectation','comparison','outcome']
+  OR EXISTS(SELECT 1 FROM jsonb_object_keys(result) key WHERE key<>ALL(ARRAY['schemaVersion','expectation','comparison','outcome']))
+ THEN RETURN false; END IF;
+ expected:=result->'expectation'; preflight:=expected->'preflight'; comparison:=result->'comparison'; mined:=comparison->'mined';
+ factory:=expected->>'schemaVersion'='PC-CONSTRUCTOR-CIGL-EXPECTATION-2';
+ IF NOT coalesce(expected->>'schemaVersion' IN ('PC-CONSTRUCTOR-CIGL-EXPECTATION-1','PC-CONSTRUCTOR-CIGL-EXPECTATION-2'),false)
+  OR jsonb_typeof(preflight) IS DISTINCT FROM 'object' OR jsonb_typeof(expected->'transactionHash') IS DISTINCT FROM 'array'
+  OR jsonb_array_length(expected->'transactionHash')<>32
+ THEN RETURN false; END IF;
+ IF factory THEN
+  IF NOT coalesce(expected->>'factoryMechanism' IN ('Create','Create2'),false)
+   OR jsonb_typeof(expected->'limits'->'maxDepth') IS DISTINCT FROM 'number'
+   OR jsonb_typeof(expected->'limits'->'maxFrames') IS DISTINCT FROM 'number'
+   OR NOT coalesce((expected->'limits'->>'maxDepth')~'^[0-9]{1,3}$',false)
+   OR NOT coalesce((expected->'limits'->>'maxFrames')~'^[0-9]{1,4}$',false)
+  THEN RETURN false; END IF;
+  IF (expected->'limits'->>'maxDepth')::integer NOT BETWEEN 2 AND 16
+   OR (expected->'limits'->>'maxFrames')::integer NOT BETWEEN 2 AND 64 THEN RETURN false; END IF;
+ ELSIF expected ? 'factoryMechanism' THEN RETURN false; END IF;
+ expected_inspection:=CASE WHEN factory THEN 'PC-CONSTRUCTOR-CIGL-INSPECTION-2' ELSE 'PC-CONSTRUCTOR-CIGL-INSPECTION-1' END;
+ FOREACH inspected IN ARRAY ARRAY[preflight,CASE WHEN jsonb_typeof(comparison)='object' THEN mined ELSE preflight END] LOOP
+  IF inspected->>'schemaVersion' IS DISTINCT FROM expected_inspection
+   OR inspected->'rootExecutionComplete' IS DISTINCT FROM 'true'::jsonb
+   OR inspected->'rootFrameCount' IS DISTINCT FROM '1'::jsonb
+   OR inspected->'rootCreationAttempts' IS DISTINCT FROM to_jsonb(CASE WHEN factory THEN 0 ELSE 1 END)
+   OR inspected->'childCreationAttempts' IS DISTINCT FROM to_jsonb(CASE WHEN factory THEN 1 ELSE 0 END)
+   OR (factory AND inspected->>'factoryMechanism' IS DISTINCT FROM expected->>'factoryMechanism')
+   OR (NOT factory AND inspected ? 'factoryMechanism')
+   OR inspected->>'selectionDigest' IS DISTINCT FROM preflight->>'selectionDigest'
+   OR inspected->>'bindingDigest' IS DISTINCT FROM preflight->>'bindingDigest'
+   OR inspected->'runtimeCodeHash' IS DISTINCT FROM preflight->'runtimeCodeHash'
+   OR inspected->'forbiddenInteractionAttempts' IS DISTINCT FROM '0'::jsonb
+   OR jsonb_typeof(inspected->'opcodeSteps') IS DISTINCT FROM 'number'
+   OR NOT (inspected->>'opcodeSteps')~'^[1-9][0-9]{0,4}$' OR (inspected->>'opcodeSteps')::integer>25000
+   OR inspected->>'profileDigest' IS DISTINCT FROM expected->>'profileDigest'
+   OR inspected->>'settingsDigest' IS DISTINCT FROM expected->>'settingsDigest'
+   OR NOT coalesce((inspected->>'callTraceDigest')~'^[0-9a-f]{64}$',false)
+   OR NOT coalesce((inspected->>'opcodeTraceDigest')~'^[0-9a-f]{64}$',false)
+  THEN RETURN false; END IF;
+ END LOOP;
+ IF comparison='null'::jsonb THEN
+  RETURN result->>'outcome'='PREFLIGHT_ONLY' AND NOT (claims->'status'->>'state'='CONFIRMED' AND claims->'status'->>'truthState'='SUCCESS');
+ END IF;
+ IF jsonb_typeof(comparison) IS DISTINCT FROM 'object' OR comparison->>'schemaVersion' IS DISTINCT FROM 'PC-CONSTRUCTOR-CIGL-COMPARISON-1'
+  OR comparison->'transactionHash' IS DISTINCT FROM expected->'transactionHash'
+  OR comparison->>'expectedPathDigest' IS DISTINCT FROM preflight->>'interactionPathDigest'
+ THEN RETURN false; END IF;
+ IF comparison->>'expectedPathDigest'=mined->>'interactionPathDigest' THEN
+  IF result->>'outcome' IS DISTINCT FROM 'MATCHED' THEN RETURN false; END IF;
+ ELSE
+  IF result->>'outcome' IS DISTINCT FROM 'DIVERGED' OR claims->'outcome'->'occurrence' IS DISTINCT FROM 'null'::jsonb THEN RETURN false; END IF;
+ END IF;
+ IF jsonb_typeof(claims->'outcome'->'occurrence')='object' AND
+  (comparison->>'blockHash' IS DISTINCT FROM claims->'outcome'->'occurrence'->>'blockHash'
+   OR comparison->>'blockNumber' IS DISTINCT FROM claims->'outcome'->'occurrence'->>'blockNumber') THEN RETURN false; END IF;
+ RETURN true;
+END $$;
+ALTER FUNCTION openpc.deployment_constructor_result_valid(jsonb) OWNER TO openpc_control_owner;
+REVOKE ALL ON FUNCTION openpc.deployment_constructor_result_valid(jsonb) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION openpc.deployment_constructor_result_valid(jsonb) TO openpc_control_worker;
+
 CREATE OR REPLACE FUNCTION openpc.guard_deployment_result()
 RETURNS trigger LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $$
 DECLARE reservation control.deployment_address_reservation%ROWTYPE; envelope jsonb; claims jsonb;
@@ -40,10 +112,15 @@ BEGIN
   PERFORM openpc.validate_deployment_rejection(NEW);
   RETURN NEW;
  END IF;
+ IF envelope->>'purpose'='openpc:deployment-no-start-closure:v1' THEN
+  PERFORM openpc.validate_deployment_no_start(NEW);
+  RETURN NEW;
+ END IF;
  SELECT * INTO STRICT reservation FROM control.deployment_address_reservation
   WHERE command_id=NEW.command_id AND participant_id=NEW.participant_id AND privacy_domain_id=NEW.privacy_domain_id FOR UPDATE;
- IF reservation.state<>'HANDOFF' OR envelope->>'purpose' IS DISTINCT FROM 'openpc:deployment-journal-projection:v1'
-  OR claims->>'schema' IS DISTINCT FROM 'PC-DEPLOYMENT-JOURNAL-PROJECTION-1'
+ IF reservation.state<>'HANDOFF' OR NOT coalesce(
+   (envelope->>'purpose'='openpc:deployment-journal-projection:v1' AND claims->>'schema'='PC-DEPLOYMENT-JOURNAL-PROJECTION-1' AND NOT claims ? 'constructorCigl')
+   OR (envelope->>'purpose'='openpc:deployment-journal-projection:v2' AND claims->>'schema'='PC-DEPLOYMENT-JOURNAL-PROJECTION-2' AND openpc.deployment_constructor_result_valid(claims) IS TRUE),false)
   OR claims->'owner'->>'participant_id' IS DISTINCT FROM NEW.participant_id::text
   OR claims->'owner'->>'privacy_domain_id' IS DISTINCT FROM NEW.privacy_domain_id::text
   OR 'urn:openpc:resource:'||(claims->>'targetRuntimeId') IS DISTINCT FROM reservation.target_runtime_id
@@ -74,7 +151,7 @@ BEGIN
  IF NOT openpc.matches_participant(NEW.participant_id) OR NOT openpc.matches_privacy(NEW.privacy_domain_id) THEN RAISE EXCEPTION 'PC-AUTH-0005'; END IF;
  -- A Control rejection has no target occurrence and can never create or
  -- suspend an association. The result guard owns its separate proof above.
- IF convert_from(NEW.signed_bytes,'UTF8')::jsonb->>'purpose'='openpc:deployment-reservation-rejection:v1' THEN RETURN NEW; END IF;
+ IF convert_from(NEW.signed_bytes,'UTF8')::jsonb->>'purpose' IN ('openpc:deployment-reservation-rejection:v1','openpc:deployment-no-start-closure:v1') THEN RETURN NEW; END IF;
  claims:=convert_from(NEW.signed_bytes,'UTF8')::jsonb->'claims';
  occurrence:=claims->'outcome'->'occurrence'; invalidation:=claims->'outcome'->'invalidation';
  SELECT * INTO STRICT reservation FROM control.deployment_address_reservation WHERE command_id=NEW.command_id;

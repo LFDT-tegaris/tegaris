@@ -1,19 +1,19 @@
+import { decodeEnvelopeProposal } from '@openpc/security-kernel';
+import { participantCreationDurableAuthorities } from './participant-creation-continuation.js';
 import type { PoolClient } from 'pg';
 
 import {
   AuthorityFenceError,
   type AuthorityFence,
   type BoundAuthority,
+  type DurableAuthority,
 } from './authority-fence.js';
 import { currentMutationCandidateSql } from './mutation-candidate-fence.js';
 import { findEnvelopeProposal } from './identity-envelope-proposal.js';
-import { workloadSigningHandoverAdmissionOperation } from '../../../../packages/security-kernel/src/workload-signing-handover-operations.js';
 import {
-  handoverAdmissionCandidateSchema,
-  type HandoverAdmissionCandidate,
-} from '../domain/workload-signing-handover-admission-candidate.js';
-import { canonicalAuthorizationDigest } from '../contracts/authorization.js';
-import { handoverAdmissionAuthorityDependencies } from './workload-signing-handover-admission-reader.js';
+  readPolicyVersionApprovalByRequest,
+  policyVersionApprovalOperation,
+} from './policy-version-approval-reads.js';
 
 interface ApprovalAuthorityScope {
   readonly participantId: string;
@@ -29,10 +29,7 @@ export async function approvalDecisionAuthorityDependencies(
 ): Promise<{
   readonly authorities: readonly BoundAuthority[];
   readonly rows: AuthorityFence;
-  readonly handoverAdmission?: {
-    readonly candidate: HandoverAdmissionCandidate;
-    readonly maker: BoundAuthority;
-  };
+  readonly durableAuthorities?: readonly DurableAuthority[];
 }> {
   const approval = await approvalAuthorityDependencies(client, scope, approvalRequestId, false);
   const subject = await client.query<{
@@ -45,7 +42,23 @@ export async function approvalDecisionAuthorityDependencies(
     [scope.participantId, scope.privacyDomainId, approvalRequestId],
   );
   if (subject.rowCount !== 1) throw new AuthorityFenceError();
-  if (subject.rows[0]!.subjectType === 'POLICY_VERSION') return approval;
+  if (subject.rows[0]!.subjectType === 'POLICY_VERSION') {
+    const version = await readPolicyVersionApprovalByRequest(client, scope, approvalRequestId);
+    if (
+      !version ||
+      version.makerPrincipalId === checker.principalId ||
+      (typeof version.checkerPrincipalId === 'string' &&
+        version.checkerPrincipalId !== checker.principalId)
+    )
+      throw new AuthorityFenceError();
+    return {
+      ...approval,
+      authorities: [
+        ...approval.authorities,
+        { ...checker, ...policyVersionApprovalOperation(version) },
+      ],
+    };
+  }
   if (subject.rows[0]!.subjectType === 'AUTHORITY_ENVELOPE') {
     const proposal = await findEnvelopeProposal(client, scope, subject.rows[0]!.subjectDigest);
     if (
@@ -86,6 +99,10 @@ export async function approvalDecisionAuthorityDependencies(
           ...checker,
           actionIntentId: 'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1',
           resourceId: proposal.envelopeId,
+          catalogOperationId:
+            decodeEnvelopeProposal(proposal.bytes).issuance === 'PARTICIPANT_ROOT'
+              ? 'ID-OP-ENVELOPE-CREATE'
+              : undefined,
         },
       ],
       rows: {
@@ -147,36 +164,6 @@ export async function approvalDecisionAuthorityDependencies(
   );
   const maker = candidate.rows[0];
   if (candidate.rowCount !== 1 || maker === undefined) throw new AuthorityFenceError();
-  let handoverAdmission:
-    { candidate: HandoverAdmissionCandidate; maker: BoundAuthority } | undefined;
-  let handoverRows: AuthorityFence = {};
-  if (
-    maker.actionIntentId === workloadSigningHandoverAdmissionOperation.actionIntentId ||
-    maker.catalogOperationId === workloadSigningHandoverAdmissionOperation.catalogOperationId
-  ) {
-    if (
-      maker.actionIntentId !== workloadSigningHandoverAdmissionOperation.actionIntentId ||
-      maker.catalogOperationId !== workloadSigningHandoverAdmissionOperation.catalogOperationId
-    )
-      throw new AuthorityFenceError();
-    const body = await client.query<{ document: unknown }>(
-      `select candidate_document as document from control.mutation_candidate
-       where participant_id=$1 and privacy_domain_id=$2 and mutation_candidate_id=$3`,
-      [scope.participantId, scope.privacyDomainId, subject.rows[0]!.subjectId],
-    );
-    const parsed = handoverAdmissionCandidateSchema.safeParse(body.rows[0]?.document);
-    if (
-      body.rowCount !== 1 ||
-      !parsed.success ||
-      parsed.data.handoverId !== maker.resourceId ||
-      parsed.data.makerPrincipalId !== maker.principalId ||
-      canonicalAuthorizationDigest(parsed.data) !==
-        'sha256:' + subject.rows[0]!.subjectDigest.toString('hex')
-    )
-      throw new AuthorityFenceError();
-    handoverAdmission = { candidate: parsed.data, maker };
-    handoverRows = handoverAdmissionAuthorityDependencies(parsed.data);
-  }
   // The ordinary shared fence owns role/group/delegation, action/scope, session
   // and epoch checks. The selected approval grant must also permit this exact
   // business action; selecting a different grant would not match its decision.
@@ -191,14 +178,20 @@ export async function approvalDecisionAuthorityDependencies(
         catalogOperationId: maker.catalogOperationId,
       },
     ],
-    rows: handoverAdmission
+    rows: approval.rows,
+    ...(approval.durableAuthorities
       ? {
-          ...approval.rows,
-          principal: [...(approval.rows.principal ?? []), ...(handoverRows.principal ?? [])],
-          credential: [...(approval.rows.credential ?? []), ...(handoverRows.credential ?? [])],
+          durableAuthorities: approval.durableAuthorities,
+          authorities: [
+            {
+              ...checker,
+              actionIntentId: maker.actionIntentId,
+              resourceId: maker.resourceId,
+              catalogOperationId: maker.catalogOperationId,
+            },
+          ],
         }
-      : approval.rows,
-    ...(handoverAdmission ? { handoverAdmission } : {}),
+      : {}),
   };
 }
 
@@ -208,12 +201,17 @@ export async function approvalAuthorityDependencies(
   scope: ApprovalAuthorityScope,
   approvalRequestId: string,
   decisionRequired: boolean,
-): Promise<{ readonly authorities: readonly BoundAuthority[]; readonly rows: AuthorityFence }> {
+): Promise<{
+  readonly authorities: readonly BoundAuthority[];
+  readonly rows: AuthorityFence;
+  readonly durableAuthorities?: readonly DurableAuthority[];
+}> {
   const approval = await client.query<{
     makerPrincipalId: string;
     makerAuthority: BoundAuthority | null;
+    subjectType: string;
   }>(
-    `select maker_principal_id::text as "makerPrincipalId",maker_authority as "makerAuthority"
+    `select maker_principal_id::text as "makerPrincipalId",maker_authority as "makerAuthority",subject_type as "subjectType"
        from control.approval_request
       where participant_id=$1 and privacy_domain_id=$2 and approval_request_id=$3
         and expires_at>clock_timestamp()
@@ -231,7 +229,27 @@ export async function approvalAuthorityDependencies(
     throw new AuthorityFenceError();
   }
   const authorities: BoundAuthority[] = [maker.makerAuthority];
-  if (!decisionRequired) return { authorities, rows: {} };
+  const version =
+    maker.subjectType === 'POLICY_VERSION'
+      ? await readPolicyVersionApprovalByRequest(client, scope, approvalRequestId)
+      : undefined;
+  if (maker.subjectType === 'POLICY_VERSION') {
+    if (!version || version.makerPrincipalId !== maker.makerPrincipalId)
+      throw new AuthorityFenceError();
+    authorities.push({ ...maker.makerAuthority, ...policyVersionApprovalOperation(version) });
+  }
+  const durableAuthorities = await participantCreationDurableAuthorities(
+    client,
+    scope,
+    approvalRequestId,
+    decisionRequired,
+  );
+  if (!decisionRequired)
+    return {
+      authorities,
+      rows: {},
+      ...(durableAuthorities ? { durableAuthorities } : {}),
+    };
 
   const decisions = await client.query<BoundAuthority & { signerCredentialId: string }>(
     `select d.approver_principal_id::text as "principalId",
@@ -265,12 +283,20 @@ export async function approvalAuthorityDependencies(
   const checker = decisions.rows[0];
   if (decisions.rowCount !== 1 || checker === undefined) throw new AuthorityFenceError();
   authorities.push(checker);
-  return { authorities, rows: { credential: [{ id: checker.signerCredentialId }] } };
+  if (version) authorities.push({ ...checker, ...policyVersionApprovalOperation(version) });
+  return {
+    authorities,
+    rows: { credential: [{ id: checker.signerCredentialId }] },
+    ...(durableAuthorities ? { durableAuthorities } : {}),
+  };
 }
 
 export async function stepUpCredentialDependencies(
   client: PoolClient,
-  scope: ApprovalAuthorityScope & { readonly principalId: string; readonly actionIntentId: string },
+  scope: ApprovalAuthorityScope & {
+    readonly principalId: string;
+    readonly actionIntentId: string;
+  },
   sessionId: string,
   inputDigest: Buffer,
 ): Promise<AuthorityFence> {

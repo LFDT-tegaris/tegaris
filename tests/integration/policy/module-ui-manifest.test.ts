@@ -10,9 +10,9 @@ import {
   type ModuleUiManifest,
 } from '../../../services/module-registry/src/domain/module-ui-manifest.js';
 
-// Portable fixture for the complete pc.policy.ptv document.
+// Portable complete-document fixture derived from the C17 pc.policy.ptv shape.
 // Its placeholder signature is not runtime trust. All 33 untouched originals
-// are checked independently by the contract conformance suite.
+// are independently checked by the existing C17 conformance owner.
 const portableDocument = {
   accessibility: {
     keyboardPatternIds: ['A11Y-PC_POLICY_PTV_KEYBOARD'],
@@ -197,7 +197,7 @@ function document(): ModuleUiManifest {
   return structuredClone(parseModuleUiManifest(portableDocument));
 }
 
-describe('ModuleUiManifestV1 document shape', () => {
+describe('C17 ModuleUiManifestV1 shape, not runtime trust', () => {
   it('preserves every field of the portable full-document fixture', () => {
     expect(parseModuleUiManifest(portableDocument)).toEqual(portableDocument);
   });
@@ -257,7 +257,7 @@ describe('ModuleUiManifestV1 document shape', () => {
   });
 });
 
-/** In-memory publisher fixture over a complete contract document, rebound
+/** In-memory publisher fixture over a complete C17-shaped document, rebound
  * to a synthetic runtime publisher. This does not admit a compiled UI bundle. */
 function envelope(options: { purpose?: string; schemaId?: number; payload?: Buffer } = {}) {
   const key = generateKeyPairSync('ec', { namedCurve: 'P-256' });

@@ -1,3 +1,4 @@
+import type { ApprovalFamily } from './approval-families.js';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 
 import { ContractError } from './domain/errors.js';
@@ -18,6 +19,7 @@ export interface PublicApprovalFilter {
 
 export interface PublicApprovalListRequest {
   readonly limit: number;
+  readonly family?: ApprovalFamily;
   readonly filter?: PublicApprovalFilter;
   readonly filterText: string | null;
   readonly sort: 'updatedAt' | '-updatedAt';
@@ -109,9 +111,11 @@ export function publicApprovalListRequest(
     readonly filter?: string;
     readonly limit: number;
     readonly sort?: string;
+    readonly family?: ApprovalFamily;
   },
   sessionToken: string,
   participantId: string,
+  privacyDomainId?: string,
 ): PublicApprovalListRequest {
   const sort = query.sort ?? '-updatedAt';
   if (sort !== 'updatedAt' && sort !== '-updatedAt') return fail();
@@ -130,13 +134,17 @@ export function publicApprovalListRequest(
     }
     filter = { field: field as PublicApprovalFilterField, operator, value };
   }
+  const filterText = query.family
+    ? JSON.stringify([query.filter ?? null, query.family, privacyDomainId ?? null, query.limit])
+    : (query.filter ?? null);
   const now = new Date();
   const snapshotRevision = (BigInt(now.getTime()) * 1_000n).toString();
   if (query.cursor === undefined) {
     return {
       limit: query.limit,
+      ...(query.family === undefined ? {} : { family: query.family }),
       ...(filter === undefined ? {} : { filter }),
-      filterText: query.filter ?? null,
+      filterText,
       sort,
       snapshotAt: now.toISOString(),
       snapshotRevision,
@@ -145,15 +153,16 @@ export function publicApprovalListRequest(
   const cursor = decodeCursor(query.cursor, sessionToken);
   if (
     cursor.participantId !== participantId ||
-    cursor.filter !== (query.filter ?? null) ||
+    cursor.filter !== filterText ||
     cursor.sort !== sort
   ) {
     return fail();
   }
   return {
     limit: query.limit,
+    ...(query.family === undefined ? {} : { family: query.family }),
     ...(filter === undefined ? {} : { filter }),
-    filterText: query.filter ?? null,
+    filterText,
     sort,
     snapshotAt: cursor.snapshotAt,
     snapshotRevision: cursor.snapshotRevision,

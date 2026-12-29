@@ -1,4 +1,8 @@
 import type { PoolClient } from 'pg';
+import {
+  ciglPublicationTargetPredicate,
+  ciglPublicationInstalledPolicyDigest,
+} from './publication-target-predicate.js';
 import { ConfigurationRepositoryError } from '../persistence/types.js';
 
 /** Readback may propose exact current source pins, but grants no authority.
@@ -27,9 +31,9 @@ export async function readPublicationSources(
      join control.participant participant on participant.participant_id=version.participant_id
      where version.profile_id=$1 and version.revision=$2 and version.participant_id=$3 and version.privacy_domain_id=$4
       and version.state='COMPILED' and version.dependency_paths_digest is not null
-      and target.state='ACTIVE_MATCHED' and target.active_generation_digest=target.desired_generation_digest
+      and ${ciglPublicationTargetPredicate('target')}
       and openpc.cigl_profile_has_installed_lineage(version.profile_id,version.revision,
-        target.runtime_target_id,target.active_generation_digest,target.policy_generation_digest)
+        target.runtime_target_id,target.active_generation_digest,${ciglPublicationInstalledPolicyDigest('target')})
       and participant.state='ACTIVE' and participant.archived_at is null and participant.authority_epoch>0
       and not exists(select 1 from control.cigl_profile_method_source retained
         left join control.contract_method_policy method on method.contract_method_policy_id=retained.contract_method_policy_id

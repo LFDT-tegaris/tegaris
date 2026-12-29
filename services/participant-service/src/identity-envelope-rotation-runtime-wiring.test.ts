@@ -70,6 +70,7 @@ vi.mock('../../identity-service/src/domain/http-identity-envelope-rotation-provi
 }));
 
 const config: LocalParticipantRuntimeConfig = {
+  PARTICIPANT_ROLE_ASSIGNMENT_TIMEOUT_MS: 5000,
   OPENPC_LOCAL_RUNTIME: '1',
   PARTICIPANT_DATABASE_HOST: 'database',
   PARTICIPANT_DATABASE_PORT: 5432,

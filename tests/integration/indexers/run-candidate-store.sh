@@ -19,7 +19,7 @@ elif [[ $# != 0 ]]; then
 fi
 repo=$(git rev-parse --show-toplevel)
 cd "$repo"
-source scripts/maintenance/local-runtime-images.sh
+source scripts/maintenance/integration-resources.sh
 openpc_require_execution database
 bash scripts/maintenance/run-bounded.sh --profile database --peak-disk-gib 40 --reuse -- true
 if [[ $retirement_governed == 1 ]]; then

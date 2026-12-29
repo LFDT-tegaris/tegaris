@@ -8,6 +8,56 @@ use pc_runtime_types::{RequestClass, Transport};
 
 const MS: u64 = 1_000_000;
 
+#[test]
+fn read_cigl_commit_binding_rejects_replacement_witness_and_other_decisions() {
+    // This component fixture grants no dispatch: validate_read_commit still
+    // requires the real durable Committed/AllowForward owner and live expiry.
+    let decision = pc_runtime_types::RuntimeDecision {
+        decision_id: "read-decision".into(),
+        effect: pc_runtime_types::DecisionEffect::AllowForward,
+        pc_code: "PC-ALLOW".into(),
+        active_generation_digest: Digest::of(b"generation"),
+        decision_input_digest: Digest::of(b"input with exact observation"),
+        decision_digest: Digest::of(b"committed decision"),
+        capability: None,
+        protective_degradation: false,
+    };
+    let binding = ReadDecisionWitness {
+        decision_id: decision.decision_id.clone(),
+        decision_digest: decision.decision_digest.clone(),
+        decision_input_digest: decision.decision_input_digest.clone(),
+        witness_digest: Digest::of(b"read observation"),
+    };
+    binding
+        .validate_binding(Some(&binding.witness_digest), Some(&decision))
+        .unwrap();
+    binding
+        .validate_binding(Some(&binding.witness_digest), None)
+        .unwrap();
+    assert!(binding.validate_binding(None, Some(&decision)).is_err());
+    assert!(
+        binding
+            .validate_binding(
+                Some(&Digest::of(b"replacement observation")),
+                Some(&decision)
+            )
+            .is_err()
+    );
+    for change in 0..3 {
+        let mut other = decision.clone();
+        match change {
+            0 => other.decision_id = "different-decision".into(),
+            1 => other.decision_digest = Digest::of(b"other decision"),
+            _ => other.decision_input_digest = Digest::of(b"other observed input"),
+        }
+        assert!(
+            binding
+                .validate_binding(Some(&binding.witness_digest), Some(&other))
+                .is_err()
+        );
+    }
+}
+
 fn request() -> RuntimeRequest {
     let mut request = RuntimeRequest {
         visibility: None,

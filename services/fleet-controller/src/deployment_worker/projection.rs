@@ -21,10 +21,16 @@ pub(super) struct Consumer {
     directory: PathBuf,
     target_id: String,
     public_key: Vec<u8>,
+    worker_public_key: Vec<u8>,
     cursor: u64,
 }
 impl Consumer {
-    pub(super) fn new(root: PathBuf, target: &str, agent_key: [u8; 32]) -> Result<Self> {
+    pub(super) fn new(
+        root: PathBuf,
+        target: &str,
+        agent_key: [u8; 32],
+        worker_key: [u8; 32],
+    ) -> Result<Self> {
         Ok(Self {
             directory: result_directory(&root, target).map_err(|_| failure())?,
             target_id: target.into(),
@@ -33,6 +39,13 @@ impl Consumer {
                 .verifier()
                 .sec1_bytes(),
             cursor: 0,
+            worker_public_key: PurposeSigner::from_secret_bytes(
+                openpc_multi_rpc::deployment::custody::HANDOFF_PURPOSE,
+                worker_key,
+            )
+            .map_err(|_| failure())?
+            .verifier()
+            .sec1_bytes(),
         })
     }
     pub(super) async fn tick(
@@ -51,6 +64,47 @@ impl Consumer {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(_) => return Err(failure()),
             };
+            let value: serde_json::Value =
+                openpc_multi_rpc::parse_strict_json(&bytes, 64).map_err(|_| failure())?;
+            if value["purpose"] == openpc_multi_rpc::deployment::no_start::PURPOSE {
+                let proof = openpc_multi_rpc::deployment::no_start::NoStartClosure::read_signed(
+                    &bytes,
+                    &self.public_key,
+                )
+                .map_err(|_| {
+                    eprintln!("{}",serde_json::json!({"event":"deployment_no_start_ingestion_rejected","stage":"native_signature","broadcasts":0}));
+                    failure()
+                })?;
+                if proof.journal_sequence() != file.sequence
+                    || proof.binding().command_id != file.command
+                {
+                    return Err(failure());
+                }
+                changed |= super::no_start::consume(
+                    pool,
+                    &bytes,
+                    &self.public_key,
+                    &self.worker_public_key,
+                    &self.target_id,
+                    &file.command,
+                    participant,
+                    privacy,
+                )
+                .await.inspect_err(|error| {
+                    let stage=match error.as_str(){
+                        "deployment close signature rejected"=>"native_signature",
+                        "deployment close scope rejected"=>"scope",
+                        "deployment close handoff rejected"=>"original_handoff",
+                        "deployment close candidate rejected"=>"candidate",
+                        "deployment close original binding rejected"=>"original_binding",
+                        "deployment close conflicting result"=>"conflicting_result",
+                        _=>"owner_or_persistence",
+                    };
+                    eprintln!("{}",serde_json::json!({"event":"deployment_no_start_ingestion_rejected","stage":stage,"broadcasts":0}));
+                })?;
+                self.cursor = file.sequence;
+                continue;
+            }
             let envelope: pc_runtime_types::SignedEnvelope<DeploymentProjection> =
                 serde_json::from_slice(&bytes).map_err(|_| failure())?;
             if envelope.claims.journal_sequence().map_err(|_| failure())? != file.sequence {
@@ -101,6 +155,7 @@ pub async fn consume(
     let expected = ProjectionExpectation {
         target_runtime_id: string("target_runtime_id")?,
         owner: SubmissionOwner {
+            actor_subject: None,
             participant_id: participant.into(),
             privacy_domain_id: privacy.into(),
             actor_principal_id: string("execution_principal_id")?,

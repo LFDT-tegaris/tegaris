@@ -364,10 +364,9 @@ pub fn project_native_transfer(
     Ok(batch)
 }
 
-/// The supported Transfer projection admits exactly one native vector and
-/// fixes its normalized entity digest. There is no general Graph entity
-/// digest algorithm, so this constructor derives the authorized output only
-/// from the complete selected record instead of inventing a broader recipe.
+/// Only one native Transfer record has an approved normalized entity digest.
+/// Match the complete record because C17 defines no general digest algorithm
+/// for Graph entities.
 struct DerivedNativeTransferV1 {
     record_id: String,
     normalized_digest: String,

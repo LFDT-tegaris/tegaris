@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { platformContractCatalogueOperation } from '../../../../packages/security-kernel/src/platform-contract-catalogue-operations.js';
 import {
   configurationMutationOperation,
   moduleMutationOperation,
@@ -7,7 +8,7 @@ import {
 } from '@openpc/security-kernel';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { Pool } from 'pg';
-import type { ModuleReleaseVerifier } from '../../../module-registry/src/db/module-release-store.js';
+import type { RetainedModuleReleaseVerifier } from '../../../module-registry/src/db/module-release-store.js';
 import { z } from 'zod';
 import type { ConfigurationAuthorizer } from './authorization.js';
 import type { IdentityRuntimeVerifier } from '../../../identity-service/src/domain/identity-runtime-crypto.js';
@@ -29,7 +30,7 @@ export interface ResourceApiOptions {
   >;
   readonly protectedProofKeys?: import('../evidence/protected-crypto.js').ProtectedProofKeys;
   readonly factArtifacts?: import('./fact-artifacts.js').FactArtifactsClient;
-  readonly moduleReleaseVerifier?: ModuleReleaseVerifier;
+  readonly moduleReleaseVerifier?: RetainedModuleReleaseVerifier;
   readonly pool: Pool;
   readonly authorizer: ConfigurationAuthorizer;
   readonly identityRuntimeVerifier?: IdentityRuntimeVerifier;
@@ -37,6 +38,7 @@ export interface ResourceApiOptions {
 }
 
 type MutationBody = {
+  readonly platformContextId?: string;
   readonly participantId?: string;
   readonly resourceId?: string;
   readonly actionIntentId: string;
@@ -181,6 +183,7 @@ export function governedResourceMutation<T extends MutationBody>(
     ) {
       return renderProblem(reply, request, new ConfigurationRepositoryError('PC-DATA-6004'));
     }
+    let mutationPhase = 'request-preconditions';
     try {
       const body = parsed.data;
       if (body.expectedRevision !== undefined && request.headers['if-match'] === undefined) {
@@ -201,6 +204,14 @@ export function governedResourceMutation<T extends MutationBody>(
         sessionToken,
         idempotencyKey,
         catalogOperationId,
+        ...(platformContractCatalogueOperation(catalogOperationId)
+          ? {
+              proposedMutation: {
+                candidate: { platformContextId: body.platformContextId },
+                expectedRevision,
+              },
+            }
+          : {}),
         participantId: headers.participantId,
         ...(headers.privacyDomainId === undefined
           ? {}
@@ -217,6 +228,7 @@ export function governedResourceMutation<T extends MutationBody>(
         host: headers.host,
       } as const;
       if (makerCheckerRequired && options.authorizer.propose !== undefined) {
+        mutationPhase = 'proposal-authority';
         const proposal = await options.authorizer.propose(authorizationInput);
         if (
           proposal.participantId !== headers.participantId ||
@@ -225,6 +237,7 @@ export function governedResourceMutation<T extends MutationBody>(
         ) {
           throw new ConfigurationRepositoryError('PC-AUTH-0005');
         }
+        mutationPhase = 'candidate-custody';
         resourceId = await stageMutationCandidate(options.pool, {
           authorization: proposal,
           participantId: headers.participantId,
@@ -258,6 +271,7 @@ export function governedResourceMutation<T extends MutationBody>(
             });
         }
       }
+      mutationPhase = 'execution-authority';
       const authorization = await options.authorizer.authorize({
         ...authorizationInput,
         resourceId,
@@ -286,6 +300,7 @@ export function governedResourceMutation<T extends MutationBody>(
         ...(expectedEtag === undefined ? {} : { expectedEtag }),
         candidate: body,
       };
+      mutationPhase = 'business-commit';
       const response = responseSchema.parse(await persist(context, body));
       return reply
         .headers({
@@ -301,6 +316,12 @@ export function governedResourceMutation<T extends MutationBody>(
         .code(202)
         .send(response);
     } catch (error) {
+      if (error instanceof ConfigurationRepositoryError) {
+        request.log.warn(
+          { mutationPhase, catalogOperationId, code: error.code },
+          'configuration mutation rejected',
+        );
+      }
       if (error instanceof ConfigurationRepositoryError && error.diagnosticBoundary !== undefined) {
         request.log.warn(
           { authorizationBoundary: error.diagnosticBoundary },

@@ -18,6 +18,22 @@ DO $$ BEGIN
 END $$;
 ALTER TABLE control.cigl_analysis FORCE ROW LEVEL SECURITY;
 
+-- These helpers identify existing signed activation custody within the request scope.
+CREATE OR REPLACE FUNCTION openpc.cigl_capsules_share_source(target uuid,first_capsule text,second_capsule text)
+RETURNS boolean LANGUAGE sql STABLE SECURITY INVOKER SET search_path=pg_catalog AS $$
+ SELECT EXISTS(SELECT 1 FROM openpc.runtime_capsule_activation_source(target,first_capsule) first_source
+  JOIN openpc.runtime_capsule_activation_source(target,second_capsule) second_source
+   USING(original_work_id,base_capsule_digest))
+$$;
+CREATE OR REPLACE FUNCTION openpc.cigl_receipt_capsule(receipt bytea)
+RETURNS text LANGUAGE sql IMMUTABLE STRICT SECURITY INVOKER SET search_path=pg_catalog AS $$
+ SELECT CASE WHEN octet_length(receipt) BETWEEN 1 AND 2097152
+  THEN 'sha256:'||(convert_from(receipt,'UTF8')::jsonb->'claims'->>'capsuleDigest') END
+$$;
+REVOKE ALL ON FUNCTION openpc.cigl_capsules_share_source(uuid,text,text),openpc.cigl_receipt_capsule(bytea) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION openpc.cigl_capsules_share_source(uuid,text,text),openpc.cigl_receipt_capsule(bytea)
+ TO openpc_control_runtime,openpc_control_worker,openpc_control_reader;
+
 CREATE OR REPLACE FUNCTION openpc.guard_cigl_analysis()
 RETURNS trigger LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog,control AS $$
 DECLARE capsule text; policy text;
@@ -34,14 +50,27 @@ BEGIN
    RAISE EXCEPTION 'PC-AUTH-0002-CIGL-ANALYSIS-CREATE'; END IF;
   IF jsonb_typeof(NEW.definition) IS DISTINCT FROM 'object'
    OR EXISTS(SELECT 1 FROM jsonb_each(NEW.definition) field WHERE field.key<>'expiresInSeconds' AND jsonb_typeof(field.value)<>'string')
-   OR (NEW.definition-ARRAY['targetRuntimeId','expectedGenerationDigest','runtimeBindingId','contractMethodPolicyId',
-     'expectedRuntimeBindingRevision','expectedMethodRevision','workloadId','transactionHash','expiresInSeconds']) IS DISTINCT FROM '{}'::jsonb
-   OR NOT NEW.definition ?& ARRAY['targetRuntimeId','expectedGenerationDigest','runtimeBindingId','contractMethodPolicyId',
-     'expectedRuntimeBindingRevision','expectedMethodRevision','workloadId','transactionHash','expiresInSeconds']
+   OR NOT (
+    ((NEW.definition-ARRAY['targetRuntimeId','expectedGenerationDigest','runtimeBindingId','contractMethodPolicyId',
+       'expectedRuntimeBindingRevision','expectedMethodRevision','workloadId','transactionHash','expiresInSeconds'])='{}'::jsonb
+     AND NEW.definition ?& ARRAY['targetRuntimeId','expectedGenerationDigest','runtimeBindingId','contractMethodPolicyId',
+       'expectedRuntimeBindingRevision','expectedMethodRevision','workloadId','transactionHash','expiresInSeconds']
+     AND (NEW.definition->>'transactionHash' ~ '^0x[0-9a-f]{64}$') IS NOT DISTINCT FROM true)
+    OR
+    ((NEW.definition-ARRAY['targetRuntimeId','expectedGenerationDigest','runtimeBindingId','contractMethodPolicyId',
+       'expectedRuntimeBindingRevision','expectedMethodRevision','workloadId','expiresInSeconds',
+       'schemaVersion','executionKind','executionContextVersion','callIntentDigest'])='{}'::jsonb
+     AND NEW.definition ?& ARRAY['targetRuntimeId','expectedGenerationDigest','runtimeBindingId','contractMethodPolicyId',
+       'expectedRuntimeBindingRevision','expectedMethodRevision','workloadId','expiresInSeconds',
+       'schemaVersion','executionKind','executionContextVersion','callIntentDigest']
+     AND NEW.definition->>'schemaVersion' IS NOT DISTINCT FROM '2.0'
+     AND NEW.definition->>'executionKind' IS NOT DISTINCT FROM 'ETH_CALL'
+     AND NEW.definition->>'executionContextVersion' IS NOT DISTINCT FROM '1.0'
+     AND (NEW.definition->>'callIntentDigest' ~ '^sha256:[0-9a-f]{64}$') IS NOT DISTINCT FROM true)
+   )
    OR NEW.definition->>'targetRuntimeId' IS DISTINCT FROM 'urn:openpc:resource:'||NEW.runtime_target_id::text
    OR NEW.definition->>'runtimeBindingId' IS DISTINCT FROM 'urn:openpc:resource:'||NEW.runtime_binding_id::text
    OR NEW.definition->>'contractMethodPolicyId' IS DISTINCT FROM 'urn:openpc:resource:'||NEW.contract_method_policy_id::text
-   OR (NEW.definition->>'transactionHash' ~ '^0x[0-9a-f]{64}$') IS DISTINCT FROM true
    OR (NEW.definition->>'expectedGenerationDigest' ~ '^sha256:[0-9a-f]{64}$') IS DISTINCT FROM true
    OR (NEW.definition->>'expectedRuntimeBindingRevision' ~ '^[1-9][0-9]{0,19}$') IS DISTINCT FROM true
    OR (NEW.definition->>'expectedMethodRevision' ~ '^[1-9][0-9]{0,19}$') IS DISTINCT FROM true
@@ -72,23 +101,28 @@ BEGIN
  END IF;
  -- Share-lock the actual source owners through the mutation. A supplied digest
  -- cannot manufacture a current activation, method or workload credential.
- SELECT observation.capsule_digest,target.policy_generation_digest INTO STRICT capsule,policy
+ SELECT NEW.definition->>'expectedGenerationDigest',target.policy_generation_digest INTO STRICT capsule,policy
  FROM control.runtime_target target JOIN control.runtime_activation_observation observation
   ON observation.participant_id=target.participant_id AND observation.privacy_domain_id=target.privacy_domain_id
-   AND observation.runtime_target_id=target.runtime_target_id AND observation.capsule_digest=target.active_generation_digest
+   AND observation.runtime_target_id=target.runtime_target_id
+   AND observation.configuration_work_id=(select original_work_id
+     from openpc.runtime_capsule_activation_source(target.runtime_target_id,target.active_generation_digest))
  JOIN control.contract_runtime_binding binding ON binding.participant_id=target.participant_id
   AND binding.privacy_domain_id=target.privacy_domain_id AND binding.runtime_binding_id=NEW.runtime_binding_id
  JOIN control.contract_method_policy method ON method.participant_id=binding.participant_id AND method.privacy_domain_id=binding.privacy_domain_id
   AND method.runtime_binding_id=binding.runtime_binding_id AND method.contract_method_policy_id=NEW.contract_method_policy_id
  WHERE target.runtime_target_id=NEW.runtime_target_id AND target.participant_id=NEW.participant_id AND target.privacy_domain_id=NEW.privacy_domain_id
   AND target.state='ACTIVE_MATCHED' AND target.active_generation_digest=target.desired_generation_digest
-  AND target.active_generation_digest=NEW.definition->>'expectedGenerationDigest'
+  AND openpc.cigl_capsules_share_source(target.runtime_target_id,
+   NEW.definition->>'expectedGenerationDigest',target.active_generation_digest)
   AND binding.state='BOUND' AND binding.revision::text=NEW.definition->>'expectedRuntimeBindingRevision'
   AND method.state IN ('PREPARED','ACTIVE') AND method.revision::text=NEW.definition->>'expectedMethodRevision'
   AND openpc.cigl_subject_current(NEW.participant_id,jsonb_build_object('kind','WORKLOAD','id',NEW.definition->>'workloadId'))
  FOR SHARE OF target,binding,method;
  IF TG_OP='INSERT' THEN NEW.capsule_digest:=capsule; NEW.policy_generation_digest:=policy;
- ELSIF NEW.capsule_digest<>capsule OR NEW.policy_generation_digest<>policy THEN RAISE EXCEPTION 'PC-AUTH-0005-CIGL-ANALYSIS-REFERENCE'; END IF;
+ ELSIF NEW.capsule_digest<>capsule OR NEW.policy_generation_digest<>policy
+  OR NOT openpc.cigl_capsules_share_source(NEW.runtime_target_id,capsule,openpc.cigl_receipt_capsule(NEW.signed_receipt))
+ THEN RAISE EXCEPTION 'PC-AUTH-0005-CIGL-ANALYSIS-REFERENCE'; END IF;
  RETURN NEW;
  EXCEPTION WHEN NO_DATA_FOUND OR TOO_MANY_ROWS THEN RAISE EXCEPTION 'PC-AUTH-0005-CIGL-ANALYSIS-REFERENCE';
 END $$;

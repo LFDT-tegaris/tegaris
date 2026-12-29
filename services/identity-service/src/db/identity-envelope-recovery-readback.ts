@@ -1,4 +1,5 @@
 import type { PoolClient } from 'pg';
+import { createHash } from 'node:crypto';
 import type {
   AuthenticatedIdentityActor,
   IdentityRuntimeEvidenceSigner,
@@ -6,9 +7,13 @@ import type {
 import { authenticateHistoricalIdentityEnvelopeRecoveryCustody } from '../domain/identity-envelope-recovery-custody.js';
 import {
   identityEnvelopeRecoveryIntent,
+  identityEnvelopeRecoveryLease,
   identityEnvelopeRecoveryReceiptView,
 } from '../contracts/identity-envelope-recovery.js';
-import { authenticateHistoricalIdentityEnvelopeRecoveryLease } from '../domain/identity-envelope-recovery-lease-history.js';
+import {
+  identityEnvelopeRecoveryEvidencePayload,
+  identityEnvelopeIssuerReplacementReviewFields,
+} from '../domain/identity-envelope-recovery-evidence.js';
 import { canonicalAuthorizationDigest } from '../contracts/authorization.js';
 import { PlatformRecoveryError } from '../domain/platform-recovery-policy.js';
 import { readPlatformRecoverySession } from './platform-recovery-proof.js';
@@ -22,10 +27,7 @@ export async function readIdentityEnvelopeRecoveryReceipt(
   recoveryId: string,
   localQaEnabled: boolean,
   signer?: IdentityRuntimeEvidenceSigner,
-  authorityEvaluation: 'CURRENT' | 'CUSTODY_ONLY' = 'CURRENT',
 ) {
-  if (authorityEvaluation !== 'CURRENT' && authorityEvaluation !== 'CUSTODY_ONLY')
-    throw new PlatformRecoveryError();
   const result = await client.query<{
     document: unknown;
     documentDigest: Buffer;
@@ -52,7 +54,7 @@ export async function readIdentityEnvelopeRecoveryReceipt(
       c.state,c.enrollment_revision::text as "enrollmentRevision",c.row_version::text as revision,e.state as "enrollmentState",t.state as "pinState",clock_timestamp() as now,
       c.lease_bindings as bindings,c.activated_at as "activatedAt",c.activation_operation_id::text as "operationId",
       c.activation_evidence_cbor as "evidenceCbor",c.activation_evidence_digest as "evidenceDigest",c.activation_cose as cose,
-      ${authorityEvaluation === 'CURRENT' ? 'openpc.identity_envelope_recovery_lease_current(c.recovery_id)' : 'false'} as current,c.reviewed_at as "reviewedAt"
+      openpc.identity_envelope_recovery_lease_current(c.recovery_id) as current,c.reviewed_at as "reviewedAt"
      from control.platform_recovery_case c join control.identity_envelope_recovery_enrollment e
       on e.enrollment_id=c.signer_repair_enrollment_id and e.participant_id=c.participant_id and e.privacy_domain_id=c.privacy_domain_id
       and e.document_digest=c.enrollment_digest
@@ -110,26 +112,52 @@ export async function readIdentityEnvelopeRecoveryReceipt(
     throw new PlatformRecoveryError();
   let lease;
   if (row.activatedAt !== null) {
-    lease = await authenticateHistoricalIdentityEnvelopeRecoveryLease(
-      {
-        enrollment,
-        intent,
-        bindings: row.bindings,
-        activationOperationId: row.operationId,
-        activatedAt: row.activatedAt,
-        evidenceCbor: row.evidenceCbor,
-        evidenceDigest: row.evidenceDigest,
-        coseSign1: row.cose,
-      },
-      signer,
-    );
+    lease = identityEnvelopeRecoveryLease.parse(row.bindings);
+    if (
+      !signer ||
+      !row.evidenceCbor ||
+      !row.evidenceDigest ||
+      !row.cose ||
+      row.operationId !== lease.activationOperationId ||
+      new Date(row.activatedAt).toISOString() !== lease.validFrom ||
+      lease.recoveryId !== intent.recoveryId ||
+      lease.rotationId !== intent.rotationId ||
+      lease.creationOperationId !== intent.creationOperationId ||
+      lease.enrollmentId !== enrollmentId ||
+      lease.enrollmentDigest !== intent.enrollmentDigest ||
+      lease.intentDigest !== canonicalAuthorizationDigest(intent) ||
+      lease.executorPrincipalId !== enrollment.recoveryPrincipal.principalId ||
+      lease.oldTrustDigest !== intent.oldTrustDigest ||
+      lease.selectionAdmissionVersion !== intent.selectionAdmissionVersion ||
+      Date.parse(lease.validUntil) > Date.parse(intent.validUntil) ||
+      lease.issuer.workloadPrincipalId !== enrollment.issuerPrincipalId ||
+      lease.issuer.workloadPrincipalEpoch !==
+        (BigInt(intent.sourceIssuerPrincipalEpoch) + 1n).toString() ||
+      lease.issuer.workloadParticipantEpoch !== intent.sourceParticipantEpoch ||
+      lease.issuer.workloadCredentialEpoch !== intent.sourceIssuerCredentialEpoch ||
+      !row.evidenceDigest.equals(createHash('sha256').update(row.evidenceCbor).digest()) ||
+      !row.evidenceCbor.equals(
+        identityEnvelopeRecoveryEvidencePayload({
+          enrollment,
+          operationId: lease.activationOperationId,
+          actorPrincipalId: lease.executorPrincipalId,
+          purpose: 'activation',
+          value: lease,
+          authenticationDigest: lease.proofEvidenceDigest,
+          issuedAt: lease.validFrom,
+          expiresAt: lease.validUntil,
+        }),
+      ) ||
+      !(await signer.verifyCanonicalAssertion(row.evidenceCbor, row.cose))
+    )
+      throw new PlatformRecoveryError();
   }
-
   return {
     enrollment,
     intent,
     session,
     receipt: identityEnvelopeRecoveryReceiptView.parse({
+      ...identityEnvelopeIssuerReplacementReviewFields(enrollment),
       actors: {
         executorPrincipalId: enrollment.recoveryPrincipal.principalId,
         custodianPrincipalIds: enrollment.custodians.map((custodian) => custodian.principalId),
@@ -148,7 +176,6 @@ export async function readIdentityEnvelopeRecoveryReceipt(
       intent,
       intentDigest: canonicalAuthorizationDigest(intent),
       authority:
-        authorityEvaluation === 'CURRENT' &&
         lease &&
         row.state === 'ACTIVE' &&
         row.current === true &&

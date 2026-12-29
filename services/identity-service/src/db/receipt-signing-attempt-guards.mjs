@@ -16,6 +16,7 @@ const ordinaryProfiles = businessTransitionProfiles
         'notification',
         'notification-endpoint',
         'workload-renewal-policy',
+        'runtime-ceiling',
       ].includes(profile.aggregateType),
   )
   .map((profile) => `decode('${profile.profileDigest.slice(7)}','hex')`)

@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path';
 import { expect, it } from 'vitest';
 
 import { writeValidatedJsonAtomically } from '../../../scripts/evidence/atomic-json.mjs';
-import { validatePrivacyExplorerOpenApiSource } from './scripts/privacy-explorer-contract-closure';
+import { validatePrivacyExplorerOpenApiSource } from '../../../scripts/contracts/privacy-explorer-contract-closure';
 
 const fixtureDirectory = resolve(import.meta.dirname, 'fixtures');
 
@@ -91,18 +91,14 @@ it('routes contract TypeScript tools through the workspace-safe temporary root',
   expect(packageManifest.scripts.licenses).not.toContain('>');
 });
 
-it('does not expose a nonexistent workspace TMPDIR to clean CI setup actions', async () => {
+it('installs the isolated AsyncAPI CLI from its frozen lockfile', async () => {
   const repositoryRoot = resolve(import.meta.dirname, '../../..');
-  const workflow = await readFile(resolve(repositoryRoot, '.github/workflows/ci.yml'), 'utf8');
   const packageManifest = JSON.parse(
     await readFile(resolve(repositoryRoot, 'package.json'), 'utf8'),
   ) as { scripts: Record<string, string> };
 
-  expect(workflow).toContain('OPENPC_PNC_TMP_ROOT: ${{ github.workspace }}/.openpc-tmp');
-  expect(workflow).not.toMatch(/^\s+TMPDIR:/mu);
-  expect(workflow).toContain('run: pnpm run contracts:install');
   expect(packageManifest.scripts['contracts:install']).toContain(
-    '--dir tests/conformance/bootstrap/asyncapi-cli --ignore-workspace install --frozen-lockfile',
+    '--dir scripts/contracts/asyncapi-cli --ignore-workspace install --frozen-lockfile',
   );
 });
 

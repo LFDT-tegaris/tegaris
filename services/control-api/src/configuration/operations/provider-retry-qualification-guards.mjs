@@ -77,10 +77,8 @@ BEGIN
  RETURN result;
 END $$;
 
--- This seam is deliberately absent until canonical connects the ACTUAL provider
--- method/subject, non-exportable signer custody, raw executed evidence and
--- independent reviewer owners under transaction-held source fences. Its result
--- is exactly {input,receiptDocument}, not a boolean or a caller-built proof.
+-- The current producer reads the executed source, independent review,
+-- key custody and native probe in this same transaction.
 CREATE OR REPLACE FUNCTION openpc.require_provider_retry_evidence(p_environment text,p_generation uuid,p_input text,p_receipt text)
 RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $$
 DECLARE result jsonb;

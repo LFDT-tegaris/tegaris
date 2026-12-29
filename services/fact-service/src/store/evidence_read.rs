@@ -2,7 +2,7 @@
 //! owner as policy publication. No freshness renewal or positive readiness.
 use super::{FactStoreError, set_context, signed_record};
 use base64ct::{Base64, Encoding};
-use pc_facts_core::{FactSubject, sha256};
+use pc_facts_core::sha256;
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use std::time::{Duration, Instant};
@@ -342,11 +342,7 @@ async fn read_in(
         let bytes: Vec<u8> = stored.try_get("cose_sign1")?;
         let identity = &record.identity;
         let anchor = &identity.chain_anchor;
-        let fact_type = match identity.typed_subject {
-            FactSubject::ContractStateCall { .. } => "CONTRACT_STATE_CALL",
-            FactSubject::Relationship { .. } => "RELATIONSHIP",
-            FactSubject::ExternalDecision { .. } => "EXTERNAL_DECISION",
-        };
+        let fact_type = identity.typed_subject.fact_type();
         let admission_delivery = super::delivery::read_verified(
             tx,
             &request.participant_id,

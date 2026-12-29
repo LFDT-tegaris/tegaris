@@ -6,7 +6,6 @@ import {
   platformRecoveryContinuationLeaseActions,
 } from '../../domain/platform-recovery-lease.js';
 import { discoveryCertificateRecoveryResumeActions } from '../../domain/discovery-certificate-recovery.js';
-import { historyOwnerLeafPolicy } from './platform-recovery-source.js';
 
 /** Complete partial-effect observation for the two declared administration
  * envelopes before any successor enrollment exists. Read visibility does not
@@ -55,7 +54,7 @@ export function rootExpiryPendingPreparationOutboxSourcePolicy(
   privacyDomainId: SQLWrapper,
   exactEventBinding: SQL,
 ) {
-  const policy = pgPolicy('root_expiry_pending_preparation_outbox_source_read', {
+  return pgPolicy('root_expiry_pending_preparation_outbox_source_read', {
     for: 'select',
     to: [controlOwnerRole],
     using: sql`openpc.matches_participant(${participantId}) and openpc.matches_privacy(${privacyDomainId})
@@ -113,15 +112,6 @@ export function rootExpiryPendingPreparationOutboxSourcePolicy(
               or (administrator#>>'{grantable,validUntilNs}')::numeric>floor(extract(epoch from clock_timestamp())*1000000000))
           and ${exactEventBinding})`,
   });
-  return historyOwnerLeafPolicy(
-    policy,
-    'outbox_event',
-    sql`openpc.matches_participant(${participantId}) and openpc.matches_privacy(${privacyDomainId})
-      and openpc.current_action_intent_id()='ACT-PARTICIPANTS_UPDATE_RESOURCE-V1'
-      and current_setting('openpc.local_qa_runtime',true) is not distinct from '1'
-      and "control"."outbox_event"."aggregate_type"='platform-scope-replacement'
-      and "control"."outbox_event"."event_type"='openpc.platform-scope-replacement.mutation.committed.v1'`,
-  );
 }
 
 /** The installation owner authenticates the exact historical receipt before
@@ -229,8 +219,8 @@ export function rootExpiryAdministrationOutboxSourcePolicies(
                   and declared->>'receiptDigest'='sha256:'||encode(receipt.evidence_digest,'hex'))))
             and ${exactEventBinding})`,
     }),
-    // Source4 installation authenticates these receipts before its own row
-    // exists. Follow only the current V2 Root's exact predecessor chain;
+    // Source installation authenticates these receipts before its own row
+    // exists. Follow only the current V2/V3 Root's exact predecessor chain;
     // these immutable facts provide no actor, session or lease authority.
     pgPolicy('root_expiry_admin_installation_receipt_read', {
       for: 'select',
@@ -254,21 +244,32 @@ export function rootExpiryAdministrationOutboxSourcePolicies(
           join control.root_expiry_recovery_enrollment custody on custody.enrollment_id=completed.enrollment_id
             and custody.participant_id=completed.participant_id and custody.privacy_domain_id=completed.privacy_domain_id
             and custody.document_digest=completed.enrollment_digest and custody.row_version=completed.enrollment_revision
-            and custody.state='ACTIVE' and custody.document->>'schemaVersion'='2'
-            and custody.document->>'purpose'='pc.installation.local-root-expiry-pending-recovery-custody.v2'
+            and custody.state='ACTIVE'
+            and ((custody.document->>'schemaVersion'='2'
+              and custody.document->>'purpose'='pc.installation.local-root-expiry-pending-recovery-custody.v2')
+              or (custody.document->>'schemaVersion'='3'
+                and custody.document->>'purpose'='pc.installation.local-root-expiry-pending-ancestry-custody.v3'))
             and custody.document_digest=sha256(convert_to(openpc.signing_canonical_json(custody.document),'UTF8'))
           join control.root_expiry_recovery_trust trust on trust.custody_trust_id=custody.custody_trust_id
             and trust.participant_id=custody.participant_id and trust.privacy_domain_id=custody.privacy_domain_id
             and trust.document_digest=custody.custody_trust_digest and trust.state='ACTIVE' and trust.row_version=1
             and trust.document_digest=sha256(convert_to(openpc.signing_canonical_json(trust.document),'UTF8'))
-            and trust.document->>'schemaVersion'='2' and trust.document->>'purpose'=custody.document->>'purpose'
+            and trust.document->>'schemaVersion'=custody.document->>'schemaVersion'
+            and trust.document->>'purpose'=custody.document->>'purpose'
+            and trust.document->'rootAncestry' is not distinct from custody.document->'rootAncestry'
             and trust.document->'pending'=custody.document->'pending'
           join control.platform_scope_replacement pending on pending.participant_id=custody.participant_id
             and pending.privacy_domain_id=custody.privacy_domain_id and pending.platform_context_id=scope.platform_context_id
             and pending.replacement_id::text=custody.document#>>'{pending,replacementId}'
           where completed.participant_id=${participantId} and completed.privacy_domain_id=${privacyDomainId}
-            and completed.state='COMPLETED' and completed.intent->>'schemaVersion'='2'
-            and completed.intent->>'purpose'='LOCAL_ROOT_EXPIRY_PENDING_RECOVERY_ONLY'
+            and completed.state='COMPLETED'
+            and ((completed.intent->>'schemaVersion'='2'
+              and completed.intent->>'purpose'='LOCAL_ROOT_EXPIRY_PENDING_RECOVERY_ONLY'
+              and custody.document->>'schemaVersion'='2')
+              or (completed.intent->>'schemaVersion'='3'
+                and completed.intent->>'purpose'='LOCAL_ROOT_EXPIRY_PENDING_ANCESTRY_RECOVERY_ONLY'
+                and custody.document->>'schemaVersion'='3'
+                and completed.intent->'rootAncestry'=custody.document->'rootAncestry'))
             and completed.intent->'pending'=custody.document->'pending'
             and completed.intent_digest=sha256(convert_to(openpc.signing_canonical_json(completed.intent),'UTF8'))
             and completed.evidence_digest=sha256(completed.evidence_cbor) and octet_length(completed.evidence_cose)>0
@@ -276,8 +277,22 @@ export function rootExpiryAdministrationOutboxSourcePolicies(
               'rootRevision',root.row_version::text,'rootDigest','sha256:'||encode(scope.admission_digest,'hex'),
               'operationId',completed.operation_id::text)
             and (openpc.business_cbor(scope.scope_cbor)->>'4')::numeric>floor(extract(epoch from clock_timestamp())*1000000000)
-            and root.authority_epoch=pending.predecessor_epoch+1 and root.row_version=pending.expected_root_revision+1
-            and scope.predecessor_epoch=pending.predecessor_epoch and scope.predecessor_digest=pending.predecessor_digest
+            and ((custody.document->>'schemaVersion'='2'
+              and root.authority_epoch=pending.predecessor_epoch+1 and root.row_version=pending.expected_root_revision+1
+              and scope.predecessor_epoch=pending.predecessor_epoch and scope.predecessor_digest=pending.predecessor_digest)
+              or (custody.document->>'schemaVersion'='3'
+                and scope.predecessor_epoch::text=completed.intent->>'predecessorEpoch'
+                and 'sha256:'||encode(scope.predecessor_digest,'hex')=completed.intent->>'predecessorDigest'
+                and exists(select 1 from (select
+                  openpc.root_expiry_pending_ancestry(scope.platform_context_id,to_jsonb(pending)) as value) witness
+                  where witness.value->>'rootEpoch'=root.authority_epoch::text
+                    and witness.value->>'rootRevision'=root.row_version::text
+                    and witness.value->>'rootDigest'='sha256:'||encode(scope.admission_digest,'hex')
+                    and jsonb_array_length(witness.value->'receipts') between 1 and 32
+                    and witness.value->'receipts'->-1->>'recoveryId'=completed.recovery_id::text
+                    and witness.value->'receipts'->-1->>'enrollmentId'=completed.enrollment_id::text
+                    and witness.value->'receipts'->-1->>'activationOperationId'=completed.operation_id::text
+                    and witness.value->'receipts'->-1->>'receiptDigest'='sha256:'||encode(completed.evidence_digest,'hex'))))
             and pending.state='WITHDRAWING' and pending.row_version=1 and pending.superseded_by is null
             and num_nonnulls(pending.commit_operation_id,pending.commit_candidate_id,pending.commit_approval_id,pending.readiness_digest,pending.committed_at)=0
             and custody.document#>>'{pending,preparationCandidateId}'=pending.prepare_candidate_id::text
@@ -307,25 +322,13 @@ export function rootExpiryAdministrationOutboxSourcePolicies(
             and receipt.privacy_domain_id=ancestry.privacy_domain_id
           where ${exactEventBinding})`,
     }),
-    // An active pending-expiry or unused-handoff lease must read the same
-    // immutable Root event under its authentic action. Never call the consuming bridge
+    // The active Source4 consumer must read this same immutable completed
+    // Root event under its authentic action. Never call the consuming bridge
     // from its own outbox prerequisite visibility policy.
     ...rootExpiryAdministrationReceiptPolicies(
       participantId,
       privacyDomainId,
-      sql`(source.source_purpose='PENDING_ADMINISTRATION_EXPIRY_RECOVERY'
-        or (source.source_purpose='ROOT_EXPIRY_RECOVERY' and source.document->>'schemaVersion'='2'
-          and source.document#>>'{uneffectedPredecessor,schema}'='pc.identity.platform-expired-uneffected-recovery'
-          and source.document#>>'{uneffectedPredecessor,schemaVersion}'='1'
-          and lease.intent->'supersession'=jsonb_build_object(
-            'recoveryId',source.document#>>'{uneffectedPredecessor,recoveryId}',
-            'intentDigest',source.document#>>'{uneffectedPredecessor,intentDigest}',
-            'replacementId',source.document#>>'{uneffectedPredecessor,replacementId}',
-            'preparationDigest',source.document#>>'{uneffectedPredecessor,preparationDigest}',
-            'preparationOperationId',source.document#>>'{uneffectedPredecessor,preparationOperationId}',
-            'preparationApprovalId',source.document#>>'{uneffectedPredecessor,preparationApprovalId}',
-            'expectedRevision',source.document#>>'{uneffectedPredecessor,expectedRevision}',
-            'successorDigest',source.document#>>'{uneffectedPredecessor,successorDigest}')))
+      sql`source.source_purpose='PENDING_ADMINISTRATION_EXPIRY_RECOVERY'
         and exists(select 1 from control.root_expiry_recovery_case receipt
           join control.root_expiry_recovery_enrollment custody on custody.enrollment_id=receipt.enrollment_id
             and custody.participant_id=receipt.participant_id and custody.privacy_domain_id=receipt.privacy_domain_id
@@ -335,10 +338,15 @@ export function rootExpiryAdministrationOutboxSourcePolicies(
             and root.authority_epoch=source.root_epoch and root.row_version=source.root_revision
           where receipt.participant_id=source.participant_id and receipt.privacy_domain_id=source.privacy_domain_id
             and receipt.recovery_id=source.root_expiry_recovery_id and receipt.state='COMPLETED'
-            and receipt.intent->>'schemaVersion'='2' and receipt.intent->>'purpose'='LOCAL_ROOT_EXPIRY_PENDING_RECOVERY_ONLY'
+            and ((receipt.intent->>'schemaVersion'='2' and receipt.intent->>'purpose'='LOCAL_ROOT_EXPIRY_PENDING_RECOVERY_ONLY'
+                and custody.document->>'schemaVersion'='2'
+                and custody.document->>'purpose'='pc.installation.local-root-expiry-pending-recovery-custody.v2')
+                or (receipt.intent->>'schemaVersion'='3' and receipt.intent->>'purpose'='LOCAL_ROOT_EXPIRY_PENDING_ANCESTRY_RECOVERY_ONLY'
+                  and custody.document->>'schemaVersion'='3'
+                  and custody.document->>'purpose'='pc.installation.local-root-expiry-pending-ancestry-custody.v3'
+                  and receipt.intent->'rootAncestry'=custody.document->'rootAncestry'))
             and receipt.intent->'pending'=custody.document->'pending'
-            and custody.state='ACTIVE' and custody.document->>'schemaVersion'='2'
-            and custody.document->>'purpose'='pc.installation.local-root-expiry-pending-recovery-custody.v2'
+            and custody.state='ACTIVE'
             and source.document#>>'{source,enrollmentId}'=receipt.enrollment_id::text
             and source.document#>>'{source,activationOperationId}'=receipt.operation_id::text
             and source.document#>>'{source,receiptDigest}'='sha256:'||encode(receipt.evidence_digest,'hex')
@@ -347,19 +355,7 @@ export function rootExpiryAdministrationOutboxSourcePolicies(
             and receipt.result->>'rootDigest'='sha256:'||encode(source.root_digest,'hex')
             and ${exactEventBinding})`,
     ),
-  ].map((policy) =>
-    [
-      'root_expiry_admin_outbox_source_read',
-      'root_expiry_admin_installation_receipt_read',
-    ].includes(policy.name)
-      ? historyOwnerLeafPolicy(
-          policy,
-          'outbox_event',
-          sql`openpc.matches_participant(${participantId}) and openpc.matches_privacy(${privacyDomainId})
-          and "control"."outbox_event"."aggregate_type"='local-root-expiry-recovery'`,
-        )
-      : policy,
-  );
+  ];
 }
 
 /** Only prerequisite facts for the exact independently governed live lease.

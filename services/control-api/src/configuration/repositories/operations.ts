@@ -1,3 +1,7 @@
+import {
+  platformContractCatalogueOperationRead,
+  platformContractCatalogueOperations,
+} from '../../../../../packages/security-kernel/src/platform-contract-catalogue-operations.js';
 import type { Pool } from 'pg';
 import {
   rotationCommandColumns,
@@ -101,6 +105,28 @@ export class OperationRepository {
     missing?: () => Promise<OperationRecord>,
   ): Promise<OperationRecord> {
     return this.reads.execute(context, async (client) => {
+      if (
+        context.catalogOperationId === platformContractCatalogueOperationRead.catalogOperationId
+      ) {
+        // Historical result DATA belongs to its exact original Root command.
+        // Current Root permission alone cannot expose another operation in the
+        // same owner/privacy database scope. This never replays an effect.
+        if (!context.platformContextId) throw new ConfigurationRepositoryError('PC-AUTH-0005');
+        const owned = await client.query<{ owned: boolean }>(
+          `select exists(select 1 from control.mutation_candidate c
+          where c.participant_id=$1 and c.privacy_domain_id=$2 and c.consumed_operation_id=$3
+            and c.catalog_operation_id=any($4::text[]) and c.state='CONSUMED'
+            and c.candidate_document->>'platformContextId'=$5) as owned`,
+          [
+            context.authorization.participantId,
+            context.authorization.privacyDomainId,
+            context.resourceId,
+            platformContractCatalogueOperations.map((x) => x.catalogOperationId),
+            context.platformContextId,
+          ],
+        );
+        if (owned.rows[0]?.owned !== true) throw new ConfigurationRepositoryError('PC-AUTH-0005');
+      }
       const rotation = await client.query<RotationCommand>(
         `select ${rotationCommandColumns} from control.signing_rotation_command
         where participant_id=$1 and privacy_domain_id=$2 and operation_id=$3`,

@@ -280,6 +280,7 @@ function reviewResponse(review: Review, runtime: LocalConfig) {
     reviewToken: sealBffPayload(review, runtime.cookieKey, 'platform-ceiling-review'),
     review: {
       phase: review.phase,
+      reviewExpiresAt: review.issuedAt + 30 * 60 * 1000,
       businessIdempotencyKey: review.key,
       body: review.body,
       candidateDigest: review.candidateDigest,
@@ -394,6 +395,7 @@ async function replacementApprovalRead(
             resourceDigest: digest(resumePurpose),
           }
         : null,
+      ...(resumePurpose ? { resumePurpose } : {}),
       ...(retained
         ? {
             custodyCorrespondence: {
@@ -650,38 +652,13 @@ export async function mutatePlatformCeilingWorkbench(request: NextRequest) {
         activationOperationId: receipt.activation.operationId,
       };
       checkerPrincipalId = body.administrators[1]!.principalId;
-      const closedApproval = receipt.intent.closedApprovalSourceDigest
-        ? receipt.intent.approvalContinuation
-        : undefined;
-      const receivingBinding = receipt.activation.bindings.find(
-        (binding) => binding.principalId === session.principalId,
-      );
-      const closedCorrespondence =
-        !!closedApproval &&
-        !!retained?.recoveryBinding &&
-        !!receivingBinding &&
-        session.authorityEnvelopeId !== undefined &&
-        session.assignmentId !== undefined &&
-        session.principalEpoch !== undefined &&
-        closedApproval.recoveryId === retained.recoveryBinding.recoveryId &&
-        closedApproval.intentDigest === retained.recoveryBinding.intentDigest &&
-        closedApproval.activationOperationId === retained.recoveryBinding.activationOperationId &&
-        closedApproval.candidateDigest === retained.candidateDigest &&
-        closedApproval.businessKey === retained.key &&
-        closedApproval.attempt === '1' &&
-        receivingBinding?.envelopeId === session.authorityEnvelopeId &&
-        receivingBinding?.assignmentId === session.assignmentId &&
-        receivingBinding?.principalEpoch === session.principalEpoch;
-      if (receipt.intent.closedApprovalSourceDigest && !closedCorrespondence)
-        return safeProblem('PC-AUTH-0005', request);
       if (
         retained &&
         (retained.candidateDigest !== digest(body) ||
           digest(retained.body) !== digest(body) ||
           retained.checkerPrincipalId !== checkerPrincipalId ||
           (retained.recoveryBinding &&
-            digest(retained.recoveryBinding) !== digest(recoveryBinding) &&
-            !closedCorrespondence))
+            digest(retained.recoveryBinding) !== digest(recoveryBinding)))
       )
         return safeProblem('PC-RUNTIME-3007', request);
     } else if (input.command === 'PREVIEW_PREPARATION') {

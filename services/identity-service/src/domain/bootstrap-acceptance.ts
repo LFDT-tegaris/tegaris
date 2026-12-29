@@ -20,6 +20,8 @@ import type { WebAuthnRegistrationAdapter } from './webauthn-registration.js';
 import { identityActorKeyDigest } from './identity-runtime-authorization.js';
 import { assertGrantAdmission } from '../../../participant-service/src/domain/grant-admission.js';
 import type { Assignment } from '../../../participant-service/src/domain/authority-kernel.js';
+import { recordInitialAdministratorConfirmation } from './bootstrap-pair-confirmation.js';
+import { initialAdministratorPairIntent } from './bootstrap-pair-intent.js';
 
 export const bootstrapCommand = z.discriminatedUnion('command', [
   z.strictObject({ command: z.literal('READ') }),
@@ -50,13 +52,15 @@ const digestText = (value: Buffer) => `sha256:${value.toString('hex')}`;
 const bytes = (value: string) => Buffer.from(value.slice(7), 'hex');
 const acceptanceAction = 'ACT-PARTICIPANT_ACTIVATE_CONTEXT-V1';
 
-function intent(custody: BootstrapCustodyRow) {
+function intent(custody: BootstrapCustodyRow, invitationId = custody.invitation_id) {
+  if (custody.invitee_position !== null && custody.candidate_membership_id)
+    return initialAdministratorPairIntent(custody, invitationId, custody.candidate_membership_id);
   return canonicalAuthorizationDigest({
     mandateId: custody.mandate_id,
     participantId: custody.participant_id,
     participantEpoch: custody.participant_epoch,
     custodyGeneration: custody.custody_generation,
-    invitationId: custody.invitation_id,
+    invitationId,
     membershipId: custody.candidate_membership_id,
     candidateDigest: digestText(custody.candidate_digest),
     operation: 'FIRST_ADMIN_ACCEPTANCE',
@@ -86,7 +90,7 @@ export async function runBootstrapCommand(
     await client.query<{ opaque_token_digest: Buffer; valid: boolean; receipt_valid: boolean }>(
       `select opaque_token_digest,
     state='ACTIVE' and context_mode='PLATFORM' and privacy_domain_id is null and absolute_expires_at>clock_timestamp() valid,
-    state='REVOKED' and revoked_reason='first-administrator-handoff' and context_mode='PLATFORM' and privacy_domain_id is null
+    state='REVOKED' and revoked_reason in ('first-administrator-handoff','initial-administrator-handoff') and context_mode='PLATFORM' and privacy_domain_id is null
       and absolute_expires_at>clock_timestamp() receipt_valid
     from control.session where participant_id=$1 and principal_id=$2 and session_id=$3`,
       [scope.participantId, observed.candidate_membership_id, observed.candidate_session_id],
@@ -100,14 +104,42 @@ export async function runBootstrapCommand(
     throw denied();
   if (observed.state === 'ACCEPTED') {
     if (!session.receipt_valid) throw denied();
+    const acceptedDigest =
+      observed.invitee_position === null
+        ? observed.accepted_intent_digest
+        : observed.invitee_intent_digest;
     if (
       command.command !== 'READ' &&
-      !(
-        command.command === 'ACCEPT' &&
-        observed.accepted_intent_digest?.equals(bytes(command.intentDigest))
-      )
+      !(command.command === 'ACCEPT' && acceptedDigest?.equals(bytes(command.intentDigest)))
     )
       throw denied();
+    if (observed.invitee_position !== null) {
+      const nominee =
+        observed.invitee_position === 1
+          ? observed.candidate
+          : observed.candidate.secondAdministrator;
+      if (
+        !nominee ||
+        !observed.accepted_operation_id ||
+        !observed.closed_at ||
+        observed.invitee_state !== 'ACTIVE'
+      )
+        throw denied();
+      return {
+        state: 'ACCEPTED',
+        participantId: scope.participantId,
+        invitationId: scope.invitationId,
+        mandateId: observed.mandate_id,
+        membershipId: observed.candidate_membership_id,
+        membershipState: 'ACTIVE',
+        roleId: observed.candidate.roleId,
+        assignmentId: nominee.assignmentId,
+        participantEpoch: String(BigInt(observed.participant_epoch) + 1n),
+        platformBootstrapAuthority: 'CLOSED',
+        operationId: observed.accepted_operation_id,
+        acceptedAt: observed.closed_at.toISOString(),
+      };
+    }
     return observed.acceptance_result;
   }
   if (!session.valid) throw denied();
@@ -119,7 +151,10 @@ export async function runBootstrapCommand(
   );
   if (
     !custody ||
-    custody.state !== 'CLAIM_PENDING' ||
+    (custody.invitee_position === null
+      ? custody.state !== 'CLAIM_PENDING'
+      : custody.state !== 'ACTIVE' ||
+        !['CLAIM_PENDING', 'READY'].includes(custody.invitee_state ?? '')) ||
     custody.candidate_session_id !== observed.candidate_session_id
   )
     throw denied();
@@ -138,7 +173,7 @@ export async function runBootstrapCommand(
     )
   ).rows[0];
   if (!member) throw denied();
-  const intentDigest = intent(custody);
+  const intentDigest = intent(custody, scope.invitationId);
   const credentials = await client.query<{
     credential_epoch: string;
     credential_id: string;
@@ -152,6 +187,15 @@ export async function runBootstrapCommand(
       and (valid_until is null or valid_until>clock_timestamp()) for update`,
     [scope.participantId, custody.candidate_membership_id],
   );
+  if (custody.invitee_state === 'READY') {
+    if (command.command !== 'READ') throw denied();
+    return {
+      state: 'READY',
+      participantId: scope.participantId,
+      invitationId: scope.invitationId,
+      mandateId: custody.mandate_id,
+    };
+  }
   if (command.command === 'READ')
     return {
       state: 'CLAIM_PENDING',
@@ -164,6 +208,7 @@ export async function runBootstrapCommand(
       expiresAt: custody.expires_at.toISOString(),
       roleId: custody.candidate.roleId,
       actionIntentIds: custody.candidate.actionIntentIds,
+      ...(custody.invitee_position !== null ? { awaitOtherAdministrator: true } : {}),
     };
   if (command.command === 'ENROLL_OPTIONS') {
     if (credentials.rowCount !== 0) throw denied();
@@ -315,6 +360,23 @@ export async function runBootstrapCommand(
       BigInt(proof.signCount) <= BigInt(credential.authenticator_sign_count))
   )
     throw denied();
+  if (custody.invitee_position !== null)
+    return recordInitialAdministratorConfirmation(client, {
+      custody,
+      invitationId: scope.invitationId,
+      operationId,
+      credentialId: credential.credential_id,
+      credentialEpoch: credential.credential_epoch,
+      credentialPublicKeyDigest: credential.public_key_digest,
+      challengeId: challenge.mfa_challenge_id,
+      intentDigest,
+      challenge: command.challenge,
+      assertion: command.assertion,
+      signCount: proof.signCount,
+      proofDigest: digestText(verifiedWebAuthnAssertionDigest(proof)),
+      origin,
+      signer,
+    });
   const now = (await client.query<{ now: Date }>('select clock_timestamp() now')).rows[0]!.now;
   const result = {
     state: 'ACCEPTED',

@@ -1,26 +1,24 @@
+import { readLocalSession } from './local-session-validation';
 import { NextResponse, type NextRequest } from 'next/server';
 import { z } from 'zod';
-import { enrollmentReadbackSchema } from '../../../../lib/authenticator-enrollment';
+import { enrollmentReadbackSchema } from '../../../../lib/workbench-shared/lib/authenticator-enrollment';
 
 import {
   authenticated,
-  functionalIdentitySession,
   encodeBffSession,
   hasJsonContentType,
-  identityCsrf,
+  identityCsrfResult,
   identityOwnerHeaders,
   identitySessionToken,
   localRuntimeConfig,
   parsePublicCommand,
   safeProblem,
   sameOrigin,
+  sessionCookie,
   type IdentitySession,
   type LocalConfig,
-  validateIdentitySessionToken,
 } from './local-runtime';
-import { functionalActorCookie, functionalContextCookie } from './functional-test-profile';
 
-const sessionCookie = 'openpc_local_runtime_session';
 const initialOptionsPath = '/api/v1/ui/webauthn/initial-registration/options';
 const initialCompletePath = '/api/v1/ui/webauthn/initial-registration/complete';
 const contextPath = '/api/v1/ui/session/context';
@@ -105,7 +103,7 @@ const participantSessionSchema = z
     lastSeenAt: z.string().datetime(),
     idleExpiresAt: z.string().datetime(),
     absoluteExpiresAt: z.string().datetime(),
-    stepUpVerifiedAt: z.string().datetime(),
+    stepUpVerifiedAt: z.string().datetime().optional(),
   })
   .strict();
 
@@ -152,16 +150,26 @@ async function ownerContext(
     return undefined;
   }
   if (!admitted(request, path)) return { runtime, failure: safeProblem('PC-AUTH-0002', request) };
-  const session = await authenticated(request, runtime);
-  if (!session) {
-    process.stderr.write('OPENPC_LOCAL_BOOTSTRAP_FAILURE|stage=session-validation\n');
-    return { runtime, failure: safeProblem('PC-AUTH-0005', request) };
-  }
-  const csrfToken = await identityCsrf(runtime, session, actionIntentId);
-  if (!csrfToken) {
-    process.stderr.write('OPENPC_LOCAL_BOOTSTRAP_FAILURE|stage=csrf-issuance\n');
-    return { runtime, failure: safeProblem('PC-AUTH-0005', request) };
-  }
+  const result = await readLocalSession(request, runtime);
+  if (result.status !== 'authenticated')
+    return {
+      runtime,
+      failure: safeProblem(
+        result.status === 'unavailable' ? 'PC-INTEGRATION-5001' : 'PC-AUTH-0005',
+        request,
+      ),
+    };
+  const session = result.session;
+  const csrf = await identityCsrfResult(runtime, session, actionIntentId);
+  if (csrf.status !== 'ready')
+    return {
+      runtime,
+      failure: safeProblem(
+        csrf.status === 'unavailable' ? 'PC-INTEGRATION-5001' : 'PC-AUTH-0005',
+        request,
+      ),
+    };
+  const csrfToken = csrf.csrfToken;
   return { runtime, session, csrfToken };
 }
 
@@ -170,7 +178,11 @@ export async function beginInitialWebAuthnRegistration(request: NextRequest) {
   if (!context) return safeProblem('PC-AUTH-0005', request);
   if ('failure' in context) return context.failure;
   const input = z
-    .object({ hardwareAttestation: z.boolean().optional(), expectedSessionId: z.uuid().optional() })
+    .object({
+      hardwareAttestation: z.boolean().optional(),
+      expectedSessionId: z.uuid().optional(),
+      privacyDomainId: z.uuidv7().optional(),
+    })
     .strict()
     .safeParse(parsePublicCommand(await request.text()));
   if (!input.success) return safeProblem('PC-DATA-6004', request);
@@ -186,7 +198,10 @@ export async function beginInitialWebAuthnRegistration(request: NextRequest) {
         ...identityOwnerHeaders(context.runtime, context.session, browserOrigin),
         'X-CSRF-Token': context.csrfToken,
       },
-      body: JSON.stringify({ hardwareAttestation: input.data.hardwareAttestation }),
+      body: JSON.stringify({
+        hardwareAttestation: input.data.hardwareAttestation,
+        ...(input.data.privacyDomainId ? { privacyDomainId: input.data.privacyDomainId } : {}),
+      }),
     },
   ).catch(() => undefined);
   if (
@@ -258,40 +273,6 @@ export async function selectLocalParticipantContext(request: NextRequest) {
   if (input.data.participantId !== context.session.participantId) {
     return safeProblem('PC-AUTH-0005', request);
   }
-  if (context.runtime.functionalTest) {
-    const selected = await functionalIdentitySession(
-      context.runtime,
-      context.session.role,
-      'PARTICIPANT',
-    );
-    if (
-      !selected ||
-      selected.participantId !== input.data.participantId ||
-      selected.privacyDomainId !== input.data.privacyDomainId
-    )
-      return safeProblem('PC-AUTH-0005', request);
-    const response = NextResponse.json(
-      {
-        sessionId: selected.sessionId,
-        participantId: selected.participantId,
-        contextMode: selected.contextMode,
-        privacyDomainId: selected.privacyDomainId,
-        contextEpoch: selected.contextEpoch,
-      },
-      { status: 201, headers: { 'Cache-Control': 'no-store' } },
-    );
-    for (const [name, value] of [
-      [functionalActorCookie, selected.role],
-      [functionalContextCookie, 'PARTICIPANT'],
-    ] as const)
-      response.cookies.set(name, value, {
-        httpOnly: true,
-        secure: request.nextUrl.protocol === 'https:',
-        sameSite: 'strict',
-        path: '/',
-      });
-    return response;
-  }
   const identityResponse = await fetch(`${context.runtime.identityUrl}/api/v1/session/context`, {
     method: 'POST',
     cache: 'no-store',
@@ -310,30 +291,39 @@ export async function selectLocalParticipantContext(request: NextRequest) {
     !hasJsonContentType(identityResponse.headers.get('content-type'))
   ) {
     if (identityResponse) await bootstrapOwnerFailure('context-selection', identityResponse);
-    return safeProblem(identityResponse ? 'PC-AUTH-0005' : 'PC-INTEGRATION-5001', request);
+    return safeProblem(
+      identityResponse && [401, 403].includes(identityResponse.status)
+        ? 'PC-AUTH-0005'
+        : 'PC-INTEGRATION-5001',
+      request,
+    );
   }
-  const selected = participantSessionSchema.safeParse(await identityResponse.json());
+  const selected = participantSessionSchema.safeParse(
+    await identityResponse.json().catch(() => undefined),
+  );
   const nextToken = identitySessionToken(identityResponse);
+  const previousEpoch = positiveEpoch.safeParse(context.session.contextEpoch);
   if (
     !selected.success ||
+    !previousEpoch.success ||
     !nextToken ||
     selected.data.sessionToken !== nextToken ||
+    nextToken !== `${selected.data.participantId}.${selected.data.sessionId}` ||
+    selected.data.principalId !== context.session.principalId ||
     selected.data.participantId !== input.data.participantId ||
-    selected.data.privacyDomainId !== input.data.privacyDomainId
+    selected.data.privacyDomainId !== input.data.privacyDomainId ||
+    selected.data.sessionId === context.session.sessionId ||
+    BigInt(selected.data.contextEpoch) !== BigInt(previousEpoch.data) + 1n
   ) {
     return safeProblem('PC-INTEGRATION-5001', request);
   }
-  const readback = await validateIdentitySessionToken(context.runtime, nextToken);
-  if (
-    !readback ||
-    readback.role !== context.session.role ||
-    readback.sessionId !== selected.data.sessionId ||
-    readback.contextMode !== 'PARTICIPANT' ||
-    readback.privacyDomainId !== input.data.privacyDomainId ||
-    readback.contextEpoch !== selected.data.contextEpoch
-  ) {
-    return safeProblem('PC-INTEGRATION-5001', request);
-  }
+  // Identity has already committed the rotation and revoked the previous session.
+  // Deliver its authoritative result before any subsequent live validation.
+  const readback = selected.data;
+  const remainingLifetime = Math.floor(
+    (Date.parse(readback.absoluteExpiresAt) - Date.now()) / 1000,
+  );
+  if (remainingLifetime <= 0) return safeProblem('PC-INTEGRATION-5001', request);
   const response = NextResponse.json(
     {
       sessionId: readback.sessionId,
@@ -346,14 +336,8 @@ export async function selectLocalParticipantContext(request: NextRequest) {
   );
   response.cookies.set(
     sessionCookie,
-    encodeBffSession({ ...readback, sessionToken: nextToken }, context.runtime.cookieKey),
-    {
-      httpOnly: true,
-      secure: request.nextUrl.protocol === 'https:',
-      sameSite: 'strict',
-      path: '/',
-      maxAge: 12 * 60 * 60,
-    },
+    encodeBffSession({ ...context.session, sessionToken: nextToken }, context.runtime.cookieKey),
+    { httpOnly: true, secure: true, sameSite: 'strict', path: '/', maxAge: remainingLifetime },
   );
   return response;
 }

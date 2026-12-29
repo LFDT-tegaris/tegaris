@@ -6,6 +6,43 @@ import { AuthorityFenceError } from '../../../identity-service/src/db/authority-
 import { MutationCandidateError } from '../../../identity-service/src/db/mutation-candidate-store.js';
 import { ConfigurationRepositoryError } from './persistence/types.js';
 
+it('reports the non-authorizing CIGL compatibility conflict without source details or new fields', async () => {
+  const app = Fastify();
+  app.get('/compatibility', (request, reply) =>
+    configurationProblem(
+      reply,
+      request,
+      new ConfigurationRepositoryError(
+        'PC-DATA-6001',
+        undefined,
+        'CIGL_POLICY_RENEWAL_INCOMPATIBLE',
+      ),
+    ),
+  );
+  try {
+    const response = await app.inject('/compatibility');
+    expect(response.statusCode).toBe(409);
+    expect(response.json()).toMatchObject({
+      type: 'https://errors.openpc.local/conflict',
+      code: 'PC-DATA-6001',
+      truthState: 'CONFLICTING',
+      title: 'Selected CIGL profiles are incompatible with the proposed policy',
+      retryable: false,
+    });
+    expect(Object.keys(response.json()).sort()).toEqual([
+      'code',
+      'retryable',
+      'status',
+      'title',
+      'traceId',
+      'truthState',
+      'type',
+    ]);
+  } finally {
+    await app.close();
+  }
+});
+
 it('preserves known authority and candidate rejection semantics at the public boundary', async () => {
   const app = Fastify();
   app.get('/authority', (request, reply) =>

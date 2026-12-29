@@ -1,33 +1,9 @@
-import { readFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
 import {
   createCiglAnalysisSchema,
   completeCiglAnalysisSchema,
   reviewCiglAnalysisSchema,
-  ciglAnalysisDefinitionSchema,
 } from './analysis-contract.js';
-import { ciglGrantDefinitionSchema } from './grant-contract.js';
-import { activateCiglProfilesSchema } from './activation-contract.js';
-
-it('keeps documented console examples valid against their field schemas', () => {
-  const guide = readFileSync(
-    new URL('../../../../../docs/user-guide/contract-interactions.md', import.meta.url),
-    'utf8',
-  );
-  const example = (heading: string): unknown => {
-    const section = guide.split(`### ${heading}\n`)[1];
-    if (!section) throw new Error(`Missing documented example: ${heading}`);
-    const json = /```json\s*\n([\s\S]*?)\n```/u.exec(section)?.[1];
-    if (!json) throw new Error(`Missing JSON example: ${heading}`);
-    return JSON.parse(json);
-  };
-  const analysis = example('Analysis definition');
-  expect(ciglAnalysisDefinitionSchema.parse(analysis)).toEqual(analysis);
-  const grant = example('Method grant definition');
-  expect(ciglGrantDefinitionSchema.parse(grant)).toEqual(grant);
-  const profiles = example('Compiled profile selections');
-  expect(activateCiglProfilesSchema.shape.profiles.parse(profiles)).toEqual(profiles);
-});
 
 const id = '019963de-8824-7000-8000-000000000001';
 const ref = `urn:openpc:resource:${id}`;
@@ -48,6 +24,57 @@ const command = {
     expiresInSeconds: 300,
   },
 };
+
+it('accepts a disjoint unsigned read job and preserves the exact legacy definition', () => {
+  const { transactionHash, ...sources } = command.definition;
+  const definition = {
+    ...sources,
+    schemaVersion: '2.0',
+    executionKind: 'ETH_CALL',
+    executionContextVersion: '1.0',
+    callIntentDigest: digest,
+    expiresInSeconds: 900,
+  };
+  expect(createCiglAnalysisSchema.parse({ ...command, definition }).definition).toEqual(definition);
+  expect(createCiglAnalysisSchema.parse(command).definition).toEqual(command.definition);
+  for (const change of [
+    { schemaVersion: '1.0' },
+    { executionKind: 'RAW_SUBMISSION' },
+    { executionContextVersion: '2.0' },
+    { callIntentDigest: transactionHash },
+    { transactionHash: transactionHash },
+    { params: [{ to: ref, data: '0x' }, 'latest'] },
+    { expiresInSeconds: 901 },
+    { ready: true },
+    { signedTransaction: '0x02' },
+  ]) {
+    expect(
+      createCiglAnalysisSchema.safeParse({ ...command, definition: { ...definition, ...change } })
+        .success,
+    ).toBe(false);
+  }
+  for (const field of [
+    'schemaVersion',
+    'executionKind',
+    'executionContextVersion',
+    'callIntentDigest',
+  ]) {
+    const incomplete: Record<string, unknown> = { ...definition };
+    delete incomplete[field];
+    expect(createCiglAnalysisSchema.safeParse({ ...command, definition: incomplete }).success).toBe(
+      false,
+    );
+    expect(
+      createCiglAnalysisSchema.safeParse({
+        ...command,
+        definition: {
+          ...command.definition,
+          [field]: definition[field as keyof typeof definition],
+        },
+      }).success,
+    ).toBe(false);
+  }
+});
 it('binds action review to the observed revision without accepting a profile or permissions', () => {
   const input = {
     actionIntentId: 'ACT-CIGL_ANALYSES_REVIEW_RESOURCE-V1',

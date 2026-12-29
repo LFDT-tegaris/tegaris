@@ -1,17 +1,22 @@
+import { configuredDurationMs } from '../../../../../../packages/security-kernel/src/test-ttl-policy';
 import { createHash } from 'node:crypto';
 
-import { NextResponse, NextRequest } from 'next/server';
+import { NextResponse, type NextRequest } from 'next/server';
 import { z } from 'zod';
-import { withFunctionalAssertion } from './functional-test-profile';
 
 import { localFactAction } from '@openpc/ui-shell';
+import { foundationPolicyAdministration } from '../../../../../../packages/security-kernel/src/foundation-policy-contract';
+import {
+  onboardingActions,
+  onboardingActionDigests,
+} from '../../../../../../packages/security-kernel/src/onboarding-identifiers';
 import {
   approvalCreateAction,
   approvalUpdateAction,
   principalCreateAction,
 } from './local-governance-api';
-import { firstAdministratorMetadata } from '../../../../lib/first-administrator-contract';
-import { transactionKinds } from '../../../../lib/transaction-workflow';
+import { firstAdministratorMetadata } from '../../../../lib/workbench-shared/lib/first-administrator-contract';
+import { transactionKinds } from '../../../../lib/workbench-shared/lib/transaction-workflow';
 import { transactionOperation } from './transaction-workbench-contract';
 
 import {
@@ -50,9 +55,8 @@ const rollbackActionIntentDigest =
 const participantActionIntentId = 'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1';
 const participantActionIntentDigest =
   'sha256:bec5bb71e10db36e744f98a55dd6b54a0c42f9f55b73ac322a1de6e8592fd529';
-const participantReadActionIntentId = 'ACT-PARTICIPANTS_READ_RESOURCE-V1';
-const participantReadActionIntentDigest =
-  'sha256:73a4a8e0cc469d63163715b94ce3882d4a66e86e3d7799cb7089dd3c5aff8ad0';
+const participantReadActionIntentId = onboardingActions.readParticipant;
+const participantReadActionIntentDigest = onboardingActionDigests.readParticipant;
 const envelopeActivationActionIntentId = 'ACT-PARTICIPANT_ACTIVATE_CONTEXT-V1';
 const envelopeActivationActionIntentDigest =
   'sha256:a3de751c7a68380154458c737a54b0d7de5328e33f83b8e37bd5ef610b2304c4';
@@ -63,6 +67,22 @@ const bootstrapActions = new Set([
   'ACT-PARTICIPANTS_CREATE_RESOURCE-V1',
   'ACT-IDENTITY_UPDATE_STEP_UP-V1',
 ]);
+const foundationPolicyUpdateDigest = `sha256:${createHash('sha256')
+  .update(
+    [
+      foundationPolicyAdministration.updateAction,
+      foundationPolicyAdministration.resourceType,
+      'UPDATE',
+      'HIGH',
+      'true',
+      'true',
+      'true',
+      'AUTHORIZED_ONLY',
+      'REDACTED',
+      'CONTROL_POLICY_MUTATION',
+    ].join('\0'),
+  )
+  .digest('hex')}`;
 const checkerActionIntents = new Map<string, string>([
   [approvalActionIntentId, approvalActionIntentDigest],
   [publishActionIntentId, publishActionIntentDigest],
@@ -80,7 +100,7 @@ const transactionActionIntents = new Map(
     return [operation.actionIntentId, operation.actionIntentDigest];
   }),
 );
-// Endpoint action-registry digests. Identity still authenticates the
+// Exact C17 endpoint action-registry digests. Identity still authenticates the
 // actor and consumes the one-use assertion for this candidate at mutation time.
 const notificationEndpointActionIntents = new Map([
   [
@@ -110,6 +130,8 @@ const actionSchema = z
       value.resourceDigest === undefined;
     const governed =
       (bootstrapActions.has(value.actionIntentId) ||
+        (value.actionIntentId === foundationPolicyAdministration.updateAction &&
+          value.actionIntentDigest === foundationPolicyUpdateDigest) ||
         checkerActionIntents.get(value.actionIntentId) === value.actionIntentDigest ||
         transactionActionIntents.get(value.actionIntentId) === value.actionIntentDigest ||
         notificationEndpointActionIntents.get(value.actionIntentId) === value.actionIntentDigest ||
@@ -145,7 +167,7 @@ const verificationSchema = actionSchema
 const identityChallengeSchema = z
   .object({
     challenge: base64UrlSchema.min(32).max(256),
-    durationProfile: z.literal('LOCAL_QA_10X').optional(),
+    durationProfile: z.enum(['LOCAL_QA_10X', 'LOCAL_TEST']).optional(),
     expiresAt: z.iso.datetime({ offset: true }).optional(),
     credentialIds: z.array(base64UrlSchema.min(1).max(1024)).min(1).max(20),
   })
@@ -182,7 +204,7 @@ const custodySchema = z
       .max(20),
     issuedAt: z.number().int().nonnegative(),
     expiresAt: z.number().int().positive().optional(),
-    durationProfile: z.literal('LOCAL_QA_10X').optional(),
+    durationProfile: z.enum(['LOCAL_QA_10X', 'LOCAL_TEST']).optional(),
   })
   .strict();
 const mutationContextSchema = z
@@ -376,7 +398,11 @@ export async function beginLocalWebAuthnAssertion(request: NextRequest) {
     .update(challenge.data.challenge)
     .digest('base64url')}`;
   const challengeAgeMs =
-    challenge.data.durationProfile === 'LOCAL_QA_10X' ? 3_000_000 : maximumChallengeAgeMs;
+    challenge.data.durationProfile === 'LOCAL_TEST'
+      ? configuredDurationMs('webauthnChallengeMs', maximumChallengeAgeMs)
+      : challenge.data.durationProfile === 'LOCAL_QA_10X'
+        ? 3_000_000
+        : maximumChallengeAgeMs;
   const issuedAt = Date.now();
   const expiresAt =
     challenge.data.expiresAt === undefined
@@ -402,7 +428,6 @@ export async function beginLocalWebAuthnAssertion(request: NextRequest) {
         userVerification: 'required' as const,
       },
       expiresAt: rfc3339Micros(expiresAt),
-      ...(runtime.functionalTest ? { functionalTest: true } : {}),
       ...(challenge.data.durationProfile
         ? { durationProfile: challenge.data.durationProfile }
         : {}),
@@ -439,13 +464,56 @@ export async function beginLocalWebAuthnAssertion(request: NextRequest) {
     ),
     {
       httpOnly: true,
-      secure: request.nextUrl.protocol === 'https:',
       sameSite: 'strict',
       path: '/api/v1/ui/webauthn',
       maxAge: Math.floor((expiresAt - issuedAt) / 1000),
     },
   );
   return response;
+}
+
+export async function reconcileLocalWebAuthnAssertion(request: NextRequest) {
+  if (!requestAdmitted(request, '/api/v1/ui/webauthn/assertion/reconcile'))
+    return safeProblem('PC-AUTH-0002', request);
+  const runtime = await localRuntimeConfig().catch(() => undefined);
+  if (!runtime) return safeProblem('PC-AUTH-0005', request);
+  const session = await authenticated(request, runtime);
+  if (!session) return safeProblem('PC-AUTH-0005', request);
+  const parsed = z
+    .strictObject({
+      actionIntentId: z.literal(approvalActionIntentId),
+      actionIntentDigest: z.literal(approvalActionIntentDigest),
+      resourceId: z.uuid(),
+      resourceDigest: digestSchema,
+      challengeDigest: digestSchema,
+    })
+    .safeParse(parsePublicCommand(await request.text()));
+  if (!parsed.success) return safeProblem('PC-DATA-6004', request);
+  const { actionIntentId, resourceId, resourceDigest, challengeDigest } = parsed.data;
+  const csrf = await identityCsrf(runtime, session, actionIntentId);
+  if (!csrf) return safeProblem('PC-AUTH-0005', request);
+  const owner = await localOwnerFetch(
+    `${runtime.identityUrl}/v1/identity/webauthn/assertion/reconcile`,
+    {
+      method: 'POST',
+      cache: 'no-store',
+      headers: { ...identityOwnerHeaders(runtime, session), 'X-CSRF-Token': csrf },
+      body: JSON.stringify({
+        actionIntentId,
+        resourceId,
+        resourceDigest,
+        challengeDigest,
+        rpIdHash: rpIdHash(request),
+      }),
+      signal: request.signal,
+    },
+  ).catch(() => undefined);
+  if (!owner?.ok || (await owner.json().catch(() => undefined))?.status !== 'retired_unused')
+    return safeProblem(owner ? 'PC-AUTH-0006' : 'PC-INTEGRATION-5001', request);
+  return NextResponse.json(
+    { status: 'retired_unused' },
+    { headers: { 'Cache-Control': 'no-store' } },
+  );
 }
 
 export async function completeLocalWebAuthnAssertion(request: NextRequest) {
@@ -482,7 +550,12 @@ export async function completeLocalWebAuthnAssertion(request: NextRequest) {
     Date.now() >= (custody.data.expiresAt ?? custody.data.issuedAt + maximumChallengeAgeMs) ||
     (custody.data.durationProfile !== undefined && custody.data.expiresAt === undefined) ||
     (custody.data.expiresAt ?? 0) >
-      custody.data.issuedAt + (custody.data.durationProfile ? 3_000_000 : maximumChallengeAgeMs)
+      custody.data.issuedAt +
+        (custody.data.durationProfile === 'LOCAL_TEST'
+          ? configuredDurationMs('webauthnChallengeMs', maximumChallengeAgeMs)
+          : custody.data.durationProfile
+            ? 3_000_000
+            : maximumChallengeAgeMs)
   ) {
     return safeProblem('PC-AUTH-0006', request);
   }
@@ -543,65 +616,9 @@ export async function completeLocalWebAuthnAssertion(request: NextRequest) {
   );
   response.cookies.set(custodyCookie, '', {
     httpOnly: true,
-    secure: request.nextUrl.protocol === 'https:',
     sameSite: 'strict',
     path: '/api/v1/ui/webauthn',
     maxAge: 0,
   });
   return response;
-}
-
-export async function completeFunctionalTestAssertion(request: NextRequest) {
-  const runtime = await localRuntimeConfig().catch(() => undefined);
-  if (!runtime?.functionalTest) return safeProblem('PC-AUTH-0005', request);
-  if (!requestAdmitted(request, '/api/v1/ui/webauthn/assertion/functional'))
-    return safeProblem('PC-AUTH-0002', request);
-  const session = await authenticated(request, runtime);
-  if (!session) return safeProblem('PC-AUTH-0005', request);
-  const body = parsePublicCommand(await request.text());
-  if (!body || typeof body !== 'object' || Array.isArray(body))
-    return safeProblem('PC-DATA-6004', request);
-  const { challenge, ...action } = body as Record<string, unknown>;
-  const parsedAction = actionSchema.safeParse(action);
-  const parsedChallenge = base64UrlSchema.min(32).max(256).safeParse(challenge);
-  const custody = custodySchema.safeParse(
-    openBffPayload(
-      request.cookies.get(custodyCookie)?.value,
-      runtime.cookieKey,
-      'webauthn-custody',
-    ),
-  );
-  const actor = runtime.functionalTest.actors[session.role];
-  if (
-    !parsedAction.success ||
-    !parsedChallenge.success ||
-    !custody.success ||
-    custody.data.sessionId !== session.sessionId ||
-    custody.data.principalId !== actor.principalId ||
-    custody.data.challenge !== parsedChallenge.data ||
-    !custody.data.credentialBindings.some(
-      (entry) => entry.ownerCredentialId === actor.assertionCredentialId,
-    )
-  )
-    return safeProblem('PC-AUTH-0006', request);
-  try {
-    return await withFunctionalAssertion(
-      actor,
-      { challenge: parsedChallenge.data, origin: request.headers.get('origin')! },
-      (assertion) =>
-        completeLocalWebAuthnAssertion(
-          new NextRequest(new URL(verifyPath, request.url), {
-            method: 'POST',
-            headers: request.headers,
-            body: JSON.stringify({
-              ...parsedAction.data,
-              challenge: parsedChallenge.data,
-              assertion,
-            }),
-          }),
-        ),
-    );
-  } catch {
-    return safeProblem('PC-INTEGRATION-5001', request);
-  }
 }

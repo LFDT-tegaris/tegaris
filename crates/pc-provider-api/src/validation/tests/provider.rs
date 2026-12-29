@@ -2858,52 +2858,70 @@ fn canonical_order_request_context_vectors() {
 }
 
 #[test]
-fn provider_order_lifecycle_encoding_matches_independent_vectors() {
-    // Independently calculated length-framed FNV-128 vectors. The original
-    // lifecycle assignments remain fixed; additions get a distinct encoding.
+fn canonical_provider_order_preserves_legacy_lifecycle_bytes_and_extends_bounded_qa() {
+    // Independent domain/length-prefixed/FNV-128 vectors for the complete
+    // profile encoding, including the original lifecycle tags and QA extension.
     let vectors = [
-        (ProfileLifecycle::Draft, "a2db4193cb2d21a2c252c45c9c73fd6d"),
+        (
+            ProfileLifecycle::Draft,
+            "openpc:provider-order:v1:bc9c3cc7bea568b4bed564e75c533d47",
+        ),
         (
             ProfileLifecycle::Validated,
-            "e74f52b0a8952917089f350f5357e81d",
+            "openpc:provider-order:v1:97a4f6ae46b01bbd3234606a41b025ef",
         ),
         (
             ProfileLifecycle::Qualified,
-            "4aeeba113771c45d3afcdb85ff750345",
+            "openpc:provider-order:v1:190cfd35b653641a158b95bbebfa2c87",
         ),
-        (ProfileLifecycle::Active, "2ed65005cae3e0f25b4c7cd39e89512d"),
+        (
+            ProfileLifecycle::Active,
+            "openpc:provider-order:v1:6a0a29f4a7f40244e12bcdccd4c6f247",
+        ),
         (
             ProfileLifecycle::Quarantined,
-            "a05d1a7cbe44f6c5867501ba28ec6245",
+            "openpc:provider-order:v1:c2df1106a3e67f8408955f716945ef27",
         ),
         (
             ProfileLifecycle::Disabled,
-            "e8fed8d90b441c9e8a0294e1bb76f915",
+            "openpc:provider-order:v1:432b1b554a84643ccd84794693e7027f",
         ),
         (
             ProfileLifecycle::Retired,
-            "1208bf41bc81c300dea29287229da2a5",
+            "openpc:provider-order:v1:8143ce5b1f78fe5b2933558bd0f9b6a7",
         ),
         (
             ProfileLifecycle::Uninstalled,
-            "70210190ae7088377626a900acda07dd",
+            "openpc:provider-order:v1:f60c37f2b2f54026a8598c8a54bf21d7",
         ),
         (
             ProfileLifecycle::BoundedQa,
-            "74252ea5f194d8674f3d3a0e491910ed",
+            "openpc:provider-order:v1:a9d83e5dacee51c5eb3708e0f766e667",
         ),
     ];
+    let mut derivations = std::collections::BTreeSet::new();
     for (lifecycle, expected) in vectors {
-        let mut value = hedged_single();
-        for profile in &mut value.admitted_profiles {
-            profile.lifecycle = lifecycle;
-        }
+        let mut profiles = vec![profile(
+            "p1",
+            "i1",
+            IdempotencyClass::IdempotentRead,
+            RoutePlanDraftV1::SingleExact,
+            1,
+        )];
+        profiles[0].lifecycle = lifecycle;
         let actual = canonicalize_provider_order_with_excluded(
-            &value.request_digest,
-            &mut value.admitted_profiles,
+            "lifecycle-vector",
+            &mut profiles,
             &mut [],
-            &mut value.exclusions,
+            &mut [],
         );
-        assert_eq!(actual, format!("openpc:provider-order:v1:{expected}"));
+        assert_eq!(
+            actual, expected,
+            "complete lifecycle encoding: {lifecycle:?}"
+        );
+        assert!(
+            derivations.insert(actual),
+            "lifecycle tags must remain distinct"
+        );
     }
 }

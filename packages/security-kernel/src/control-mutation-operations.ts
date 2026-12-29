@@ -3,8 +3,8 @@ import {
   moduleLifecycleOperations,
 } from './module-mutation-operations.js';
 import { configurationMutationForAction } from './configuration-operations.js';
+import { policyLifecycleOperationForAction } from './policy-lifecycle-operations.js';
 import { signingRotationOperations } from './signing-operations.js';
-import { workloadSigningHandoverAdmissionOperation } from './workload-signing-handover-operations.js';
 import { participantMutationOperations } from './participant-mutation-operations.js';
 import { identityMutationOperations } from './identity-mutation-operations.js';
 import {
@@ -14,11 +14,8 @@ import {
 
 /** Closed mutation bindings shared by the identity assertion owner and supported control owners. */
 export function controlMutationForAction(actionIntentId: string, catalogOperationId?: string) {
-  if (
-    actionIntentId === workloadSigningHandoverAdmissionOperation.actionIntentId &&
-    catalogOperationId === workloadSigningHandoverAdmissionOperation.catalogOperationId
-  )
-    return workloadSigningHandoverAdmissionOperation;
+  const policy = policyLifecycleOperationForAction(actionIntentId);
+  if (policy && catalogOperationId === policy.catalogOperationId) return policy;
   const moduleLifecycle = moduleLifecycleOperations.find(
     (operation) =>
       operation.actionIntentId === actionIntentId &&
@@ -31,7 +28,7 @@ export function controlMutationForAction(actionIntentId: string, catalogOperatio
       catalogOperationId === moduleRegistrationOperation.catalogOperationId)
   )
     return moduleRegistrationOperation;
-  const configuration = configurationMutationForAction(actionIntentId);
+  const configuration = configurationMutationForAction(actionIntentId, catalogOperationId);
   if (
     configuration !== undefined &&
     // Governed renewal is explicit. Preserve the existing direct initial-

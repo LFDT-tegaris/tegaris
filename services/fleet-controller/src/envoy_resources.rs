@@ -15,6 +15,8 @@ pub struct ProtectedListenerConfig<'a> {
     /// Qualified provider request budget. Preflight runs inside ext_proc and
     /// must receive this same finite envelope before Broker dispatch.
     pub request_timeout_ms: u64,
+    /// None preserves the historical HTTP-only resource bytes.
+    pub event_socket_lifetime_ms: Option<u64>,
     /// Loopback for host tests or an unspecified address inside the isolated
     /// target network namespace. Arbitrary interface/DNS binding is rejected.
     pub bind_address: &'a str,
@@ -103,27 +105,40 @@ pub fn protected_resources(
             },
         ))
     };
+    let mut hcm_configuration = json!({
+        "stat_prefix":"protected_runtime","codec_type":"AUTO",
+        "rds":{"route_config_name":routes,"config_source":{"ads":{},"resource_api_version":"V3"}},
+        "forward_client_cert_details":"SANITIZE_SET","set_current_client_cert_details":{"cert":true,"uri":true},
+        "normalize_path":true,"use_remote_address":true,"stream_idle_timeout":request_timeout,"request_timeout":request_timeout,
+        "http_filters":[
+            {"name":"envoy.filters.http.ext_proc","typed_config":{"@type":"type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor",
+                "grpc_service":{"envoy_grpc":{"cluster_name":pds,"authority":"pds.openpc.local"},
+                    "initial_metadata":[{"key":"x-openpc-runtime-capsule-id","value":config.capsule_id},
+                        {"key":"x-openpc-runtime-generation","value":config.capsule_generation.to_string()}]},"failure_mode_allow":false,"message_timeout":request_timeout,
+                "processing_mode":{"request_header_mode":"SEND","response_header_mode":"SEND","request_body_mode":"BUFFERED","response_body_mode":"BUFFERED"}}},
+            {"name":"envoy.filters.http.router","typed_config":{"@type":"type.googleapis.com/envoy.extensions.filters.http.router.v3.Router"}}
+        ]
+    });
+    if let Some(lifetime) = config.event_socket_lifetime_ms {
+        if lifetime == 0
+            || lifetime
+                > pc_policy_core::wallet_rpc::socket_authentication::MAX_WALLET_SOCKET_LIFETIME_MS
+        {
+            return Err(RuntimeError::InvalidInput);
+        }
+        hcm_configuration["upgrade_configs"] = json!([{"upgrade_type":"websocket"}]);
+        hcm_configuration["http_filters"][0]["typed_config"]["allow_mode_override"] = json!(true);
+    }
     let hcm = typed(
         "envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager",
-        json!({
-            "stat_prefix":"protected_runtime","codec_type":"AUTO",
-            "rds":{"route_config_name":routes,"config_source":{"ads":{},"resource_api_version":"V3"}},
-            "forward_client_cert_details":"SANITIZE_SET","set_current_client_cert_details":{"cert":true,"uri":true},
-            "normalize_path":true,"use_remote_address":true,"stream_idle_timeout":request_timeout,"request_timeout":request_timeout,
-            "http_filters":[
-                {"name":"envoy.filters.http.ext_proc","typed_config":{"@type":"type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor",
-                    "grpc_service":{"envoy_grpc":{"cluster_name":pds,"authority":"pds.openpc.local"},
-                        "initial_metadata":[{"key":"x-openpc-runtime-capsule-id","value":config.capsule_id},
-                            {"key":"x-openpc-runtime-generation","value":config.capsule_generation.to_string()}]},"failure_mode_allow":false,"message_timeout":request_timeout,
-                    "processing_mode":{"request_header_mode":"SEND","response_header_mode":"SEND","request_body_mode":"BUFFERED","response_body_mode":"BUFFERED"}}},
-                {"name":"envoy.filters.http.router","typed_config":{"@type":"type.googleapis.com/envoy.extensions.filters.http.router.v3.Router"}}
-            ]
-        }),
+        hcm_configuration,
     )?;
     let tls = typed(
         "envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext",
         json!({
-            "require_client_certificate":true,
+            // Workloads still require a verified current mTLS peer. A human
+            // without a certificate must pass the separate wallet-proof owner.
+            "require_client_certificate":false,
             "common_tls_context":{"tls_params":{"tls_minimum_protocol_version":"TLSv1_3","tls_maximum_protocol_version":"TLSv1_3"},
                 "tls_certificate_sds_secret_configs":[{"name":secret,"sds_config":{"ads":{},"resource_api_version":"V3"}}],
                 "validation_context":{"trusted_ca":{"filename":config.workload_ca_file}}}
@@ -149,21 +164,49 @@ pub fn protected_resources(
             }),
         }],
     };
+    let mut protected_routes = Vec::new();
+    if let Some(lifetime) = config.event_socket_lifetime_ms {
+        protected_routes.push(Route {
+            r#match: Some(RouteMatch {
+                prefix: "/".into(),
+                headers: vec![HeaderMatcher {
+                    name: "upgrade".into(),
+                    present_match: true,
+                }],
+            }),
+            route: Some(RouteAction {
+                cluster: broker.clone(),
+                timeout: Some(prost_types::Duration {
+                    seconds: 0,
+                    nanos: 0,
+                }),
+                idle_timeout: Some(prost_types::Duration {
+                    seconds: (lifetime / 1000) as i64,
+                    nanos: ((lifetime % 1000) * 1_000_000) as i32,
+                }),
+            }),
+        });
+    }
+    protected_routes.push(Route {
+        r#match: Some(RouteMatch {
+            prefix: "/".into(),
+            headers: Vec::new(),
+        }),
+        route: Some(RouteAction {
+            cluster: broker.clone(),
+            timeout: Some(prost_types::Duration {
+                seconds: (config.request_timeout_ms / 1000) as i64,
+                nanos: ((config.request_timeout_ms % 1000) * 1_000_000) as i32,
+            }),
+            idle_timeout: None,
+        }),
+    });
     let route = RouteConfiguration {
         name: routes,
         virtual_hosts: vec![VirtualHost {
             name: format!("{root}protected"),
             domains: vec!["*".into()],
-            routes: vec![Route {
-                r#match: Some(RouteMatch { prefix: "/".into() }),
-                route: Some(RouteAction {
-                    cluster: broker.clone(),
-                    timeout: Some(prost_types::Duration {
-                        seconds: (config.request_timeout_ms / 1000) as i64,
-                        nanos: ((config.request_timeout_ms % 1000) * 1_000_000) as i32,
-                    }),
-                }),
-            }],
+            routes: protected_routes,
         }],
     };
     let tls_secret = Secret {
@@ -355,6 +398,15 @@ struct Route {
 struct RouteMatch {
     #[prost(string, tag = "1")]
     prefix: String,
+    #[prost(message, repeated, tag = "6")]
+    headers: Vec<HeaderMatcher>,
+}
+#[derive(Clone, PartialEq, Message)]
+struct HeaderMatcher {
+    #[prost(string, tag = "1")]
+    name: String,
+    #[prost(bool, tag = "7")]
+    present_match: bool,
 }
 #[derive(Clone, PartialEq, Message)]
 struct RouteAction {
@@ -362,6 +414,8 @@ struct RouteAction {
     cluster: String,
     #[prost(message, optional, tag = "8")]
     timeout: Option<prost_types::Duration>,
+    #[prost(message, optional, tag = "24")]
+    idle_timeout: Option<prost_types::Duration>,
 }
 #[derive(Clone, PartialEq, Message)]
 struct Secret {
@@ -390,6 +444,7 @@ mod tests {
     #[test]
     fn protected_preflight_uses_the_qualified_request_budget_and_stays_fail_closed() {
         let mut config = ProtectedListenerConfig {
+            event_socket_lifetime_ms: None,
             target_id: "target-1",
             capsule_id: "capsule-1",
             capsule_generation: 1,

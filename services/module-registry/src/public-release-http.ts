@@ -1,3 +1,4 @@
+import { getPublicReleaseLifecycleReferences } from './db/public-release-lifecycle.js';
 import { createHash } from 'node:crypto';
 
 import type { FastifyInstance } from 'fastify';
@@ -176,6 +177,28 @@ export function registerPublicReleaseRoutes(
         h,
         sha256({ resourceId: releaseBundleId, revision: result.revision }),
       ).send(result);
+    } catch (error) {
+      return problem(reply, error, trace(request.headers));
+    }
+  });
+
+  app.get('/api/v1/release-bundles/:releaseBundleId/lifecycle', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    try {
+      const h = headers(request, false);
+      const releaseBundleId = id(paramsSchema.parse(request.params).releaseBundleId);
+      const actionIntentId = 'ACT-RELEASE_BUNDLES_READ_RESOURCE-V1';
+      const authorized = await options.authorize(request.headers, {
+        actionIntentId,
+        resourceId: releaseBundleId,
+        stepUpRequired: false,
+      });
+      const result = await getPublicReleaseLifecycleReferences(
+        options.pool,
+        scope(authorized.actor, authorized.privacyDomainId, h, actionIntentId, releaseBundleId),
+        releaseBundleId,
+      );
+      return responseHeaders(reply, h, sha256(result)).send(result);
     } catch (error) {
       return problem(reply, error, trace(request.headers));
     }

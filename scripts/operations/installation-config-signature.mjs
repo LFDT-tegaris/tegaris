@@ -15,8 +15,8 @@ function boundedCopy(value, maximum) {
 
 /** Authenticates the actual SITE_FILE bytes using independent installation pins.
  * The existing resolver still owns schema/precedence/closed-value validation.
- * Source authentication, qualification, secret resolution and complete generation
- * effectiveness remain separate requirements. This cannot return startup authority.
+ * C17 authentication, qualification, secret resolution and complete generation
+ * effectiveness remain separate blockers. This cannot return startup authority.
  * Callers must hold/recheck current issuer and generation fences when admitting
  * the resulting candidate; a saved result is historical input integrity only. */
 export function prepareSignedInstallationCandidate(sources, pins, signed, nowMs, options = {}) {

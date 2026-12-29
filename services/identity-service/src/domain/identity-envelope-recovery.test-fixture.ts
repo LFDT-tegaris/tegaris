@@ -2,6 +2,7 @@ import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { canonicalAuthorizationDigest } from '../contracts/authorization.js';
 import {
   identityEnvelopeRecoveryCustodyPurpose,
+  identityEnvelopeIssuerReplacementCustodyPurpose,
   identityEnvelopeRecoveryEnrollment,
   identityEnvelopeRecoveryReceivingTrust,
 } from '../contracts/identity-envelope-recovery.js';
@@ -91,4 +92,36 @@ export function identityEnvelopeRecoveryFixture() {
     dsaEncoding: 'ieee-p1363',
   }).toString('base64url');
   return { now, trust, enrollment, signed: { document: enrollment, signature }, key };
+}
+
+/** Mock-only signed V2 vectors; never installed as live business state. */
+export function identityEnvelopeIssuerReplacementFixture() {
+  const f = identityEnvelopeRecoveryFixture();
+  const pendingReplacement = {
+    replacementId: recoveryFixtureId(601),
+    preparationApprovalId: recoveryFixtureId(602),
+    preparationOperationId: recoveryFixtureId(603),
+    preparationDigest: 'sha256:' + 'a1'.repeat(32),
+  };
+  const trust = identityEnvelopeRecoveryReceivingTrust.parse({
+    ...f.trust,
+    schemaVersion: 2,
+    purpose: identityEnvelopeIssuerReplacementCustodyPurpose,
+    pendingReplacement,
+  });
+  const enrollment = identityEnvelopeRecoveryEnrollment.parse({
+    ...f.enrollment,
+    schemaVersion: 2,
+    purpose: identityEnvelopeIssuerReplacementCustodyPurpose,
+    custodyTrustDigest: canonicalAuthorizationDigest(trust),
+    issuerTransition: 'INDEPENDENT_REPLACEMENT',
+    pendingReplacement,
+  });
+  if (trust.schemaVersion !== 2 || enrollment.schemaVersion !== 2)
+    throw new Error('Mock V2 source rejected');
+  const signature = sign('sha256', identityEnvelopeRecoveryCustodyPreimage(enrollment), {
+    key: f.key.privateKey,
+    dsaEncoding: 'ieee-p1363',
+  }).toString('base64url');
+  return { ...f, trust, enrollment, signed: { document: enrollment, signature } };
 }

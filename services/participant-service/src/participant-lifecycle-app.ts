@@ -136,6 +136,8 @@ export function registerParticipantLifecycleRoutes(
             candidate.idempotencyKey !== request.headers['idempotency-key']
           )
             throw new ParticipantKernelError('PC-IDENTITY-1005');
+          if (candidate.mutation === 'TRANSFER')
+            throw new ParticipantKernelError('PC-IDENTITY-1008');
           const operation = `ID-OP-PARTICIPANT-${candidate.mutation}`;
           if (prepare) {
             const sourcePrivacy = privacy(request.headers),

@@ -12,11 +12,11 @@ import {
 import { installInitialSecretRecipient } from '../../../services/identity-service/src/domain/secret-recipient.js';
 import { localOperationId as id } from '../../../services/identity-service/src/domain/local-operation-id.js';
 import { runtimeSnapshotTlsFixture } from './runtime-snapshot-tls-fixture.js';
-import { assertEmptyFactCandidateSlice } from '../local-runtime/fact-secret-consumer-journey.mjs';
+import { assertEmptyFactCandidateSlice } from '../runtime-fixtures/fact-secret-consumer-journey.mjs';
 import {
   factSecretCandidatePoolLifetime,
   withFactSecretCandidateFixture,
-} from '../local-runtime/fact-secret-consumer-installation.mjs';
+} from '../runtime-fixtures/fact-secret-consumer-installation.mjs';
 import { candidateArchiveRequest } from '../../../services/control-api/src/evidence/candidate-archive/contract.js';
 
 const adminUrl = process.env.OPENPC_I02_ADMIN_DATABASE_URL;

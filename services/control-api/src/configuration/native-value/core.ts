@@ -16,7 +16,7 @@ const result = z.strictObject({
   used: z.boolean(),
 });
 
-/** The native-value model and digest are owned by Rust. Opaque canonical bytes preserve
+/** The C17 model and digest remain Rust-owned. Opaque canonical bytes preserve
  * the complete uint64 epoch across the JavaScript/database boundary. */
 export function nativeValueCore(
   command: 'ENCODE_NATIVE_VALUE_AUTHORIZATION' | 'READ_NATIVE_VALUE_AUTHORIZATION',

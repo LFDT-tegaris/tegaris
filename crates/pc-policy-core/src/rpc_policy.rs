@@ -6,6 +6,20 @@ use pc_runtime_types::{Digest, RequestClass};
 use serde::{Deserialize, Serialize};
 
 use crate::pc_cbor_1;
+pub const RPC_READ_ACTION_INTENT_ID: &str = "ACT-RUNTIME_READ_RPC-V1";
+pub const LEGACY_RPC_SCHEMA_VERSION: &str = "1.0.0";
+pub const EVENT_RPC_SCHEMA_VERSION: &str = "1.1.0";
+
+/// An event-method contribution applies only to this current role and binding.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EventRpcScope {
+    pub owner_policy_id: String,
+    pub runtime_binding_id: String,
+    pub role_id: String,
+}
+
+pub use crate::event_stream::is_event_method as is_event_rpc_method;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -27,6 +41,8 @@ pub struct RpcRule {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RpcSurfacePolicy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_scope: Option<EventRpcScope>,
     pub schema_version: String,
     pub participant_id: String,
     pub privacy_domain_id: String,
@@ -35,7 +51,10 @@ pub struct RpcSurfacePolicy {
 
 impl RpcSurfacePolicy {
     pub fn validate(&self) -> Result<(), String> {
-        if self.schema_version != "1.0.0"
+        if !matches!(
+            self.schema_version.as_str(),
+            LEGACY_RPC_SCHEMA_VERSION | EVENT_RPC_SCHEMA_VERSION
+        ) || (self.event_scope.is_some() && self.schema_version != EVENT_RPC_SCHEMA_VERSION)
             || self.participant_id.is_empty()
             || self.privacy_domain_id.is_empty()
             || self.rules.is_empty()
@@ -43,9 +62,25 @@ impl RpcSurfacePolicy {
         {
             return Err("RPC policy scope or schema rejected".into());
         }
+        if let Some(scope) = &self.event_scope {
+            if !crate::semantics::uuid_v7(&scope.owner_policy_id)
+                || !crate::semantics::uuid_v7(&scope.runtime_binding_id)
+                || !scope
+                    .role_id
+                    .strip_prefix("urn:openpc:role:")
+                    .is_some_and(crate::semantics::uuid_v7)
+                || self.rules.iter().any(|rule| {
+                    !is_event_rpc_method(&rule.method)
+                        || rule.required_roles.as_slice() != [scope.role_id.as_str()]
+                })
+            {
+                return Err("event RPC scope rejected".into());
+            }
+        }
         let mut methods = BTreeSet::new();
         for rule in &self.rules {
             if (request_class(&rule.method).is_none()
+                && !(self.event_scope.is_some() && is_event_rpc_method(&rule.method))
                 && rule.method != "pc_getOperationStatus"
                 && crate::indexer_policy::IndexerDataClass::for_profile_method(&rule.method)
                     .is_none())
@@ -88,6 +123,9 @@ impl RpcSurfacePolicy {
                 || policy.privacy_domain_id != privacy_domain_id
             {
                 return Err("RPC policy scope or duplicate rejected".into());
+            }
+            if policy.event_scope.is_some() {
+                continue;
             }
             let rule = policy.rules.iter().find(|rule| rule.method == method);
             if policy_digest == *digest {
@@ -164,6 +202,9 @@ impl RpcSurfacePolicy {
             if policy.participant_id != participant || policy.privacy_domain_id != privacy {
                 return Err(RuntimeError::InvalidAuthorization);
             }
+            if policy.event_scope.is_some() {
+                continue;
+            }
             if let Some(rule) = policy.rules.iter().find(|r| r.method == method) {
                 matched = true;
                 if rule.effect == RpcEffect::Deny
@@ -179,10 +220,54 @@ impl RpcSurfacePolicy {
             Err(RuntimeError::Denied)
         }
     }
+
+    /// Alternative scoped event roles grant independently. Applicable legacy
+    /// method restrictions and any applicable explicit denial remain mandatory.
+    pub fn authorize_event(
+        policies: &[Self],
+        participant: &str,
+        privacy: &str,
+        runtime_binding_id: &str,
+        method: &str,
+        roles: &[String],
+    ) -> Result<(), pc_runtime_types::RuntimeError> {
+        use pc_runtime_types::RuntimeError;
+        if !is_event_rpc_method(method) {
+            return Err(RuntimeError::Denied);
+        }
+        let mut matched = false;
+        for policy in policies {
+            policy
+                .validate()
+                .map_err(|_| RuntimeError::InvalidAuthorization)?;
+            if policy.participant_id != participant || policy.privacy_domain_id != privacy {
+                return Err(RuntimeError::InvalidAuthorization);
+            }
+            if let Some(scope) = &policy.event_scope {
+                if scope.runtime_binding_id != runtime_binding_id || !roles.contains(&scope.role_id)
+                {
+                    continue;
+                }
+            }
+            if let Some(rule) = policy.rules.iter().find(|rule| rule.method == method) {
+                if rule.effect == RpcEffect::Deny
+                    || !rule.required_roles.iter().all(|role| roles.contains(role))
+                {
+                    return Err(RuntimeError::Denied);
+                }
+                matched = true;
+            }
+        }
+        if matched {
+            Ok(())
+        } else {
+            Err(RuntimeError::Denied)
+        }
+    }
 }
 
-/// Supported contract invocation methods. Other policy families and
-/// RPC methods require their own admitted semantics before becoming usable.
+/// Returns the request class used by contract invocation and simulation.
+/// Other RPC families have separate admission rules.
 #[must_use]
 pub fn request_class(method: &str) -> Option<RequestClass> {
     match method {
@@ -200,6 +285,7 @@ mod tests {
 
     fn policy() -> RpcSurfacePolicy {
         RpcSurfacePolicy {
+            event_scope: None,
             schema_version: "1.0.0".into(),
             participant_id: "participant".into(),
             privacy_domain_id: "privacy".into(),

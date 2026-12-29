@@ -3,7 +3,6 @@ import { identityEnvelopeRecoveryInstallationSourcePolicies } from './identity-e
 import {
   platformRecoveryInstallationSourcePolicies,
   platformRecoveryPendingExpiryEffectPolicy,
-  platformRecoveryUneffectedEffectPolicy,
 } from './platform-recovery-source.js';
 import { sql } from 'drizzle-orm';
 import {
@@ -248,13 +247,6 @@ export const authorityEnvelopes = control
         table.authorityEnvelopeId,
         'envelope',
       ).slice(1),
-      platformRecoveryUneffectedEffectPolicy(
-        table.participantId,
-        sql`openpc.current_privacy_domain_id()`,
-        sql`${table.authorityEnvelopeId}::text=uneffected_administrator->>'envelopeId'`,
-        sql`openpc.matches_participant(${table.participantId}) and openpc.current_privacy_domain_id() is not null`,
-        'authority_envelope',
-      ),
       platformRecoveryPendingExpiryEffectPolicy(
         table.participantId,
         sql`openpc.current_privacy_domain_id()`,
@@ -434,19 +426,10 @@ export const assignments = control
         table.assignmentId,
         'assignment',
       ),
-      platformRecoveryUneffectedEffectPolicy(
-        table.participantId,
-        sql`openpc.current_privacy_domain_id()`,
-        sql`${table.assignmentId}::text=uneffected_administrator->>'assignmentId'`,
-        sql`openpc.matches_participant(${table.participantId}) and openpc.current_privacy_domain_id() is not null`,
-        'assignment',
-      ),
       platformRecoveryPendingExpiryEffectPolicy(
         table.participantId,
         sql`openpc.current_privacy_domain_id()`,
-        sql`${table.assignmentId}::text=partial_effect->>'assignmentId'
-          or ((source.document#>>'{source,pendingExpiry,schemaVersion}'='2' or source.document#>>'{source,activatedHandoff,schemaVersion}'='1')
-            and ${table.authorityEnvelopeId}::text=partial_effect->>'envelopeId')`,
+        sql`${table.assignmentId}::text=partial_effect->>'assignmentId'`,
       ),
       ...identityEnvelopeRecoveryInstallationSourcePolicies(
         table.participantId,

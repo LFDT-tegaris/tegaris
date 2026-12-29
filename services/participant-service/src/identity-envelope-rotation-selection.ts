@@ -1,7 +1,7 @@
 import type { PoolClient } from 'pg';
 import { z } from 'zod';
-/** The original scoped transaction owns this exact public selection result.
- * This has no private-key or ordinary permission effect. */
+/** Check the public recovery trust selection in the caller's scoped transaction.
+ * This neither accesses private keys nor changes ordinary permissions. */
 export async function selectIdentityEnvelopeRecoveryTrust(
   client: PoolClient,
   expected: { signerId: string; trustDigest: string; selectionAdmissionVersion: string },

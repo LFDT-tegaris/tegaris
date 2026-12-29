@@ -6,13 +6,49 @@ import { Ajv2020 } from 'ajv/dist/2020.js';
 import { z } from 'zod';
 
 import { canonicalJson, pcCbor1, sha256 } from './digest.js';
+import { installEdges, privacyExplorerModuleId } from '../generated/contracts.js';
 import { ContractError } from './errors.js';
+import { moduleSuccessorManifestSchema } from './module-successor-manifest-schema.js';
 
 /** Runtime release identity; the archived specification manifest remains immutable. */
 export const moduleReleaseCoseContext = Object.freeze({
   purpose: 'openpc:module-release:v1',
   schemaId: 22601,
 });
+
+export const moduleCapabilityId = (moduleId: string) =>
+  `urn:openpc:module-capability:${moduleId.replaceAll('.', '-')}`;
+
+const explorerDependencies = installEdges.filter(({ to }) => to === privacyExplorerModuleId);
+
+function matchesExplorerDependencies(manifest: Manifest): boolean {
+  if (manifest.metadata.id !== privacyExplorerModuleId) return true;
+  return (
+    manifest.capabilities.provided.length === 1 &&
+    manifest.capabilities.provided[0]?.capabilityId ===
+      moduleCapabilityId(privacyExplorerModuleId) &&
+    manifest.dependencies.length === explorerDependencies.length &&
+    manifest.capabilities.required.length === explorerDependencies.length &&
+    explorerDependencies.every(({ from, edgeId }) => {
+      const capabilityId = moduleCapabilityId(from);
+      const dependency = manifest.dependencies.find(
+        (entry) =>
+          entry.edgeId === edgeId &&
+          entry.providerModuleId === from &&
+          entry.capabilityId === capabilityId,
+      );
+      return (
+        dependency !== undefined &&
+        manifest.capabilities.required.some(
+          (required) =>
+            required.providerModuleId === from &&
+            required.capabilityId === capabilityId &&
+            required.version === dependency.version,
+        )
+      );
+    })
+  );
+}
 
 export const moduleReleaseSchemaPreimage =
   'ModuleReleaseV1|schemaId:uint|schemaVersion:text|schemaDigest:sha256|purpose:text|manifestDigest:sha256|artifactDigest:sha256|sbomDigest:sha256|provenanceDigest:sha256|buildReceiptDigest:sha256|configurationDigest:sha256';
@@ -31,6 +67,17 @@ export interface ModuleReleaseBundle {
   readonly coseSign1: Buffer;
 }
 
+/** Internal evidence projected from actual retained bytes by the database owner. */
+export interface RetainedModuleRelease extends Omit<ModuleReleaseBundle, 'artifactBytes'> {
+  readonly artifactDigest: Buffer;
+  readonly artifactLength: number;
+}
+
+export type RetainedModuleReleaseVerifier = (
+  evidence: RetainedModuleRelease,
+  nowMs: number,
+) => VerifiedModuleRelease;
+
 export interface ModuleReleaseSigner {
   readonly publicKeySpkiDer: Buffer;
   readonly state: 'ACTIVE' | 'REVOKED';
@@ -47,6 +94,8 @@ export interface ModuleReleaseTrust {
   readonly capabilityIds: readonly string[];
   readonly executionHostIds: readonly string[];
   readonly signers: readonly ModuleReleaseSigner[];
+  /** Trusted startup capability; never populated from a release/request body. */
+  readonly allowVersionedSuccessors?: boolean;
 }
 
 const digest = z.string().regex(/^sha256:[0-9a-f]{64}$/u);
@@ -146,12 +195,22 @@ function releaseJson(bytes: Buffer): unknown {
 export function moduleReleasePayload(
   bundle: Omit<ModuleReleaseBundle, 'payloadCbor' | 'coseSign1'>,
 ) {
+  return retainedModuleReleasePayload({
+    ...bundle,
+    artifactDigest: createHash('sha256').update(bundle.artifactBytes).digest(),
+    artifactLength: bundle.artifactBytes.length,
+  });
+}
+
+export function retainedModuleReleasePayload(
+  bundle: Omit<RetainedModuleRelease, 'payloadCbor' | 'coseSign1'>,
+): Buffer {
   return pcCbor1({
     ...moduleReleaseCoseContext,
     schemaVersion: '1.0.0',
     schemaDigest: moduleReleaseSchemaDigest,
     manifestDigest: sha256(bundle.manifestBytes),
-    artifactDigest: sha256(bundle.artifactBytes),
+    artifactDigest: bundle.artifactDigest.toString('hex'),
     sbomDigest: sha256(bundle.sbomBytes),
     provenanceDigest: sha256(bundle.provenanceBytes),
     buildReceiptDigest: sha256(bundle.buildReceiptBytes),
@@ -160,9 +219,18 @@ export function moduleReleasePayload(
 }
 
 /** Construct only from deployment trust; request bodies never supply this authority. */
-export function createModuleReleaseVerifier(trust: ModuleReleaseTrust) {
+export function createModuleReleaseVerifiers(trust: ModuleReleaseTrust) {
+  // Only the deterministic encoding is shared. Each release still validates its
+  // actual configuration, signature, current signer status and lifecycle state.
+  let emptyConfiguration: ReturnType<typeof pcCbor1> | undefined;
   const ajv = new Ajv2020({ allErrors: false, strict: true, strictTuples: false });
-  const validate = ajv.compile(structuredClone(trust.manifestSchema));
+  const schemas = new Map([
+    [trust.manifestSchemaDigest, ajv.compile(structuredClone(trust.manifestSchema))],
+  ]);
+  if (trust.allowVersionedSuccessors) {
+    const successor = moduleSuccessorManifestSchema(trust.manifestSchema);
+    schemas.set(successor.digest, ajv.compile(successor.schema));
+  }
   const accepted = structuredClone({
     ...trust,
     signers: trust.signers.map((signer) => ({ ...signer, publicKeySpkiDer: undefined })),
@@ -171,11 +239,12 @@ export function createModuleReleaseVerifier(trust: ModuleReleaseTrust) {
     ...signer,
     publicKeySpkiDer: Buffer.from(signer.publicKeySpkiDer),
   }));
-  return (bundle: ModuleReleaseBundle, nowMs: number): VerifiedModuleRelease => {
+  const verifyRetained: RetainedModuleReleaseVerifier = (bundle, nowMs) => {
     try {
       const document = releaseJson(bundle.manifestBytes);
-      if (!validate(document)) failure();
       const manifest = document as Manifest;
+      const validate = schemas.get(manifest.compatibility?.manifestSchemaDigest);
+      if (!validate || !validate(document) || !matchesExplorerDependencies(manifest)) failure();
       const supply = manifest.supplyChain;
       if (
         !Number.isSafeInteger(nowMs) ||
@@ -183,7 +252,6 @@ export function createModuleReleaseVerifier(trust: ModuleReleaseTrust) {
         !['R1', 'R1_WITH_FUTURE_HOST_EXCLUDED'].includes(manifest.scope.r1Disposition) ||
         !accepted.moduleIds.includes(manifest.metadata.id) ||
         manifest.compatibility.stackLockDigest !== accepted.stackLockDigest ||
-        manifest.compatibility.manifestSchemaDigest !== accepted.manifestSchemaDigest ||
         !manifest.certification.targetProfiles.includes(accepted.targetProfile) ||
         manifest.deployment.r1AdmittedExecutionHostIds.some(
           (host) =>
@@ -214,10 +282,13 @@ export function createModuleReleaseVerifier(trust: ModuleReleaseTrust) {
                 dependency.version === required.version,
             ),
         ) ||
-        bundle.artifactBytes.length === 0 ||
+        !Buffer.isBuffer(bundle.artifactDigest) ||
+        bundle.artifactDigest.length !== 32 ||
+        !Number.isSafeInteger(bundle.artifactLength) ||
+        bundle.artifactLength <= 0 ||
         bundle.sbomBytes.length === 0 ||
         bundle.provenanceBytes.length === 0 ||
-        supply.artifactDigest !== `sha256:${sha256(bundle.artifactBytes)}` ||
+        supply.artifactDigest !== `sha256:${bundle.artifactDigest.toString('hex')}` ||
         supply.sbomDigest !== `sha256:${sha256(bundle.sbomBytes)}` ||
         supply.provenanceDigest !== `sha256:${sha256(bundle.provenanceBytes)}`
       )
@@ -239,7 +310,7 @@ export function createModuleReleaseVerifier(trust: ModuleReleaseTrust) {
       if (manifest.configuration.fields.length !== 0 || canonicalJson(configuration) !== '{}') {
         throw new ContractError('PC-MODULE-7000', 'unsupported module configuration');
       }
-      const payload = moduleReleasePayload(bundle);
+      const payload = retainedModuleReleasePayload(bundle);
       if (!payload.equals(bundle.payloadCbor)) failure();
       const signer = signers.find(
         (candidate) =>
@@ -256,7 +327,7 @@ export function createModuleReleaseVerifier(trust: ModuleReleaseTrust) {
       );
       if (signer === undefined) failure();
       const canonical = pcCbor1(document);
-      const config = pcCbor1(configuration);
+      const config = (emptyConfiguration ??= pcCbor1(configuration));
       return {
         manifest,
         manifestCbor: canonical.bytes,
@@ -265,8 +336,8 @@ export function createModuleReleaseVerifier(trust: ModuleReleaseTrust) {
         sbomDigest: Buffer.from(supply.sbomDigest.slice(7), 'hex'),
         provenanceDigest: Buffer.from(supply.provenanceDigest.slice(7), 'hex'),
         buildReceiptDigest: Buffer.from(sha256(bundle.buildReceiptBytes), 'hex'),
-        configurationCbor: config.bytes,
-        configurationDigest: config.digest,
+        configurationCbor: Buffer.from(config.bytes),
+        configurationDigest: Buffer.from(config.digest),
         payloadCbor: Buffer.from(payload),
         coseSign1: Buffer.from(bundle.coseSign1),
         signerKeyDigest: Buffer.from(sha256(signer.publicKeySpkiDer), 'hex'),
@@ -276,4 +347,21 @@ export function createModuleReleaseVerifier(trust: ModuleReleaseTrust) {
       return failure();
     }
   };
+  return {
+    verifyRetained,
+    verify: (bundle: ModuleReleaseBundle, nowMs: number): VerifiedModuleRelease =>
+      verifyRetained(
+        {
+          ...bundle,
+          artifactDigest: createHash('sha256').update(bundle.artifactBytes).digest(),
+          artifactLength: bundle.artifactBytes.length,
+        },
+        nowMs,
+      ),
+  };
+}
+
+/** Complete artifact bytes remain mandatory for publication and admission. */
+export function createModuleReleaseVerifier(trust: ModuleReleaseTrust) {
+  return createModuleReleaseVerifiers(trust).verify;
 }

@@ -13,11 +13,11 @@ vi.mock('./identity-envelope-rotation-candidate.js', () => ({
   captureIdentityEnvelopeRotationSource: owner.source,
 }));
 vi.mock('./identity-envelope-recovery-rotation.js', () => ({
-  authenticateIdentityEnvelopeRecoveryRotationCreation: owner.creation,
+  createIdentityEnvelopeRecoveryRotation: owner.creation,
 }));
 vi.mock('./identity-envelope-recovery-rotation-prepare.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./identity-envelope-recovery-rotation-prepare.js')>()),
-  resolveIdentityEnvelopeRecoveryDistributedDescriptor: owner.distributed,
+  readIdentityEnvelopeRecoveryDistributedDescriptor: owner.distributed,
 }));
 beforeEach(() => vi.resetAllMocks());
 function fixture() {

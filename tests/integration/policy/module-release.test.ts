@@ -188,7 +188,7 @@ describe('trusted module release admission (TS-MOD-MANIFEST, TS-MOD-DEPENDENCY)'
         publisherKeyId: `sha256:${sha256(publicKey)}`,
         publisherPublicKeySpkiDer: publicKey,
       });
-      // Signature-boundary fixture only. Complete schema/slot certification
+      // Signature-boundary fixture only. Complete C17 schema/slot certification
       // belongs to the manifest owner; these fields cannot admit a UI module.
       const ui = {
         moduleId: binding!.moduleName,
@@ -269,7 +269,7 @@ describe('trusted module release admission (TS-MOD-MANIFEST, TS-MOD-DEPENDENCY)'
       ownerLane: 'LANE-CONTROL',
     });
   });
-  it('verifies the release, bound supply-chain bytes and inert configuration against admitted inputs', () => {
+  it('verifies the release, bound supply-chain bytes and inert configuration without mutating C17', () => {
     const bundle = release();
     const result = createModuleReleaseVerifier(trust())(bundle, 150);
     expect(result.manifest.metadata.id).toBe('pc.foundation.kernel');

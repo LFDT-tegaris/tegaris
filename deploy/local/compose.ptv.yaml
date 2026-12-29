@@ -1,0 +1,16 @@
+# Add to compose.yaml only after provisioning the Participant's PTV inputs.
+services:
+  fact-service:
+    environment:
+      OPENPC_FACT_BRIDGE_CONFIGURATION_FILE: '/ptv/fact-bridge/configuration.json'
+  control-worker:
+    environment:
+      OPENPC_RUNTIME_CONFIGURATION_INPUT_FILE: '/ptv/runtime-configuration.cbor'
+      OPENPC_TARGET_DISPOSITION_CERT_FILE: '/runtime/tls/ads-client-ptv.pem'
+      CONTROL_WORKER_TARGET_CLIENT_CERT_FILE: '/runtime/tls/ads-client-ptv.pem'
+  runtime-target:
+    environment:
+      OPENPC_TARGET_DISPOSITION_CERT_FILE: '/runtime/tls/ads-client-ptv.pem'
+  runtime-envoy:
+    volumes:
+      - './deploy/local/runtime-ads-client-ptv-secret.yaml:/etc/envoy/runtime-ads-client-secret.yaml:ro'

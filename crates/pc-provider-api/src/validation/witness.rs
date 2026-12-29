@@ -341,17 +341,9 @@ fn profile_encoding(value: &ProviderProfileV1) -> Vec<u8> {
     }
     out.push(value.read_retry_budget);
     out.extend_from_slice(&value.timeout_budget_millis.to_be_bytes());
-    out.push(provider_order_lifecycle_tag(value.lifecycle));
-    for evidence in &value.evidence_refs {
-        put(&mut out, evidence.as_bytes());
-    }
-    out
-}
-
-// These v1 encoding tags must remain stable when lifecycle variants are added
-// or reordered. They are independent of Rust's enum discriminants.
-fn provider_order_lifecycle_tag(value: ProfileLifecycle) -> u8 {
-    match value {
+    // V1 tags are independent of Rust enum declaration order. Bounded QA
+    // extends the original eight states without changing their encoded bytes.
+    out.push(match value.lifecycle {
         ProfileLifecycle::Draft => 0,
         ProfileLifecycle::Validated => 1,
         ProfileLifecycle::Qualified => 2,
@@ -361,9 +353,12 @@ fn provider_order_lifecycle_tag(value: ProfileLifecycle) -> u8 {
         ProfileLifecycle::Retired => 6,
         ProfileLifecycle::Uninstalled => 7,
         ProfileLifecycle::BoundedQa => 8,
+    });
+    for evidence in &value.evidence_refs {
+        put(&mut out, evidence.as_bytes());
     }
+    out
 }
-
 fn fnv128(bytes: &[u8]) -> u128 {
     bytes
         .iter()

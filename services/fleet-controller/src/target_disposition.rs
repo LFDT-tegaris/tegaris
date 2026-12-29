@@ -14,38 +14,157 @@ use sqlx::{PgPool, Postgres, Row, Transaction};
 mod restore_custody;
 pub use restore_custody::VerifiedRestoreCustody;
 
-#[path = "target_disposition/expired.rs"]
-mod expired;
-
 #[path = "target_disposition/activation.rs"]
 mod activation;
 #[path = "target_disposition/bootstrap.rs"]
 mod bootstrap;
-#[path = "target_disposition/completion.rs"]
-mod completion;
+mod credential_adoption;
+#[path = "target_disposition/credential_serving.rs"]
+mod credential_serving;
+mod predecessor;
+pub use credential_serving::CredentialServingContinuation;
 #[path = "target_disposition/fact_custody.rs"]
 mod fact_custody;
 #[path = "target_disposition/history.rs"]
 mod history;
-pub use completion::{
-    HistoricalActivationCandidate, HistoricalCompletionClaim, VerifiedHistoricalActivation,
-};
 #[path = "target_disposition/issuance.rs"]
 mod issuance;
 #[path = "target_disposition/unsigned_recovery.rs"]
 mod unsigned_recovery;
-pub use history::HistoricalTargetConfirmation;
+pub use history::{HistoricalAcknowledgedActivation, HistoricalTargetConfirmation};
+#[path = "target_disposition/current_data.rs"]
+mod current_data;
+#[path = "target_disposition/current_data_queries.rs"]
+mod current_data_queries;
+#[path = "target_disposition/data_refresh.rs"]
+mod data_refresh;
+#[path = "target_disposition/data_refresh_settlement.rs"]
+mod data_refresh_settlement;
+pub use data_refresh::{PreparedRefreshSources, RetainedRefreshSources};
 #[path = "target_disposition/diagnostics.rs"]
 mod diagnostics;
+#[path = "target_disposition/policy_scope.rs"]
+mod policy_scope;
 #[path = "target_disposition/readback.rs"]
 mod readback;
 #[path = "target_disposition/restore.rs"]
 mod restore;
 use fact_custody::DispositionSource;
 pub use fact_custody::{OriginalTargetActivation, PreparedRuntimeFacts, TargetFactTrust};
+pub use policy_scope::PolicyActorScope;
 
 type Result<T> = std::result::Result<T, String>;
 pub const TARGET_DISPOSITION_BUSY: &str = "target disposition owner busy";
+/// Definitive owner rejection, distinct from failure to observe the owner.
+pub const TARGET_DISPOSITION_REJECTED: &str = "target disposition owner rejected";
+fn rejected() -> String {
+    TARGET_DISPOSITION_REJECTED.into()
+}
+fn discovery_authority_error(error: sqlx::Error) -> String {
+    match &error {
+        sqlx::Error::Database(db)
+            if db.code().as_deref() == Some("P0001")
+                && db.message().starts_with("DATA-6001-DISCOVERY-") =>
+        {
+            rejected()
+        }
+        _ => unavailable(),
+    }
+}
+
+/// A contention refusal is not an affirmative serving result. Re-read the
+/// authoritative owner in a fresh transaction under one absolute deadline.
+/// All other errors, cancellation and exhausted time remain fail closed.
+async fn bounded_current_source_read<T, F, Fut>(
+    mut read: F,
+    budget: std::time::Duration,
+) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let deadline = tokio::time::Instant::now() + budget;
+    loop {
+        let result = tokio::time::timeout_at(deadline, read())
+            .await
+            .map_err(|_| TARGET_DISPOSITION_BUSY.to_owned())?;
+        match result {
+            Err(error) if error == TARGET_DISPOSITION_BUSY => {
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if left.is_zero() {
+                    return Err(error);
+                }
+                tokio::time::sleep(left.min(std::time::Duration::from_millis(25))).await;
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(error);
+                }
+            }
+            result => return result,
+        }
+    }
+}
+
+#[cfg(test)]
+mod current_source_retry_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[tokio::test]
+    async fn definitely_busy_reads_recheck_then_return_the_authoritative_result() {
+        let count = AtomicUsize::new(0);
+        let result = bounded_current_source_read(
+            || async {
+                if count.fetch_add(1, Ordering::SeqCst) < 2 {
+                    Err(TARGET_DISPOSITION_BUSY.into())
+                } else {
+                    Ok("fresh authoritative result")
+                }
+            },
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, "fresh authoritative result");
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+    }
+    #[tokio::test]
+    async fn denial_expiry_and_unknown_failure_are_never_retried() {
+        for reason in ["withdrawn", "expired", "foreign target", "unavailable"] {
+            let count = AtomicUsize::new(0);
+            let result = bounded_current_source_read(
+                || async {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Err::<(), _>(reason.to_owned())
+                },
+                std::time::Duration::from_secs(1),
+            )
+            .await;
+            assert_eq!(result.unwrap_err(), reason);
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+        }
+    }
+    #[tokio::test]
+    async fn busy_and_stalled_reads_share_one_absolute_deadline() {
+        let began = tokio::time::Instant::now();
+        let count = AtomicUsize::new(0);
+        let result = bounded_current_source_read(
+            || async {
+                count.fetch_add(1, Ordering::SeqCst);
+                Err::<(), _>(TARGET_DISPOSITION_BUSY.into())
+            },
+            std::time::Duration::from_millis(60),
+        )
+        .await;
+        assert_eq!(result.unwrap_err(), TARGET_DISPOSITION_BUSY);
+        assert!(count.load(Ordering::SeqCst) >= 1);
+        assert!(began.elapsed() < std::time::Duration::from_secs(1));
+        let result = bounded_current_source_read(
+            std::future::pending::<Result<()>>,
+            std::time::Duration::from_millis(20),
+        )
+        .await;
+        assert_eq!(result.unwrap_err(), TARGET_DISPOSITION_BUSY);
+    }
+}
 
 /// Only closed diagnostic labels cross into service logs. Database messages,
 /// signed claims and external transport errors are never returned as inputs.
@@ -96,7 +215,19 @@ fn unavailable() -> String {
     "target disposition owner unavailable".into()
 }
 fn database_error(error: sqlx::Error) -> String {
-    if matches!(&error, sqlx::Error::Database(db) if db.code().as_deref() == Some("P0001") && db.message() == "PC-DATA-6007")
+    database_error_at("unspecified", error)
+}
+pub(crate) fn report_database_failure(stage: &'static str, error: &sqlx::Error) {
+    eprintln!(
+        "{}",
+        serde_json::json!({"event":"target_disposition_database_rejected",
+        "phase":stage,"classification":database_error_class(error),
+        "sqlstate":error.as_database_error().and_then(|db|db.code())})
+    );
+}
+fn database_error_at(stage: &'static str, error: sqlx::Error) -> String {
+    report_database_failure(stage, &error);
+    if matches!(&error, sqlx::Error::Database(db) if matches!(db.code().as_deref(),Some("P0001" | "40001")) && db.message() == "PC-DATA-6007")
     {
         TARGET_DISPOSITION_BUSY.into()
     } else {
@@ -168,6 +299,7 @@ pub struct TargetDispositionStore {
     runtime_target_keys: std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
     source_custody: Option<crate::runtime_artifact_source::RuntimeArtifactSourceWorker>,
     identity_runtime_trust: Option<Vec<u8>>,
+    data_refresh_installation: Option<crate::runtime_data_refresh::DataRefreshInstallation>,
     source_diagnostics: std::sync::Mutex<diagnostics::SourceDiagnostics>,
 }
 
@@ -179,6 +311,18 @@ pub struct PendingTargetDisposition {
     worker: String,
 }
 
+// A different predecessor is history only for a cryptographically verified
+// successor activation. All serving reads and same-source reconciliation retain
+// the existing current-source, expiry and concurrency checks.
+fn head_requires_serving_validation(
+    action: Option<&str>,
+    head_source: Option<&serde_json::Value>,
+    successor: Option<&serde_json::Value>,
+) -> bool {
+    matches!(action, Some("Restore" | "ConfirmActivation"))
+        && !(head_source.is_some() && successor.is_some() && head_source != successor)
+}
+
 /// Authenticated readback is only a reconciliation input. `None` means no
 /// disposition has been established, not permission to serve. A present head
 /// without signed delivery is a durable pending withdrawal.
@@ -187,6 +331,8 @@ pub struct CurrentTargetDisposition {
     pub admission_digest: Digest,
     pub signed_delivery: Option<Vec<u8>>,
     pub signed_acknowledgement: Option<Vec<u8>>,
+    pub historical_predecessor:
+        Option<openpc_runtime_agent::target_disposition::HistoricalDataPredecessor>,
 }
 impl PendingTargetDisposition {
     pub fn claims(&self) -> &TargetDispositionDelivery {
@@ -225,6 +371,7 @@ impl TargetDispositionStore {
             runtime_target_keys: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             source_custody: None,
             identity_runtime_trust: None,
+            data_refresh_installation: None,
             source_diagnostics: std::sync::Mutex::new(diagnostics::SourceDiagnostics::default()),
         };
         for (target, key) in target_keys {
@@ -233,6 +380,13 @@ impl TargetDispositionStore {
         Ok(store)
     }
 
+    pub fn with_data_refresh_installation(
+        mut self,
+        installation: crate::runtime_data_refresh::DataRefreshInstallation,
+    ) -> Self {
+        self.data_refresh_installation = Some(installation);
+        self
+    }
     pub fn with_source_custody(
         mut self,
         source: crate::runtime_artifact_source::RuntimeArtifactSourceWorker,
@@ -271,7 +425,7 @@ impl TargetDispositionStore {
         Ok(())
     }
 
-    /// Primary activation receipts use their own runtime-wire key. A
+    /// Original C17 activation receipts use their own runtime-wire key. A
     /// disposition P-256 ACK key is never a substitute for that trust domain.
     pub fn register_host_runtime_target_key(&self, target: &str, key: &[u8]) -> Result<()> {
         if !self
@@ -302,11 +456,14 @@ impl TargetDispositionStore {
 
     async fn context(&self, tx: &mut Transaction<'_, Postgres>) -> Result<()> {
         sqlx::query("select openpc.set_request_context('PARTICIPANT',$1::text::uuid,$2::text::uuid,uuidv7(),'ACT-RUNTIME_CONFIGURATION_GENERATIONS_ACTIVATE_RESOURCE-V1',true)")
-            .bind(&self.participant).bind(&self.privacy).execute(&mut **tx).await.map_err(|_| unavailable())?;
+            .bind(&self.participant).bind(&self.privacy).execute(&mut **tx).await.map_err(|error| {report_database_failure("request_context",&error);unavailable()})?;
         sqlx::query("set local statement_timeout='5s'")
             .execute(&mut **tx)
             .await
-            .map_err(|_| unavailable())?;
+            .map_err(|error| {
+                report_database_failure("statement_timeout", &error);
+                unavailable()
+            })?;
         Ok(())
     }
 
@@ -318,37 +475,68 @@ impl TargetDispositionStore {
         tx: &mut Transaction<'_, Postgres>,
         target: &str,
     ) -> Result<()> {
+        let lock_attempt = uuid::Uuid::now_v7();
+        let started = std::time::Instant::now();
+        let trace = |phase: &str, status: &str| {
+            eprintln!(
+                "{}",
+                serde_json::json!({
+            "event":"target_source_lock_step","lockAttemptId":lock_attempt,"targetId":target,
+            "phase":phase,"status":status,"elapsedMs":started.elapsed().as_millis()})
+            )
+        };
+        let result = async {
+        trace("disposition_owner","START");
         sqlx::query("select openpc.assert_runtime_target_disposition_owner()")
             .execute(&mut **tx)
             .await
             .map_err(database_error)?;
+        trace("disposition_owner","COMPLETE");
+        trace("evidence_lifecycle","START");
         let lifecycle: bool = sqlx::query_scalar("select pg_try_advisory_xact_lock(hashtextextended('evidence-lifecycle:'||openpc.current_participant_id()::text,0))")
             .fetch_one(&mut **tx).await.map_err(database_error)?;
         if !lifecycle {
             return Err(TARGET_DISPOSITION_BUSY.into());
         }
+        trace("evidence_lifecycle","ACQUIRED");
+        trace("cigl_grant_sources","START");
         sqlx::query("select openpc.lock_cigl_grant_sources(true)")
             .execute(&mut **tx)
             .await
             .map_err(database_error)?;
+        trace("cigl_grant_sources","ACQUIRED");
         // Derive scope from the database's typed request context, exactly as
         // the SQL owner does; alternate textual UUID spellings get no new key.
-        for query in [
+        for (index,query) in [
             "select pg_try_advisory_xact_lock_shared(hashtextextended('module-admission:'||openpc.current_participant_id()::text||':'||openpc.current_privacy_domain_id()::text,0)) where $1::text::uuid is not null",
             "select pg_try_advisory_xact_lock_shared(hashtextextended('openpc-policy-generations:'||openpc.current_participant_id()::text||':'||openpc.current_privacy_domain_id()::text,0)) where $1::text::uuid is not null",
             "select pg_try_advisory_xact_lock(hashtextextended('evidence-lifecycle:'||openpc.current_participant_id()::text,0)) where $1::text::uuid is not null",
             "select pg_try_advisory_xact_lock(hashtextextended('runtime-target-disposition:'||openpc.current_participant_id()::text||':'||openpc.current_privacy_domain_id()::text||':'||($1::text::uuid)::text,0))",
-        ] {
+        ].into_iter().enumerate() {
+            let phase = ["module_admission","policy_generation","evidence_lifecycle_recheck","target_disposition"][index];
+            trace(phase,"START");
             let acquired: bool = sqlx::query_scalar(query)
                 .bind(target)
                 .fetch_one(&mut **tx)
                 .await
                 .map_err(database_error)?;
             if !acquired {
+                trace(phase,"BUSY");
                 return Err(TARGET_DISPOSITION_BUSY.into());
             }
+            trace(phase,"ACQUIRED");
         }
         Ok(())
+        }.await;
+        trace(
+            "source_roots",
+            if result.is_ok() {
+                "HELD_UNTIL_TRANSACTION_END"
+            } else {
+                "FAILED"
+            },
+        );
+        result
     }
 
     pub async fn current(
@@ -365,41 +553,51 @@ impl TargetDispositionStore {
         &self,
         peer: &crate::TargetIdentity,
     ) -> Result<Option<CurrentTargetDisposition>> {
-        for attempt in 0..5 {
-            let mut tx = self.pool.begin().await.map_err(|_| unavailable())?;
-            match self.current_for_installed_peer_in(&mut tx, peer).await {
-                Ok(current) => {
-                    // A failed commit is unknown; never retry it.
-                    tx.commit().await.map_err(|_| unavailable())?;
-                    return Ok(current);
-                }
-                Err(error) => {
-                    if !retry_current_read_after_rollback(tx, &error, attempt).await? {
-                        return Err(error);
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(10 * 3_u64.pow(attempt)))
-                        .await;
-                }
-            }
-        }
-        Err(unavailable())
+        self.read_current_head(peer, None).await
     }
 
-    // Every attempt rechecks current Identity, source custody and the latest
-    // disposition head. This transaction neither admits nor signs a delivery.
-    async fn current_for_installed_peer_in(
+    /// Only activation, after verifying original signed effect custody, may read
+    /// a different predecessor as history. This does not admit serving or sign.
+    /// The successor still passes current-source admission in its own transaction.
+    async fn current_for_activation_confirmation(
         &self,
-        tx: &mut Transaction<'_, Postgres>,
         peer: &crate::TargetIdentity,
+        successor: &pc_runtime_types::target_disposition::TargetDispositionSource,
     ) -> Result<Option<CurrentTargetDisposition>> {
-        self.context(tx).await?;
+        successor.validate().map_err(|_| unavailable())?;
+        let successor = serde_json::to_value(successor).map_err(|_| unavailable())?;
+        self.read_current_head(peer, Some(&successor)).await
+    }
+
+    async fn read_current_head(
+        &self,
+        peer: &crate::TargetIdentity,
+        successor: Option<&serde_json::Value>,
+    ) -> Result<Option<CurrentTargetDisposition>> {
+        // This remains below the target's existing five-second read window.
+        bounded_current_source_read(
+            || self.read_current_head_once(peer, successor),
+            std::time::Duration::from_secs(4),
+        )
+        .await
+    }
+
+    async fn read_current_head_once(
+        &self,
+        peer: &crate::TargetIdentity,
+        successor: Option<&serde_json::Value>,
+    ) -> Result<Option<CurrentTargetDisposition>> {
+        let prepared_data = self.prepare_current_data(peer, successor).await?;
+        let mut held_data = None;
+        let mut tx = self.pool.begin().await.map_err(|_| unavailable())?;
+        self.context(&mut tx).await?;
         sqlx::query("select openpc.assert_runtime_target_disposition_owner()")
-            .execute(&mut **tx)
+            .execute(&mut *tx)
             .await
             .map_err(|_| unavailable())?;
         // This is a fresh real authority read on every request, including after
         // a target has restored its entire old journal and local revision floor.
-        let current_identity = self.bootstrap_identity(tx, peer).await?;
+        let current_identity = self.bootstrap_identity(&mut tx, peer).await?;
         let row = sqlx::query(r#"select a.revision::text,a.admission_digest,a.binding,a.restoration_proof,a.activation_proof,d.signed_delivery,k.signed_acknowledgement
           from control.runtime_target_disposition_admission a
           left join control.runtime_target_disposition_delivery d on d.participant_id=a.participant_id
@@ -408,11 +606,11 @@ impl TargetDispositionStore {
            and k.privacy_domain_id=d.privacy_domain_id and k.runtime_target_id=d.runtime_target_id and k.delivery_digest=d.delivery_digest
           where a.participant_id=openpc.current_participant_id() and a.privacy_domain_id=openpc.current_privacy_domain_id()
            and a.runtime_target_id=$1::text::uuid order by a.revision desc limit 1"#)
-            .bind(&peer.target_id).fetch_optional(&mut **tx).await.map_err(|_| unavailable())?;
+            .bind(&peer.target_id).fetch_optional(&mut *tx).await.map_err(|_| unavailable())?;
         if let Some(row) = &row {
             let binding: serde_json::Value = row.try_get("binding").map_err(|_| unavailable())?;
             let action = binding.get("action").and_then(|v| v.as_str());
-            if matches!(action, Some("Restore" | "ConfirmActivation")) {
+            if head_requires_serving_validation(action, binding.get("source"), successor) {
                 let proof: Option<serde_json::Value> = row
                     .try_get(if action == Some("Restore") {
                         "restoration_proof"
@@ -420,22 +618,39 @@ impl TargetDispositionStore {
                         "activation_proof"
                     })
                     .map_err(|_| unavailable())?;
-                self.lock_current_sources(
-                    tx,
-                    &peer.target_id,
-                    binding.get("source").ok_or_else(unavailable)?,
-                    &proof.ok_or_else(unavailable)?,
-                    if action == Some("Restore") {
-                        "RESTORE"
-                    } else {
-                        "CONFIRM"
-                    },
-                )
-                .await?;
+                if let Some(data) = &prepared_data {
+                    held_data = Some(data.retain(self, &mut tx, &binding).await?);
+                } else {
+                    if let Some(current) =
+                        current_data_queries::serving_data_head(&mut tx, &peer.target_id).await?
+                    {
+                        if head_requires_serving_validation(
+                            current.get("action").and_then(|v| v.as_str()),
+                            current.get("source"),
+                            successor,
+                        ) {
+                            // Activation may have completed after preflight; retry a
+                            // new preparation instead of trusting the older proof.
+                            return Err(TARGET_DISPOSITION_BUSY.into());
+                        }
+                    }
+                    self.lock_current_sources(
+                        &mut tx,
+                        &peer.target_id,
+                        binding.get("source").ok_or_else(unavailable)?,
+                        &proof.ok_or_else(unavailable)?,
+                        if action == Some("Restore") {
+                            "RESTORE"
+                        } else {
+                            "CONFIRM"
+                        },
+                    )
+                    .await?;
+                }
                 // Source locks precede the target head fence. Re-read after
                 // acquiring it; an intervening withdrawal always wins.
                 let latest: String = sqlx::query_scalar("select admission_digest from control.runtime_target_disposition_admission where participant_id=openpc.current_participant_id() and privacy_domain_id=openpc.current_privacy_domain_id() and runtime_target_id=$1::text::uuid order by revision desc limit 1")
-                    .bind(&peer.target_id).fetch_one(&mut **tx).await.map_err(|_| unavailable())?;
+                    .bind(&peer.target_id).fetch_one(&mut *tx).await.map_err(|_| unavailable())?;
                 if latest
                     != row
                         .try_get::<String, _>("admission_digest")
@@ -445,62 +660,57 @@ impl TargetDispositionStore {
                 }
             }
         }
-        let mut historical_unsigned = false;
-        if let Some(row) = &row {
-            let binding: serde_json::Value = row.try_get("binding").map_err(|_| unavailable())?;
-            let identity: pc_runtime_types::target_disposition::TargetDispositionIdentity =
-                serde_json::from_value(binding.get("target").cloned().ok_or_else(unavailable)?)
-                    .map_err(|_| unavailable())?;
-            if identity != current_identity {
-                let delivery: Option<Vec<u8>> =
-                    row.try_get("signed_delivery").map_err(|_| unavailable())?;
-                let acknowledgement: Option<Vec<u8>> = row
-                    .try_get("signed_acknowledgement")
-                    .map_err(|_| unavailable())?;
-                if binding.get("action").and_then(|v| v.as_str()) != Some("Withdraw")
-                    || delivery.is_some()
-                    || acknowledgement.is_some()
-                {
-                    return Err(unavailable());
-                }
-                let (transition, _) = self.expired_credential_binding_in(tx, peer).await?;
-                if transition.target != current_identity
-                    || transition.credential_predecessor.as_ref() != Some(&identity)
-                    || serde_json::to_value(&transition.source).map_err(|_| unavailable())?
-                        != binding["source"]
-                {
-                    return Err(unavailable());
-                }
-                historical_unsigned = true;
+        let historical_predecessor = if let Some(row) = &row {
+            if row
+                .try_get::<Option<Vec<u8>>, _>("signed_acknowledgement")
+                .map_err(database_error)?
+                .is_none()
+            {
+                self.historical_predecessor(
+                    &mut tx,
+                    &row.try_get("binding").map_err(database_error)?,
+                )
+                .await?
+            } else {
+                None
             }
-        }
+        } else {
+            None
+        };
         let result = row
             .map(|row| -> Result<CurrentTargetDisposition> {
-                let binding: serde_json::Value =
-                    row.try_get("binding").map_err(|_| unavailable())?;
+                let binding: serde_json::Value = row.try_get("binding").map_err(|_| rejected())?;
                 let identity: pc_runtime_types::target_disposition::TargetDispositionIdentity =
-                    serde_json::from_value(binding.get("target").cloned().ok_or_else(unavailable)?)
-                        .map_err(|_| unavailable())?;
+                    serde_json::from_value(binding.get("target").cloned().ok_or_else(rejected)?)
+                        .map_err(|_| rejected())?;
                 // A retained signature under withdrawn/reassigned credentials
                 // is historical custody, never a current serving instruction.
-                if identity != current_identity && !historical_unsigned {
-                    return Err(unavailable());
+                if identity != current_identity {
+                    return Err(rejected());
                 }
-                let revision: String = row.try_get("revision").map_err(|_| unavailable())?;
-                let digest: String = row.try_get("admission_digest").map_err(|_| unavailable())?;
+                let revision: String = row.try_get("revision").map_err(|_| rejected())?;
+                let digest: String = row.try_get("admission_digest").map_err(|_| rejected())?;
                 Ok(CurrentTargetDisposition {
-                    revision: revision.parse().map_err(|_| unavailable())?,
+                    historical_predecessor,
+                    revision: revision.parse().map_err(|_| rejected())?,
                     admission_digest: Digest::parse(
-                        digest.strip_prefix("sha256:").ok_or_else(unavailable)?,
+                        digest.strip_prefix("sha256:").ok_or_else(rejected)?,
                     )
-                    .map_err(|_| unavailable())?,
-                    signed_delivery: row.try_get("signed_delivery").map_err(|_| unavailable())?,
+                    .map_err(|_| rejected())?,
+                    signed_delivery: row.try_get("signed_delivery").map_err(|_| rejected())?,
                     signed_acknowledgement: row
                         .try_get("signed_acknowledgement")
-                        .map_err(|_| unavailable())?,
+                        .map_err(|_| rejected())?,
                 })
             })
             .transpose()?;
+        if let Some(held) = &mut held_data {
+            held.revalidate().await?;
+        }
+        tx.commit().await.map_err(|_| unavailable())?;
+        if let Some(held) = held_data {
+            held.release().await?;
+        }
         Ok(result)
     }
 
@@ -539,7 +749,7 @@ impl TargetDispositionStore {
         let mut tx = self.pool.begin().await.map_err(|_| unavailable())?;
         self.context(&mut tx).await?;
         let previous: String = sqlx::query_scalar(r#"select coalesce((select case
-          when binding->>'action'='Withdraw' and ((not $3 and binding->'cause'->>'kind' in ('Activation','UnsignedWithdrawalRecovery')
+          when binding->>'action'='Withdraw' and ((not $3 and binding->'cause'->>'kind' in ('Activation','UnsignedWithdrawalRecovery','UndeliveredConfirmationRecovery')
            and binding->'cause'->>'work_id'=$2) or ($3 and binding->'cause'->>'kind'='Dependency'
            and binding->'cause'->>'owner'='Platform' and binding->'cause'->>'resource_id'=$2)) then revision-1 else revision end
           from control.runtime_target_disposition_admission
@@ -641,13 +851,28 @@ impl TargetDispositionStore {
         previous_revision: u64,
         platform: bool,
     ) -> Result<PendingTargetDisposition> {
-        let mut tx = self.pool.begin().await.map_err(|_| unavailable())?;
-        self.context(&mut tx).await?;
-        // The same authoritative target fence serializes the prior read and
-        // INSERT. An unlocked absence check cannot establish first issuance.
-        self.lock_fact_disposition_roots(&mut tx, target).await?;
+        // Retry only definitely pre-admission contention. Each refused attempt
+        // drops its actual transaction before reacquiring every source fence.
+        // Never retry admission, commit, signing or delivery with this helper.
+        let mut tx = bounded_current_source_read(
+            || async {
+                let mut tx = self.pool.begin().await.map_err(|_| unavailable())?;
+                self.context(&mut tx).await?;
+                self.lock_fact_disposition_roots(&mut tx, target).await?;
+                Ok(tx)
+            },
+            std::time::Duration::from_secs(4),
+        )
+        .await?;
         if !platform {
+            // Keep the owner's selective admission and delivery joins first
+            // when it checks whether a confirmation was never delivered.
+            sqlx::query("set local join_collapse_limit=1")
+                .execute(&mut *tx)
+                .await
+                .map_err(|error| withdrawal_database_error("admission_planner", error))?;
             self.verify_unsigned_recovery(&mut tx, target).await?;
+            self.verify_undelivered_confirmation_recovery(&mut tx, target).await?;
         }
         let prior_revision: Option<String> = sqlx::query_scalar("select a.revision::text from control.runtime_target_disposition_admission a where participant_id=openpc.current_participant_id() and privacy_domain_id=openpc.current_privacy_domain_id() and runtime_target_id=$1::text::uuid order by a.revision desc limit 1")
             .bind(target).fetch_optional(&mut *tx).await.map_err(|error| withdrawal_database_error("prior_revision", error))?;
@@ -771,42 +996,6 @@ impl TargetDispositionStore {
                 }
             }
         };
-        // Expired-effect denial has its own short operator authority. Check
-        // it after all source locks and immediately before consuming NEW.
-        let operator= pending.claims.action==pc_runtime_types::target_disposition::TargetDispositionAction::Withdraw
-            && (matches!(&pending.claims.cause,pc_runtime_types::target_disposition::TargetDispositionCause::ExpiredObservedDenialHandover {..}
-                |pc_runtime_types::target_disposition::TargetDispositionCause::ExpiredObservedCredentialDenialHandover {..})
-                || matches!(&pending.claims.cause,pc_runtime_types::target_disposition::TargetDispositionCause::Activation {
-                    work_id,execution_attempt_id:Some(_),..} if work_id==&pending.claims.source.original_work_id));
-        let window: Result<()> = async {
-            if !operator {
-                return Ok(());
-            }
-            let valid: bool = sqlx::query_scalar(
-                "select openpc.expired_operator_issuance_window_matches($1::text::uuid,$2,$3,$4)",
-            )
-            .bind(&pending.claims.target.target_id)
-            .bind(i64::try_from(pending.claims.revision).map_err(|_| unavailable())?)
-            .bind(format!(
-                "sha256:{}",
-                pending.claims.committed_admission_digest.as_str()
-            ))
-            .bind(&pending.worker)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|_| unavailable())?;
-            if !valid {
-                return Err(unavailable());
-            }
-            Ok(())
-        }
-        .await;
-        if let Err(error) = window {
-            if tx.rollback().await.is_err() {
-                return Err(format!("{error}; denial signing rollback unconfirmed"));
-            }
-            return Err(error);
-        }
         let bytes = permit
             .sign(&self.control_signer)
             .inspect_err(|error| withdrawal_stage_failure("signer", &pending.claims, error))?;
@@ -842,8 +1031,8 @@ impl TargetDispositionStore {
             .bind(&peer.target_id).bind(format!("sha256:{}",delivery_digest.as_str()))
             .fetch_one(&mut *tx).await.map_err(|_| unavailable())?;
         let claims: TargetDispositionDelivery =
-            serde_json::from_value(row.try_get("claims").map_err(|_| unavailable())?)
-                .map_err(|_| unavailable())?;
+            serde_json::from_value(row.try_get("claims").map_err(|_| rejected())?)
+                .map_err(|_| rejected())?;
         let delivery: Vec<u8> = row.try_get("signed_delivery").map_err(|_| unavailable())?;
         if claims.target.participant_id != self.participant
             || claims.target.privacy_domain_id != self.privacy
@@ -851,7 +1040,7 @@ impl TargetDispositionStore {
             || claims.target.certificate_digest != peer.certificate_fingerprint
             || Digest::of(&delivery) != *delivery_digest
         {
-            return Err(unavailable());
+            return Err(rejected());
         }
         let target_key = self
             .target_keys
@@ -868,10 +1057,10 @@ impl TargetDispositionStore {
         .map_err(|_| unavailable())?;
         let verified = verifier
             .verify_delivery(&delivery, &claims.source)
-            .map_err(|_| unavailable())?;
+            .map_err(|_| rejected())?;
         verifier
             .verify_acknowledgement(acknowledgement, &verified)
-            .map_err(|_| unavailable())?;
+            .map_err(|_| rejected())?;
         tx.rollback().await.map_err(|_| unavailable())?;
         self.commit("ACK", acknowledgement).await
     }
@@ -927,19 +1116,6 @@ fn bridge_mac(key: &[u8; 32], kind: &str, wire: &[u8], nonce: &[u8; 32]) -> Resu
     mac.update(nonce);
     Ok(mac.finalize().into_bytes().to_vec())
 }
-
-async fn retry_current_read_after_rollback(
-    tx: Transaction<'_, Postgres>,
-    error: &str,
-    attempt: u32,
-) -> Result<bool> {
-    tx.rollback().await.map_err(|_| unavailable())?;
-    Ok(error == TARGET_DISPOSITION_BUSY && attempt < 4)
-}
-
-#[cfg(test)]
-#[path = "target_disposition/current_read_tests.rs"]
-mod current_read_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1098,5 +1274,44 @@ mod tests {
             bridge_mac(&[32; 32], "DELIVERY", b"original", &[2; 32]).unwrap()
         );
         assert!(bridge_mac(&[32; 32], "RESTORE", b"original", &[1; 32]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod activation_head_tests {
+    use super::head_requires_serving_validation;
+    use serde_json::json;
+
+    #[test]
+    fn predecessor_history_never_relaxes_serving_or_same_source_replay() {
+        let predecessor = json!({"capsule_digest":"original"});
+        let successor = json!({"capsule_digest":"successor"});
+        for action in ["Restore", "ConfirmActivation"] {
+            assert!(head_requires_serving_validation(
+                Some(action),
+                Some(&predecessor),
+                None
+            ));
+            assert!(head_requires_serving_validation(
+                Some(action),
+                Some(&successor),
+                Some(&successor)
+            ));
+            assert!(head_requires_serving_validation(
+                Some(action),
+                None,
+                Some(&successor)
+            ));
+            assert!(!head_requires_serving_validation(
+                Some(action),
+                Some(&predecessor),
+                Some(&successor)
+            ));
+        }
+        assert!(!head_requires_serving_validation(
+            Some("Withdraw"),
+            Some(&predecessor),
+            Some(&successor)
+        ));
     }
 }

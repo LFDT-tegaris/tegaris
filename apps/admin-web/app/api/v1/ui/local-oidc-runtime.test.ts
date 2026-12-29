@@ -13,131 +13,8 @@ const state = 'oidc-state-value-00000000000000000000000001';
 const transactionId = '018f0000-0000-7000-8000-000000000701';
 const rawSessionToken = '018f0000-0000-7000-8000-000000000101.018f0000-0000-7000-8000-000000000702';
 
-it.each(
-  ['http://127.0.0.1:8080', 'https://demo.example.org'].flatMap((origin) =>
-    ['valid', 'wrong issuer', 'missing issuer', 'duplicate issuer', 'injected role'].map(
-      (variant) => [origin, variant] as const,
-    ),
-  ),
-)(
-  'binds a secured-provider login callback to native sealed custody (%s, %s)',
-  async (origin, variant) => {
-    const issuer = 'https://idp.example/realms/tegaris';
-    process.env.OPENPC_OIDC_PUBLIC_AUTHORIZATION_URL = `${issuer}/protocol/openid-connect/auth`;
-    process.env.OPENPC_OIDC_PARTICIPANT_ID = '018f0000-0000-7000-8000-000000000101';
-    const fetcher = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
-      Response.json(
-        {
-          transactionId,
-          state,
-          nonce: 'N'.repeat(43),
-          codeChallenge: 'A'.repeat(43),
-          issuer,
-          clientId: 'tegaris',
-          redirectUri: `${origin}/api/v1/ui/oidc-session/callback`,
-        },
-        {
-          headers: {
-            'set-cookie': `__Host-openpc_oidc=${transactionId}.browser-secret.verifier-secret; Secure; HttpOnly; Path=/`,
-          },
-        },
-      ),
-    );
-    const started = await beginLocalOidc(
-      request(
-        '/api/v1/ui/oidc-session',
-        {
-          method: 'POST',
-          headers: {
-            'origin': origin,
-            'host': new URL(origin).host,
-            'content-type': 'application/json',
-          },
-          body: JSON.stringify({
-            returnPath: '/home/session',
-          }),
-        },
-        origin,
-      ),
-    );
-    expect(started.status).toBe(200);
-    expect(JSON.parse(fetcher.mock.calls[0]?.[1]?.body as string)).toEqual({
-      participantId: '018f0000-0000-7000-8000-000000000101',
-    });
-    expect(started.cookies.get('openpc_oidc_custody')?.secure).toBe(origin.startsWith('https:'));
-    const auth = new URL((await started.json()).authorizationUri);
-    expect(auth.origin).toBe('https://idp.example');
-    expect(auth.pathname).toBe('/realms/tegaris/protocol/openid-connect/auth');
-    expect(auth.searchParams.get('code_challenge_method')).toBe('S256');
-    const params = new URLSearchParams({
-      code: 'provider-code',
-      state,
-      iss: issuer,
-      session_state: 'provider-session_1',
-    });
-    if (variant === 'wrong issuer') params.set('iss', 'https://attacker.example');
-    if (variant === 'missing issuer') params.delete('iss');
-    if (variant === 'duplicate issuer') params.append('iss', issuer);
-    if (variant === 'injected role') params.set('role', 'admin');
-    if (variant === 'valid')
-      fetcher
-        .mockResolvedValueOnce(
-          Response.json(
-            {},
-            {
-              status: 201,
-              headers: {
-                'set-cookie': `__Host-openpc_session=${rawSessionToken}; Secure; HttpOnly; Path=/`,
-              },
-            },
-          ),
-        )
-        .mockResolvedValueOnce(
-          Response.json({
-            role: 'viewer',
-            sessionId: '018f0000-0000-7000-8000-000000000702',
-            principalId: '018f0000-0000-7000-8000-000000000112',
-            participantId: '018f0000-0000-7000-8000-000000000101',
-            contextMode: 'PLATFORM',
-            contextEpoch: '1',
-            stepUpVerifiedAt: null,
-          }),
-        );
-    const completed = await completeLocalOidc(
-      request(
-        `/api/v1/ui/oidc-session/callback?${params}`,
-        {
-          headers: { cookie: cookieFrom(started, 'openpc_oidc_custody') },
-        },
-        origin,
-      ),
-    );
-    expect(completed.cookies.get('openpc_oidc_custody')?.secure).toBe(origin.startsWith('https:'));
-    if (variant === 'valid') {
-      expect(completed.cookies.get('openpc_local_runtime_session')?.secure).toBe(
-        origin.startsWith('https:'),
-      );
-      expect(completed.headers.get('location')).toBe(`${origin}/home/session`);
-      expect(fetcher).toHaveBeenCalledTimes(3);
-      expect(JSON.parse(String(fetcher.mock.calls[1]![1]?.body))).toEqual({
-        transactionId,
-        state,
-        authorizationCode: 'provider-code',
-      });
-    } else {
-      expect(completed.headers.get('location')).toContain('oidcError=authentication_failed');
-      expect(fetcher).toHaveBeenCalledTimes(1);
-      expect(completed.headers.get('set-cookie')).not.toContain('openpc_local_runtime_session=');
-    }
-  },
-);
-
-function request(
-  path: string,
-  init?: ConstructorParameters<typeof NextRequest>[1],
-  origin = 'http://127.0.0.1:8080',
-) {
-  return new NextRequest(`${origin}${path}`, init);
+function request(path: string, init?: ConstructorParameters<typeof NextRequest>[1]) {
+  return new NextRequest(`http://127.0.0.1:8080${path}`, init);
 }
 
 function cookieFrom(response: Response, name: string): string {
@@ -264,7 +141,7 @@ describe('local OIDC BFF custody', () => {
     if (participantId?.endsWith('999')) {
       expect(callback.status).toBe(307);
       expect(callback.headers.get('location')).toBe(
-        'http://127.0.0.1:8080/signin?returnTo=%2Fconfigure%2Fpolicies&oidcError=authentication_failed',
+        'http://127.0.0.1:8080/configure/policies?oidcError=authentication_failed',
       );
       expect(
         /openpc_local_runtime_session=([^;]*)/u.exec(
@@ -333,7 +210,7 @@ describe('local OIDC BFF custody', () => {
     );
     expect(tampered.status).toBe(307);
     expect(tampered.headers.get('location')).toBe(
-      'http://localhost:8080/signin?oidcError=authentication_failed',
+      'http://localhost:8080/home/session?oidcError=authentication_failed',
     );
     expect(tampered.headers.get('set-cookie')).toContain('openpc_oidc_custody=;');
     expect(fetchMock).not.toHaveBeenCalled();

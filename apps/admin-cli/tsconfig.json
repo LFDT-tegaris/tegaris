@@ -3,6 +3,7 @@
   "compilerOptions": {
     "noEmit": true,
     "module": "ESNext",
+    "jsx": "react-jsx",
     "moduleResolution": "Bundler",
     "types": ["node", "vitest/globals"]
   },

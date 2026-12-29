@@ -59,7 +59,7 @@ describe('frozen module contract projection', () => {
     expect(targetProfiles.items).toBe(false);
     expect(targetProfiles.prefixItems).toHaveLength(5);
 
-    // The authenticated schema closes this tuple with `items: false` but
+    // The authenticated C17 schema closes this tuple with `items: false` but
     // intentionally omits redundant min/max bounds. Keep every other AJV
     // strictness check while accepting that valid Draft 2020-12 tuple form.
     const ajv = new Ajv2020({ allErrors: true, strict: true, strictTuples: false });

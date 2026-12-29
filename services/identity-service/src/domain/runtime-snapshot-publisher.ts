@@ -1,5 +1,33 @@
+import {
+  readExplorerWalletPublication,
+  type ApprovedExplorerPublication,
+} from '../explorer/wallet-publication.js';
+import {
+  runtimeSnapshotLifetimeMs,
+  workloadAssertionLifetimeMs,
+} from './runtime-snapshot-lifetime.js';
+import { lockPublicationTarget } from '../db/runtime-publication/locks.js';
+import {
+  advanceScopeVersion,
+  ensureActorSets,
+  insertPublication,
+  insertPublicationContent,
+  writePublicationHead,
+  insertPublicationProfile,
+} from '../db/runtime-publication/writes.js';
+import {
+  readPublishedTargets,
+  readActorSets,
+  readPublicationClock,
+  readReusableHead,
+} from '../db/runtime-publication/reads.js';
 import { createHash } from 'node:crypto';
+import {
+  localQaDurationMultiplier,
+  type LocalQaDurationEnvironment,
+} from '../../../../packages/security-kernel/src/local-qa-duration-profile.js';
 import type { Pool, PoolClient } from 'pg';
+import { humanWalletRpcRuntimePolicy } from './wallet-rpc-policy.js';
 import {
   encodeIdentityAuthorityScope,
   encodeIdentityAuthorityVector,
@@ -9,6 +37,10 @@ import {
   identitySemanticDigest,
   identityWorkloadRuntimeBindings,
   identityRuntimeContextBindings,
+  runtimeIdentityProfile,
+  runtimeIdentityProfiles,
+  runtimeIdentityProfileRegistryDigest,
+  humanWalletAuthenticationProfile,
   type IdentityAuthorityEntry,
   type IdentityRuntimeAuthorityProfile,
   type IdentitySnapshotActor,
@@ -17,6 +49,17 @@ import type { IdentityRuntimeCryptoAdapter } from './identity-runtime-crypto.js'
 import { identityActorKeyDigest } from './identity-runtime-authorization.js';
 import { localOperationId } from './local-operation-id.js';
 import { lockAuthorityFence } from '../db/authority-fence.js';
+import {
+  fenceBoundAuthorities,
+  revalidateBoundAuthorities,
+  type BoundAuthority,
+} from '../db/authority-fence.js';
+import { assertPublicationSessionCurrent } from '../db/runtime-publication/reads.js';
+import { authorizeFoundationPolicy } from './foundation-policy-authorization.js';
+import type {
+  PolicyAuthorizationContext,
+  PolicyAuthorizationRequest,
+} from './policy-authorization.js';
 import { runScopedTransaction } from '../db/scoped-transaction.js';
 import {
   readRuntimeAuthorityGraph,
@@ -52,7 +95,7 @@ interface Content {
   readonly ordinal: number;
 }
 const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest();
-const workloadMask = [1, 1, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1] as const;
+const workloadMask = runtimeIdentityProfiles.workload.mask;
 
 /** Sole SQL publication owner. The signing configuration is service-owned;
  * request data selects a target/privacy context and cannot supply authority. */
@@ -65,16 +108,25 @@ export class RuntimeSnapshotPublisher {
       readonly state: SourceValue;
     },
     private readonly snapshotLifetimeMs = 60_000,
+    durationEnvironment: LocalQaDurationEnvironment &
+      Parameters<typeof workloadAssertionLifetimeMs>[0] = {},
+    private readonly assertionLifetimeMs = workloadAssertionLifetimeMs(durationEnvironment),
+    private readonly resolveExplorerPublication?: () => ApprovedExplorerPublication | undefined,
   ) {
     if (
       !Number.isInteger(snapshotLifetimeMs) ||
       snapshotLifetimeMs < 60_000 ||
-      snapshotLifetimeMs > 3_600_000
+      snapshotLifetimeMs >
+        (durationEnvironment.OPENPC_TEST_TTL_OVERRIDES === '1'
+          ? runtimeSnapshotLifetimeMs(durationEnvironment)
+          : 3_600_000 * localQaDurationMultiplier(durationEnvironment))
     )
       throw new Error('Invalid runtime snapshot lifetime');
     if (
       profile.profileId !== 'pc.identity.r1.workload-mtls' ||
       profile.profileVersion !== 1n ||
+      profile.profileClass !== 1 ||
+      profile.highValueActionId !== undefined ||
       profile.applicability.length !== 12 ||
       profile.applicability.some((v, i) => v !== workloadMask[i])
     )
@@ -89,18 +141,13 @@ export class RuntimeSnapshotPublisher {
     state: SourceValue,
   ): Promise<IdentityAuthorityEntry> {
     const scope = encodeIdentityAuthorityScope(domainCode, tuple);
-    const result = await client.query<{ version: string; scope_cbor: Buffer }>(
-      `insert into control.identity_runtime_authority_scope
-         (participant_id,domain_code,scope_digest,scope_cbor,source_state_digest,version)
-       values ($1,$2,$3,$4,$5,1)
-       on conflict (participant_id,domain_code,scope_digest) do update
-         set source_state_digest=excluded.source_state_digest,
-             version=case when identity_runtime_authority_scope.source_state_digest=excluded.source_state_digest
-               then identity_runtime_authority_scope.version else identity_runtime_authority_scope.version+1 end,
-             updated_at=clock_timestamp()
-       returning version::text,scope_cbor`,
-      [participantId, domainCode, scope.digest, scope.payload, sourceDigest(state)],
-    );
+    const result = await advanceScopeVersion(client, [
+      participantId,
+      domainCode,
+      scope.digest,
+      scope.payload,
+      sourceDigest(state),
+    ]);
     const row = result.rows[0];
     if (row === undefined || !row.scope_cbor.equals(scope.payload))
       throw new Error('Authority scope conflict');
@@ -143,8 +190,8 @@ export class RuntimeSnapshotPublisher {
       publicKeyDigest: Buffer.from(subject.keyId.slice(7), 'hex'),
     });
     // The reusable snapshot may have a local QA lifetime. A request assertion
-    // remains within PDS's 60-second limit and all shorter source bounds.
-    const assertionExpiry = publication.issuedAtNs + 60_000_000_000n;
+    // uses its independent configured limit and all shorter signed source bounds.
+    const assertionExpiry = publication.issuedAtNs + BigInt(this.assertionLifetimeMs) * 1_000_000n;
     const assertionExpiresAtNs =
       publication.expiresAtNs < assertionExpiry ? publication.expiresAtNs : assertionExpiry;
     const assertion = encodeIdentityAuthContextAssertionPayload({
@@ -190,6 +237,44 @@ export class RuntimeSnapshotPublisher {
     };
   }
 
+  async prepareForAdministrator(
+    client: PoolClient,
+    participantId: string,
+    context: RuntimePublicationContext,
+    authority: BoundAuthority,
+    foundation: {
+      authorization: PolicyAuthorizationContext;
+      request: PolicyAuthorizationRequest;
+      trustKeyFile: string;
+    },
+  ) {
+    await lockAuthorityFence(client, participantId, {
+      participant: [{ id: participantId, write: true }],
+    });
+    const held = await fenceBoundAuthorities(client, participantId, [authority]);
+    const assertCurrent = async () => {
+      await assertPublicationSessionCurrent(client, [
+        participantId,
+        context.privacyDomainId,
+        authority.sessionId,
+        authority.principalId,
+      ]);
+      const current = await authorizeFoundationPolicy(
+        client,
+        foundation.request,
+        foundation.authorization,
+        foundation.trustKeyFile,
+      );
+      if (current.digest !== foundation.authorization.foundationPolicyDigest)
+        throw new Error('Runtime publication policy changed');
+    };
+    await assertCurrent();
+    const result = await this.refreshTargetSnapshot(client, participantId, context);
+    await revalidateBoundAuthorities(client, participantId, [authority], held);
+    await assertCurrent();
+    return result;
+  }
+
   /** Bounded service-owned reconciliation of durable target heads. Targets are
    * selected from previously authenticated publication, never a caller list. */
   async refreshPublishedTargets(pool: Pool, participantId: string, privacyDomainId: string) {
@@ -199,11 +284,7 @@ export class RuntimeSnapshotPublisher {
       actionIntentId: 'ACT-POLICY_READ_EFFECTIVE_ACCESS-V1',
     };
     const targets = await runScopedTransaction(pool, scope, localOperationId, async (client) => {
-      const rows = await client.query<{ target_runtime_id: string }>(
-        `select target_runtime_id from control.identity_runtime_snapshot_head
-         where participant_id=$1 and privacy_domain_id=$2 order by target_runtime_id limit 257`,
-        [participantId, privacyDomainId],
-      );
+      const rows = await readPublishedTargets(client, [participantId, privacyDomainId]);
       if (rows.rows.length > 256)
         throw new Error('Runtime snapshot reconciliation capacity exceeded');
       return rows.rows;
@@ -226,25 +307,48 @@ export class RuntimeSnapshotPublisher {
     return { attempted: targets.length, failed };
   }
 
+  private async explorerWallets(
+    client: PoolClient,
+    target: RuntimePublicationContext & { participantId: string },
+  ) {
+    if (!this.resolveExplorerPublication) return undefined;
+    // Explorer availability cannot stop publication for existing RPC consumers.
+    await client.query('savepoint explorer_wallet_publication');
+    try {
+      const approved = this.resolveExplorerPublication();
+      const projection = approved
+        ? await readExplorerWalletPublication(client, approved, target)
+        : undefined;
+      await client.query('release savepoint explorer_wallet_publication');
+      return projection;
+    } catch {
+      await client.query('rollback to savepoint explorer_wallet_publication');
+      await client.query('release savepoint explorer_wallet_publication');
+      return undefined;
+    }
+  }
+
   private async buildSnapshot(
     client: PoolClient,
     context: RuntimePublicationContext,
     participantId: string,
     credentialExpiry?: bigint,
   ) {
-    const target = await client.query(
-      `select runtime_target_id from control.runtime_target
-       where participant_id=$1 and privacy_domain_id=$2 and runtime_target_id=$3 for share`,
-      [participantId, context.privacyDomainId, context.targetRuntimeId],
-    );
-    if (target.rowCount !== 1) throw new Error('Runtime target context unavailable');
-    const graph = await readRuntimeAuthorityGraph(
-      client,
+    const target = await lockPublicationTarget(client, [
       participantId,
       context.privacyDomainId,
       context.targetRuntimeId,
-    );
+    ]);
+    if (target.rowCount !== 1) throw new Error('Runtime target context unavailable');
+    const graph = await readRuntimeAuthorityGraph(client, participantId, context.privacyDomainId);
+    const explorer = await this.explorerWallets(client, { ...context, participantId });
     const signedProfile = await this.crypto.signAuthorityProfile(this.profile);
+    const humanProfile = runtimeIdentityProfile('human', this.profile.signerId);
+    const signedHumanProfile = await this.crypto.signAuthorityProfile(humanProfile);
+    const profiles = [signedProfile, signedHumanProfile];
+    const registryDigest = runtimeIdentityProfileRegistryDigest(
+      profiles.map((p) => p.semanticDigest),
+    );
     const bindings = identityRuntimeContextBindings({
       participantId,
       ...context,
@@ -252,33 +356,47 @@ export class RuntimeSnapshotPublisher {
     const encodedActors: IdentitySnapshotActor[] = [];
     const content: Content[] = [];
     for (const actor of graph.actors) {
-      const sets = await client.query<{ domain_code: number; set_id: string }>(
-        `insert into control.identity_runtime_authority_set
-           (participant_id,privacy_domain_id,principal_id,domain_code)
-         select $1,$2,$3,domain from unnest(array[4,6,7,9]::smallint[]) domain
-         on conflict (participant_id,privacy_domain_id,principal_id,domain_code) do nothing`,
-        [participantId, context.privacyDomainId, actor.principalId],
-      );
+      const human = actor.kind === 'USER';
+      const actorProfile = human ? humanProfile : this.profile;
+      const signedActorProfile = human ? signedHumanProfile : signedProfile;
+      const setDomains = human ? [3, 4, 6, 7] : [4, 6, 7, 9];
+      const sets = await ensureActorSets(client, [
+        participantId,
+        context.privacyDomainId,
+        actor.principalId,
+        setDomains,
+      ]);
       // Immutable sets intentionally use DO NOTHING; an UPDATE would trip their guard.
       void sets;
-      const existing = await client.query<{ domain_code: number; set_id: string }>(
-        `select domain_code,set_id from control.identity_runtime_authority_set
-         where participant_id=$1 and privacy_domain_id=$2 and principal_id=$3 order by domain_code`,
-        [participantId, context.privacyDomainId, actor.principalId],
-      );
+      const existing = await readActorSets(client, [
+        participantId,
+        context.privacyDomainId,
+        actor.principalId,
+      ]);
       const ids = new Map(existing.rows.map((r) => [r.domain_code, r.set_id]));
-      if (ids.size !== 4) throw new Error('Incomplete actor authority sets');
+      if (setDomains.some((code) => !ids.has(code)))
+        throw new Error('Incomplete actor authority sets');
+      const explorerWallets =
+        actor.kind === 'USER' ? explorer?.forHuman(actor.identitySubjectId) : undefined;
       const rolePayload = sourceBytes({
         participant_id: participantId,
         participant: graph.participant,
         privacy_domain_id: context.privacyDomainId,
         principal_id: actor.principalId,
-        workload_id: actor.workloadId,
+        ...(actor.kind === 'WORKLOAD'
+          ? { workload_id: actor.workloadId, credentials: actor.credentials }
+          : {
+              identity_subject_id: actor.identitySubjectId,
+              membership: actor.membership,
+              rpc_leases: actor.rpcLeases,
+              wallet_rpc_authentication: humanWalletRpcRuntimePolicy(this.profile.signerId),
+              ...(explorerWallets === undefined
+                ? {}
+                : { explorer_wallet_verifications: explorerWallets }),
+            }),
         principal: actor.principal,
-        credentials: actor.credentials,
         paths: actor.paths,
         wallet_bindings: actor.walletBindings,
-        runtime_target_profile: graph.runtimeTargetProfile,
         revocations: actor.revocations,
       });
       const envelopePayload = sourceBytes(actor.envelopes);
@@ -299,25 +417,51 @@ export class RuntimeSnapshotPublisher {
       const set = async (code: number, tuple: readonly (string | Buffer)[], state: SourceValue) => {
         entries[code - 1] = await this.version(client, participantId, code, tuple, state);
       };
-      await set(1, this.providerTrust.scope, this.providerTrust.state);
-      await set(2, ['WORKLOAD', actor.workloadId], actor.principal);
+      await set(
+        1,
+        human
+          ? [
+              runtimeIdentityProfiles.human.id,
+              humanWalletAuthenticationProfile.purpose,
+              this.profile.signerId,
+            ]
+          : this.providerTrust.scope,
+        human ? humanWalletRpcRuntimePolicy(this.profile.signerId) : this.providerTrust.state,
+      );
+      if (actor.kind === 'WORKLOAD') {
+        await set(2, ['WORKLOAD', actor.workloadId], actor.principal);
+        await set(9, [ids.get(9)!, actor.workloadId, participantId], actor.credentials);
+      } else {
+        await set(2, ['USER', actor.identitySubjectId], {
+          principal: actor.principal,
+          membership: actor.membership,
+        });
+        await set(3, [ids.get(3)!], {
+          walletBindings: actor.walletBindings,
+          rpcLeases: actor.rpcLeases,
+          ...(explorerWallets === undefined
+            ? {}
+            : { explorerWalletVerifications: explorerWallets }),
+        });
+      }
       await set(4, [ids.get(4)!, participantId], {
         participant: graph.participant,
         principal: actor.principal,
         privacy: graph.privacy,
         walletBindings: actor.walletBindings,
+        ...(actor.kind === 'USER' ? { membership: actor.membership } : {}),
       });
       await set(6, [ids.get(6)!, participantId, actor.principalId], {
+        grantRevision: actor.grantRevision,
         paths: actor.paths,
         revocations: actor.revocations,
       });
       await set(7, [ids.get(7)!, participantId], actor.envelopes);
-      await set(9, [ids.get(9)!, actor.workloadId, participantId], actor.credentials);
       const denyScopes = identityApplicableDenyScopeSetDigest([
         `urn:openpc:participant:${participantId}`,
         `urn:openpc:privacy-domain:${context.privacyDomainId}`,
         `urn:openpc:principal:${actor.principalId}`,
-        actor.workloadId,
+        actor.kind === 'WORKLOAD' ? actor.workloadId : `urn:openpc:user:${actor.identitySubjectId}`,
       ]);
       await set(12, [denyScopes], {
         revocations: actor.revocations,
@@ -325,16 +469,16 @@ export class RuntimeSnapshotPublisher {
         principal: actor.principal,
       });
       const authorityVector = {
-        profileId: this.profile.profileId,
-        profileVersion: this.profile.profileVersion,
-        profileSemanticDigest: signedProfile.semanticDigest,
+        profileId: actorProfile.profileId,
+        profileVersion: actorProfile.profileVersion,
+        profileSemanticDigest: signedActorProfile.semanticDigest,
         entries,
       };
       encodedActors.push({
         authorityVector,
         projection: {
           actorKeyDigest: identityActorKeyDigest(participantId, actor.principalId),
-          actorKind: 1,
+          actorKind: human ? 0 : 1,
           participantContextDigest: bindings.participantContextDigest,
           roleAssignmentSetDigest: roles,
           participantEnvelopeDigest: envelopes,
@@ -345,9 +489,7 @@ export class RuntimeSnapshotPublisher {
         },
       });
     }
-    const clock = await client.query<{ ns: string }>(
-      `select (extract(epoch from clock_timestamp())*1000000000)::numeric(20,0)::text ns`,
-    );
+    const clock = await readPublicationClock(client, []);
     const issuedAtNs = BigInt(clock.rows[0]!.ns);
     let expiresAtNs = issuedAtNs + BigInt(this.snapshotLifetimeMs) * 1_000_000n;
     if (graph.nextTransitionNs !== undefined && graph.nextTransitionNs < expiresAtNs)
@@ -356,36 +498,34 @@ export class RuntimeSnapshotPublisher {
       expiresAtNs = credentialExpiry;
     if (expiresAtNs <= issuedAtNs) throw new Error('Authority changed during publication');
     const stateDigest = sourceDigest({
+      authorityVectors: encodedActors.map((a) =>
+        a.projection.authorityVectorDigest.toString('hex'),
+      ),
       participant: graph.participant,
       privacy: graph.privacy,
-      actors: graph.actors.map((a) => ({ ...a })),
-      runtimeTargetProfile: graph.runtimeTargetProfile,
-      profile: signedProfile.semanticDigest.toString('hex'),
+      actors: graph.actors.map((actor) => ({
+        ...actor,
+        ...(explorer && actor.kind === 'USER'
+          ? { explorerWalletVerifications: explorer.forHuman(actor.identitySubjectId) }
+          : {}),
+      })),
+      profileRegistry: registryDigest.toString('hex'),
       providerTrust: this.providerTrust.state,
       snapshotLifetimeMs: this.snapshotLifetimeMs,
     });
-    const head = await client.query<{
-      snapshot_id: string;
-      manifest_digest: Buffer;
-      expires_at_ns: string;
-    }>(
-      `select s.snapshot_id,s.manifest_digest,s.expires_at_ns::text
-         from control.identity_runtime_snapshot_head h join control.identity_runtime_snapshot s
-           on s.snapshot_id=h.snapshot_id and s.participant_id=h.participant_id and s.privacy_domain_id=h.privacy_domain_id
-          and s.target_runtime_id=h.target_runtime_id
-        where h.participant_id=$1 and h.privacy_domain_id=$2 and h.target_runtime_id=$3
-          and s.source_state_digest=$4 and s.profile_digest=$5 and s.expires_at_ns>$6`,
-      [
-        participantId,
-        context.privacyDomainId,
-        context.targetRuntimeId,
-        stateDigest,
-        signedProfile.semanticDigest,
-        // Keep enough validity for Fleet preparation and confirmation between
-        // source-owner refreshes. Shorter credential/authority bounds still win.
-        (issuedAtNs + 45_000_000_000n).toString(),
-      ],
-    );
+    // Leave time for Fleet to stage, activate, and observe the replacement.
+    // An authority transition still caps what a new snapshot can improve.
+    const refreshHeadroomNs = issuedAtNs + 30_000_000_000n;
+    const minimumReusableExpiryNs =
+      expiresAtNs <= refreshHeadroomNs ? expiresAtNs - 1n : refreshHeadroomNs;
+    const head = await readReusableHead(client, [
+      participantId,
+      context.privacyDomainId,
+      context.targetRuntimeId,
+      stateDigest,
+      signedProfile.semanticDigest,
+      minimumReusableExpiryNs.toString(),
+    ]);
     let snapshotId: string;
     let manifestDigest: Buffer;
     if (head.rows.length === 1) {
@@ -398,7 +538,7 @@ export class RuntimeSnapshotPublisher {
       const snapshot = encodeIdentityRuntimeSnapshot({
         snapshotId,
         targetScopeDigest: bindings.targetScopeDigest,
-        releaseProfileRegistryDigest: signedProfile.semanticDigest,
+        releaseProfileRegistryDigest: registryDigest,
         issuedAtNs,
         hardExpiryNs: expiresAtNs,
         signerId: this.profile.signerId,
@@ -406,29 +546,33 @@ export class RuntimeSnapshotPublisher {
       });
       manifestDigest = snapshot.manifestSemanticDigest;
       const signed = await this.crypto.signCanonicalSnapshotManifest(snapshot.manifestPayload);
-      await client.query(
-        `insert into control.identity_runtime_snapshot
-          (snapshot_id,participant_id,privacy_domain_id,target_runtime_id,source_state_digest,manifest_digest,
-           manifest_payload,manifest_cose,profile_payload,profile_cose,profile_digest,issued_at_ns,expires_at_ns,actor_count,shard_count)
-         values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
-        [
-          snapshotId,
+      await insertPublication(client, [
+        snapshotId,
+        participantId,
+        context.privacyDomainId,
+        context.targetRuntimeId,
+        stateDigest,
+        manifestDigest,
+        snapshot.manifestPayload,
+        signed.coseSign1,
+        signedProfile.payload,
+        signedProfile.coseSign1,
+        signedProfile.semanticDigest,
+        issuedAtNs.toString(),
+        expiresAtNs.toString(),
+        encodedActors.length,
+        snapshot.shards.length,
+        registryDigest,
+      ]);
+      for (const profile of profiles)
+        await insertPublicationProfile(client, [
           participantId,
           context.privacyDomainId,
-          context.targetRuntimeId,
-          stateDigest,
-          manifestDigest,
-          snapshot.manifestPayload,
-          signed.coseSign1,
-          signedProfile.payload,
-          signedProfile.coseSign1,
-          signedProfile.semanticDigest,
-          issuedAtNs.toString(),
-          expiresAtNs.toString(),
-          encodedActors.length,
-          snapshot.shards.length,
-        ],
-      );
+          snapshotId,
+          profile.semanticDigest,
+          profile.payload,
+          profile.coseSign1,
+        ]);
       content.push(
         ...snapshot.shards.map((s, ordinal) => ({
           kind: 'SHARD' as const,
@@ -442,27 +586,22 @@ export class RuntimeSnapshotPublisher {
         const key = `${artifact.kind}/${artifact.digest.toString('hex')}`;
         if (seen.has(key)) continue;
         seen.add(key);
-        await client.query(
-          `insert into control.identity_runtime_snapshot_content
-             (participant_id,privacy_domain_id,snapshot_id,content_digest,content_kind,ordinal,payload)
-           values ($1,$2,$3,$4,$5,$6,$7)`,
-          [
-            participantId,
-            context.privacyDomainId,
-            snapshotId,
-            artifact.digest,
-            artifact.kind,
-            artifact.ordinal,
-            artifact.payload,
-          ],
-        );
+        await insertPublicationContent(client, [
+          participantId,
+          context.privacyDomainId,
+          snapshotId,
+          artifact.digest,
+          artifact.kind,
+          artifact.ordinal,
+          artifact.payload,
+        ]);
       }
-      await client.query(
-        `insert into control.identity_runtime_snapshot_head (participant_id,privacy_domain_id,target_runtime_id,snapshot_id)
-         values ($1,$2,$3,$4) on conflict (participant_id,privacy_domain_id,target_runtime_id)
-         do update set snapshot_id=excluded.snapshot_id,updated_at=clock_timestamp()`,
-        [participantId, context.privacyDomainId, context.targetRuntimeId, snapshotId],
-      );
+      await writePublicationHead(client, [
+        participantId,
+        context.privacyDomainId,
+        context.targetRuntimeId,
+        snapshotId,
+      ]);
     }
     return {
       snapshotId,
@@ -470,11 +609,14 @@ export class RuntimeSnapshotPublisher {
       issuedAtNs,
       expiresAtNs,
       actors: encodedActors,
-      workloads: graph.actors.map((a) => ({
-        principalId: a.principalId,
-        workloadId: a.workloadId,
-      })),
+      workloads: graph.actors
+        .filter((a) => a.kind === 'WORKLOAD')
+        .map((a) => ({
+          principalId: a.principalId,
+          workloadId: a.workloadId,
+        })),
       profileDigest: signedProfile.semanticDigest,
+      humanProfileDigest: signedHumanProfile.semanticDigest,
     };
   }
 }

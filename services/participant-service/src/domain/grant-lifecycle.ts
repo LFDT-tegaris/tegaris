@@ -1,5 +1,11 @@
+import { readGrantProposalAttempt } from './grant-proposal-attempt.js';
+import { canonicalAuthorizationDigest } from '../../../identity-service/src/contracts/authorization.js';
 import { createHash } from 'node:crypto';
 import type { PoolClient } from 'pg';
+import {
+  onboardingErrors,
+  onboardingOperations,
+} from '../../../../packages/security-kernel/src/onboarding-identifiers.js';
 import type { Assignment, Delegation } from './authority-kernel.js';
 import {
   assignmentFromRow,
@@ -8,12 +14,15 @@ import {
   type DelegationRow,
 } from './authority-records.js';
 import { ParticipantKernelError } from './participant-errors.js';
+import { isProtectedAdministrator } from '../../../identity-service/src/domain/protected-administrators.js';
+import { affectedHumanRoleMembers, revokeAffectedHumanSessions } from './human-role-revocation.js';
+import { isDirectRuntimeAssignmentRevocation } from './runtime-assignment-revocation.js';
 
 export const grantOperations = [
-  'ID-OP-ASSIGNMENT-CREATE',
-  'ID-OP-ASSIGNMENT-REVOKE',
-  'ID-OP-DELEGATION-ISSUE',
-  'ID-OP-DELEGATION-REVOKE',
+  onboardingOperations.createAssignment,
+  onboardingOperations.revokeAssignment,
+  onboardingOperations.issueDelegation,
+  onboardingOperations.revokeDelegation,
 ] as const;
 export type GrantKind = 'assignment' | 'delegation';
 export interface GrantReadback<T extends Assignment | Delegation = Assignment | Delegation> {
@@ -22,10 +31,15 @@ export interface GrantReadback<T extends Assignment | Delegation = Assignment | 
   readonly operationId: string | null;
 }
 export interface GrantProposal {
+  readonly attemptId: string;
+  readonly attempt: string;
+  readonly predecessorApprovalRef: string | null;
+  readonly successorApprovalRef: string | null;
   readonly candidateDigest: string;
   readonly resourceId: string;
   readonly kind: GrantKind;
-  readonly mutation: 'CREATE' | 'REVOKE';
+  readonly mutation: 'CREATE' | 'REVOKE' | 'NARROW_SCOPE';
+  readonly previousScopeDigest?: string;
   readonly expectedRevision: string;
   readonly state: string;
   readonly expiresAt: string;
@@ -83,29 +97,23 @@ export async function readGrantProposal(
   privacyDomainId: string,
   candidateDigest: string,
   resourceId: string,
+  approvalRequestId?: string,
 ): Promise<GrantProposal> {
-  const result = await client.query<{
-    catalog_operation_id: (typeof grantOperations)[number];
-    expected_revision: string;
-    state: string;
-    expires_at: Date;
-    candidate_document: Assignment | Delegation;
-  }>(
-    `select catalog_operation_id,expected_revision::text,state,expires_at,candidate_document
-      from control.mutation_candidate where participant_id=$1 and privacy_domain_id=$2
-       and candidate_digest=$3 and resource_id=$4 and catalog_operation_id=any($5::text[]) for share`,
-    [
-      participantId,
-      privacyDomainId,
-      Buffer.from(candidateDigest.slice(7), 'hex'),
-      resourceId,
-      grantOperations,
-    ],
+  const row = await readGrantProposalAttempt(
+    client,
+    participantId,
+    privacyDomainId,
+    candidateDigest,
+    approvalRequestId,
+    resourceId,
   );
-  if (result.rowCount !== 1) throw new ParticipantKernelError('PC-IDENTITY-1008');
-  const row = result.rows[0]!;
   const kind = row.catalog_operation_id.includes('ASSIGNMENT') ? 'assignment' : 'delegation';
-  const mutation = row.catalog_operation_id.endsWith('REVOKE') ? 'REVOKE' : 'CREATE';
+  const edit = row.catalog_operation_id === onboardingOperations.narrowAssignmentScope;
+  const mutation = edit
+    ? 'NARROW_SCOPE'
+    : row.catalog_operation_id.endsWith('REVOKE')
+      ? 'REVOKE'
+      : 'CREATE';
   const value =
     mutation === 'CREATE'
       ? row.candidate_document
@@ -120,7 +128,7 @@ export async function readGrantProposal(
     privacyDomainIds: [privacyDomainId],
     actionIntentIds: value.actionIntentIds,
     capabilityIds: value.capabilityIds ?? [],
-    resourceIds: value.resourceIds,
+    resourceIds: edit ? row.candidate_document.resourceIds : value.resourceIds,
     riskClasses: value.riskClasses,
     validFrom: new Date(value.validFrom),
     validUntil: value.validUntil === null ? null : new Date(value.validUntil),
@@ -129,8 +137,16 @@ export async function readGrantProposal(
     onwardDelegationDepth: value.onwardDelegationDepth,
     delegationEpoch: value.delegationEpoch,
     scopeDigest: value.scopeDigest,
-    state: mutation === 'CREATE' ? ('ACTIVE' as const) : ('REVOKED' as const),
+    state: mutation === 'REVOKE' ? ('REVOKED' as const) : ('ACTIVE' as const),
   };
+  if (edit) {
+    const { id, delegationEpoch, scopeDigest, state, ...scope } = permission;
+    permission.scopeDigest = canonicalAuthorizationDigest({
+      ...scope,
+      validFrom: scope.validFrom.toISOString(),
+      validUntil: scope.validUntil?.toISOString() ?? null,
+    });
+  }
   const proposedGrant =
     'principalId' in value
       ? {
@@ -147,10 +163,21 @@ export async function readGrantProposal(
           granteeId: value.granteeId,
         };
   return {
+    attemptId: row.attempt_id,
+    attempt: row.attempt,
+    predecessorApprovalRef:
+      row.predecessor_approval_id === null
+        ? null
+        : 'urn:openpc:resource:' + row.predecessor_approval_id,
+    successorApprovalRef:
+      row.successor_approval_id === null
+        ? null
+        : 'urn:openpc:resource:' + row.successor_approval_id,
     candidateDigest,
     resourceId,
     kind,
     mutation,
+    ...(edit && { previousScopeDigest: row.candidate_document.previousScopeDigest }),
     expectedRevision: row.expected_revision,
     state: row.state,
     expiresAt: row.expires_at.toISOString(),
@@ -184,7 +211,30 @@ export async function revokeGrant(
   kind: GrantKind,
   targetId: string,
   operationId: string,
-): Promise<{ newEpoch: string }> {
+  platform = false,
+): Promise<{ newEpoch: string; reauthenticationRequired: boolean }> {
+  if (kind !== 'assignment')
+    throw new ParticipantKernelError(onboardingErrors.unavailableAuthority);
+  const subject = await client.query<{ principal_id: string }>(
+    `select ${kind === 'assignment' ? 'principal_id' : 'delegate_principal_id'} as principal_id
+       from control.${kind} where participant_id=$1 and ${kind}_id=$2`,
+    [participantId, targetId],
+  );
+  const runtimeOnly = await isDirectRuntimeAssignmentRevocation(
+    client,
+    participantId,
+    targetId,
+    platform,
+  );
+  if (
+    !runtimeOnly &&
+    subject.rows[0] &&
+    (await isProtectedAdministrator(client, participantId, subject.rows[0].principal_id))
+  )
+    throw new ParticipantKernelError(onboardingErrors.unavailableAuthority);
+  const members = runtimeOnly
+    ? []
+    : await affectedHumanRoleMembers(client, participantId, [targetId]);
   const descendants = await grantDescendants(client, participantId, kind, targetId);
   const target = await client.query(
     `update control.${kind} set state='REVOKED',row_version=row_version+1,
@@ -200,10 +250,9 @@ export async function revokeGrant(
     returning delegation_id`,
     [participantId, descendants, operationId],
   );
+  await revokeAffectedHumanSessions(client, participantId, members);
   const epoch = await client.query<{ authority_epoch: string }>(
-    `update control.participant
-    set authority_epoch=authority_epoch+1,row_version=row_version+1,updated_at=clock_timestamp()
-    where participant_id=$1 returning authority_epoch::text`,
+    `select authority_epoch::text from control.participant where participant_id=$1`,
     [participantId],
   );
   const newEpoch = epoch.rows[0]!.authority_epoch;
@@ -226,5 +275,5 @@ export async function revokeGrant(
       ],
     );
   }
-  return { newEpoch };
+  return { newEpoch, reauthenticationRequired: members.includes(principalId) };
 }

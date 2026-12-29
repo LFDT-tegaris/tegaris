@@ -5,7 +5,7 @@ import { lockAuthorityFence } from '../db/authority-fence.js';
 import { IdentityKernel, type AuthenticatedWorkloadIdentity } from './identity-kernel.js';
 import { IdentityKernelError } from './identity-errors.js';
 import { localOperationId } from './local-operation-id.js';
-import { presentedCertificate, type PresentedCertificate } from './workload-transport.js';
+import { presentedCertificate } from './workload-transport.js';
 
 type RuntimeContext = Parameters<IdentityKernel['authenticateWorkload']>[1];
 
@@ -28,78 +28,18 @@ export type WorkloadPeerDependencyResolver = (
   readonly confirmCurrent: () => Promise<void>;
 }>;
 
-async function authenticatePresented(
-  pool: Pool,
-  kernel: IdentityKernel,
-  presented: PresentedCertificate,
-  runtimeContext?: RuntimeContext,
-): Promise<AuthenticatedWorkloadIdentity> {
-  const current = await runScopedTransaction(
-    pool,
-    {
-      participantId: presented.participantId,
-      actionIntentId: 'ACT-POLICY_READ_EFFECTIVE_ACCESS-V1',
-    },
-    localOperationId,
-    async (client) =>
-      client.query<{ participantEpoch: string; workloadEpoch: string }>(
-        `select participant.authority_epoch::text "participantEpoch",
-                    credential.credential_epoch::text "workloadEpoch"
-               from control.credential credential
-               join control.participant participant
-                 on participant.participant_id=credential.participant_id and participant.state='ACTIVE'
-               join control.principal principal
-                 on principal.participant_id=credential.participant_id
-                and principal.principal_id=credential.principal_id
-                and principal.kind='WORKLOAD' and principal.state='ACTIVE'
-              where credential.participant_id=$1 and credential.kind='WORKLOAD_MTLS'
-                and credential.state='ACTIVE' and credential.subject=$2
-                and credential.audience=$3 and credential.public_key_digest=$4
-                and credential.valid_from=$5 and credential.valid_until=$6
-                and credential.secret_fingerprint=$7
-                and credential.valid_from<=clock_timestamp() and credential.valid_until>clock_timestamp()`,
-        [
-          presented.participantId,
-          presented.uriSan,
-          presented.workloadId,
-          Buffer.from(presented.keyId.slice(7), 'hex'),
-          presented.notBefore,
-          presented.notAfter,
-          presented.certificateFingerprint,
-        ],
-      ),
-  );
-  const epochs = current.rows[0];
-  if (epochs === undefined || current.rows.length !== 1) {
-    throw new IdentityKernelError('PC-IDENTITY-1006');
-  }
-  return kernel.authenticateWorkload(
-    {
-      ...presented,
-      participantEpoch: epochs.participantEpoch,
-      workloadEpoch: epochs.workloadEpoch,
-      tlsVersion: 'TLS1.3',
-      issuerTrusted: true,
-      keyTrusted: true,
-      revoked: false,
-    },
-    runtimeContext,
-    presented,
-  );
-}
-
 /** Reuses the real TLS proof and committed Identity authentication occurrence.
  * The returned metadata is not a grant, recipient binding, or authority lease.
  */
 export async function authenticateWorkloadPeer(
-  pool: Pool,
+  _pool: Pool,
   kernel: IdentityKernel,
   socket: TLSSocket,
   runtimeContext?: RuntimeContext,
 ): Promise<AuthenticatedWorkloadIdentity> {
   const presented = presentedCertificate(socket, runtimeContext);
   if (!presented) throw new IdentityKernelError('PC-IDENTITY-1006');
-  return authenticatePresented(pool, kernel, presented, runtimeContext);
+  return kernel.authenticatePresentedWorkload(presented, runtimeContext);
 }
 
 /** Trusted server composition only. First commit the actual TLS authentication,
@@ -133,7 +73,7 @@ export async function withAuthenticatedWorkloadPeer<T>(
     throw new IdentityKernelError('PC-IDENTITY-1006');
   const presented = presentedCertificate(socket);
   if (!presented) throw new IdentityKernelError('PC-IDENTITY-1006');
-  const identity = await authenticatePresented(pool, kernel, presented);
+  const identity = await kernel.authenticatePresentedWorkload(presented);
   return runScopedTransaction(
     pool,
     {

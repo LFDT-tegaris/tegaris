@@ -3,7 +3,7 @@ import { digestSchema, resourceUrnSchema } from '../resource-contracts.js';
 import { ciglProfileReadbackSchema } from './profile-contract.js';
 
 const revision = z.string().regex(/^[1-9][0-9]{0,19}$/u);
-export const ciglAnalysisDefinitionSchema = z.strictObject({
+const analysisSources = {
   targetRuntimeId: resourceUrnSchema,
   expectedGenerationDigest: digestSchema,
   runtimeBindingId: resourceUrnSchema,
@@ -15,9 +15,20 @@ export const ciglAnalysisDefinitionSchema = z.strictObject({
     .regex(
       /^urn:openpc:workload:[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u,
     ),
-  transactionHash: z.string().regex(/^0x[0-9a-f]{64}$/u),
   expiresInSeconds: z.number().int().min(30).max(900),
-});
+};
+// Historical jobs remain unversioned and byte-compatible. The disjoint read
+// branch binds ephemeral call inputs by digest; it never stores raw calldata.
+export const ciglAnalysisDefinitionSchema = z.union([
+  z.strictObject({ ...analysisSources, transactionHash: z.string().regex(/^0x[0-9a-f]{64}$/u) }),
+  z.strictObject({
+    ...analysisSources,
+    schemaVersion: z.literal('2.0'),
+    executionKind: z.literal('ETH_CALL'),
+    executionContextVersion: z.literal('1.0'),
+    callIntentDigest: digestSchema,
+  }),
+]);
 export type CiglAnalysisDefinition = z.infer<typeof ciglAnalysisDefinitionSchema>;
 export const createCiglAnalysisSchema = z.strictObject({
   actionIntentId: z.literal('ACT-CIGL_ANALYSES_CREATE_RESOURCE-V1'),

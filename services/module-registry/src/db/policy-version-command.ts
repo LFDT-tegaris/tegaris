@@ -1,11 +1,18 @@
+import { eventPreservingSuccessor } from './event-ptv-successor.js';
+import { isEventSemanticSchemaVersion } from '../domain/policy-semantic-schema.js';
+import { fenceEventPolicyIdentity } from './event-policy-identity.js';
+import type { RetainedModuleReleaseVerifier } from '../domain/module-release.js';
 import type { Pool } from 'pg';
+import type { EventPolicyAuthoring, EventPolicyWithdrawal } from '../event-policy-contract.js';
+import { materializeEventPolicy } from './event-policy-materialization.js';
+import { materializeEventWithdrawal } from './event-policy-withdrawal.js';
 import type { TrustedPolicyArtifactSigner } from '../domain/policy-artifact.js';
 import {
   compilePolicyArtifact,
   type PolicyArtifactCompilerSigner,
 } from '../domain/policy-artifact-compiler.js';
 import { pcCbor1 } from '../domain/digest.js';
-import { ContractError } from '../domain/errors.js';
+import { ContractError, PolicyDocumentRejection, policyErrors } from '../domain/errors.js';
 import {
   admitPolicyArtifactInTransaction,
   createPolicyVersionInTransaction,
@@ -20,6 +27,8 @@ import {
 
 type VersionInput = { readonly semanticVersion: string; readonly reason: string } & (
   | { readonly semanticDocument: unknown }
+  | { readonly eventAuthoring: EventPolicyAuthoring }
+  | { readonly eventWithdrawal: EventPolicyWithdrawal }
   | { readonly normalizedPolicyDigest: string; readonly dependencyClosureDigest: string }
 );
 
@@ -32,11 +41,15 @@ export function createPublicPolicyVersion(
   input: VersionInput,
   trustedSigners: readonly TrustedPolicyArtifactSigner[],
   signer?: PolicyArtifactCompilerSigner,
+  verifyModules?: RetainedModuleReleaseVerifier,
 ) {
   return inScope(pool, scope, async (client) => {
     const intent = await assertActionIntent(client, scope, 'CREATE', ['policy-version']);
     const prior = await reserveOperation(client, scope, pcCbor1({ policyId, input }).digest, '0');
     if (prior) return prior;
+    // Take the common module/identity fences before lower source-generation
+    // locks. Other immutable-version entrypoints use this same lock order.
+    await fenceEventPolicyIdentity(client, { ...scope, policyId });
     const identity = {
       participantId: scope.participantId,
       privacyDomainId: scope.privacyDomainId,
@@ -46,12 +59,56 @@ export function createPublicPolicyVersion(
       actionIntentId: scope.actionIntentId,
     };
     let normalizedPolicyDigest: Buffer, dependencyClosureDigest: Buffer;
-    if ('semanticDocument' in input) {
-      if (!signer) throw new ContractError('PC-POLICY-2003', 'policy compiler signing unavailable');
-      const artifact = compilePolicyArtifact(
-        { ...identity, semanticDocument: input.semanticDocument },
-        signer,
-      );
+    if ('semanticDocument' in input || 'eventAuthoring' in input || 'eventWithdrawal' in input) {
+      if (!signer)
+        throw new ContractError(
+          policyErrors.invalidSemantics,
+          'policy compiler signing unavailable',
+        );
+      let document: unknown;
+      if ('eventAuthoring' in input || 'eventWithdrawal' in input) {
+        try {
+          if (!verifyModules)
+            throw new ContractError(
+              policyErrors.invalidSemantics,
+              'Module release trust unavailable',
+            );
+          document =
+            'eventWithdrawal' in input
+              ? await materializeEventWithdrawal(
+                  client,
+                  scope,
+                  policyId,
+                  input.eventWithdrawal,
+                  verifyModules,
+                )
+              : await materializeEventPolicy(
+                  client,
+                  scope,
+                  policyId,
+                  input.eventAuthoring,
+                  verifyModules,
+                );
+        } catch (error) {
+          if (
+            error instanceof ContractError &&
+            (error.code === policyErrors.invalidInput ||
+              error.code === policyErrors.invalidSemantics)
+          )
+            throw new PolicyDocumentRejection(false, error.rejectionReason);
+          throw error;
+        }
+      } else {
+        document = input.semanticDocument;
+        if (
+          typeof document === 'object' &&
+          document !== null &&
+          'schemaVersion' in document &&
+          isEventSemanticSchemaVersion(document.schemaVersion)
+        )
+          document = await eventPreservingSuccessor(client, scope, policyId, document);
+      }
+      const artifact = compilePolicyArtifact({ ...identity, semanticDocument: document }, signer);
       const admitted = await admitPolicyArtifactInTransaction(client, {
         ...identity,
         ...artifact,
@@ -91,7 +148,7 @@ export function createPublicPolicyVersion(
           version.policyVersionId,
         ],
       );
-      if (event.rowCount !== 1) throw new ContractError('PC-POLICY-2005');
+      if (event.rowCount !== 1) throw new ContractError(policyErrors.capacityExceeded);
     }
     return completeOperation(client, scope, intent, version.policyVersionId, '1', 'policy-version');
   });

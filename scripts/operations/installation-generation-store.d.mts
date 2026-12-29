@@ -1,4 +1,7 @@
-import type { OperationsSourceCustody } from './installation-source-authentication.mjs';
+import type {
+  OperationsSourceCustody,
+  PublicOperationsSourceCustody,
+} from './installation-source-authentication.mjs';
 import type { Pool, PoolClient } from 'pg';
 export interface OperationsInstallationScope {
   participantId: string;
@@ -36,7 +39,7 @@ export function installInitialOperationsEnvironment(
     initialBaseGenerationId: string;
     schemaBytes: Buffer;
     profileBytes: Buffer;
-    sourceAuthentication?: OperationsSourceCustody;
+    sourceAuthentication?: OperationsSourceCustody | PublicOperationsSourceCustody;
   },
 ): Promise<string>;
 export function stageInitialOperationsGeneration(
@@ -74,3 +77,9 @@ export function readOperationsGeneration(
   environment: string,
   generationId: string,
 ): Promise<OperationsGenerationReadback>;
+
+export function installPublicOperationsEnvironment(
+  pool: Pool,
+  scope: OperationsInstallationScope,
+  input: Omit<Parameters<typeof installInitialOperationsEnvironment>[2], 'sourceAuthentication'>,
+): Promise<string>;

@@ -29,7 +29,7 @@ export const createNativeValueAuthorizationSchema = z
     validUntil: z.iso.datetime({ precision: 3 }),
   })
   .refine((input) => `${input.chainId}:${input.networkId}:${input.genesisDigest}`.length <= 128, {
-    message: 'chain environment identifier exceeds the Native Value limit',
+    message: 'chain environment identifier exceeds the C17 Native Value bound',
   });
 export type CreateNativeValueAuthorization = z.infer<typeof createNativeValueAuthorizationSchema>;
 
@@ -39,7 +39,7 @@ export const nativeValueAuthorizationResponseSchema = z.strictObject({
   state: z.enum(['UNUSED', 'CONSUMED', 'EXPIRED', 'INVALIDATED']),
   revision: z.literal('1'),
   runtimePermission: z.literal('NONE'),
-  // Current authorization document, emitted losslessly by the Rust owner. Its used flag
+  // Current C17 document, emitted losslessly by the Rust owner. Its used flag
   // reflects durable consumption, while the issued digest retains provenance.
   authorizationDocument: z
     .string()

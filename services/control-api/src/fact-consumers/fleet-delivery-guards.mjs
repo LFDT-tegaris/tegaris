@@ -74,7 +74,7 @@ BEGIN
     'candidateId',candidate::text,'generationId',generation::text,'factType',kind,'sequence',n::text,
     'consumerId','LS-FLEET-CONTROL','envelope',e->'envelope','envelopeDigest',e->>'envelopeDigest','dataDigest',e->>'dataDigest')
   OR lease IS NULL OR substring(lease::text from 15 for 1)<>'7'
-  OR kind NOT IN ('CONTRACT_STATE_CALL','RELATIONSHIP','EXTERNAL_DECISION') OR n<1 OR n>9223372036854775807
+  OR kind NOT IN ('CONTRACT_STATE_CALL','RELATIONSHIP','EXTERNAL_DECISION','TRANSACTION_VISIBILITY') OR n<1 OR n>9223372036854775807
   OR e->>'envelopeDigest' IS DISTINCT FROM 'sha256:'||encode(sha256(convert_to(openpc.signing_canonical_json(e->'envelope'),'UTF8')),'hex')
   OR coalesce(e->>'dataDigest','')!~'^sha256:[0-9a-f]{64}$'
  THEN RAISE EXCEPTION 'PC-DATA-6007'; END IF;

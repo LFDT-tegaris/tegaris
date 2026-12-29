@@ -1,11 +1,15 @@
 import { ContractError } from './errors.js';
 
+export const ParticipantModuleState = {
+  Registered: 'ADMITTED',
+  Installed: 'INSTALLED_DISABLED',
+  Enabled: 'ENABLED',
+} as const;
+
 export type ModuleState =
   | 'ABSENT'
-  | 'ADMITTED'
-  | 'INSTALLED_DISABLED'
+  | (typeof ParticipantModuleState)[keyof typeof ParticipantModuleState]
   | 'ENABLING'
-  | 'ENABLED'
   | 'DISABLING'
   | 'UPGRADING'
   | 'DOWNGRADING'
@@ -37,23 +41,23 @@ export interface ModulePreflight {
 
 const allowed: Record<ModuleOperation, readonly ModuleState[]> = {
   INSTALL: ['ABSENT'],
-  ENABLE: ['INSTALLED_DISABLED'],
-  DISABLE: ['ENABLED'],
-  UPGRADE: ['ENABLED'],
-  DOWNGRADE: ['ENABLED'],
-  ROLLBACK: ['ENABLED'],
-  UNINSTALL: ['INSTALLED_DISABLED'],
-  RESOLVE: ['ADMITTED'],
+  ENABLE: [ParticipantModuleState.Installed],
+  DISABLE: [ParticipantModuleState.Enabled],
+  UPGRADE: [ParticipantModuleState.Enabled],
+  DOWNGRADE: [ParticipantModuleState.Enabled],
+  ROLLBACK: [ParticipantModuleState.Enabled],
+  UNINSTALL: [ParticipantModuleState.Installed],
+  RESOLVE: [ParticipantModuleState.Registered],
 };
 const target: Record<ModuleOperation, ModuleState> = {
-  INSTALL: 'INSTALLED_DISABLED',
-  ENABLE: 'ENABLED',
-  DISABLE: 'INSTALLED_DISABLED',
-  UPGRADE: 'ENABLED',
-  DOWNGRADE: 'ENABLED',
-  ROLLBACK: 'ENABLED',
+  INSTALL: ParticipantModuleState.Installed,
+  ENABLE: ParticipantModuleState.Enabled,
+  DISABLE: ParticipantModuleState.Installed,
+  UPGRADE: ParticipantModuleState.Enabled,
+  DOWNGRADE: ParticipantModuleState.Enabled,
+  ROLLBACK: ParticipantModuleState.Enabled,
   UNINSTALL: 'REMOVED',
-  RESOLVE: 'ADMITTED',
+  RESOLVE: ParticipantModuleState.Registered,
 };
 
 export function transitionModule(

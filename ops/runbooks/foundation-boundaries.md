@@ -1,5 +1,13 @@
-# I09 foundation operating boundaries
+# Local foundation boundaries
 
-The local foundation accepts only synthetic fixtures and versioned `secret://` references. It never contains a secret value, production endpoint, or authorization fallback. Startup must validate the selected profile, all signed qualification inputs, migration compatibility, and secret references before readiness. An invalid input leaves the prior accepted generation effective; no accepted generation means unready.
+Use synthetic data and versioned `secret://` references in the local foundation.
+Keep secret values and production endpoints out of fixtures.
 
-This foundation is deliberately not a production runbook: deployment, activation, live migration, and external acceptance remain gated. The integration runbook must add the authenticated operator/profile evidence and component-specific drills before it can make an operational claim.
+Before declaring the foundation ready, verify the selected profile, signed
+qualification inputs, migration compatibility and secret references. If
+validation fails, keep the previous accepted generation in effect. Without an
+accepted generation the service must remain unready.
+
+The [local recovery rehearsal](i09-local-recovery-rehearsal.md) covers synthetic
+backup and restore. Production deployment, activation and live migration need
+their own operator approvals, profile evidence and recovery drills.

@@ -70,8 +70,14 @@ struct ObservedBlock {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ObservationState {
+    // Historical observations retain their original bytes. Only the qualified
+    // receipt/header protocol may supply this position for new PTV candidates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transaction_index: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cigl_post_mine: Option<crate::cigl::reconciliation::PostMineComparison>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    constructor_cigl: Option<crate::deployment::constructor_cigl::ConstructorCiglComparisonV1>,
     observation: ChainObservation,
     execution: ExecutionOutcome,
     block: Option<ObservedBlock>,
@@ -101,6 +107,13 @@ impl ObservationState {
             _ => false,
         };
         if !valid
+            || (self.transaction_index.is_some()
+                && !matches!(
+                    self.observation,
+                    ChainObservation::Included
+                        | ChainObservation::Safe
+                        | ChainObservation::Finalized
+                ))
             || (self.creation.is_some()
                 && (!matches!(
                     self.observation,
@@ -126,6 +139,13 @@ impl ObservationState {
             self.observation,
             ChainObservation::Included | ChainObservation::Safe | ChainObservation::Finalized
         );
+        if require_complete
+            && included
+            && admission.ptv.is_some()
+            && self.transaction_index.is_none()
+        {
+            return Err(JournalError::Integrity);
+        }
         match (&self.cigl_post_mine, &admission.cigl_post_mine) {
             (Some(comparison), Some(expected)) if included => {
                 comparison
@@ -133,6 +153,26 @@ impl ObservationState {
                     .map_err(|_| JournalError::Integrity)?;
             }
             (None, Some(_)) if included && require_complete => return Err(JournalError::Integrity),
+            (None, _) => {}
+            _ => return Err(JournalError::Integrity),
+        }
+        match (&self.constructor_cigl, &admission.constructor_cigl) {
+            (Some(comparison), Some(expected))
+                if included && self.execution == ExecutionOutcome::Success =>
+            {
+                comparison
+                    .validate(expected)
+                    .map_err(|_| JournalError::Integrity)?;
+                let block = self.block.as_ref().ok_or(JournalError::Integrity)?;
+                if self.creation.is_none() || !comparison.block_matches(&block.hash, block.number) {
+                    return Err(JournalError::Integrity);
+                }
+            }
+            (None, Some(_))
+                if included && self.execution == ExecutionOutcome::Success && require_complete =>
+            {
+                return Err(JournalError::Integrity);
+            }
             (None, _) => {}
             _ => return Err(JournalError::Integrity),
         }
@@ -176,6 +216,7 @@ impl ObservationState {
             return if self == prior
                 || ((prior.creation.is_some()
                     || prior.cigl_post_mine.is_some()
+                    || prior.constructor_cigl.is_some()
                     || monitors_replacement)
                     && matches!(
                         self.observation,
@@ -200,6 +241,9 @@ impl ObservationState {
                 || (self.observation != ChainObservation::Reorged
                     && prior.cigl_post_mine.is_some()
                     && self.cigl_post_mine != prior.cigl_post_mine)
+                || (self.observation != ChainObservation::Reorged
+                    && prior.constructor_cigl.is_some()
+                    && self.constructor_cigl != prior.constructor_cigl)
                 || (prior.observation == ChainObservation::Safe
                     && self.observation == ChainObservation::Included))
         {
@@ -235,6 +279,23 @@ pub(super) struct ObservationEvidence {
     exchanges: Vec<(Digest, Digest)>,
 }
 impl ObservationEvidence {
+    pub(super) fn ptv_mined_anchor(&self) -> Option<super::ptv::PtvMinedAnchor> {
+        let state = self.state.as_ref()?;
+        if !self.has_canonical_inclusion() {
+            return None;
+        }
+        let block = state.block.as_ref()?;
+        Some(super::ptv::PtvMinedAnchor {
+            block_number: block.number,
+            block_hash: block.hash.clone(),
+            transaction_index: state.transaction_index?,
+            observation: state.observation,
+            execution: state.execution,
+            observed_at_ms: self.completed_at_ms,
+            valid_until_ms: self.valid_until_ms,
+            evidence_digest: self.digest().ok()?,
+        })
+    }
     pub(super) fn has_canonical_inclusion(&self) -> bool {
         self.state.as_ref().is_some_and(|state| {
             state.block.is_some()
@@ -256,7 +317,18 @@ impl ObservationEvidence {
             .sender_boundary
             .as_ref()
             .ok_or(JournalError::IdentityMismatch)?;
-        if self.version != Some(2)
+        if self.version
+            != Some(
+                if predecessor
+                    .submission_admission
+                    .as_ref()
+                    .is_some_and(|admission| admission.constructor_cigl.is_some())
+                {
+                    3
+                } else {
+                    2
+                },
+            )
             || !head.automatic_attempt_started
             || head.terminal
             || self.target_head.as_str() != head.digest()?
@@ -346,6 +418,14 @@ impl ObservationEvidence {
         {
             return Ok(None);
         }
+        if admission.constructor_cigl.is_some()
+            && state
+                .constructor_cigl
+                .as_ref()
+                .is_none_or(|comparison| !comparison.matched())
+        {
+            return Ok(None);
+        }
         let Some(creation) = &state.creation else {
             return Ok(None);
         };
@@ -366,7 +446,15 @@ impl ObservationEvidence {
         .map(Some)
     }
     fn digest(&self) -> RuntimeResult<Digest> {
-        canonical_bytes(&("openpc:submission-observation:v1", self)).map(Digest::of)
+        canonical_bytes(&(
+            if self.version == Some(3) {
+                "openpc:submission-observation:v2"
+            } else {
+                "openpc:submission-observation:v1"
+            },
+            self,
+        ))
+        .map(Digest::of)
     }
     pub(super) fn is_finalized(&self) -> bool {
         self.state
@@ -407,7 +495,13 @@ impl VerifiedObservation {
         route_witness_digest: &Digest,
         now_ms: u64,
     ) -> RuntimeResult<()> {
-        if self.evidence.target_head != target.head
+        if self.evidence.version
+            != Some(if target.admission.constructor_cigl.is_some() {
+                3
+            } else {
+                2
+            })
+            || self.evidence.target_head != target.head
             || self.evidence.operation_id != target.command.command_id
             || self.evidence.attempt_id != target.command.attempt_id
             || self.evidence.transaction_hash != target.signed.transaction_hash
@@ -418,6 +512,11 @@ impl VerifiedObservation {
             || self.evidence.exchanges.is_empty()
         {
             return Err(RuntimeError::GenerationMismatch);
+        }
+        if let Some(state) = &self.evidence.state {
+            state
+                .validate_creation(&target.admission, true)
+                .map_err(|_| RuntimeError::GenerationMismatch)?;
         }
         Ok(())
     }
@@ -437,6 +536,21 @@ impl WriteJournal {
             .and_then(|record| record.observation.as_ref())
             .and_then(|evidence| evidence.state.as_ref())
             .and_then(|state| state.cigl_post_mine.as_ref()))
+    }
+    pub fn constructor_cigl_comparison(
+        &self,
+        command_id: &str,
+    ) -> Result<
+        Option<&crate::deployment::constructor_cigl::ConstructorCiglComparisonV1>,
+        JournalError,
+    > {
+        self.ensure_healthy()?;
+        Ok(self
+            .latest_by_command
+            .get(command_id)
+            .and_then(|record| record.observation.as_ref())
+            .and_then(|evidence| evidence.state.as_ref())
+            .and_then(|state| state.constructor_cigl.as_ref()))
     }
     pub fn observation_target(
         &self,
@@ -627,10 +741,18 @@ pub(super) fn validate_record(
         };
     }
     let observation = record.observation.as_ref().ok_or(JournalError::Integrity)?;
-    if !matches!(observation.version, None | Some(2)) {
+    if !matches!(observation.version, None | Some(2) | Some(3)) {
         return Err(JournalError::Integrity);
     }
     let state = observation.state.as_ref().ok_or(JournalError::Integrity)?;
+    if (observation.version == Some(3))
+        != record
+            .submission_admission
+            .as_ref()
+            .is_some_and(|admission| admission.constructor_cigl.is_some())
+    {
+        return Err(JournalError::Integrity);
+    }
     if observation.version.is_none() && state.creation.is_some() {
         return Err(JournalError::Integrity);
     }
@@ -639,7 +761,7 @@ pub(super) fn validate_record(
             .submission_admission
             .as_ref()
             .ok_or(JournalError::Integrity)?,
-        observation.version == Some(2),
+        matches!(observation.version, Some(2) | Some(3)),
     )?;
     observation
         .state

@@ -72,34 +72,47 @@ export function workloadCredentialSuccessorSql(binding) {
 
 /** Installation/application readback for one enrolled371 predecessor. This
  * does not expose arbitrary credential or approval history to the host owner. */
-export const workloadCredentialContinuationReadSql = `
--- Fixed request-scoped custody facts only; no protected historical table is
--- read here, so its use in their SELECT policies cannot recurse into itself.
+/** V1 ordinary continuation only. Independent V2 issuer replacement never
+ * supplies ordinary continuation history. Finish the fixed eligibility scan
+ * before invoking source guards, whose own RLS policies consume these IDs. */
+export const workloadCredentialContinuationScopeSql = `
 CREATE OR REPLACE FUNCTION openpc.read_workload_credential_continuation_scope()
 RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,control SET row_security=on AS $$
-DECLARE result jsonb;
+DECLARE result jsonb:='[]'::jsonb; source record; source_credential uuid;
 BEGIN
  PERFORM openpc.assert_request_context(true);
  IF current_user<>'openpc_control_owner' OR openpc.current_action_intent_id()<>'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1'
- THEN RETURN '[]'::jsonb; END IF;
- SELECT jsonb_agg(jsonb_build_object('enrollment_id',enrollment.enrollment_id,
-  'participant_id',enrollment.participant_id,'privacy_domain_id',enrollment.privacy_domain_id,
-  'document',enrollment.document,'workload_credential_id',source_key.workload_credential_id)) INTO result
- FROM control.identity_envelope_recovery_enrollment enrollment
- JOIN control.business_signing_key source_key ON source_key.participant_id=enrollment.participant_id
-  AND source_key.privacy_domain_id=enrollment.privacy_domain_id AND source_key.signing_purpose_code=371
-  AND source_key.signer_id=enrollment.document#>>'{request,oldFingerprint}'
-  AND source_key.secret_reference=enrollment.document#>>'{request,oldReference}'
-  AND 'sha256:'||encode(source_key.trust_digest,'hex')=enrollment.document->>'oldTrustDigest'
- WHERE openpc.matches_participant(enrollment.participant_id) AND openpc.matches_privacy(enrollment.privacy_domain_id)
-  AND enrollment.state='ACTIVE' AND enrollment.row_version=1
-  AND enrollment.valid_from<=clock_timestamp() AND enrollment.valid_until>clock_timestamp()
-  AND openpc.identity_envelope_recovery_source_current(enrollment.enrollment_id);
- RETURN coalesce(result,'[]'::jsonb);
+ THEN RETURN result; END IF;
+ FOR source IN
+  SELECT enrollment.enrollment_id,enrollment.participant_id,enrollment.privacy_domain_id,enrollment.document
+  FROM control.identity_envelope_recovery_enrollment enrollment
+  WHERE openpc.matches_participant(enrollment.participant_id) AND openpc.matches_privacy(enrollment.privacy_domain_id)
+   AND enrollment.state='ACTIVE' AND enrollment.row_version=1
+   AND enrollment.valid_from<=clock_timestamp() AND enrollment.valid_until>clock_timestamp()
+   AND enrollment.document->>'schemaVersion'='1'
+   AND enrollment.document->>'purpose'='pc.installation.identity-envelope-repair-custody.v1'
+ LOOP
+  -- Do not plan a protected key/history query until V1 eligibility is known.
+  -- Those tables' RLS policies call this function even for an empty join.
+  SELECT source_key.workload_credential_id INTO source_credential
+  FROM control.business_signing_key source_key
+  WHERE source_key.participant_id=source.participant_id AND source_key.privacy_domain_id=source.privacy_domain_id
+   AND source_key.signing_purpose_code=371
+   AND source_key.signer_id=source.document#>>'{request,oldFingerprint}'
+   AND source_key.secret_reference=source.document#>>'{request,oldReference}'
+   AND 'sha256:'||encode(source_key.trust_digest,'hex')=source.document->>'oldTrustDigest';
+  IF FOUND AND openpc.identity_envelope_recovery_source_current(source.enrollment_id) THEN
+   result:=result||jsonb_build_array(jsonb_build_object('enrollment_id',source.enrollment_id,
+    'participant_id',source.participant_id,'privacy_domain_id',source.privacy_domain_id,
+    'document',source.document,'workload_credential_id',source_credential));
+  END IF;
+ END LOOP;
+ RETURN result;
 END $$;
 REVOKE ALL ON FUNCTION openpc.read_workload_credential_continuation_scope() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION openpc.read_workload_credential_continuation_scope() TO openpc_control_owner;
-
+`;
+export const workloadCredentialContinuationReadSql = `${workloadCredentialContinuationScopeSql}
 -- Separate SECURITY DEFINER planning boundaries prevent recursive expansion
 -- of the same RLS provenance joins. Returned IDs remain exact source facts.
 CREATE OR REPLACE FUNCTION openpc.read_workload_credential_continuation_ids(p_enrollment uuid,p_kind text)
@@ -170,14 +183,12 @@ END $$;
 REVOKE ALL ON FUNCTION openpc.read_workload_credential_continuation_evidence(uuid) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION openpc.read_workload_credential_continuation_evidence(uuid) TO openpc_control_owner;
 
--- Nested row-security policies make JIT compilation disproportionate for this
--- bounded history read. Keep the setting local to this function and its calls.
 CREATE OR REPLACE FUNCTION openpc.read_identity_envelope_credential_continuation(
  p_predecessor uuid,p_predecessor_epoch numeric,p_successor uuid,p_successor_epoch numeric,p_principal uuid)
 RETURNS TABLE("principalId" text,"checkerPrincipalId" text,"credentialPublicKey" bytea,
  "credentialPublicKeyDigest" bytea,"evidenceCbor" bytea,"evidenceDigest" bytea,"coseSign1" bytea,
  "verificationCandidateDigest" bytea,"verificationSessionId" text,"verificationOccurredAt" timestamptz)
-LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,control SET row_security=on SET jit=off AS $$
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,control SET row_security=on AS $$
 BEGIN
  PERFORM openpc.assert_request_context(true);
  IF openpc.current_action_intent_id()<>'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1' OR p_predecessor=p_successor

@@ -24,9 +24,9 @@ import type { PlatformRecoveryCommand } from './platform-recovery-command.js';
 import { readIdentityEnvelopeRecoveryReceipt } from './identity-envelope-recovery-readback.js';
 import {
   resolveIdentityEnvelopeRecoveryRotationOperation,
-  authenticateIdentityEnvelopeRecoveryRotationCreation,
+  createIdentityEnvelopeRecoveryRotation,
 } from './identity-envelope-recovery-rotation.js';
-import { captureIdentityEnvelopeRotationSource } from './identity-envelope-rotation-candidate.js';
+import { captureIdentityEnvelopeRecoveryIssuerSource } from './identity-envelope-recovery-issuer-source.js';
 import {
   publishIdentityEnvelopeRecoveryRotationPhase,
   readIdentityEnvelopeRecoveryPreparedDescriptor,
@@ -360,22 +360,18 @@ export async function queueIdentityEnvelopeRecoveryRotation(
     row.revision !== command.expectedRevision
   )
     throw new PlatformRecoveryError();
-  await authenticateIdentityEnvelopeRecoveryRotationCreation(
+  await createIdentityEnvelopeRecoveryRotation(
     client,
-    { kind: 'CURRENT', actor },
-    read.enrollment,
-    lease,
+    actor,
+    enrollmentId,
+    lease.recoveryId,
     lease.creationOperationId,
+    localQaEnabled,
     signer,
   );
   const source = ['CUTOVER_FENCED', 'OBSERVING', 'OLD_REVOKED', 'OLD_RETIRED'].includes(row.state)
     ? await captureIdentityEnvelopeRotationSuccessorSource(client, read.enrollment, lease)
-    : await captureIdentityEnvelopeRotationSource(
-        client,
-        read.enrollment,
-        read.enrollment.request,
-        signer,
-      );
+    : await captureIdentityEnvelopeRecoveryIssuerSource(client, read.enrollment, signer);
   let consumer;
   if ('selectedTrust' in source && row.state === 'CUTOVER_FENCED') {
     const prior = await client.query<{ operationId: string }>(

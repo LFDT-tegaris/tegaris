@@ -1,10 +1,10 @@
+import { envelopeContextForBytes } from '../../../../packages/security-kernel/src/identity-envelope/contexts.js';
 import { createHash } from 'node:crypto';
 import {
   assertIdentityEnvelopeSigningTrust,
   authorityEnvelopeDigest,
   decodeEnvelopeProposal,
   encodeIdentityAuthorityEnvelope,
-  identityEnvelopeContext,
   identityEnvelopeSigningTrustDigest,
   type EnvelopeActorEvidence,
   type IdentityAuthorityEnvelope,
@@ -17,6 +17,7 @@ import {
 } from '../domain/identity-envelope-signing-provider.js';
 import { AuthorityFenceError } from './authority-fence.js';
 import type { StoredEnvelopeProposal } from './identity-envelope-proposal.js';
+import { envelopeSigningScope } from '../domain/identity-envelope-signing-scope.js';
 
 /** Materialization inputs selected by the scoped activation transaction, never
  * an HTTP body or evidence of current authority. SQL reservation must bind all
@@ -55,7 +56,13 @@ export interface EnvelopeActivationSources {
 export function materializeInitialEnvelopeActivation(input: EnvelopeActivationSources) {
   const { proposal: stored, activation, submission, trust, idempotency, recordedAtNs } = input;
   const proposal = decodeEnvelopeProposal(stored.bytes);
+  const context = envelopeContextForBytes(stored.bytes);
   const candidateDigest = canonicalAuthorizationDigest({ envelopeId: stored.envelopeId });
+  const owner = {
+    participantId: proposal.issuer.authority.participantId,
+    privacyDomainId: stored.issuerAuthority.durable.grant.privacyDomainId,
+  };
+  const signingScope = envelopeSigningScope(owner, stored);
   if (
     stored.state !== 'APPROVED' ||
     stored.version !== '3' ||
@@ -64,12 +71,10 @@ export function materializeInitialEnvelopeActivation(input: EnvelopeActivationSo
     stored.targetParticipantId !== proposal.participantId ||
     stored.makerPrincipalId !== proposal.issuer.authority.principalId ||
     authorityEnvelopeDigest(stored.bytes) !== `sha256:${stored.digest.toString('hex')}` ||
-    proposal.issuance !== 'PLATFORM_ROOT' ||
-    // Cross-Participant signer installation/current-lineage qualification is a
-    // separate owner. Never borrow the issuer's key for a target Participant.
-    proposal.participantId !== proposal.issuer.authority.participantId ||
-    trust.participantId !== proposal.participantId ||
-    trust.privacyDomainId !== stored.issuerAuthority.durable.grant.privacyDomainId ||
+    !['PLATFORM_ROOT', 'PARTICIPANT_ROOT'].includes(proposal.issuance) ||
+    trust.purpose !== context.purpose ||
+    trust.participantId !== signingScope.participantId ||
+    trust.privacyDomainId !== signingScope.privacyDomainId ||
     stored.submissionApprovalId !== submission.approvalRequestId ||
     stored.submissionMaker === null ||
     stored.submissionChecker === null ||
@@ -107,8 +112,8 @@ export function materializeInitialEnvelopeActivation(input: EnvelopeActivationSo
       catalogOperationId: 'ID-OP-ENVELOPE-ACTIVATE',
       idempotencyBindingDigest: canonicalAuthorizationDigest({
         domain: 'pc.identity.authority-envelope-activation-idempotency.v1',
-        participantId: trust.participantId,
-        privacyDomainId: trust.privacyDomainId,
+        participantId: owner.participantId,
+        privacyDomainId: owner.privacyDomainId,
         envelopeId: stored.envelopeId,
         operationId: activation.operationId,
         actionIntentId: 'ACT-PARTICIPANT_ACTIVATE_CONTEXT-V1',
@@ -148,11 +153,11 @@ export function materializeInitialEnvelopeActivation(input: EnvelopeActivationSo
     secretClass: trust.secretClass,
     reference: trust.secretReference,
     version: trust.secretVersion,
-    purpose: identityEnvelopeContext.purpose,
-    purposeCode: identityEnvelopeContext.purposeCode,
-    schemaId: identityEnvelopeContext.schemaId,
-    schemaVersion: identityEnvelopeContext.schemaVersion,
-    schemaDefinitionDigest: identityEnvelopeContext.definitionDigest,
+    purpose: context.purpose,
+    purposeCode: context.purposeCode,
+    schemaId: context.schemaId,
+    schemaVersion: context.schemaVersion,
+    schemaDefinitionDigest: context.definitionDigest,
     method: 'SIGN_AUTHORITY_ENVELOPE',
     callerWorkloadCredentialId: input.callerWorkloadCredentialId,
     attemptId: input.attemptId,

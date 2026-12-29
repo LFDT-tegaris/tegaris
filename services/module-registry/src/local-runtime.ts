@@ -1,3 +1,7 @@
+import {
+  runtimeTestTtlPolicy,
+  testTtlPostgresOptions,
+} from '../../../packages/security-kernel/src/test-ttl-policy.js';
 import { loadModuleReleaseCatalog } from './module-release-catalog.js';
 import { createPublicKey } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
@@ -22,6 +26,7 @@ const schema = z.object({
   POLICY_INTERNAL_TOKEN_FILE: z.string().min(1),
   POLICY_IDENTITY_INTERNAL_TOKEN_FILE: z.string().min(1),
   POLICY_IDENTITY_RUNTIME_TRUSTED_PUBLIC_KEY_FILES: z.string().min(1).optional(),
+  POLICY_INITIAL_PLATFORM_TRUST_KEY_FILE: z.string().min(1).optional(),
   POLICY_ARTIFACT_SIGNER_PUBLIC_KEY_FILE: z.string().min(1),
   POLICY_ARTIFACT_SIGNER_PRIVATE_KEY_FILE: z.string().min(1).optional(),
   POLICY_IDENTITY_URL: z.url(),
@@ -52,6 +57,11 @@ export async function buildLocalPolicyRuntime(environment: NodeJS.ProcessEnv) {
     : undefined;
   if (compilerSigner && !compilerSigner.publicKeySpkiDer.equals(signer))
     throw new Error('Policy compiler signing trust mismatch');
+  const testTtlPolicy = runtimeTestTtlPolicy();
+  if (testTtlPolicy)
+    process.stdout.write(
+      `${JSON.stringify({ boundary: 'test_ttl_configuration', ...testTtlPolicy })}\n`,
+    );
   const pool = new Pool({
     host: config.POLICY_DATABASE_HOST,
     port: config.POLICY_DATABASE_PORT,
@@ -59,7 +69,7 @@ export async function buildLocalPolicyRuntime(environment: NodeJS.ProcessEnv) {
     user: config.POLICY_DATABASE_USER,
     password,
     max: 8,
-    options: `-c openpc.local_qa_runtime=${config.OPENPC_LOCAL_RUNTIME_QA_FIXTURE}`,
+    options: `-c openpc.local_qa_runtime=${config.OPENPC_LOCAL_RUNTIME_QA_FIXTURE} ${testTtlPostgresOptions(testTtlPolicy)}`,
   });
   const moduleFiles = [
     config.POLICY_MODULE_RELEASE_CATALOG_FILE,

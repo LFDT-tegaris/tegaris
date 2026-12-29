@@ -1,7 +1,24 @@
+import {
+  importPlatformAbiSchema,
+  createPlatformContractSchema,
+  createPlatformVersionSchema,
+  createPlatformAllocationSchema,
+  changePlatformAllocationSchema,
+  changePlatformVersionAvailabilitySchema,
+} from '../../control-api/src/configuration/platform-contract-catalogue/contracts.js';
+import { approvalReviewStatusSchema, approvalCheckerRoutingSchema } from '@openpc/security-kernel';
 import { discoveryCertificateRotationCandidateSchema } from '../../identity-service/src/contracts/discovery-certificate-recovery.js';
-import { createRuntimeTargetProfileBindingSchema } from '../../control-api/src/configuration/runtime-profile/contract.js';
+import { moduleSuccessorOperation, moduleSuccessorSchema } from './module-successor-contract.js';
+import {
+  runtimeCeilingOperation,
+  admitRuntimeCeilingSchema,
+} from '../../control-api/src/configuration/runtime-ceiling/contract.js';
+import { foundationPolicySchema } from '../../identity-service/src/domain/foundation-policy.js';
+import { foundationPolicyAdministration } from '../../../packages/security-kernel/src/foundation-policy-contract.js';
 import { walletBindingCreation } from '../../identity-service/src/domain/wallet-binding.js';
 import { renewPolicyActivationSchema } from './policy-activation-renewal-contract.js';
+import { recoverPolicyActivationSchema } from './policy-activation-recovery-contract.js';
+import { policyActivationRecoveryOperation } from '@openpc/security-kernel';
 import { disposeRuntimeArtifactSource } from '../../control-api/src/evidence/runtime-artifact-disposition-contract.js';
 import { deleteRuntimeArtifactBatch } from '../../control-api/src/evidence/runtime-artifact-deletion-contracts.js';
 import {
@@ -30,7 +47,11 @@ import {
   revokeExplorerProfileSchema,
 } from '../../control-api/src/configuration/privacy-explorer/profile-contract.js';
 import { z } from 'zod';
-import { controlMutationForAction } from '@openpc/security-kernel';
+import { controlMutationForAction, workloadRenewalPolicyOperations } from '@openpc/security-kernel';
+import {
+  workloadRenewalPolicyProposalSchema,
+  workloadRenewalPolicyStopSchema,
+} from '../../identity-service/src/contracts/workload-renewal-policy.js';
 import {
   createModuleReleaseSchema,
   disableModuleSchema,
@@ -48,7 +69,6 @@ import {
   createAbiArtifactSchema,
   createLogicalContractSchema,
   createRuntimeBindingSchema,
-  createArgumentRuleVersionSchema,
   createContractMethodPolicySchema,
 } from '../../control-api/src/configuration/contract-assets.js';
 import {
@@ -81,6 +101,9 @@ import {
 // Dispatch before parsing: large receipts are validated once, without retaining
 // failures from every unrelated schema in a union.
 const reviewableCandidate = new Map<string, z.ZodType<Record<string, unknown>>>([
+  [policyActivationRecoveryOperation.catalogOperationId, recoverPolicyActivationSchema],
+  [runtimeCeilingOperation.catalogOperationId, admitRuntimeCeilingSchema],
+  [foundationPolicyAdministration.updateOperation, foundationPolicySchema],
   ['CFG-OP-RENEW-POLICY-ACTIVATION', renewPolicyActivationSchema],
   ['CFG-OP-RETAIN-PROTECTED-PROOF', retainProtectedProof],
   ['CFG-OP-REQUEST-PROTECTED-ACCESS', requestProtectedAccess],
@@ -102,6 +125,20 @@ const reviewableCandidate = new Map<string, z.ZodType<Record<string, unknown>>>(
   ['CFG-OP-REVOKE-EXPLORER-PROFILE', revokeExplorerProfileSchema],
   ['MOD-OP-REGISTER', createModuleReleaseSchema],
   ['MOD-OP-DISABLE', disableModuleSchema],
+  [moduleSuccessorOperation.catalogOperationId, moduleSuccessorSchema],
+  ...workloadRenewalPolicyOperations.map(
+    (operation) =>
+      [
+        operation.catalogOperationId,
+        operation.command === 'CREATE' || operation.command === 'REVISE'
+          ? workloadRenewalPolicyProposalSchema.refine((proposal) =>
+              operation.command === 'CREATE'
+                ? proposal.expectedRevision === '0'
+                : proposal.expectedRevision !== '0',
+            )
+          : workloadRenewalPolicyStopSchema,
+      ] as const,
+  ),
   ['ID-OP-WORKLOAD-ROTATE', discoveryCertificateRotationCandidateSchema],
   ['ID-OP-ASSIGNMENT-CREATE', assignmentCreateCandidate],
   ['ID-OP-ENVELOPE-CREATE', typedEnvelopeCreateCandidate],
@@ -112,15 +149,19 @@ const reviewableCandidate = new Map<string, z.ZodType<Record<string, unknown>>>(
   ['MOD-OP-ENABLE', moduleLifecycleSchema('ACT-MODULE_ACTIVATE_RESOURCE-V1')],
   ['ID-OP-WALLET-BINDING-CREATE', walletBindingCreation.extend({ participantId: z.uuidv7() })],
   ['CFG-OP-CREATE-PROVIDER-PROFILE', createProviderProfileSchema],
-  ['CFG-OP-CREATE-RUNTIME-TARGET-PROFILE', createRuntimeTargetProfileBindingSchema],
   ['CFG-OP-UPDATE-PROVIDER-PROFILE', updateProviderProfileSchema],
   ['CFG-OP-UPDATE-RUNTIME-TARGET', updateRuntimeTargetSchema],
   ['CFG-OP-QUALIFY-PROVIDER-PROFILE', providerQualificationSchema],
   ['CFG-OP-ADMIT-INDEXER-PROFILE', indexerAdmissionSchema],
+  ['CFG-OP-PLATFORM-IMPORT-ABI', importPlatformAbiSchema],
+  ['CFG-OP-PLATFORM-CREATE-CONTRACT', createPlatformContractSchema],
+  ['CFG-OP-PLATFORM-CREATE-VERSION', createPlatformVersionSchema],
+  ['CFG-OP-PLATFORM-CREATE-ALLOCATION', createPlatformAllocationSchema],
+  ['CFG-OP-PLATFORM-CHANGE-ALLOCATION', changePlatformAllocationSchema],
+  ['CFG-OP-PLATFORM-CHANGE-VERSION-AVAILABILITY', changePlatformVersionAvailabilitySchema],
   ['CFG-OP-CREATE-ABI-ARTIFACT', createAbiArtifactSchema],
   ['CFG-OP-CREATE-LOGICAL-CONTRACT', createLogicalContractSchema],
   ['CFG-OP-CREATE-RUNTIME-BINDING', createRuntimeBindingSchema],
-  ['CFG-OP-CREATE-ARGUMENT-RULES', createArgumentRuleVersionSchema],
   ['CFG-OP-CREATE-METHOD-POLICY', createContractMethodPolicySchema],
   ['CFG-OP-CREATE-DEPLOYMENT-POLICY', createDeploymentPolicySchema],
   ['CFG-OP-CREATE-DEPLOYMENT-INTENT', createDeploymentIntentSchema],
@@ -151,10 +192,30 @@ export const approvalCandidateResponseSchema = z.strictObject({
   successorApprovalRef: resourceRef.nullable().optional(),
   businessIdempotencyKey: z.string().nullable().optional(),
   approvalUsable: z.boolean().optional(),
+  runtimeCeilingExpiredWithoutCommit: z.literal(true).optional(),
+  providerExecutionOutcome: z.enum(['COMMITTED', 'NO_EFFECT', 'UNKNOWN']).optional(),
+  reviewStatus: approvalReviewStatusSchema.optional(),
+  checkerRouting: approvalCheckerRoutingSchema.optional(),
+  renewalOperation: z
+    .strictObject({
+      operationRef: z.string().regex(/^urn:openpc:operation:[0-9a-f-]{36}$/u),
+      idempotencyKey: z.string().min(16).max(128),
+      inputDigest: digest,
+    })
+    .nullable()
+    .optional(),
   // Historical visibility does not authorize execution from a replacement session.
   makerSessionMatches: z.boolean().optional(),
   canRequestResume: z.boolean().optional(),
   approvalRequestId: resourceRef,
+  // Read-only metadata from the exact stored candidate, outside its signed body.
+  catalogOperationId: z
+    .enum([
+      ...workloadRenewalPolicyOperations.map((operation) => operation.catalogOperationId),
+      foundationPolicyAdministration.updateOperation,
+      runtimeCeilingOperation.catalogOperationId,
+    ])
+    .optional(),
   candidateDigest: digest,
   actionIntentId: z.string(),
   resourceRef,
@@ -212,7 +273,7 @@ export function projectApprovalCandidate(input: {
   actionIntentId: string;
   resourceType: string;
   operationClass: string;
-}): Pick<ApprovalCandidateView, 'candidate' | 'redactedFields'> {
+}): Pick<ApprovalCandidateView, 'candidate' | 'redactedFields' | 'catalogOperationId'> {
   const operation = controlMutationForAction(input.actionIntentId, input.catalogOperationId);
   const parsed = reviewableCandidate.get(input.catalogOperationId)?.safeParse(input.document);
   if (
@@ -224,6 +285,7 @@ export function projectApprovalCandidate(input: {
     operation.operationClass !== input.operationClass ||
     parsed?.success !== true ||
     (![
+      ...workloadRenewalPolicyOperations.map((policy) => policy.catalogOperationId),
       'ID-OP-WORKLOAD-ROTATE',
       'ID-OP-ASSIGNMENT-CREATE',
       'ID-OP-ENVELOPE-CREATE',
@@ -231,6 +293,7 @@ export function projectApprovalCandidate(input: {
       'ID-OP-PLATFORM-SCOPE-PREPARE',
       'ID-OP-PLATFORM-SCOPE-COMMIT',
       'ID-OP-WALLET-BINDING-CREATE',
+      foundationPolicyAdministration.updateOperation,
     ].includes(input.catalogOperationId) &&
       parsed.data.actionIntentId !== input.actionIntentId) ||
     `sha256:${createHash('sha256').update(canonicalJson(input.document)).digest('hex')}` !==
@@ -249,5 +312,17 @@ export function projectApprovalCandidate(input: {
     });
     delete candidate[field];
   }
-  return { candidate, redactedFields };
+  const renewalPolicy = workloadRenewalPolicyOperations.find(
+    (policy) => policy.catalogOperationId === input.catalogOperationId,
+  );
+  return {
+    candidate,
+    redactedFields,
+    ...(input.catalogOperationId === foundationPolicyAdministration.updateOperation ||
+    input.catalogOperationId === runtimeCeilingOperation.catalogOperationId
+      ? { catalogOperationId: input.catalogOperationId }
+      : renewalPolicy === undefined
+        ? {}
+        : { catalogOperationId: renewalPolicy.catalogOperationId }),
+  };
 }

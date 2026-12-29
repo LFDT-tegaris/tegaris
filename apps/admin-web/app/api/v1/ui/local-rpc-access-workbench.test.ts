@@ -3,7 +3,6 @@ import { NextRequest } from 'next/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { z } from 'zod';
 import { mutateRpcAccessWorkbench, readRpcAccessWorkbench } from './local-rpc-access-workbench';
-import { participantAction } from '../../../../lib/participant-action';
 import { pendingPlatformRecoveryFixture } from '../../../../../../services/identity-service/src/domain/platform-recovery.test-fixture';
 import {
   platformRecoveryReceiptView,
@@ -58,9 +57,9 @@ function input() {
     targetPrivacyDomainId: privacyDomainId,
     capabilityIds: ['CALL_RESULT_DISCLOSURE'],
     resourceIds: ['018f0000-0000-7000-8000-000000000301'],
-    targetProfileIds: ['example-rpc-v1'],
+    targetProfileIds: ['watr-rpc-v1'],
     validUntil: new Date(Date.now() + 3600000).toISOString(),
-    reason: 'Bind this workload call to the selected method.',
+    reason: 'Bound this workload call to the exact WATR method.',
   };
 }
 function request(body: unknown) {
@@ -106,169 +105,6 @@ it('rejects metadata from a different Participant before binding privacy or seal
   expect(response.status).toBe(503);
   expect((await response.json()).reviewToken).toBeUndefined();
   expect(globalThis.fetch).toHaveBeenCalledTimes(1);
-});
-
-it.each([
-  { capabilities: ['CALL_RESULT_DISCLOSURE'], classes: ['STATE_CALL'] },
-  { capabilities: ['SIGNED_TRANSACTION_SUBMISSION'], classes: ['transaction'] },
-  {
-    capabilities: ['SIGNED_TRANSACTION_SUBMISSION', 'CALL_RESULT_DISCLOSURE'],
-    classes: ['STATE_CALL', 'transaction'],
-  },
-])('seals only the data classes required by $capabilities', async ({ capabilities, classes }) => {
-  const selected = { ...input(), capabilityIds: capabilities };
-  const response = await mutateRpcAccessWorkbench(request(selected));
-  expect(response.status).toBe(201);
-  const result = await response.json();
-  const sealed = openBffPayload(result.reviewToken, runtime.cookieKey, 'rpc-access-review') as {
-    body: { usable: unknown; grantable: unknown };
-  };
-  for (const scope of [sealed.body.usable, sealed.body.grantable])
-    expect(scope).toMatchObject({
-      administration: { actionIntentIds: [], dataClasses: [] },
-      runtime: {
-        capabilityIds: [...capabilities].sort(),
-        dataClasses: classes,
-        participantIds: [participantId],
-        privacyDomainIds: [privacyDomainId],
-        resourceIds: selected.resourceIds,
-        targetProfileIds: selected.targetProfileIds,
-        riskClasses: ['LOW'],
-      },
-      makerCheckerRequired: true,
-      stepUpRequired: true,
-      onwardDelegationDepth: 0,
-    });
-  expect(globalThis.fetch).toHaveBeenCalledTimes(1);
-  expect(vi.mocked(globalThis.fetch).mock.calls[0]?.[1]?.method).not.toBe('POST');
-});
-
-describe('simulation authority catalogue', () => {
-  const read = () =>
-    readRpcAccessWorkbench(
-      new NextRequest('http://127.0.0.1:8080/api/v1/ui/rpc-access-workbench?mode=simulation'),
-    );
-  const actor = {
-    ...session,
-    contextMode: 'PARTICIPANT' as const,
-    stepUpVerifiedAt: new Date().toISOString(),
-  };
-  const modules = {
-    moduleBindings: [],
-    simulationAuthorities: [
-      {
-        assignmentId: '018f0000-0000-7000-8000-000000000931',
-        envelopeId: '018f0000-0000-7000-8000-000000000932',
-        principalId: '018f0000-0000-7000-8000-000000000933',
-        roleId: 'scoped-reader',
-        workloadId: 'urn:openpc:workload:018f0000-0000-7000-8000-000000000934',
-      },
-    ],
-    simulationWorkloads: [],
-    observedAt: '2026-10-09T00:00:00Z',
-    completeness: 'COMPLETE',
-    authorizedEmpty: true,
-  };
-  it('issues the exact real step-up challenge before any owner data read', async () => {
-    vi.mocked(authenticated).mockResolvedValue({ ...actor, stepUpVerifiedAt: null });
-    const response = await read();
-    expect(response.status).toBe(200);
-    expect((await response.json()).requiresStepUp).toEqual({
-      actionIntentId: participantAction.id,
-      actionIntentDigest: participantAction.digest,
-      resourceId: participantId,
-      resourceDigest: digest({
-        purpose: 'rpc-participant-catalogue',
-        sessionId: actor.sessionId,
-        participantId,
-      }),
-    });
-    expect(fetch).not.toHaveBeenCalled();
-  });
-  it('reads only the scoped policy owner, without requiring administration catalogue access', async () => {
-    vi.mocked(authenticated).mockResolvedValue(actor);
-    vi.mocked(fetch).mockResolvedValue(Response.json(modules));
-    const response = await read();
-    expect(response.status).toBe(200);
-    const body = await response.json();
-    expect(body.modules).toEqual(modules);
-    expect(body.actor).toMatchObject({
-      participantId,
-      privacyDomainId,
-      principalId: actor.principalId,
-    });
-    expect(fetch).toHaveBeenCalledExactlyOnceWith(
-      'http://owner.invalid/api/v1/policy-authoring-context',
-      {
-        cache: 'no-store',
-        headers: expect.objectContaining({
-          'Authorization': `Bearer ${actor.sessionToken}`,
-          'OpenPC-Participant-ID': `urn:openpc:participant:${participantId}`,
-          'OpenPC-Privacy-Domain-ID': `urn:openpc:privacy-domain:${privacyDomainId}`,
-        }),
-      },
-    );
-    expect(response.headers.get('cache-control')).toContain('no-store');
-  });
-  it('returns bounded display names from the same authoring read without browsing directories', async () => {
-    vi.mocked(authenticated).mockResolvedValue(actor);
-    const choice = {
-      ...modules.simulationAuthorities[0],
-      workloadDisplayLabel: 'Treasury application',
-      roleDisplayName: 'Balance reader',
-    };
-    vi.mocked(fetch).mockResolvedValue(
-      Response.json({ ...modules, simulationAuthorities: [choice] }),
-    );
-    const response = await read();
-    expect(response.status).toBe(200);
-    expect((await response.json()).modules.simulationAuthorities).toEqual([choice]);
-    expect(fetch).toHaveBeenCalledOnce();
-    expect(vi.mocked(fetch).mock.calls[0]![0]).toBe(
-      'http://owner.invalid/api/v1/policy-authoring-context',
-    );
-  });
-  it.each([
-    { workloadDisplayLabel: 'x'.repeat(161) },
-    { roleDisplayName: 'x'.repeat(161) },
-    { workloadDisplayLabel: null },
-    { roleDisplayName: '' },
-  ])('rejects invalid owner display metadata: %j', async (change) => {
-    vi.mocked(authenticated).mockResolvedValue(actor);
-    vi.mocked(fetch).mockResolvedValue(
-      Response.json({
-        ...modules,
-        simulationAuthorities: [{ ...modules.simulationAuthorities[0], ...change }],
-      }),
-    );
-    const response = await read();
-    expect(response.status).toBe(503);
-    expect((await response.json()).modules).toBeUndefined();
-    expect(fetch).toHaveBeenCalledOnce();
-  });
-  it.each([403, 404, 503])(
-    'preserves owner denial or unavailability %s without returning a catalogue',
-    async (status) => {
-      vi.mocked(authenticated).mockResolvedValue(actor);
-      vi.mocked(fetch).mockResolvedValue(Response.json({ code: 'PC-POLICY-2005' }, { status }));
-      const response = await read();
-      expect(response.status).toBeGreaterThanOrEqual(400);
-      expect((await response.json()).modules).toBeUndefined();
-      expect(fetch).toHaveBeenCalledOnce();
-    },
-  );
-  it('rejects a malformed owner result', async () => {
-    vi.mocked(authenticated).mockResolvedValue(actor);
-    vi.mocked(fetch).mockResolvedValue(
-      Response.json({ simulationAuthorities: modules.simulationAuthorities }),
-    );
-    expect((await read()).status).toBe(503);
-  });
-  it('does not bind a Platform session as Participant simulation authority', async () => {
-    vi.mocked(authenticated).mockResolvedValue(session);
-    expect((await read()).status).toBeGreaterThanOrEqual(400);
-    expect(fetch).not.toHaveBeenCalled();
-  });
 });
 
 describe('original activation continuation with mocked durable owners', () => {
@@ -876,4 +712,59 @@ it.each([
   const { response, patch } = await resumeFixture(change);
   expect(response.status).toBeGreaterThanOrEqual(400);
   expect(patch).not.toHaveBeenCalled();
+});
+
+describe('simulation catalogue keeps only actual owner dependencies', () => {
+  const read = () =>
+    readRpcAccessWorkbench(
+      new NextRequest('http://127.0.0.1:8080/api/v1/ui/rpc-access-workbench?mode=simulation'),
+    );
+  it('reads only the scoped module/workload owner after fresh verification', async () => {
+    vi.mocked(authenticated).mockResolvedValue({
+      ...session,
+      contextMode: 'PARTICIPANT',
+      stepUpVerifiedAt: new Date().toISOString(),
+    });
+    vi.mocked(globalThis.fetch).mockResolvedValue(
+      Response.json({
+        moduleBindings: [],
+        simulationAuthorities: [],
+        simulationWorkloads: [],
+        observedAt: new Date().toISOString(),
+        completeness: 'COMPLETE',
+        authorizedEmpty: true,
+      }),
+    );
+    const response = await read();
+    expect(response.status).toBe(200);
+    expect((await response.json()).modules.simulationWorkloads).toEqual([]);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    expect(String(vi.mocked(globalThis.fetch).mock.calls[0]![0])).toBe(
+      'http://owner.invalid/api/v1/policy-authoring-context',
+    );
+  });
+  it('preserves fresh verification and rejects Platform context before any owner read', async () => {
+    vi.mocked(authenticated).mockResolvedValue({ ...session, contextMode: 'PARTICIPANT' });
+    expect((await (await read()).json()).requiresStepUp.resourceId).toBe(participantId);
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+    vi.mocked(authenticated).mockResolvedValue(session);
+    expect((await read()).status).toBe(404);
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+  });
+  it('does not substitute an empty successful catalogue for denied or malformed owner data', async () => {
+    vi.mocked(authenticated).mockResolvedValue({
+      ...session,
+      contextMode: 'PARTICIPANT',
+      stepUpVerifiedAt: new Date().toISOString(),
+    });
+    for (const [response, status] of [
+      [Response.json({ code: 'PC-POLICY-2005' }, { status: 403 }), 404],
+      [Response.json({ simulationWorkloads: [] }), 503],
+    ] as const) {
+      vi.mocked(globalThis.fetch).mockResolvedValueOnce(response);
+      const result = await read();
+      expect(result.status).toBe(status);
+      expect((await result.json()).modules).toBeUndefined();
+    }
+  });
 });

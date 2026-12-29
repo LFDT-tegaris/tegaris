@@ -13,6 +13,8 @@ use std::{
     sync::{Mutex, MutexGuard},
 };
 
+pub mod acknowledgement;
+mod event_read;
 mod journal;
 mod source;
 use journal::DecisionJournal;
@@ -52,6 +54,16 @@ pub enum DecisionEvidenceStatus {
         response_digest: Digest,
         committed_at_ns: u64,
         released_at_ns: u64,
+    },
+    /// Aggregate custody links actual independently evaluated partitions. It is
+    /// not a reusable capability or a synthetic PDS decision.
+    EventReadAggregate {
+        plan_digest: Digest,
+        child_decision_ids: Vec<String>,
+        effect: DecisionEffect,
+        pc_code: String,
+        response_digest: Option<Digest>,
+        finalized_at_ns: u64,
     },
     /// A local status decision has no provider capability or provider effect.
     /// The authenticated operation/status owner commits the exact safe view.
@@ -123,6 +135,9 @@ impl DecisionEvidenceStore {
         key: [u8; 32],
         capacity: usize,
     ) -> RuntimeResult<Self> {
+        if journal::segmented_exists(directory)? {
+            return Err(RuntimeError::InvalidAuthorization);
+        }
         if !(1..=1024).contains(&capacity) {
             return Err(RuntimeError::InvalidInput);
         }
@@ -139,6 +154,36 @@ impl DecisionEvidenceStore {
             .lock()
             .map_err(|_| RuntimeError::RuntimeUnavailable)?
             .receipt(id)
+    }
+
+    /// Versioned operational successor. The byte profile replaces the old
+    /// lifetime decision counter; physical and completion bounds remain active.
+    pub fn open_segmented(
+        directory: &Path,
+        binding: EvidenceSpoolBinding,
+        key: [u8; 32],
+        profile: pc_runtime_types::evidence_storage::EvidenceStorageProfile,
+    ) -> RuntimeResult<Self> {
+        profile.validate()?;
+        let target_id = binding.target_runtime_id.clone();
+        let capacity =
+            usize::try_from(profile.pending_bytes).map_err(|_| RuntimeError::InvalidInput)?;
+        let mut journal = DecisionJournal::open_sealed(directory, binding, key)?;
+        journal.enable_segmented(profile)?;
+        Self::from_journal(journal, &target_id, capacity)
+    }
+
+    /// Maintenance-only entry point. Signature/scope verification belongs to
+    /// the installed exporter trust before this typed checkpoint can be created.
+    pub fn acknowledge_archive(
+        &self,
+        checkpoint: &acknowledgement::VerifiedArchiveCheckpoint,
+        now_ns: u64,
+    ) -> RuntimeResult<()> {
+        self.journal
+            .lock()
+            .map_err(|_| RuntimeError::RuntimeUnavailable)?
+            .acknowledge_archive(checkpoint, now_ns)
     }
 
     /// No request identity or authorization is invented for a failure before
@@ -430,6 +475,11 @@ impl DecisionEvidenceStore {
             .journal
             .lock()
             .map_err(|_| RuntimeError::RuntimeUnavailable)?;
+        // A high-watermark warning does not revoke an allowed decision. The
+        // actual limiting capacity still fences release before critical pressure.
+        if guard.capacity(self.capacity)?.critical() {
+            return Err(RuntimeError::EvidenceCapacity);
+        }
         let mut next = guard.state()?.clone();
         let (_, evidence) = next
             .records
@@ -443,8 +493,8 @@ impl DecisionEvidenceStore {
                 pc_code,
                 decision_input_digest,
                 decision_digest,
-                protective_degradation: false,
                 committed_at_ns,
+                ..
             } if pc_code == "PC-RUNTIME-0000"
                 && now_ns >= *committed_at_ns
                 && now_ns < evidence.valid_until_ns =>

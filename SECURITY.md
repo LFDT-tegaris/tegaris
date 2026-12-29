@@ -1,5 +1,7 @@
 # Security
 
+Keep suspected vulnerabilities and confidential evidence out of public discussions.
+
 ## Report a vulnerability
 
 Report suspected vulnerabilities privately through [LFDT security intake](mailto:security@lists.lfdecentralizedtrust.org). Put **Tegaris Application Layer Privacy** and the affected repository in the subject. This reporting route is specified by the [LFDT security policy](https://lf-decentralized-trust.github.io/governance/governing-documents/security/).
@@ -33,7 +35,7 @@ Maintainer changes must also update this roster and [MAINTAINERS.md](MAINTAINERS
 
 ## Supported versions
 
-The project is preparing its initial source release. There is no stable supported release yet. Release notes will identify supported versions and their maintenance scope.
+[Tegaris v0.10.0](docs/releases/v0.10.0.md) covers fresh Linux x86-64 installations for evaluation. Include the affected tag or commit and deployment type in your report. The project does not publish a long-term support schedule.
 
 ## Deployment boundaries
 

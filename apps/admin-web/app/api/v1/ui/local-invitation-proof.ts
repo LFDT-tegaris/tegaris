@@ -1,10 +1,11 @@
+import { configuredDurationMs } from '../../../../../../packages/security-kernel/src/test-ttl-policy';
 import { NextResponse, type NextRequest } from 'next/server';
 import { z } from 'zod';
 import {
-  oidcProviderTransportMatches,
-  validOidcProviderResponse,
-} from '../../../../lib/oidc-provider-response';
-import { invitationAcceptance, invitationProofInput } from '../../../../lib/invitation-workflow';
+  invitationAcceptance,
+  invitationProofInput,
+} from '../../../../lib/workbench-shared/lib/invitation-workflow';
+import { parseOidcCallbackParameters } from './oidc-callback-parameters';
 import {
   hasJsonContentType,
   localRuntimeConfig,
@@ -49,7 +50,7 @@ export function invitationBootstrapCustody(request: NextRequest, runtime: LocalC
   return parsed.data.acceptance;
 }
 const authorizationSchema = z.strictObject({
-  durationProfile: z.literal('LOCAL_QA_10X').optional(),
+  durationProfile: z.enum(['LOCAL_QA_10X', 'LOCAL_TEST']).optional(),
   expiresAt: z.iso.datetime({ offset: true }).optional(),
   transactionId: z.uuidv7(),
   state: z.string().min(32).max(256),
@@ -65,10 +66,10 @@ const custodySchema = invitationProofInput
     transactionId: z.uuidv7(),
     state: z.string(),
     identityCookie: z.string().regex(/^__Host-openpc_invitation_oidc=[A-Za-z0-9._-]+$/u),
+    issuer: z.url(),
     origin: z.url(),
     issuedAt: z.number().int().nonnegative(),
     expiresAt: z.number().int().positive().optional(),
-    issuer: z.url().optional(),
   })
   .strict();
 const opened = (request: NextRequest, runtime: LocalConfig) =>
@@ -102,27 +103,45 @@ export async function beginInvitationProof(request: NextRequest) {
   const identityCookie = /(?:^|[,\s])(__Host-openpc_invitation_oidc=[A-Za-z0-9._-]+)/u.exec(
     response.headers.get('set-cookie') ?? '',
   )?.[1];
+  const issuedAt = Date.now();
+  const ownerExpiry =
+    authorization.success && authorization.data.expiresAt !== undefined
+      ? Date.parse(authorization.data.expiresAt)
+      : issuedAt + age;
   if (
     !authorization.success ||
+    (authorization.data.durationProfile !== undefined &&
+      authorization.data.expiresAt === undefined) ||
+    !Number.isFinite(ownerExpiry) ||
+    ownerExpiry <= issuedAt ||
+    ownerExpiry >
+      issuedAt +
+        (authorization.data.durationProfile === 'LOCAL_TEST'
+          ? configuredDurationMs('oidcTransactionMs', age)
+          : authorization.data.durationProfile
+            ? age * 10
+            : age) ||
     !identityCookie ||
-    !oidcProviderTransportMatches(runtime.oidcAuthorizationUrl, authorization.data.issuer) ||
     !identityCookie.startsWith(
       `__Host-openpc_invitation_oidc=${authorization.data.transactionId}.`,
     ) ||
     authorization.data.redirectUri !== new URL(callbackPath, request.headers.get('origin')!).href
-  )
+  ) {
+    process.stderr.write(
+      `${JSON.stringify({
+        boundary: 'invitation_proof_authorization',
+        failure: 'OWNER_RESPONSE_OR_CUSTODY_REJECTED',
+        responseContractValid: authorization.success,
+        custodyPresent: identityCookie !== undefined,
+        deadlineLive: ownerExpiry > issuedAt,
+      })}\n`,
+    );
     return safeProblem('PC-INTEGRATION-5001', request);
-  const issuedAt = Date.now();
-  const nativeExpiresAt = authorization.data.expiresAt
-    ? Date.parse(authorization.data.expiresAt)
-    : issuedAt + age;
-  const expiresAt = Math.min(nativeExpiresAt, issuedAt + age);
-  if (expiresAt <= issuedAt) return safeProblem('PC-INTEGRATION-5001', request);
-  // Native QA metadata is accepted without extending browser proof custody.
+  }
   const target = new URL(runtime.oidcAuthorizationUrl);
   target.search = new URLSearchParams({
     response_type: 'code',
-    scope: 'openid',
+    scope: 'openid email',
     client_id: authorization.data.clientId,
     redirect_uri: authorization.data.redirectUri,
     state: authorization.data.state,
@@ -144,10 +163,11 @@ export async function beginInvitationProof(request: NextRequest) {
         transactionId: authorization.data.transactionId,
         state: authorization.data.state,
         identityCookie,
+        issuer: authorization.data.issuer,
         origin: request.headers.get('origin'),
         issuedAt,
-        issuer: authorization.data.issuer,
-        expiresAt,
+        // Invitation proof remains a five-minute ceremony, clipped by Identity.
+        expiresAt: Math.min(ownerExpiry, issuedAt + age),
       },
       runtime.cookieKey,
       'invitation-custody',
@@ -157,7 +177,7 @@ export async function beginInvitationProof(request: NextRequest) {
       secure: request.nextUrl.protocol === 'https:',
       sameSite: 'lax',
       path: callbackPath,
-      maxAge: Math.ceil((expiresAt - issuedAt) / 1000),
+      maxAge: Math.floor((Math.min(ownerExpiry, issuedAt + age) - issuedAt) / 1000),
     },
   );
   return result;
@@ -171,16 +191,18 @@ export function isInvitationProofCallback(request: NextRequest, runtime: LocalCo
 export async function completeInvitationProof(request: NextRequest, runtime: LocalConfig) {
   const custody = opened(request, runtime),
     params = request.nextUrl.searchParams;
+  const callback = custody.success
+    ? parseOidcCallbackParameters(params, custody.data.issuer, 8192)
+    : undefined;
   if (
     request.nextUrl.pathname !== callbackPath ||
     !custody.success ||
-    !validOidcProviderResponse(params, custody.success ? custody.data.issuer : undefined, 8192) ||
-    !params.get('code') ||
-    params.get('code')!.length > 8192 ||
-    params.get('state') !== custody.data.state ||
+    !callback ||
+    callback.state !== custody.data.state ||
     custody.data.issuedAt > Date.now() ||
     Date.now() - custody.data.issuedAt >= age ||
-    (custody.data.expiresAt !== undefined && custody.data.expiresAt <= Date.now())
+    Date.now() >= (custody.data.expiresAt ?? custody.data.issuedAt + age) ||
+    (custody.data.expiresAt ?? 0) > custody.data.issuedAt + age
   )
     return safeProblem('PC-AUTH-0002', request);
   const binding = custody.data;
@@ -195,32 +217,10 @@ export async function completeInvitationProof(request: NextRequest, runtime: Loc
         privacyDomainId: binding.privacyDomainId,
         transactionId: binding.transactionId,
         state: binding.state,
-        authorizationCode: params.get('code'),
+        authorizationCode: callback.code,
       }),
     },
   ).catch(() => undefined);
-  if (response?.status === 401 || response?.status === 403) {
-    const result = NextResponse.redirect(
-      new URL(
-        '/govern/memberships?view=invitation-acceptance&invitationError=identity_not_verified',
-        binding.origin,
-      ),
-      303,
-    );
-    result.headers.set('Cache-Control', 'no-store');
-    for (const [name, path] of [
-      [cookieName, callbackPath],
-      [resultCookie, '/api/v1/ui/invitation-proof'],
-    ] as const)
-      result.cookies.set(name, '', {
-        httpOnly: true,
-        secure: request.nextUrl.protocol === 'https:',
-        sameSite: 'lax',
-        path,
-        maxAge: 0,
-      });
-    return result;
-  }
   if (!response?.ok || !hasJsonContentType(response.headers.get('content-type')))
     return safeProblem('PC-AUTH-0002', request);
   const accepted = privateAcceptance.safeParse(await response.json().catch(() => undefined));
@@ -233,10 +233,7 @@ export async function completeInvitationProof(request: NextRequest, runtime: Loc
     response.headers.has('set-cookie')
   )
     return safeProblem('PC-INTEGRATION-5001', request);
-  const result = NextResponse.redirect(
-    new URL('/govern/memberships?view=invitation-acceptance', binding.origin),
-    303,
-  );
+  const result = NextResponse.redirect(new URL('/invitations/accept', binding.origin), 303);
   result.headers.set('Cache-Control', 'no-store');
   result.cookies.set(
     resultCookie,

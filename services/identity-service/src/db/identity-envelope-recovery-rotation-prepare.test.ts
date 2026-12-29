@@ -24,16 +24,13 @@ import {
   identityEnvelopeRotationRequestDigest,
   identityEnvelopeRotationDescriptorSchema,
 } from '../domain/identity-envelope-rotation-provider.js';
-import {
-  publishIdentityEnvelopeRecoveryRotationPhase,
-  resolveIdentityEnvelopeRecoveryRotationPhase,
-} from './identity-envelope-recovery-rotation-prepare.js';
+import { publishIdentityEnvelopeRecoveryRotationPhase } from './identity-envelope-recovery-rotation-prepare.js';
 const owner = vi.hoisted(() => ({ source: vi.fn(), creation: vi.fn() }));
 vi.mock('./identity-envelope-rotation-candidate.js', () => ({
   captureIdentityEnvelopeRotationSource: owner.source,
 }));
 vi.mock('./identity-envelope-recovery-rotation.js', () => ({
-  authenticateIdentityEnvelopeRecoveryRotationCreation: owner.creation,
+  createIdentityEnvelopeRecoveryRotation: owner.creation,
 }));
 beforeEach(() => vi.resetAllMocks());
 function fixture() {
@@ -567,35 +564,4 @@ it('publication CAS failure propagates for transaction rollback instead of retur
   );
   await expect(f.publish()).rejects.toThrow();
   expect(f.events).toEqual(['sign', 'step']);
-});
-
-it('historical-only resolution authenticates committed preparation without an authenticated-session surrogate', async () => {
-  const f = fixture();
-  const original = await f.publish();
-  f.query.mockClear();
-  owner.source.mockClear();
-  owner.creation.mockClear();
-  f.signer.signCanonicalAssertion.mockClear();
-  f.step.current = false;
-  const result = await resolveIdentityEnvelopeRecoveryRotationPhase(
-    { query: f.query } as never,
-    {
-      kind: 'HISTORICAL',
-      subject: {
-        participantId: f.enrollment.participantId,
-        principalId: f.lease.executorPrincipalId,
-      },
-    },
-    f.enrollment,
-    f.lease,
-    f.request.operationId,
-    false,
-    f.signer,
-  );
-  expect(result).toEqual(original);
-  expect(mutations(f)).toHaveLength(0);
-  expect(owner.source).not.toHaveBeenCalled();
-  expect(owner.creation).not.toHaveBeenCalled();
-  expect(f.signer.signCanonicalAssertion).not.toHaveBeenCalled();
-  expect(f.signer.verifyCanonicalAssertion).toHaveBeenCalled();
 });

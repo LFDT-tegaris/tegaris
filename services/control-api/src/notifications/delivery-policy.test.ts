@@ -29,7 +29,7 @@ const observe = (
 });
 
 describe('notification delivery deterministic policy (no dispatch or signed result)', () => {
-  it('persists one initial send and five retry delays, capping delivery at six attempts', () => {
+  it('persists exactly one initial send plus the five C17 delays, at most six sends despite default10', () => {
     let saved = initial();
     let now = 1000;
     const expectedDelays = [5000, 30000, 120000, 600000, 1800000];

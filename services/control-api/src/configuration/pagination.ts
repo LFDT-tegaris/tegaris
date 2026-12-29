@@ -1,11 +1,12 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 
 import type { PoolClient, QueryResultRow } from 'pg';
+import { participantAdministrativeReads } from '@openpc/security-kernel';
 
 import { ConfigurationRepositoryError } from './persistence/types.js';
 import { bindPolicyAuthoritySelectionSql } from '../../../identity-service/src/db/policy-authority-selection.js';
 
-export type FilterOperator = 'eq' | 'ne' | 'prefix';
+export type FilterOperator = 'eq' | 'ne' | 'prefix' | 'contains';
 
 export interface ListFilter {
   readonly field: string;
@@ -19,6 +20,7 @@ interface CursorPayload {
   readonly participantId: string;
   readonly privacyDomainId: string;
   readonly filter: string | null;
+  readonly chainId?: string;
   readonly sort: 'updatedAt' | '-updatedAt';
   readonly snapshotAt: string;
   readonly snapshotRevision: string;
@@ -30,6 +32,7 @@ export interface ListRequest {
   readonly limit: number;
   readonly filter?: ListFilter;
   readonly filterText: string | null;
+  readonly chainId?: string;
   readonly sort: 'updatedAt' | '-updatedAt';
   readonly snapshotAt: string;
   readonly snapshotRevision: string;
@@ -88,7 +91,10 @@ function decodeCursor(value: string, sessionToken: string): CursorPayload {
   if (
     typeof decoded !== 'object' ||
     decoded === null ||
-    Object.keys(decoded).sort().join(',') !==
+    Object.keys(decoded)
+      .filter((key) => key !== 'chainId')
+      .sort()
+      .join(',') !==
       'filter,id,participantId,privacyDomainId,resourceType,snapshotAt,snapshotRevision,sort,updatedAt,version'
   ) {
     return fail();
@@ -100,6 +106,8 @@ function decodeCursor(value: string, sessionToken: string): CursorPayload {
     typeof cursor.participantId !== 'string' ||
     typeof cursor.privacyDomainId !== 'string' ||
     (cursor.filter !== null && typeof cursor.filter !== 'string') ||
+    (cursor.chainId !== undefined &&
+      (typeof cursor.chainId !== 'string' || !/^[1-9][0-9]{0,19}$/u.test(cursor.chainId))) ||
     !['updatedAt', '-updatedAt'].includes(String(cursor.sort)) ||
     typeof cursor.snapshotAt !== 'string' ||
     Number.isNaN(Date.parse(cursor.snapshotAt)) ||
@@ -119,6 +127,7 @@ export function listRequest(
   query: {
     readonly cursor?: string;
     readonly filter?: string;
+    readonly chainId?: string;
     readonly limit: number;
     readonly sort?: string;
   },
@@ -127,6 +136,7 @@ export function listRequest(
   privacyDomainId: string,
   resourceType: string,
   filterFields: ReadonlySet<string>,
+  containsOnlyFields: ReadonlySet<string> = new Set(),
 ): ListRequest {
   const sort = query.sort ?? '-updatedAt';
   if (sort !== 'updatedAt' && sort !== '-updatedAt') return fail();
@@ -138,7 +148,9 @@ export function listRequest(
       field === undefined ||
       operator === undefined ||
       !filterFields.has(field) ||
-      !['eq', 'ne', 'prefix'].includes(operator) ||
+      (containsOnlyFields.has(field)
+        ? operator !== 'contains'
+        : !['eq', 'ne', 'prefix'].includes(operator)) ||
       value.length === 0
     ) {
       return fail();
@@ -152,6 +164,7 @@ export function listRequest(
       limit: query.limit,
       ...(filter === undefined ? {} : { filter }),
       filterText: query.filter ?? null,
+      ...(query.chainId === undefined ? {} : { chainId: query.chainId }),
       sort,
       snapshotAt: now.toISOString(),
       snapshotRevision: defaultSnapshotRevision,
@@ -163,6 +176,7 @@ export function listRequest(
     cursor.privacyDomainId !== privacyDomainId ||
     cursor.resourceType !== resourceType ||
     cursor.filter !== (query.filter ?? null) ||
+    cursor.chainId !== query.chainId ||
     cursor.sort !== sort
   ) {
     return fail();
@@ -171,6 +185,7 @@ export function listRequest(
     limit: query.limit,
     ...(filter === undefined ? {} : { filter }),
     filterText: query.filter ?? null,
+    ...(query.chainId === undefined ? {} : { chainId: query.chainId }),
     sort,
     snapshotAt: cursor.snapshotAt,
     snapshotRevision: cursor.snapshotRevision,
@@ -193,6 +208,7 @@ export function nextCursor(
     participantId,
     privacyDomainId,
     filter: request.filterText,
+    ...(request.chainId === undefined ? {} : { chainId: request.chainId }),
     sort: request.sort,
     snapshotAt: request.snapshotAt,
     snapshotRevision: request.snapshotRevision,
@@ -246,20 +262,31 @@ export async function selectPage<Row extends QueryResultRow, Output>(
     base.push(
       `${owner}.participant_id=$2`,
       `${owner}.privacy_domain_id=$3`,
-      `(select count(*) from (${bindPolicyAuthoritySelectionSql([
-        '$2',
-        '$3',
-        '$4',
-        `${owner}.${specification.idColumn}::text`,
-        '$5',
-        '$6',
-        'false',
-        'false',
-        'false',
-        'null::text',
-        'null::text',
-      ])}) live_read_authority)=1`,
+      `(select count(*) from (${bindPolicyAuthoritySelectionSql(
+        [
+          '$2',
+          '$3',
+          '$4',
+          `${owner}.${specification.idColumn}::text`,
+          '$5',
+          '$6',
+          'false',
+          'false',
+          'false',
+          'null::text',
+          'null::text',
+        ],
+        participantAdministrativeReads.some(
+          (entry) => entry.actionIntentId === visible.actionIntentId && !entry.collection,
+        ),
+      )}) live_read_authority)=1`,
     );
+  }
+  if (request.chainId !== undefined) {
+    const column = specification.filterColumns.chainId;
+    if (column === undefined) return fail();
+    values.push(request.chainId);
+    base.push(`${column}=$${values.length}`);
   }
   if (request.filter !== undefined) {
     const column = specification.filterColumns[request.filter.field];
@@ -271,7 +298,9 @@ export async function selectPage<Row extends QueryResultRow, Output>(
         ? `${column}=${parameter}`
         : request.filter.operator === 'ne'
           ? `${column}<>${parameter}`
-          : `${column} like replace(replace(replace(${parameter},'\\','\\\\'),'%','\\%'),'_','\\_')||'%' escape '\\'`,
+          : request.filter.operator === 'contains'
+            ? `${column} like '%'||replace(replace(replace(${parameter},'\\','\\\\'),'%','\\%'),'_','\\_')||'%' escape '\\'`
+            : `${column} like replace(replace(${parameter},'\\','\\\\'),'%','\\%')||'%' escape '\\'`,
     );
   }
   const count = await client.query<{ readonly total: string }>(

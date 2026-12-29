@@ -6,7 +6,7 @@ import { NextRequest } from 'next/server';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 import { localFactAction } from '@openpc/ui-shell';
-import { transactionKinds } from '../../../../lib/transaction-workflow';
+import { transactionKinds } from '../../../../lib/workbench-shared/lib/transaction-workflow';
 import { transactionOperation } from './transaction-workbench-contract';
 
 import { encodeBffSession, type IdentitySession } from './local-runtime';
@@ -128,13 +128,13 @@ const contextAction = {
   resourceDigest: 'sha256:21e6f6ef3dfec5acda58eebd0e07fca2e1394a9777f13157e3e514d611248700',
 } as const;
 
-function request(path: string, cookie: string, body: unknown, origin = 'http://127.0.0.1:8080') {
-  return new NextRequest(`${origin}${path}`, {
+function request(path: string, cookie: string, body: unknown) {
+  return new NextRequest(`http://127.0.0.1:8080${path}`, {
     method: 'POST',
     headers: {
       'cookie': cookie,
-      'host': new URL(origin).host,
-      'origin': origin,
+      'host': '127.0.0.1:8080',
+      'origin': 'http://127.0.0.1:8080',
       'content-type': 'application/json',
     },
     body: JSON.stringify(body),
@@ -221,87 +221,68 @@ it('binds an opaque browser challenge to the owner action and live session revis
   });
 });
 
-it.each(['http://127.0.0.1:8080', 'https://demo.example.org'])(
-  'verifies a browser assertion through identity and confirms durable fresh readback (%s)',
-  async (origin) => {
-    const verifiedAt = new Date().toISOString();
-    const fetchMock = vi
-      .spyOn(globalThis, 'fetch')
-      .mockResolvedValueOnce(Response.json(session))
-      .mockResolvedValueOnce(Response.json({ csrfToken: 'c'.repeat(43) }))
-      .mockResolvedValueOnce(
-        Response.json({ challenge, credentialIds: [credentialId, externalCredentialId] }),
-      )
-      .mockResolvedValueOnce(
-        Response.json({ revision: '7', actionIntentDigest: stepUpActionIntentDigest }),
-      );
-    const cookieKey = Buffer.from('cookie'.repeat(32));
-    const bffCookie = `openpc_local_runtime_session=${encodeBffSession(session, cookieKey)}`;
-    const started = await beginLocalWebAuthnAssertion(
-      request(
-        '/api/v1/ui/webauthn/assertion/challenge',
-        bffCookie,
-        {
-          actionIntentId: localFactAction.actionIntentId,
-          actionIntentDigest: localFactAction.actionIntentDigest,
-        },
-        origin,
-      ),
+it('verifies a browser assertion through identity and confirms durable fresh readback', async () => {
+  const verifiedAt = new Date().toISOString();
+  const fetchMock = vi
+    .spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(Response.json(session))
+    .mockResolvedValueOnce(Response.json({ csrfToken: 'c'.repeat(43) }))
+    .mockResolvedValueOnce(
+      Response.json({ challenge, credentialIds: [credentialId, externalCredentialId] }),
+    )
+    .mockResolvedValueOnce(
+      Response.json({ revision: '7', actionIntentDigest: stepUpActionIntentDigest }),
     );
-    expect(started.cookies.get('openpc_webauthn_custody')?.secure).toBe(
-      origin.startsWith('https:'),
-    );
-    const custody = responseCookie(started, 'openpc_webauthn_custody');
-    fetchMock
-      .mockResolvedValueOnce(Response.json(session))
-      .mockResolvedValueOnce(Response.json({ csrfToken: 'd'.repeat(43) }))
-      .mockResolvedValueOnce(Response.json({ status: 'verified' }))
-      .mockResolvedValueOnce(Response.json({ ...session, stepUpVerifiedAt: verifiedAt }));
+  const cookieKey = Buffer.from('cookie'.repeat(32));
+  const bffCookie = `openpc_local_runtime_session=${encodeBffSession(session, cookieKey)}`;
+  const started = await beginLocalWebAuthnAssertion(
+    request('/api/v1/ui/webauthn/assertion/challenge', bffCookie, {
+      actionIntentId: localFactAction.actionIntentId,
+      actionIntentDigest: localFactAction.actionIntentDigest,
+    }),
+  );
+  const custody = responseCookie(started, 'openpc_webauthn_custody');
+  fetchMock
+    .mockResolvedValueOnce(Response.json(session))
+    .mockResolvedValueOnce(Response.json({ csrfToken: 'd'.repeat(43) }))
+    .mockResolvedValueOnce(Response.json({ status: 'verified' }))
+    .mockResolvedValueOnce(Response.json({ ...session, stepUpVerifiedAt: verifiedAt }));
 
-    const response = await completeLocalWebAuthnAssertion(
-      request(
-        '/api/v1/ui/webauthn/assertion/verify',
-        `${bffCookie}; ${custody}`,
-        {
-          actionIntentId: localFactAction.actionIntentId,
-          actionIntentDigest: localFactAction.actionIntentDigest,
-          challenge,
-          assertion: {
-            credentialId: externalCredentialId,
-            authenticatorData: 'YXV0aGVudGljYXRvcg',
-            clientDataJson: 'Y2xpZW50LWRhdGE',
-            signature: 'c2lnbmF0dXJl',
-          },
-        },
-        origin,
-      ),
-    );
+  const response = await completeLocalWebAuthnAssertion(
+    request('/api/v1/ui/webauthn/assertion/verify', `${bffCookie}; ${custody}`, {
+      actionIntentId: localFactAction.actionIntentId,
+      actionIntentDigest: localFactAction.actionIntentDigest,
+      challenge,
+      assertion: {
+        credentialId: externalCredentialId,
+        authenticatorData: 'YXV0aGVudGljYXRvcg',
+        clientDataJson: 'Y2xpZW50LWRhdGE',
+        signature: 'c2lnbmF0dXJl',
+      },
+    }),
+  );
 
-    expect(response.status).toBe(200);
-    expect(response.cookies.get('openpc_webauthn_custody')?.secure).toBe(
-      origin.startsWith('https:'),
-    );
-    expect(await response.json()).toEqual({
-      status: 'verified',
-      stepUpVerifiedAt: verifiedAt.replace(/\.(\d{3})Z$/u, '.$1000Z'),
-    });
-    const verification = fetchMock.mock.calls[6]!;
-    expect(verification[0]).toBe('http://identity:3001/v1/identity/webauthn/assertion/verify');
-    expect(verification[1]?.headers).toMatchObject({
-      'Authorization': `Bearer ${'identity'.repeat(32)}`,
-      'X-OpenPC-Browser-Origin': origin,
-      'X-OpenPC-Aggregate-Version': '7',
-      'OpenPC-Action-Intent-Digest': stepUpActionIntentDigest,
-      'X-CSRF-Token': 'd'.repeat(43),
-    });
-    const ownerBody = JSON.parse(String(verification[1]?.body));
-    expect(JSON.parse(ownerBody.assertion)).toMatchObject({
-      credentialId: externalCredentialId,
-    });
-    expect(response.headers.get('set-cookie')).toContain('openpc_webauthn_custody=');
-    expect(response.headers.get('set-cookie')).toContain('Max-Age=0');
-  },
-);
+  expect(response.status).toBe(200);
+  expect(await response.json()).toEqual({
+    status: 'verified',
+    stepUpVerifiedAt: verifiedAt.replace(/\.(\d{3})Z$/u, '.$1000Z'),
+  });
+  const verification = fetchMock.mock.calls[6]!;
+  expect(verification[0]).toBe('http://identity:3001/v1/identity/webauthn/assertion/verify');
+  expect(verification[1]?.headers).toMatchObject({
+    'Authorization': `Bearer ${'identity'.repeat(32)}`,
+    'X-OpenPC-Browser-Origin': 'http://127.0.0.1:8080',
+    'X-OpenPC-Aggregate-Version': '7',
+    'OpenPC-Action-Intent-Digest': stepUpActionIntentDigest,
+    'X-CSRF-Token': 'd'.repeat(43),
+  });
+  const ownerBody = JSON.parse(String(verification[1]?.body));
+  expect(JSON.parse(ownerBody.assertion)).toMatchObject({
+    credentialId: externalCredentialId,
+  });
+  expect(response.headers.get('set-cookie')).toContain('openpc_webauthn_custody=');
+  expect(response.headers.get('set-cookie')).toContain('Max-Age=0');
+});
 
 it('rejects challenge substitution before verification reaches the identity owner', async () => {
   const fetchMock = vi

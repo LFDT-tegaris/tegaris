@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Domain-neutral primitives shared by OpenPC crates.
+//! Domain-neutral primitives shared by Tegaris crates.
 
 mod contract_error;
 mod version;

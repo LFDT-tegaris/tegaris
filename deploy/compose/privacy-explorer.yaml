@@ -1,0 +1,52 @@
+# Optional override for the repository's root compose.yaml. Each process
+# receives its own credentials. Only the approved manifest is shared.
+x-explorer-manifest: &explorer-manifest
+  type: bind
+  source: ${TEGARIS_EXPLORER_INPUTS:?Explorer input directory required}/deployment.json
+  target: /run/openpc/explorer/deployment.json
+  read_only: true
+  bind:
+    create_host_path: false
+
+services:
+  identity-service:
+    environment:
+      IDENTITY_EXPLORER_DEPLOYMENT_FILE: /run/openpc/explorer/deployment.json
+      IDENTITY_OIDC_ISSUER: ${TEGARIS_OIDC_ISSUER:?Approved HTTPS issuer required}
+      IDENTITY_OIDC_CLIENT_ID: ${TEGARIS_OIDC_CLIENT_ID:?Registered workbench client required}
+      IDENTITY_OIDC_REDIRECT_URI: ${TEGARIS_OIDC_REDIRECT_URI:?Registered HTTPS workbench callback required}
+    volumes:
+      - *explorer-manifest
+      - type: bind
+        source: ${TEGARIS_EXPLORER_INPUTS:?Explorer input directory required}/identity
+        target: /run/openpc/explorer/identity
+        read_only: true
+        bind:
+          create_host_path: false
+
+  runtime-target:
+    environment:
+      OPENPC_EXPLORER_DEPLOYMENT_FILE: /run/openpc/explorer/deployment.json
+    volumes:
+      - *explorer-manifest
+      - type: bind
+        source: ${TEGARIS_EXPLORER_INPUTS:?Explorer input directory required}/target
+        target: /run/openpc/explorer/target
+        read_only: true
+        bind:
+          create_host_path: false
+
+  admin-web:
+    environment:
+      OPENPC_OIDC_PUBLIC_AUTHORIZATION_URL: ${TEGARIS_OIDC_AUTHORIZATION_URL:?Approved HTTPS authorization endpoint required}
+      OPENPC_EXPLORER_IDENTITY_ORIGIN: ${TEGARIS_EXPLORER_IDENTITY_ORIGIN:?Private Identity HTTPS origin required}
+      OPENPC_EXPLORER_UI_CA_FILE: /run/openpc/explorer/ui/ca.pem
+      OPENPC_EXPLORER_UI_CERT_FILE: /run/openpc/explorer/ui/client.pem
+      OPENPC_EXPLORER_UI_KEY_FILE: /run/openpc/explorer/ui/client.key
+    volumes:
+      - type: bind
+        source: ${TEGARIS_EXPLORER_INPUTS:?Explorer input directory required}/ui
+        target: /run/openpc/explorer/ui
+        read_only: true
+        bind:
+          create_host_path: false

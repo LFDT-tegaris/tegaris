@@ -1,3 +1,17 @@
+/** Stop the legacy Participant-wide invalidation until targeted group revocation exists. */
+export const directoryGroupContextGuardSql = `
+CREATE OR REPLACE FUNCTION openpc.invalidate_directory_group_context()
+RETURNS trigger LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog,control AS $$
+BEGIN
+ IF ((OLD.state='ACTIVE' AND NEW.state<>'ACTIVE') OR NEW.external_group_freshness_seconds<OLD.external_group_freshness_seconds)
+  AND EXISTS (SELECT FROM control.directory_group_mapping g JOIN control.assignment a ON a.participant_id=g.participant_id AND a.authority_group_id=g.authority_group_id
+    WHERE g.participant_id=NEW.participant_id AND g.connector_id=NEW.connector_id AND a.state IN ('ACTIVE','SUSPENDED')) THEN
+  RAISE EXCEPTION 'PC-IDENTITY-1004-DIRECTORY-GROUP-INVALIDATION-UNAVAILABLE';
+ END IF;
+ RETURN NEW;
+END $$;
+`;
+
 export const directoryGroupGuardsSql = `
 CREATE OR REPLACE FUNCTION openpc.directory_group_permits(owner_id uuid, group_ref uuid)
 RETURNS boolean LANGUAGE sql STABLE SECURITY INVOKER SET search_path=pg_catalog,control AS $$
@@ -45,16 +59,7 @@ BEGIN
  END IF;
  RETURN NEW;
 END $$;
-CREATE OR REPLACE FUNCTION openpc.invalidate_directory_group_context()
-RETURNS trigger LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog,control AS $$
-BEGIN
- IF ((OLD.state='ACTIVE' AND NEW.state<>'ACTIVE') OR NEW.external_group_freshness_seconds<OLD.external_group_freshness_seconds)
-  AND EXISTS (SELECT FROM control.directory_group_mapping g JOIN control.assignment a ON a.participant_id=g.participant_id AND a.authority_group_id=g.authority_group_id
-    WHERE g.participant_id=NEW.participant_id AND g.connector_id=NEW.connector_id AND a.state IN ('ACTIVE','SUSPENDED')) THEN
-  UPDATE control.participant SET authority_epoch=authority_epoch+1,row_version=row_version+1,updated_at=clock_timestamp() WHERE participant_id=NEW.participant_id;
- END IF;
- RETURN NEW;
-END $$;
+${directoryGroupContextGuardSql}
 DROP TRIGGER IF EXISTS directory_group_lifecycle ON control.directory_group_mapping;
 CREATE TRIGGER directory_group_lifecycle BEFORE INSERT OR UPDATE OR DELETE ON control.directory_group_mapping FOR EACH ROW EXECUTE FUNCTION openpc.guard_directory_group_mapping();
 DROP TRIGGER IF EXISTS directory_group_member_bound ON control.authority_group_member;

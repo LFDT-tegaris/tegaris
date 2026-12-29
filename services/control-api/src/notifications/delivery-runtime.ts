@@ -232,8 +232,9 @@ export class NotificationDeliveryRuntime {
     await this.kms.observeCurrentStatus(peers.recipient, selector, this.stop.signal);
     this.current();
   }
-  /** Starts at most the first original attempt. A retained preparation returns
-   * ORIGINAL immediately: re-entry never allocates a retry or dispatches it. */
+  /** start and startLeased share first-attempt semantics. Workers pass their
+   * lease through each delivery step. Existing callers can still use start.
+   * A retained preparation returns ORIGINAL without retrying or dispatching. */
   start(peers: NotificationDeliveryPeers, value: unknown) {
     const source = notificationDeliverySourceSelector.parse(immutableJsonCopy(value));
     return this.startOriginal(peers, source);

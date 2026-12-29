@@ -1,9 +1,3 @@
-import {
-  assertHistoricalRecoveryRotationStep,
-  recoveryRotationSubject,
-  requireCurrentRecoveryRotationActor,
-  type RecoveryRotationContext,
-} from './identity-envelope-recovery-rotation-context.js';
 import { createHash } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { identityEnvelopeSigningProfileDigest } from '@openpc/security-kernel';
@@ -25,10 +19,10 @@ import {
   signIdentityEnvelopeRecoveryEvidence,
 } from '../domain/identity-envelope-recovery-evidence.js';
 import {
-  resolveIdentityEnvelopeRecoveryRotationPhase,
+  publishIdentityEnvelopeRecoveryRotationPhase,
   commitIdentityEnvelopeRecoveryRotationPhase,
 } from './identity-envelope-recovery-rotation-prepare.js';
-import { captureIdentityEnvelopeRotationSource } from './identity-envelope-rotation-candidate.js';
+import { captureIdentityEnvelopeRecoveryIssuerSource } from './identity-envelope-recovery-issuer-source.js';
 
 /** Cutover changes only the selected 371 key/version. Actual typed consumer
  * acceptance and predecessor private-key revocation remain later gates. */
@@ -41,27 +35,6 @@ export async function publishIdentityEnvelopeRecoveryCutover(
   localQaEnabled: boolean,
   signer: IdentityRuntimeEvidenceSigner,
 ): Promise<IdentityEnvelopeRecoveryRotationCutoverResult | undefined> {
-  return resolveIdentityEnvelopeRecoveryCutover(
-    client,
-    { kind: 'CURRENT', actor },
-    enrollment,
-    lease,
-    operationId,
-    localQaEnabled,
-    signer,
-  );
-}
-
-export async function resolveIdentityEnvelopeRecoveryCutover(
-  client: PoolClient,
-  context: RecoveryRotationContext,
-  enrollment: IdentityEnvelopeRecoveryEnrollment,
-  lease: IdentityEnvelopeRecoveryLease,
-  operationId: string,
-  localQaEnabled: boolean,
-  signer: IdentityRuntimeEvidenceSigner,
-): Promise<IdentityEnvelopeRecoveryRotationCutoverResult | undefined> {
-  const actor = recoveryRotationSubject(context, enrollment, lease);
   const selected = await client.query<{
     state: string;
     bound: boolean;
@@ -71,7 +44,7 @@ export async function resolveIdentityEnvelopeRecoveryCutover(
     digest: Buffer | null;
     cose: Buffer | null;
   }>(
-    `select s.state,openpc.identity_envelope_rotation_step_bound(s) as bound,case when s.state='COMMITTED' then false else openpc.identity_envelope_rotation_step_current(s) end as current,
+    `select s.state,openpc.identity_envelope_rotation_step_bound(s) as bound,openpc.identity_envelope_rotation_step_current(s) as current,
  s.result,s.evidence_cbor as cbor,s.evidence_digest as digest,s.cose_sign1 as cose from control.identity_envelope_rotation_step s where s.operation_id=$1 and s.participant_id=$2 and s.privacy_domain_id=$3 and s.rotation_id=$4 and s.recovery_id=$5 and s.principal_id=$6 and s.from_revision=5 and s.from_state='VERIFIED' and s.to_state='CUTOVER_FENCED' for update of s`,
     [
       operationId,
@@ -83,7 +56,6 @@ export async function resolveIdentityEnvelopeRecoveryCutover(
     ],
   );
   const step = selected.rows[0];
-  assertHistoricalRecoveryRotationStep(context, step);
   if (selected.rowCount !== 1 || !step?.bound || actor.principalId !== lease.executorPrincipalId)
     throw new PlatformRecoveryError();
   const previous = await client.query<{
@@ -105,9 +77,9 @@ export async function resolveIdentityEnvelopeRecoveryCutover(
   const prior = previous.rows[0];
   if (previous.rowCount !== 1 || !prior || prior.attemptCount !== 2)
     throw new PlatformRecoveryError();
-  const verified = await resolveIdentityEnvelopeRecoveryRotationPhase(
+  const verified = await publishIdentityEnvelopeRecoveryRotationPhase(
     client,
-    context,
+    actor,
     enrollment,
     lease,
     prior.operationId,
@@ -169,13 +141,7 @@ export async function resolveIdentityEnvelopeRecoveryCutover(
     return result;
   }
   if (step.state !== 'STARTED' || step.current !== true) return undefined;
-  requireCurrentRecoveryRotationActor(context);
-  const source = await captureIdentityEnvelopeRotationSource(
-    client,
-    enrollment,
-    enrollment.request,
-    signer,
-  );
+  const source = await captureIdentityEnvelopeRecoveryIssuerSource(client, enrollment, signer);
   // Authenticate current old selection and issuer without recapturing the lease.
   if (
     source.issuer.workloadParticipantEpoch !== lease.issuer.workloadParticipantEpoch ||
@@ -212,7 +178,6 @@ export async function resolveIdentityEnvelopeRecoveryCutover(
     observationsDigest: canonicalAuthorizationDigest([]),
     completedAt: new Date(Number(source.recordedAtNs / 1000000n)).toISOString(),
   });
-  requireCurrentRecoveryRotationActor(context);
   const signed = await signIdentityEnvelopeRecoveryEvidence(
     identityEnvelopeRecoveryEvidencePayload({
       enrollment,
@@ -228,14 +193,7 @@ export async function resolveIdentityEnvelopeRecoveryCutover(
   );
   await commitIdentityEnvelopeRecoveryRotationPhase(
     client,
-    {
-      actor: requireCurrentRecoveryRotationActor(context),
-      enrollment,
-      lease,
-      result,
-      signed,
-      fromState: 'VERIFIED',
-    },
+    { actor, enrollment, lease, result, signed, fromState: 'VERIFIED' },
     () => selectIdentityEnvelopeRecoveryTrust(client, result),
   );
   return result;

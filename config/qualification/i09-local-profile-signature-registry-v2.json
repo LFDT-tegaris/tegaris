@@ -1,0 +1,24 @@
+{
+  "schemaVersion": "1.0",
+  "profileId": "OPENPC-I09-LOCAL-PROFILE-SIGNER-2",
+  "stage": "I09",
+  "algorithm": "ES256",
+  "publicKeyJwk": {
+    "kty": "EC",
+    "x": "3GFpAr5_SEuonO8F05WWU0tUePGdMZkWZlAoYnf4Jag",
+    "y": "BN_DR8o490jG5BAE805I0DjK6255uVGJ4AZIzKbI4UI",
+    "crv": "P-256"
+  },
+  "receipts": [
+    {
+      "path": "config/qualification/i09-local-migration-recovery-profile-v2.json",
+      "sha256": "e8d2b5ee6aaa7c50dfe8b3954be4e746b726991f338ad20986f6819510d2b272",
+      "stage": "I09",
+      "purpose": "I09_MIGRATION_RECOVERY",
+      "authority": "CURRENT_USER_AUTHORIZED_C17_LOCAL_TECHNICAL_OVERLAY",
+      "claimCeiling": "LOCAL_NON_PRODUCTION_TECHNICAL_PROOF_ONLY",
+      "signatureBase64": "MEYCIQCYALRtS3ov5QnEwEeI/zmq3zdsvPtoqsQhLOCthZPfvQIhAKuYHMfKboPSr+5xPHzTJdg7OUU8x+bttgkuNQnH8hTt"
+    }
+  ],
+  "claimCeiling": "LOCAL_NON_PRODUCTION_TECHNICAL_PROOF_ONLY"
+}

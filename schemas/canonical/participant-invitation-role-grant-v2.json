@@ -1,0 +1,33 @@
+{
+  "typeName": "ParticipantInvitationRoleGrantV2",
+  "ownerLane": "LANE-IDENTITY",
+  "purpose": "openpc:participant-invitation-role-grant:v2",
+  "purposeCode": 1015,
+  "schemaId": 22513,
+  "schemaVersion": "2.0.0",
+  "version": 2,
+  "encoding": "PC-CBOR-1 deterministic map with all listed keys required and no other keys",
+  "fields": [
+    [1, "purpose", "purpose text"],
+    [2, "schemaId", "unsigned integer"],
+    [3, "schemaVersion", "semantic version text"],
+    [4, "schemaDigest", "32-byte SHA-256 of this canonical definition"],
+    [5, "participantId", "lowercase UUIDv7 text"],
+    [6, "privacyDomainId", "lowercase UUIDv7 text"],
+    [7, "principalId", "lowercase UUIDv7 text"],
+    [8, "invitationId", "lowercase UUIDv7 text"],
+    [9, "approvalRequestId", "lowercase UUIDv7 text"],
+    [10, "candidateDigest", "32-byte SHA-256"],
+    [11, "rootId", "lowercase UUIDv7 text"],
+    [12, "rootDigest", "32-byte SHA-256"],
+    [13, "roleId", "lowercase UUIDv7 text"],
+    [14, "roleRevision", "positive unsigned 64-bit integer"],
+    [15, "envelopeId", "lowercase UUIDv7 text"],
+    [16, "assignmentId", "lowercase UUIDv7 text"],
+    [17, "participantEpoch", "positive unsigned 64-bit integer"],
+    [18, "principalEpoch", "positive unsigned 64-bit integer"],
+    [19, "scope", "byte string containing the canonical Identity authority-envelope scope"],
+    [20, "permissionOperationIds", "unique sorted exact Participant administrative operation identifiers"]
+  ],
+  "scope": "An independently approved invitation role for one Participant and privacy domain; exact role operations and action scope; no runtime capabilities or onward delegation; finite root-bounded validity."
+}

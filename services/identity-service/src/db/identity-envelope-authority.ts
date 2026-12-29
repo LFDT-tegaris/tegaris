@@ -16,8 +16,11 @@ export async function captureFencedEnvelopeAuthority(
   client: PoolClient,
   participantId: string,
   authority: BoundAuthority,
+  allowInitialParticipant = false,
 ): Promise<{ binding: EnvelopeAuthorityBinding; durable: DurableAuthority }> {
-  const durable = (await captureDurableAuthorities(client, participantId, [authority]))[0];
+  const durable = (
+    await captureDurableAuthorities(client, participantId, [authority], allowInitialParticipant)
+  )[0];
   if (!durable) throw new AuthorityFenceError();
   const selected = await client.query<{
     roleId: string;

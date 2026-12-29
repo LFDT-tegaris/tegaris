@@ -8,6 +8,21 @@ use pc_runtime_types::target_disposition::{TargetDispositionAction, TargetDispos
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+// This is only the no-external-Fact source classification after authenticated
+// component decoding. Deployment references are a supported policy family;
+// their actual permission and constructor CIGL remain independent gates.
+fn fact_free_policy_supported(
+    fact_state: &Digest,
+    policy: &pc_policy_core::invocation::ActiveInvocationPolicyGenerationV1,
+) -> bool {
+    *fact_state == Digest::of(openpc_runtime_agent::indexer_custody::NO_FACT_PUBLICATION)
+        && policy.required_facts.is_empty()
+        && !(policy.assets.is_empty()
+            && policy.deployment_policies.is_empty()
+            && policy.indexer_policies.is_empty()
+            && policy.visibility_policies.is_empty())
+}
+
 impl TargetDispositionStore {
     /// A scheduler selector only. The publisher independently verifies custody,
     /// current authority and the same failed cause before it can sign anything.
@@ -52,6 +67,22 @@ impl TargetDispositionStore {
         proof: &Value,
         operation: &str,
     ) -> Result<()> {
+        self.lock_current_sources_with_data(tx, target, source, proof, operation, None)
+            .await
+    }
+
+    pub(super) async fn lock_current_sources_with_data(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        target: &str,
+        source: &Value,
+        proof: &Value,
+        operation: &str,
+        data: Option<&crate::runtime_data_refresh::PreparedDataSources>,
+    ) -> Result<()> {
+        use crate::cigl_publication::profile_invalidation::{
+            SourceRestriction, generation_restriction,
+        };
         let source: TargetDispositionSource =
             serde_json::from_value(source.clone()).map_err(|_| unavailable())?;
         source.validate().map_err(|_| unavailable())?;
@@ -66,16 +97,69 @@ impl TargetDispositionStore {
             })?;
         sqlx::query("select openpc.set_request_context('PARTICIPANT',$1::text::uuid,$2::text::uuid,uuidv7(),'ACT-CIGL_ANALYSES_READ_RESOURCE-V1',false)")
             .bind(&self.participant).bind(&self.privacy).execute(&mut **tx).await.map_err(|_| unavailable())?;
-        if crate::cigl_publication::profile_invalidation::generation_is_invalidated(
+        let current = generation_restriction(
             tx,
             target,
             &source.runtime_configuration_generation_id,
             &source.capsule_digest,
+            None,
+            false,
         )
         .await
-        .map_err(|_| unavailable())?
-        {
-            return Err(unavailable());
+        .map_err(|_| unavailable())?;
+        if !matches!(current, SourceRestriction::Current) {
+            let data = data
+                .filter(|_| operation == "REFRESH")
+                .ok_or_else(unavailable)?;
+            let manifest = &data.manifest;
+            if manifest.target_runtime_id != target
+                || manifest
+                    .target_disposition
+                    .as_ref()
+                    .map(|binding| &binding.source)
+                    != Some(&source)
+            {
+                return Err(unavailable());
+            }
+            let profiles = data
+                .native
+                .cigl_profiles(&self.runtime_control, &manifest.authority_signer_id)
+                .map_err(|_| unavailable())?;
+            let SourceRestriction::ScopedGrants(required) = generation_restriction(
+                tx,
+                target,
+                &source.runtime_configuration_generation_id,
+                &source.capsule_digest,
+                Some(&profiles),
+                data.scoped_writes,
+            )
+            .await
+            .map_err(|_| unavailable())?
+            else {
+                return Err(unavailable());
+            };
+            if !required.is_empty() {
+                let delivery = manifest
+                    .emergency_delivery
+                    .as_ref()
+                    .ok_or_else(unavailable)?;
+                if !data.native.holds_emergency_overlay(delivery) {
+                    return Err(unavailable());
+                }
+                let (overlay, keys) = self
+                    .runtime_control
+                    .verify_emergency_overlay_keys(&delivery.signed_overlay, &delivery.deny_keys)
+                    .map_err(|_| unavailable())?;
+                let now = super::fact_custody::now_ns()?;
+                if overlay.fleet_id != manifest.fleet_id
+                    || overlay.signer_id != manifest.fleet_signer_id
+                    || overlay.issued_at_ns > now
+                    || now >= overlay.hard_expiry_ns
+                    || !required.is_subset(&keys)
+                {
+                    return Err(unavailable());
+                }
+            }
         }
         self.context(tx).await?;
         sqlx::query("select openpc.lock_runtime_target_current_sources($1::text::uuid,$2,$3,$4)")
@@ -109,12 +193,26 @@ impl TargetDispositionStore {
     ) -> Result<bool> {
         self.publish_unstarted_restore_in(
             OriginalTargetActivation {
+                policy_lineage: None,
                 peer,
                 capsule,
                 signed_token,
                 signed_receipt,
                 artifacts,
             },
+            DispositionSource::FactFree(installed_authority_signer_id),
+        )
+        .await
+    }
+
+    /// Fact-free original custody, including a verified data-refresh lineage.
+    pub async fn publish_original_unstarted_restore(
+        &self,
+        original: OriginalTargetActivation<'_>,
+        installed_authority_signer_id: &str,
+    ) -> Result<bool> {
+        self.publish_unstarted_restore_in(
+            original,
             DispositionSource::FactFree(installed_authority_signer_id),
         )
         .await
@@ -138,10 +236,11 @@ impl TargetDispositionStore {
         selection: DispositionSource<'_>,
     ) -> Result<bool> {
         let OriginalTargetActivation {
+            policy_lineage,
             peer,
             capsule,
-            signed_token,
-            signed_receipt,
+            signed_token: _,
+            signed_receipt: _,
             artifacts: _,
         } = original;
         let current = self
@@ -170,8 +269,17 @@ impl TargetDispositionStore {
             let delivery = verifier
                 .verify_delivery(wire, &envelope.claims.source)
                 .map_err(|_| unavailable())?;
+            let policy_base = match policy_lineage {
+                Some(lineage) => {
+                    lineage
+                        .verify_historical_base(&self.runtime_control, capsule)
+                        .map_err(|_| unavailable())?
+                        .0
+                }
+                None => capsule.clone(),
+            };
             if delivery.claims().source.capsule_digest
-                != capsule.digest().map_err(|_| unavailable())?
+                != policy_base.digest().map_err(|_| unavailable())?
                 || delivery.claims().revision != current.revision
                 || delivery.claims().committed_admission_digest != current.admission_digest
             {
@@ -196,9 +304,7 @@ impl TargetDispositionStore {
                 }
             };
         }
-        let custody = self
-            .verify_original_restore_custody(peer, capsule, signed_token, signed_receipt)
-            .await?;
+        let custody = self.verify_original_restore_custody(&original).await?;
         let prepared = self
             .prepare_disposition_source(&original, selection)
             .await?;
@@ -214,15 +320,19 @@ impl TargetDispositionStore {
             .await
             .map_err(|_| unavailable())?;
         let mut proof = json!({
-            "version":1,"transactionId":transaction_id,"targetId":peer.target_id,
+            "version":if policy_lineage.is_some() {2} else {1},"transactionId":transaction_id,"targetId":peer.target_id,
             "withdrawalDigest":custody.withdrawal.signed_digest().as_str(),
-            "capsuleDigest":custody.source().capsule_digest.as_str(),
+            "capsuleDigest":capsule.digest().map_err(|_| unavailable())?.as_str(),
             "capsuleValidUntilNs":capsule.hard_expiry_ns.to_string(),
             "policyGenerationDigest":capsule.policy_bundle_digest.as_str(),
-            "workloadId":prepared.workload(),"identityManifestDigest":capsule.identity_snapshot_manifest_digest.as_str(),
+            "identityManifestDigest":capsule.identity_snapshot_manifest_digest.as_str(),
             "sourceMode":"FACT_FREE","originalReceiptDigest":custody.receipt_digest.as_str(),
             "originalTokenDigest":custody.token_digest.as_str()
         });
+        if policy_lineage.is_some() {
+            proof["policyBaseDigest"] = json!(custody.source().capsule_digest);
+        }
+        prepared.actor_scope().bind_proof(&mut proof)?;
         sources.bind_proof(&mut proof)?;
         let source = serde_json::to_value(custody.source()).map_err(|_| unavailable())?;
         self.lock_restore_sources(sources.transaction(), &peer.target_id, &source, &proof)
@@ -276,42 +386,16 @@ impl TargetDispositionStore {
             .await
     }
 
-    pub(super) fn fact_free_restore_workload(
+    pub(super) fn fact_free_restore_scope(
         &self,
         capsule: &RuntimeCapsule,
         artifacts: &BTreeMap<Digest, Vec<u8>>,
         signer: &str,
-    ) -> Result<String> {
-        use openpc_runtime_agent::indexer_custody::NO_FACT_PUBLICATION;
+    ) -> Result<PolicyActorScope> {
         const CONFIGURATION_ARTIFACT_ID: &str = "openpc.invocation.configuration";
         const CONFIGURATION_DEFINITION: &[u8] = b"openpc.invocation.configuration-source.v1";
         const POLICY_ARTIFACT_ID: &str = "openpc.invocation.policy";
         const POLICY_DEFINITION: &[u8] = b"openpc.invocation.policy-source.v1";
-        let has = |id: &str| {
-            capsule
-                .artifact_components
-                .iter()
-                .any(|c| c.component_id == id)
-        };
-        let source_policy = has(openpc_runtime_agent::indexer_custody::POLICY_ARTIFACT_ID)
-            || has(openpc_runtime_agent::indexer_custody::CONFIGURATION_ARTIFACT_ID);
-        if source_policy {
-            // A source-only capsule cannot acquire invocation authority through
-            // disposition confirmation. Its own owner verifies both signed
-            // sources, their exact scope and the absence of Fact dependencies.
-            if has(POLICY_ARTIFACT_ID) || has(CONFIGURATION_ARTIFACT_ID) {
-                return Err(unavailable());
-            }
-            return crate::runtime_target::source_policy_workload(
-                self.runtime_control.clone(),
-                &self.participant,
-                &self.privacy,
-                signer,
-                capsule,
-                artifacts,
-            )
-            .map_err(|_| unavailable());
-        }
         let source = |id: &str, definition: &[u8]| -> Result<&[u8]> {
             let binding = AuthoritySourceBinding {
                 artifact_id: id.into(),
@@ -347,13 +431,7 @@ impl TargetDispositionStore {
             );
             unavailable()
         })?;
-        if capsule.policy_fact_state_digest != Digest::of(NO_FACT_PUBLICATION)
-            || !policy.required_facts.is_empty()
-            || !policy.deployment_policies.is_empty()
-            || (policy.assets.is_empty()
-                && policy.indexer_policies.is_empty()
-                && policy.visibility_policies.is_empty())
-        {
+        if !fact_free_policy_supported(&capsule.policy_fact_state_digest, &policy) {
             eprintln!(
                 "{}",
                 serde_json::json!({"boundary":"target_activation_confirmation","stage":"fact_free_policy_rejected","has_required_facts":!policy.required_facts.is_empty(),"asset_count":policy.assets.len(),"deployment_policy_count":policy.deployment_policies.len(),"indexer_policy_count":policy.indexer_policies.len(),"visibility_policy_count":policy.visibility_policies.len()})
@@ -365,7 +443,7 @@ impl TargetDispositionStore {
             "{}",
             serde_json::json!({"boundary":"target_activation_confirmation","stage":"fact_free_configuration_parser_input","bytes":configuration_bytes.len(),"named_set_registry_digest":capsule.named_set_registry_digest})
         );
-        pc_policy_core::invocation::active_invocation_workload(
+        PolicyActorScope::from_configuration(
             configuration_bytes,
             &capsule.named_set_registry_digest,
             &self.participant,
@@ -382,5 +460,80 @@ impl TargetDispositionStore {
 }
 
 #[cfg(test)]
-#[path = "restore_tests.rs"]
-mod tests;
+mod fact_free_deployment_policy_tests {
+    use super::*;
+    use pc_policy_core::invocation::{
+        ActiveInvocationPolicyGenerationV1, ApprovalRequirement, InvocationPolicyAssetV1,
+    };
+    fn empty() -> ActiveInvocationPolicyGenerationV1 {
+        ActiveInvocationPolicyGenerationV1 {
+            schema_version: "1.0.0".into(),
+            root_asset_ids: vec![],
+            assets: vec![],
+            rpc_policies: vec![],
+            visibility_policies: vec![],
+            fact_conditions: vec![],
+            indexer_policies: vec![],
+            deployment_policies: vec![],
+            required_facts: vec![],
+        }
+    }
+    fn deployment() -> ActiveInvocationPolicyGenerationV1 {
+        let mut p = empty();
+        p.deployment_policies.push(
+            pc_policy_core::deployment_policy::DeploymentPolicyReference {
+                deployment_policy_id: "018f0000-0000-7000-8000-000000000301".into(),
+                definition_digest: format!("sha256:{}", "11".repeat(32)),
+            },
+        );
+        p
+    }
+    #[test]
+    fn authenticated_deployment_only_and_combined_generations_can_use_the_fact_free_owner() {
+        let no_facts = Digest::of(openpc_runtime_agent::indexer_custody::NO_FACT_PUBLICATION);
+        let mut p = deployment();
+        assert!(fact_free_policy_supported(&no_facts, &p));
+        p.assets.push(InvocationPolicyAssetV1 {
+            method_required_roles: None,
+            nested_call_set_digest: None,
+            rpc_denied: false,
+            asset_id: "asset".into(),
+            policy_version: "1".into(),
+            active: true,
+            required_roles: vec![],
+            approval: ApprovalRequirement::None,
+            webauthn_required: false,
+            argument_rules: vec![],
+            nested_asset_ids: vec![],
+        });
+        assert!(fact_free_policy_supported(&no_facts, &p));
+        p.deployment_policies.clear();
+        assert!(
+            fact_free_policy_supported(&no_facts, &p),
+            "legacy contract-only classification preserved"
+        );
+    }
+    #[test]
+    fn deployment_reference_never_substitutes_for_required_fact_custody() {
+        let no_facts = Digest::of(openpc_runtime_agent::indexer_custody::NO_FACT_PUBLICATION);
+        let mut p = deployment();
+        assert!(!fact_free_policy_supported(
+            &Digest::of(b"real Fact publication"),
+            &p
+        ));
+        p.required_facts
+            .push(pc_policy_core::semantics::FactReference {
+                candidate_id: "candidate".into(),
+                generation_id: "1".into(),
+                fact_digest: format!("sha256:{}", "22".repeat(32)),
+            });
+        assert!(!fact_free_policy_supported(&no_facts, &p));
+    }
+    #[test]
+    fn empty_policy_is_still_not_a_supported_fact_free_generation() {
+        assert!(!fact_free_policy_supported(
+            &Digest::of(openpc_runtime_agent::indexer_custody::NO_FACT_PUBLICATION),
+            &empty()
+        ));
+    }
+}

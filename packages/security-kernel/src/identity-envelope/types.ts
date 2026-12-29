@@ -1,5 +1,5 @@
-/** Signing-envelope semantics, separate from the public projection. The envelope
- * does not establish current issuer authority. All lists are explicit,
+/** Internal post-C17 envelope semantics. This is not the public projection or
+ * an assertion that the issuer has current authority. All lists are explicit,
  * sorted, duplicate-free finite sets; an empty list grants nothing. */
 export interface EnvelopeDimensions {
   participantIds: string[];
@@ -79,7 +79,7 @@ export interface EnvelopeProposal {
   participantEpoch: string;
   authorityEpoch: string;
   delegationEpoch: string;
-  issuance: 'PLATFORM_ROOT' | 'CHILD' | 'ROTATION';
+  issuance: 'PLATFORM_ROOT' | 'CHILD' | 'ROTATION' | 'PARTICIPANT_ROOT';
   usable: EnvelopeScope;
   grantable: EnvelopeScope;
   issuer: EnvelopeIssuer;

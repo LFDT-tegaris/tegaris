@@ -19,8 +19,55 @@ struct DependencyBundle {
     current_grants: Vec<InteractionGrant>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ConfigurationTransition {
+    previous_configuration_cbor: Vec<u8>,
+    previous_configuration_digest: Digest,
+    configuration_cbor: Vec<u8>,
+    configuration_digest: Digest,
+    provider_resource_id: String,
+    provider_artifact_digest: Digest,
+    #[serde(default)]
+    add_write_route: bool,
+    #[serde(default)]
+    write_budget_transition: bool,
+}
+
 pub(super) fn execute(command: &str, value: Value) -> RuntimeResult<Value> {
     match command {
+        "VALIDATE_CIGL_POLICY_RENEWAL" => {
+            let input: pc_policy_core::cigl::policy_renewal::PolicyRenewalComparison =
+                serde_json::from_value(value).map_err(|_| RuntimeError::InvalidInput)?;
+            let incompatible = input.incompatible_methods()?;
+            Ok(
+                json!({"identity":"PC-CIGL-POLICY-RENEWAL-1", "authority":"NONE",
+                "compatible":incompatible.is_empty(), "incompatibleMethods":incompatible}),
+            )
+        }
+        "VALIDATE_CIGL_CONFIGURATION_TRANSITION" => {
+            let input: ConfigurationTransition =
+                serde_json::from_value(value).map_err(|_| RuntimeError::InvalidInput)?;
+            use openpc_multi_rpc::cigl::configuration_transition::{
+                validate_provider_configuration_transition, validate_write_budget_transition,
+                validate_policy_transition,
+            };
+            let validate = if input.write_budget_transition && !input.add_write_route {
+                validate_write_budget_transition
+            } else if input.add_write_route && !input.write_budget_transition {
+                validate_policy_transition
+            } else if input.add_write_route {
+                return Err(RuntimeError::InvalidInput);
+            } else {
+                validate_provider_configuration_transition
+            };
+            validate(
+                &input.previous_configuration_cbor, &input.previous_configuration_digest,
+                &input.configuration_cbor, &input.configuration_digest,
+                &input.provider_resource_id, &input.provider_artifact_digest,
+            )?;
+            Ok(json!({"identity":"PC-CIGL-CONFIGURATION-TRANSITION-1", "authority":"NONE"}))
+        }
         "VALIDATE_CIGL_DEPENDENCIES" => {
             let bundle: DependencyBundle =
                 serde_json::from_value(value).map_err(|_| RuntimeError::InvalidInput)?;

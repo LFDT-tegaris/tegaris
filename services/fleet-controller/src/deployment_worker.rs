@@ -1,6 +1,7 @@
 //! Managed direct-deployment adapter in the existing control worker. Command
 //! approval and address custody are durable control owners; actual workload
 //! authentication, PDS, preflight and Broker STARTED remain target owners.
+mod no_start;
 pub mod projection;
 mod result_event;
 mod store;
@@ -17,9 +18,8 @@ use openpc_multi_rpc::{
 use openpc_pds::{IdentityAssertionBindings, IdentityAssertionEvidence, IdentityAssertionVerifier};
 use openpc_runtime_agent::identity_state::{RuntimeIdentityContext, workload_actor_key_digest};
 use pc_policy_core::{
-    deployment_policy::AdmittedDeploymentPolicy,
-    pc_cbor_1,
-    runtime_wire::{Profile, Verifier},
+    deployment_policy::AdmittedDeploymentPolicy, identity_runtime_cose::IdentityRuntimeVerifier,
+    pc_cbor_1, runtime_wire::Profile,
 };
 use pc_runtime_types::{Digest, PurposeSigner, canonical_bytes};
 use reqwest::{Certificate, Client, Identity, Url, tls::Version};
@@ -196,15 +196,16 @@ impl DeploymentWorker {
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .no_proxy()
-            .timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(50))
             .build()
             .map_err(|_| failure())?;
-        Verifier::from_spki_der(identity_key).map_err(|_| failure())?;
+        IdentityRuntimeVerifier::from_spki_der(identity_key).map_err(|_| failure())?;
         Ok(Some(Self {
             projection: projection::Consumer::new(
                 get("CONTROL_WORKER_DEPLOYMENT_RESULT_ROOT")?.into(),
                 &target_id,
                 agent_key,
+                fleet_key,
             )?,
             client,
             identity_origin,
@@ -226,6 +227,7 @@ impl DeploymentWorker {
         principal: &str,
     ) -> Result<(Vec<u8>, Digest, u64)> {
         let value=response_json(self.client.post(self.identity_origin.join("/internal/v1/workload/authenticate").map_err(|_|failure())?)
+            .timeout(Duration::from_secs(10))
             .header("content-type", "application/json")
             .body(canonical_bytes(&json!({"runtimeContext":{"privacyDomainId":privacy,"targetRuntimeId":self.target_id}})).map_err(|_|failure())?)
             .send().await.map_err(|_|failure())?).await?;
@@ -238,7 +240,8 @@ impl DeploymentWorker {
                 .ok_or_else(failure)?,
         )
         .map_err(|_| failure())?;
-        let verifier = Verifier::from_spki_der(&self.identity_key).map_err(|_| failure())?;
+        let verifier =
+            IdentityRuntimeVerifier::from_spki_der(&self.identity_key).map_err(|_| failure())?;
         let payload = verifier
             .verify(Profile::IdentityAssertion, &cose, 8192)
             .map_err(|_| failure())?;
@@ -364,45 +367,76 @@ impl DeploymentWorker {
         let (assertion, vector, assertion_until) = self
             .authenticate(participant, privacy, &command.principal_id)
             .await?;
-        let Some(at) = store::handoff(
+        let expires = context.expires_at_ms.min(assertion_until);
+        let make_body = |handoff: &Value| {
+            json!({"requestId":command.command_id,"deploymentPolicyId":publication.deployment_policy_id,
+                "preparationBytes":format!("0x{}",hex(&command.preparation)),"signedTransaction":signed,"handoff":handoff})
+        };
+        let Some(sealed) = store::handoff(
             pool,
             &binding,
             transaction.nonce(),
             participant,
             privacy,
             Some(rejection),
+            |at| {
+                if at >= expires || now_ms()? >= expires {
+                    return Err(failure());
+                }
+                let handoff = self
+                    .signer
+                    .sign(DeploymentHandoff {
+                        predecessor_command_id: command.predecessor()?,
+                        command_id: command.command_id.clone(),
+                        attempt_id: command.attempt_id.clone(),
+                        reservation_binding_digest: Digest::of(
+                            canonical_bytes(&binding).map_err(|_| failure())?,
+                        ),
+                        publication_digest: Digest::of(
+                            canonical_bytes(
+                                &serde_json::to_value(&publication).map_err(|_| failure())?,
+                            )
+                            .map_err(|_| failure())?,
+                        ),
+                        candidate_digest: command.candidate_digest.clone(),
+                        authorization_evidence_digest: command.evidence_digest.clone(),
+                        workload_peer_binding_digest: self.peer.digest()?,
+                        identity_vector_digest: vector,
+                        handoff_at_ms: at,
+                        expires_at_ms: expires,
+                    })
+                    .map_err(|_| failure())?;
+                // Signing and independent verification are local: no network
+                // occurs while the database's command/address locks are held.
+                self.signer
+                    .verifier()
+                    .verify(&handoff)
+                    .map_err(|_| failure())?;
+                let value = serde_json::to_value(&handoff).map_err(|_| failure())?;
+                Ok(store::HandoffEnvelope {
+                    signed_bytes: canonical_bytes(&value).map_err(|_| failure())?,
+                    body_digest: Digest::of(
+                        canonical_bytes(&make_body(&value)).map_err(|_| failure())?,
+                    ),
+                })
+            },
         )
         .await?
         else {
             return Ok(false);
         };
-        let expires = context.expires_at_ms.min(assertion_until);
-        if now_ms()? >= expires {
+        // Only the known successful commit returns the original signed bytes.
+        // A lost commit reply, replay or restart never reaches this POST.
+        let envelope: Value =
+            serde_json::from_slice(&sealed.signed_bytes).map_err(|_| failure())?;
+        let body = canonical_bytes(&make_body(&envelope)).map_err(|_| failure())?;
+        if Digest::of(&body) != sealed.body_digest || now_ms()? >= expires {
             return Err(failure());
         }
-        let handoff = self
-            .signer
-            .sign(DeploymentHandoff {
-                predecessor_command_id: command.predecessor()?,
-                command_id: command.command_id.clone(),
-                attempt_id: command.attempt_id,
-                reservation_binding_digest: Digest::of(
-                    canonical_bytes(&binding).map_err(|_| failure())?,
-                ),
-                publication_digest: Digest::of(
-                    canonical_bytes(&serde_json::to_value(&publication).map_err(|_| failure())?)
-                        .map_err(|_| failure())?,
-                ),
-                candidate_digest: command.candidate_digest,
-                authorization_evidence_digest: command.evidence_digest,
-                workload_peer_binding_digest: self.peer.digest()?,
-                identity_vector_digest: vector,
-                handoff_at_ms: at,
-                expires_at_ms: expires,
-            })
-            .map_err(|_| failure())?;
-        let body = json!({"requestId":command.command_id,"deploymentPolicyId":publication.deployment_policy_id,
-            "preparationBytes":format!("0x{}",hex(&command.preparation)),"signedTransaction":signed,"handoff":handoff});
+        let remaining = expires.saturating_sub(now_ms()?).min(50_000);
+        if remaining == 0 {
+            return Err(failure());
+        }
         // One transport call, with library retries disabled. Every uncertain
         // response remains HANDOFF; later turns only find new unhanded commands.
         let response = self
@@ -414,7 +448,8 @@ impl DeploymentWorker {
             )
             .header("x-openpc-identity-assertion", hex(&assertion))
             .header("content-type", "application/json")
-            .body(canonical_bytes(&body).map_err(|_| failure())?)
+            .timeout(Duration::from_millis(remaining))
+            .body(body)
             .send()
             .await;
         let outcome = match response {

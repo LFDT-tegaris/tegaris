@@ -33,6 +33,11 @@ const policyProofSchema = z.strictObject({
   authorityEnvelopeId: z.uuid(),
   authorityEpoch: epochSchema,
   delegationEpoch: epochSchema,
+  foundationPolicyDigest: z
+    .string()
+    .regex(/^sha256:[0-9a-f]{64}$/u)
+    .optional(),
+  foundationFacts: z.literal('NOT_REQUIRED').optional(),
 });
 
 export function decodeLocalConfigurationProposal(value: unknown) {
@@ -82,7 +87,10 @@ const runtimeMutationProofSchema = userMutationProofSchema
     webauthnEvidenceDigest: true,
     webauthnCoseSign1: true,
   })
-  .extend({ evidenceKind: z.literal('IDENTITY_RUNTIME'), signerKeyDigest: digestBytesSchema });
+  .extend({
+    evidenceKind: z.literal('IDENTITY_RUNTIME'),
+    signerKeyDigest: digestBytesSchema,
+  });
 const stepUpMutationProofSchema = runtimeMutationProofSchema.extend({
   evidenceKind: z.literal('IDENTITY_RUNTIME_STEP_UP'),
   mfaChallengeId: z.uuid(),
@@ -159,10 +167,14 @@ export function decodeLocalMutationAuthorization(value: unknown): MutationAuthor
         }),
     ...(proof.webauthnEvidenceCbor === undefined
       ? {}
-      : { webauthnEvidenceCbor: Buffer.from(proof.webauthnEvidenceCbor, 'base64') }),
+      : {
+          webauthnEvidenceCbor: Buffer.from(proof.webauthnEvidenceCbor, 'base64'),
+        }),
     ...(proof.webauthnEvidenceDigest === undefined
       ? {}
-      : { webauthnEvidenceDigest: Buffer.from(proof.webauthnEvidenceDigest, 'base64') }),
+      : {
+          webauthnEvidenceDigest: Buffer.from(proof.webauthnEvidenceDigest, 'base64'),
+        }),
     ...(proof.webauthnCoseSign1 === undefined
       ? {}
       : { webauthnCoseSign1: Buffer.from(proof.webauthnCoseSign1, 'base64') }),

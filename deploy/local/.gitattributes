@@ -1,0 +1,3 @@
+# The compact control manifest binds these files as bytes.
+action-catalog.sql -text
+control-roles.sql -text

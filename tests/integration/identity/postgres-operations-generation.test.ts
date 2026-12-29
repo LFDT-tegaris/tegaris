@@ -26,85 +26,11 @@ import {
 } from '../../../scripts/operations/installation-generation-store.mjs';
 import { prepareSignedInstallationCandidate } from '../../../scripts/operations/installation-config-signature.mjs';
 import { authenticateOperationsSources } from '../../../scripts/operations/installation-source-authentication.mjs';
+import { join } from 'node:path';
 
 const adminUrl = process.env.OPENPC_I02_ADMIN_DATABASE_URL,
   runtimeUrl = process.env.OPENPC_I02_RUNTIME_DATABASE_URL;
 const integration = adminUrl && runtimeUrl ? it : it.skip;
-
-// Keep SQL numeric scales and Unicode intact through the source verifier.
-const operationsSourceValueCorpusSql = String.raw`
-WITH seed AS MATERIALIZED (
- SELECT installation AS input FROM control.operations_installation WHERE environment_id=$1
-), fields(field) AS (
- SELECT unnest(ARRAY['inventoryHex','schemaHex','profileHex'])
-), bad(label,value) AS (
- VALUES ('uppercase','A'),('space',' '),('tab',chr(9)),('lf',chr(10)),('cr',chr(13)),
- ('crlf',chr(13)||chr(10)),('vtab',chr(11)),('formfeed',chr(12)),('del',chr(127)),
- ('fullwidth','Ａ'),('cjk','中'),('emoji','😀'),('combining','a'||chr(769)),
- ('invalid','g'),('punctuation','-')
-), corpus(label,input,expected) AS (
- SELECT 'authentic',input,true FROM seed
- UNION ALL VALUES ('sql_null',NULL,false),('json_null','null'::jsonb,false),
- ('array','[]'::jsonb,false),('boolean','true'::jsonb,false),('number','1'::jsonb,false),
- ('string','"text"'::jsonb,false),('empty_object','{}'::jsonb,false)
- UNION ALL
- SELECT field||':'||bad.label||':'||position.label,
-  jsonb_set(seed.input,ARRAY['sourceAuthentication',field],
-   to_jsonb(overlay(seed.input#>>ARRAY['sourceAuthentication',field]
-    placing bad.value FROM position.start_at FOR char_length(bad.value)))),false
- FROM seed CROSS JOIN fields CROSS JOIN bad
- CROSS JOIN LATERAL (VALUES ('first',1),
-  ('middle',greatest(1,length(seed.input#>>ARRAY['sourceAuthentication',field])/2)),
-  ('last',length(seed.input#>>ARRAY['sourceAuthentication',field])-char_length(bad.value)+1)
- )position(label,start_at)
- UNION ALL
- SELECT field||':length:'||variant.label,
-  jsonb_set(seed.input,ARRAY['sourceAuthentication',field],variant.value),false
- FROM seed CROSS JOIN fields CROSS JOIN LATERAL (VALUES
-  ('empty','""'::jsonb),
-  ('short',to_jsonb(left(seed.input#>>ARRAY['sourceAuthentication',field],
-   length(seed.input#>>ARRAY['sourceAuthentication',field])-1))),
-  ('long',to_jsonb((seed.input#>>ARRAY['sourceAuthentication',field])||'0')),
-  ('null','null'::jsonb),('number','12'::jsonb),('array','[]'::jsonb)
- )variant(label,value)
- UNION ALL
- SELECT field||':missing',seed.input#-ARRAY['sourceAuthentication',field],false
- FROM seed CROSS JOIN fields
- UNION ALL
- SELECT field||':changed_lowercase',jsonb_set(seed.input,ARRAY['sourceAuthentication',field],
-  to_jsonb((CASE left(seed.input#>>ARRAY['sourceAuthentication',field],1)
-   WHEN '0' THEN '1' ELSE '0' END)||substr(seed.input#>>ARRAY['sourceAuthentication',field],2))),false
- FROM seed CROSS JOIN fields
- UNION ALL SELECT 'unknown_profile',jsonb_set(input,'{pins,profile}','"unknown"'::jsonb),false FROM seed
- UNION ALL SELECT 'extra_custody_key',jsonb_set(input,'{sourceAuthentication,extra}','true'::jsonb),false FROM seed
- UNION ALL SELECT 'wrong_version',jsonb_set(input,'{sourceAuthentication,version}','1'::jsonb),false FROM seed
- UNION ALL SELECT 'changed_receipt',jsonb_set(input,'{sourceAuthentication,sourceProfile}','"untrusted"'::jsonb),false FROM seed
- UNION ALL SELECT 'changed_schema',jsonb_set(input,'{schema}','{}'::jsonb),false FROM seed
- UNION ALL SELECT 'changed_profile',jsonb_set(input,'{namedProfile}','{}'::jsonb),false FROM seed
- UNION ALL SELECT 'extra_root_large_number',jsonb_set(input,'{copyProbe}',
-  '{"v":9007199254740993}'::jsonb),true FROM seed
- UNION ALL SELECT 'extra_root_scaled_number',jsonb_set(input,'{copyProbe}',
-  '{"v":1.00000000000000000001}'::jsonb),true FROM seed
- UNION ALL SELECT 'extra_root_unicode',jsonb_set(input,'{copyProbe}',
-  jsonb_build_object('v','中😀é'||'e'||chr(769))),true FROM seed
- UNION ALL SELECT 'extra_root_control_chars',jsonb_set(input,'{copyProbe}',
-  jsonb_build_object('v',chr(9)||chr(10)||chr(13))),true FROM seed
-), prepared AS MATERIALIZED (
- SELECT *,jsonb_send(input) AS bytes,input::text AS encoded FROM corpus
-), verified AS MATERIALIZED (
- SELECT *,openpc.operations_source_authentication_valid(input) AS actual FROM prepared
-)
-SELECT current_user AS caller,count(*)::integer AS cases,
- coalesce(jsonb_agg(label ORDER BY label) FILTER (WHERE actual IS DISTINCT FROM expected),'[]'::jsonb) AS mismatches,
- bool_and(CASE WHEN jsonb_typeof(input)='object' THEN
-  jsonb_send(input#>'{}'::text[]) IS NOT DISTINCT FROM bytes
-  AND (input#>'{}'::text[])::text IS NOT DISTINCT FROM encoded
-  ELSE true END) AS root_identity_preserved,
- bool_and(jsonb_send(input) IS NOT DISTINCT FROM bytes
-  AND input::text IS NOT DISTINCT FROM encoded) AS input_unchanged
-FROM verified;
-`;
-
 async function fixture() {
   const schemaBytes = await readFile('config/schema/effective-configuration.schema.json'),
     profileBytes = await readFile('config/profiles/local.yaml');
@@ -552,15 +478,22 @@ integration(
 );
 
 integration(
-  'authenticates public generation sources, preserves other blockers and rejects tampering across reconnect',
+  'authenticates only real C17 generation sources, preserves other blockers and rejects tampering across reconnect',
   async () => {
+    const packageRoot = process.env.OPENPC_C17_PACKAGE_ROOT;
     const input = await fixture();
-    const inventoryBytes = await readFile(
-      'config/source-authentication/public-operations-source-v1.json',
+    const receiptBytes = await readFile(
+      join(
+        packageRoot ? join(packageRoot, '..') : 'config/source-authentication',
+        'OPENPC_C17_DELIVERY_RECEIPT.json',
+      ),
+    );
+    const manifestBytes = await readFile(
+      join(packageRoot ?? 'config/source-authentication', 'PACKAGE_MANIFEST.json'),
     );
     const authentication = authenticateOperationsSources({
-      sourceProfile: 'PUBLIC_OPERATIONS_SOURCE_V1',
-      inventoryBytes,
+      receiptBytes,
+      manifestBytes,
       schemaBytes: input.sources.schemaBytes,
       profileBytes: input.sources.profileBytes,
       profile: 'local',
@@ -639,7 +572,7 @@ integration(
       for (const sourceAuthentication of [
         null,
         { verified: true },
-        { ...authentication.custody, inventoryHex: '00' },
+        { ...authentication.custody, manifestHex: '00' },
       ]) {
         await expect(
           installInitialOperationsEnvironment(admin, scope, {
@@ -673,21 +606,11 @@ integration(
             [input.environmentId],
           )
         ).rows[0].installation;
-        const valueCorpus = (
-          await client.query(operationsSourceValueCorpusSql, [input.environmentId])
-        ).rows[0];
-        expect(valueCorpus).toEqual({
-          caller: 'openpc_control_owner',
-          cases: 177,
-          mismatches: [],
-          root_identity_preserved: true,
-          input_unchanged: true,
-        });
         for (const profile of ['local', 'development', 'test', 'staging', 'production'] as const) {
           const profileBytes = await readFile(`config/profiles/${profile}.yaml`);
           const actual = authenticateOperationsSources({
-            sourceProfile: 'PUBLIC_OPERATIONS_SOURCE_V1',
-            inventoryBytes,
+            receiptBytes,
+            manifestBytes,
             schemaBytes: input.sources.schemaBytes,
             profileBytes,
             profile,
@@ -721,9 +644,9 @@ integration(
         const changedProfile = structuredClone(stored);
         changedProfile.namedProfile.immutableAfterStart = false;
         const changedCustody = structuredClone(stored);
-        changedCustody.sourceAuthentication.sourceProfile = 'UNTRUSTED';
+        changedCustody.sourceAuthentication.archiveDigest = `sha256:${'a'.repeat(64)}`;
         const forged = structuredClone(stored);
-        forged.sourceAuthentication.inventoryHex = Buffer.from('{"files":[]}').toString('hex');
+        forged.sourceAuthentication.manifestHex = Buffer.from('{"files":[]}').toString('hex');
         for (const changed of [
           changedSchema,
           changedProfile,

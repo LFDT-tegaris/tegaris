@@ -1214,7 +1214,7 @@ mod tests {
                 &limits(),
                 TEST_MAX_JSON_DEPTH,
             )
-            .expect("the schema permits an empty byte string")
+            .expect("C17 permits the empty byte-string spelling")
             .raw_signed_transaction(),
             "0x"
         );

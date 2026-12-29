@@ -1,7 +1,9 @@
 //! Shared cryptographic verifier for durable analysis evidence. The caller
 //! resolves pinned target trust and approved job bindings from its own owners.
 use super::deployment_intent_command::decode;
-use openpc_multi_rpc::cigl::analysis::receipt::{AnalysisJobExpectation, MethodAnalysisReceipt};
+use openpc_multi_rpc::cigl::analysis::read_receipt::{
+    AnalysisJobBindings, VerifiedAnalysisReceipt,
+};
 use pc_policy_core::cigl::analysis::review::MethodAnalysisReview;
 use pc_runtime_types::{RuntimeError, RuntimeResult};
 use serde::Deserialize;
@@ -12,7 +14,7 @@ use serde_json::{Value, json};
 struct Read {
     signed_bytes: String,
     verification_key: String,
-    expected: AnalysisJobExpectation,
+    expected: AnalysisJobBindings,
     now_ms: u64,
 }
 
@@ -33,12 +35,10 @@ pub(super) fn review(value: Value) -> RuntimeResult<Value> {
     )
 }
 
-fn verify(
-    input: Read,
-) -> RuntimeResult<openpc_multi_rpc::cigl::analysis::receipt::VerifiedMethodAnalysisReceipt> {
+fn verify(input: Read) -> RuntimeResult<VerifiedAnalysisReceipt> {
     let signed = decode(&input.signed_bytes).map_err(|_| RuntimeError::InvalidInput)?;
     let key = decode(&input.verification_key).map_err(|_| RuntimeError::InvalidInput)?;
-    MethodAnalysisReceipt::verify_for_job(&signed, &key, &input.expected, input.now_ms)
+    input.expected.verify_for_job(&signed, &key, input.now_ms)
 }
 
 pub(super) fn execute(value: Value) -> RuntimeResult<Value> {
@@ -54,4 +54,41 @@ pub(super) fn execute(value: Value) -> RuntimeResult<Value> {
         "observedAtMs":receipt.observed_at_ms(),"unresolvedCount":receipt.analysis().unresolved_count(),
         "analysis":receipt.analysis(),"actions":actions}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job() -> Value {
+        json!({
+            "analysisId":"019963de-8824-7000-8000-000000000001",
+            "targetRuntimeId":"019963de-8824-7000-8000-000000000002",
+            "capsuleDigest":"ab".repeat(32), "participantId":"participant", "privacyDomainId":"privacy",
+            "workloadId":"workload", "rootRuntimeBindingId":"binding", "rootContractMethodPolicyId":"method",
+            "policyGenerationDigest":"cd".repeat(32), "createdAtMs":100,"expiresAtMs":200,
+        })
+    }
+
+    #[test]
+    fn cigl_verifier_expected_kind_is_closed_and_never_invents_a_read_transaction_hash() {
+        let mut signed = job();
+        signed["transactionHash"] = json!(vec![1_u8; 32]);
+        assert!(matches!(
+            serde_json::from_value::<AnalysisJobBindings>(signed.clone()).unwrap(),
+            AnalysisJobBindings::Signed(_)
+        ));
+        let mut read = job();
+        read["executionKind"] = json!("ETH_CALL");
+        read["executionContextVersion"] = json!("1.0");
+        read["callIntentDigest"] = json!("ef".repeat(32));
+        assert!(matches!(
+            serde_json::from_value::<AnalysisJobBindings>(read.clone()).unwrap(),
+            AnalysisJobBindings::Read(_)
+        ));
+        read["transactionHash"] = json!(vec![1_u8; 32]);
+        assert!(serde_json::from_value::<AnalysisJobBindings>(read).is_err());
+        signed["callIntentDigest"] = json!("ef".repeat(32));
+        assert!(serde_json::from_value::<AnalysisJobBindings>(signed).is_err());
+    }
 }

@@ -1,6 +1,6 @@
 //! Compile only an exact public review of an installed target's signed analysis.
 //! The result is a candidate, not publication, activation or send authority.
-use openpc_multi_rpc::cigl::analysis::receipt::{AnalysisJobExpectation, MethodAnalysisReceipt};
+use openpc_multi_rpc::cigl::analysis::read_receipt::AnalysisJobBindings;
 use openpc_runtime_agent::{RuntimeCapsule, invocation_custody::InvocationArtifactAdmission};
 use pc_policy_core::{
     cigl::{
@@ -108,10 +108,49 @@ fn public_review(mut value: Value, expected: &Digest) -> RuntimeResult<MethodAna
     serde_json::from_value(value).map_err(|_| RuntimeError::InvalidInput)
 }
 
+fn bind_job_kind(definition: &Value, mut expected: Value) -> RuntimeResult<AnalysisJobBindings> {
+    if definition.get("executionKind").is_some() {
+        if field(definition, "schemaVersion")? != "2.0"
+            || field(definition, "executionKind")? != "ETH_CALL"
+            || field(definition, "executionContextVersion")? != "1.0"
+            || definition.get("transactionHash").is_some()
+        {
+            return Err(RuntimeError::InvalidInput);
+        }
+        expected["executionKind"] = serde_json::json!("ETH_CALL");
+        expected["executionContextVersion"] = serde_json::json!("1.0");
+        expected["callIntentDigest"] =
+            serde_json::to_value(digest(field(definition, "callIntentDigest")?)?)
+                .map_err(|_| RuntimeError::InvalidInput)?;
+    } else {
+        if [
+            "schemaVersion",
+            "executionContextVersion",
+            "callIntentDigest",
+        ]
+        .iter()
+        .any(|field| definition.get(*field).is_some())
+        {
+            return Err(RuntimeError::InvalidInput);
+        }
+        expected["transactionHash"] =
+            serde_json::json!(bytes::<32>(field(definition, "transactionHash")?)?);
+    }
+    serde_json::from_value(expected).map_err(|_| RuntimeError::InvalidInput)
+}
+
 /// Call from the existing scoped worker transaction. The scoped database fence
 /// prevents grant insert/update phantoms until commit, including new DENYs.
 /// A committed snapshot still requires durable publication/invalidation; this
 /// method deliberately supplies no active-profile or transaction capability.
+fn compilation_rejected(stage: &str, error: &RuntimeError) {
+    eprintln!(
+        "{{\"boundary\":\"cigl_reviewed_profile\",\"stage\":\"{}\",\"pc_code\":\"{}\"}}",
+        stage,
+        error.pc_code()
+    );
+}
+
 pub async fn compile_reviewed_profile(
     tx: &mut Transaction<'_, Postgres>,
     installed: &InstalledAnalysisSources<'_>,
@@ -132,7 +171,8 @@ pub async fn compile_reviewed_profile(
     let (participant, privacy) = installed.invocation.source_scope();
     let row = sqlx::query(r#"select a.*,floor(extract(epoch from a.created_at)*1000)::text created_ms,
       floor(extract(epoch from a.expires_at)*1000)::text expires_ms,
-      floor(extract(epoch from clock_timestamp())*1000)::text now_ms
+      floor(extract(epoch from clock_timestamp())*1000)::text now_ms,
+      openpc.cigl_receipt_capsule(a.signed_receipt) observation_capsule_digest
       from control.cigl_analysis a
       join control.runtime_target target on target.runtime_target_id=a.runtime_target_id
         and target.participant_id=a.participant_id and target.privacy_domain_id=a.privacy_domain_id
@@ -144,45 +184,40 @@ pub async fn compile_reviewed_profile(
       where a.analysis_id=$1::text::uuid and a.participant_id=$2::text::uuid and a.privacy_domain_id=$3::text::uuid
         and a.state='REVIEWED' and a.revision=3 and a.expires_at>clock_timestamp()
         and target.state='ACTIVE_MATCHED' and target.active_generation_digest=target.desired_generation_digest
-        and target.active_generation_digest=a.definition->>'expectedGenerationDigest'
+        and target.active_generation_digest=$4
+        and openpc.cigl_capsules_share_source(a.runtime_target_id,a.capsule_digest,target.active_generation_digest)
+        and openpc.cigl_capsules_share_source(a.runtime_target_id,a.capsule_digest,openpc.cigl_receipt_capsule(a.signed_receipt))
         and target.policy_generation_digest=a.policy_generation_digest
         and binding.state='BOUND' and binding.revision::text=a.definition->>'expectedRuntimeBindingRevision'
         and method.state in ('PREPARED','ACTIVE') and method.revision::text=a.definition->>'expectedMethodRevision'
         and openpc.cigl_subject_current(a.participant_id,jsonb_build_object('kind','WORKLOAD','id',a.definition->>'workloadId'))
-        and exists(select 1 from control.runtime_activation_observation observation
-          where observation.participant_id=a.participant_id and observation.privacy_domain_id=a.privacy_domain_id
-          and observation.runtime_target_id=a.runtime_target_id and observation.capsule_digest=target.active_generation_digest
-          and observation.capsule_digest=a.capsule_digest)
       for share of target,binding,method"#)
         .bind(request.analysis_id).bind(participant).bind(privacy)
+        .bind(format!("sha256:{}",capsule.digest()?.as_str()))
         .fetch_optional(&mut **tx).await.map_err(|_| RuntimeError::RuntimeUnavailable)?
-        .ok_or(RuntimeError::InvalidAuthorization)?;
+        .ok_or(RuntimeError::InvalidAuthorization)
+        .inspect_err(|e| compilation_rejected("current_job_sources", e))?;
     let definition: Value = row
         .try_get("definition")
         .map_err(|_| RuntimeError::InvalidInput)?;
     let now_ms = number(&row, "now_ms")?;
-    let expected = AnalysisJobExpectation {
-        analysis_id: request.analysis_id.into(),
-        target_runtime_id: capsule.target_runtime_id.clone(),
-        capsule_digest: digest(&text(&row, "capsule_digest")?)?,
-        transaction_hash: bytes(field(&definition, "transactionHash")?)?,
-        participant_id: participant.into(),
-        privacy_domain_id: privacy.into(),
-        workload_id: field(&definition, "workloadId")?.into(),
-        root_runtime_binding_id: field(&definition, "runtimeBindingId")?
-            .strip_prefix("urn:openpc:resource:")
-            .ok_or(RuntimeError::InvalidInput)?
-            .into(),
-        root_contract_method_policy_id: field(&definition, "contractMethodPolicyId")?
-            .strip_prefix("urn:openpc:resource:")
-            .ok_or(RuntimeError::InvalidInput)?
-            .into(),
-        policy_generation_digest: digest(&text(&row, "policy_generation_digest")?)?,
-        created_at_ms: number(&row, "created_ms")?,
-        expires_at_ms: number(&row, "expires_ms")?,
-    };
-    if capsule.digest()? != expected.capsule_digest
-        || capsule.policy_bundle_digest != expected.policy_generation_digest
+    let observation_capsule_digest = digest(&text(&row, "observation_capsule_digest")?)?;
+    let policy_generation_digest = digest(&text(&row, "policy_generation_digest")?)?;
+    let expected = serde_json::json!({
+        "analysisId": request.analysis_id,
+        "targetRuntimeId": capsule.target_runtime_id,
+        "capsuleDigest": observation_capsule_digest,
+        "participantId": participant, "privacyDomainId": privacy,
+        "workloadId": field(&definition, "workloadId")?,
+        "rootRuntimeBindingId": field(&definition, "runtimeBindingId")?
+            .strip_prefix("urn:openpc:resource:").ok_or(RuntimeError::InvalidInput)?,
+        "rootContractMethodPolicyId": field(&definition, "contractMethodPolicyId")?
+            .strip_prefix("urn:openpc:resource:").ok_or(RuntimeError::InvalidInput)?,
+        "policyGenerationDigest": policy_generation_digest,
+        "createdAtMs": number(&row,"created_ms")?, "expiresAtMs": number(&row,"expires_ms")?,
+    });
+    let expected = bind_job_kind(&definition, expected)?;
+    if capsule.policy_bundle_digest != policy_generation_digest
         || capsule.hard_expiry_ns / 1_000_000 <= now_ms
         || digest(&text(&row, "review_digest")?)? != *request.review_digest
     {
@@ -191,12 +226,9 @@ pub async fn compile_reviewed_profile(
     let signed: Vec<u8> = row
         .try_get("signed_receipt")
         .map_err(|_| RuntimeError::InvalidInput)?;
-    let receipt = MethodAnalysisReceipt::verify_for_job(
-        &signed,
-        installed.target_verification_key,
-        &expected,
-        now_ms,
-    )?;
+    let receipt = expected
+        .verify_for_job(&signed, installed.target_verification_key, now_ms)
+        .inspect_err(|e| compilation_rejected("signed_observation", e))?;
     let analysis = receipt.analysis();
     if receipt.digest() != &digest(&text(&row, "receipt_digest")?)?
         || analysis.digest()? != digest(&text(&row, "analysis_digest")?)?
@@ -211,14 +243,16 @@ pub async fn compile_reviewed_profile(
     let (configuration, policy) = installed
         .invocation
         .analysis_source_bytes(capsule, installed.artifacts)?;
-    let definition = review.compile_candidate(
-        analysis,
-        configuration,
-        policy,
-        request.profile_id,
-        request.revision,
-    )?;
-    let policies = ValidatedInvocationPolicy::load_active(
+    let definition = review
+        .compile_candidate(
+            analysis,
+            configuration,
+            policy,
+            request.profile_id,
+            request.revision,
+        )
+        .inspect_err(|e| compilation_rejected("method_definition", e))?;
+    let policies = ValidatedInvocationPolicy::load_active_for_workload(
         configuration,
         &analysis.configuration_digest,
         policy,

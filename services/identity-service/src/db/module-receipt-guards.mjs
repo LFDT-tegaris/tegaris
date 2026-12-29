@@ -4,7 +4,7 @@ CREATE OR REPLACE FUNCTION openpc.check_module_admission_receipt(receipt control
 RETURNS void LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $$
 DECLARE projection jsonb; candidate control.mutation_candidate%ROWTYPE;
 BEGIN
- IF receipt.catalog_operation_id NOT IN ('MOD-OP-REGISTER','MOD-OP-INSTALL','MOD-OP-ENABLE','MOD-OP-DISABLE') OR receipt.aggregate_type<>'module-registration'
+ IF receipt.catalog_operation_id NOT IN ('MOD-OP-REGISTER','MOD-OP-INSTALL','MOD-OP-ENABLE','MOD-OP-DISABLE','MOD-OP-UPGRADE') OR receipt.aggregate_type<>'module-registration'
   OR receipt.after_existence<>1 OR (receipt.catalog_operation_id='MOD-OP-REGISTER' AND
    (receipt.before_existence<>0 OR receipt.before_revision<>0 OR receipt.after_revision<>1))
   OR (receipt.catalog_operation_id<>'MOD-OP-REGISTER' AND
@@ -12,6 +12,10 @@ BEGIN
  THEN RAISE EXCEPTION 'DATA-6021-MODULE-TRANSITION'; END IF;
  candidate:=openpc.check_governed_configuration_receipt(receipt);
  projection:=openpc.business_cbor(receipt.after_state_preimage)->8;
+ IF receipt.catalog_operation_id='MOD-OP-UPGRADE' THEN
+  PERFORM openpc.check_module_successor_state(receipt);
+  RETURN;
+ END IF;
  IF receipt.catalog_operation_id<>'MOD-OP-REGISTER' THEN
   PERFORM openpc.check_module_lifecycle_state(receipt);
   RETURN;

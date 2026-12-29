@@ -84,6 +84,15 @@ pub fn server_config(
     key_pem: &[u8],
     client_ca_pem: &[u8],
 ) -> RuntimeResult<Arc<ServerConfig>> {
+    client_authenticated_server_config(certificate_pem, key_pem, client_ca_pem, b"h2")
+}
+
+pub(crate) fn client_authenticated_server_config(
+    certificate_pem: &[u8],
+    key_pem: &[u8],
+    client_ca_pem: &[u8],
+    application_protocol: &[u8],
+) -> RuntimeResult<Arc<ServerConfig>> {
     let certs = CertificateDer::pem_slice_iter(certificate_pem)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| RuntimeError::TargetIdentity)?;
@@ -107,7 +116,7 @@ pub fn server_config(
         .with_client_cert_verifier(verifier)
         .with_single_cert(certs, key)
         .map_err(|_| RuntimeError::TargetIdentity)?;
-    config.alpn_protocols = vec![b"h2".to_vec()];
+    config.alpn_protocols = vec![application_protocol.to_vec()];
     Ok(Arc::new(config))
 }
 pub(crate) fn incoming(
@@ -138,6 +147,23 @@ pub(crate) fn authenticated_target(
     extensions: &http::Extensions,
     fleet: &FleetController,
 ) -> Result<(TargetIdentity, u64), Status> {
+    authenticated_registered_target(extensions, fleet, false)
+}
+
+/// An unpopulated Fleet map is an unavailable observation, never peer admission
+/// or proof that an established target's signed local authority was revoked.
+pub(crate) fn authenticated_target_observation(
+    extensions: &http::Extensions,
+    fleet: &FleetController,
+) -> Result<(TargetIdentity, u64), Status> {
+    authenticated_registered_target(extensions, fleet, true)
+}
+
+fn authenticated_registered_target(
+    extensions: &http::Extensions,
+    fleet: &FleetController,
+    initializing_is_unavailable: bool,
+) -> Result<(TargetIdentity, u64), Status> {
     let info = extensions
         .get::<TlsConnectInfo<TcpConnectInfo>>()
         .ok_or_else(|| Status::unauthenticated("verified TLS peer required"))?;
@@ -159,6 +185,11 @@ pub(crate) fn authenticated_target(
         .targets
         .lock()
         .map_err(|_| Status::unavailable("Fleet identity owner unavailable"))?;
+    if initializing_is_unavailable && !targets.contains_key(&presented.target_id) {
+        return Err(Status::unavailable(
+            "target registration observation unavailable",
+        ));
+    }
     let mut matches = targets.values().filter(|t| {
         t.identity.certificate_fingerprint == presented.certificate_fingerprint
             && t.identity.uri_san == presented.uri_san

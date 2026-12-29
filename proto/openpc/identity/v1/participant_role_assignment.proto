@@ -1,0 +1,22 @@
+syntax = "proto3";
+
+package openpc.identity.v1;
+
+// Signs only the current, independently approved role-assignment candidate.
+service ParticipantRoleAssignmentAuthority {
+  rpc SignApprovedAssignment(SignApprovedAssignmentRequest) returns (SignedAssignmentAuthority);
+}
+
+message SignApprovedAssignmentRequest {
+  string session_token = 1;
+  string privacy_domain_id = 2;
+  string assignment_id = 3;
+  string candidate_digest = 4;
+  string approval_request_id = 5;
+}
+
+message SignedAssignmentAuthority {
+  bytes semantic_cbor = 1;
+  bytes cose_sign1 = 2;
+  bytes signer_key_digest = 3;
+}

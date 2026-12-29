@@ -17,6 +17,58 @@ pub(super) async fn restore(
     let identity =
         runtime_tls::target_identity_from_pem(&pem).map_err(|_| "settled ADS identity rejected")?;
     let target = &identity.target_id;
+    // A completed activation may have committed before its local bootstrap was
+    // written. Settlement itself needs that file: let the exact completed-work
+    // reader below reconstruct missing custody before normal data installation.
+    // Every other filesystem outcome goes through the authenticated reader;
+    // an inaccessible, symlinked or invalid file is never treated as absent.
+    let bootstrap_missing = match fs::symlink_metadata(
+        Path::new("/runtime/target-bootstrap")
+            .join(target)
+            .join("bootstrap.json"),
+    ) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        _ => false,
+    };
+    // With existing custody, native data may have advanced beyond the original
+    // activation. Settle that actual receipt first; never overwrite descendants
+    // with the original generation. The missing-file path below independently
+    // requires exact agreement with the retained native effect and receipt.
+    if !bootstrap_missing && let Some(store) = &plane.disposition {
+        match store.settle_existing_data_effect(&identity, |manifest| {
+            let wire = openpc_fleet_controller::runtime_target::encode_target_bootstrap(manifest.clone(), config.fleet_key)?;
+            openpc_fleet_controller::runtime_target::stage_target_refresh_bootstrap(
+                &Path::new("/runtime/target-bootstrap").join(target), &wire,
+                &PurposeSigner::from_secret_bytes(PURPOSE_ACTIVATION_RECEIPT_V1, config.fleet_key)
+                    .map_err(|_| "bootstrap recovery signer unavailable")?.verifier().sec1_bytes(),
+            )
+        }).await {
+            Ok(Some(digest)) => eprintln!(
+                "{}",
+                serde_json::json!({
+                    "event":"runtime_data_effect_settled", "targetId":target,
+                    "capsuleDigest":digest, "servingAuthorityFromHistory":false
+                })
+            ),
+            Ok(None) => {}
+            Err(error)
+                if error
+                    == openpc_fleet_controller::target_disposition::TARGET_DISPOSITION_BUSY =>
+            {
+                return Err(RUNTIME_ARTIFACT_BUSY.into());
+            }
+            Err(error) => {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "event":"runtime_data_effect_settlement_unavailable",
+                        "targetId":target, "reason":error
+                    })
+                );
+                return Err("native data effect settlement unavailable".into());
+            }
+        }
+    }
     let mut tx = pool
         .begin()
         .await
@@ -146,7 +198,17 @@ pub(super) async fn restore(
     if observation_digest != parse_digest(text("activation_receipt_digest")?)? {
         return Err("settled ADS receipt digest rejected".into());
     }
-    let Some(manifest) = prior_target_manifest(config, target, Some(&capsule_digest))? else {
+    let Some(manifest) = startup_handoff::completed_manifest(
+        &mut tx,
+        config,
+        plane,
+        target,
+        &text("work_id")?,
+        &capsule_digest,
+        &observation,
+    )
+    .await?
+    else {
         // A transport-only configuration can be completed before the first
         // governed policy installs target custody. Missing custody grants no
         // restored ADS authority, but must leave the control owner available
@@ -279,26 +341,41 @@ pub(super) async fn restore(
                 && artifact.artifact_kind == ConfigurationArtifactKind::ProviderProfile
         })
         .ok_or("settled ADS provider unavailable")?;
-    let qualified = qualify_provider_profile(
+    qualify_provider_profile(
         &provider.payload_cbor,
         &format!("sha256:{}", provider.artifact_digest.as_str()),
     )
     .map_err(|_| "settled ADS provider rejected")?;
-    let resources =
-        openpc_fleet_controller::envoy_resources::protected_resources(ProtectedListenerConfig {
-            target_id: target,
-            capsule_id: &capsule.capsule_id,
-            capsule_generation: capsule.generation,
-            request_timeout_ms: qualified.timeout_budget_millis,
-            bind_address: &plane.config.protected_bind,
-            port: plane.config.protected_port,
-            pds_socket: &plane.config.pds_socket,
-            broker_socket: &plane.config.broker_socket,
-            certificate_file: &plane.config.protected_certificate,
-            private_key_file: &plane.config.protected_key,
-            workload_ca_file: &plane.config.workload_ca,
-        })
-        .map_err(|_| "settled ADS resources rejected")?;
+    let listener = ProtectedListenerConfig {
+        event_socket_lifetime_ms: activation_inputs::event_socket_lifetime_configuration(
+            &configuration,
+        )?,
+        target_id: target,
+        capsule_id: &capsule.capsule_id,
+        capsule_generation: capsule.generation,
+        request_timeout_ms: activation_inputs::request_timeout_configuration(&configuration)?,
+        bind_address: &plane.config.protected_bind,
+        port: plane.config.protected_port,
+        pds_socket: &plane.config.pds_socket,
+        broker_socket: &plane.config.broker_socket,
+        certificate_file: &plane.config.protected_certificate,
+        private_key_file: &plane.config.protected_key,
+        workload_ca_file: &plane.config.workload_ca,
+    };
+    let resources = if let Some(lineage) = &manifest.data_refresh {
+        openpc_fleet_controller::canonical_target::retained_data_refresh_resources(
+            listener,
+            &capsule,
+            lineage,
+            &RuntimeWireSigner::from_secret_bytes(config.fleet_key)
+                .map_err(|_| "settled ADS trust rejected")?
+                .verifier(),
+            &xds,
+        )
+    } else {
+        openpc_fleet_controller::envoy_resources::protected_resources(listener)
+    }
+    .map_err(|_| "settled ADS resources rejected")?;
     plane
         .fleet
         .command_generation(pc_runtime_types::DesiredGeneration {

@@ -1,4 +1,13 @@
+import {
+  runtimeTestTtlPolicy,
+  testTtlPostgresOptions,
+} from '../../../packages/security-kernel/src/test-ttl-policy.js';
 import { createLocalIdentityRuntimeVerifier } from '../../identity-service/src/domain/identity-runtime-crypto.js';
+import {
+  createParticipantRoleAssignmentVerifier,
+  createParticipantRoleAssignmentV2Verifier,
+} from '../../identity-service/src/domain/participant-role-assignment-crypto.js';
+import { createParticipantRoleAssignmentClient } from './domain/participant-role-assignment-client.js';
 import { createHttpIdentityEnvelopeSigningProvider } from '../../identity-service/src/domain/http-identity-envelope-signing-provider.js';
 import { createHttpIdentityEnvelopeRotationProvider } from '../../identity-service/src/domain/http-identity-envelope-rotation-provider.js';
 import { PostgresIdentityEnvelopeRotationAttemptStore } from './identity-envelope-rotation-store.js';
@@ -41,6 +50,14 @@ const configSchema = z.object({
   PARTICIPANT_DATABASE_PASSWORD_FILE: z.string().min(1),
   PARTICIPANT_IDENTITY_URL: z.url(),
   PARTICIPANT_IDENTITY_RUNTIME_TRUSTED_PUBLIC_KEY_FILES: z.string().min(1).optional(),
+  PARTICIPANT_ROLE_ASSIGNMENT_ADDRESS: z.string().min(1).optional(),
+  PARTICIPANT_ROLE_ASSIGNMENT_PROTO_FILE: z.string().min(1).optional(),
+  PARTICIPANT_ROLE_ASSIGNMENT_CA_FILE: z.string().min(1).optional(),
+  PARTICIPANT_ROLE_ASSIGNMENT_CLIENT_CERT_FILE: z.string().min(1).optional(),
+  PARTICIPANT_ROLE_ASSIGNMENT_CLIENT_KEY_FILE: z.string().min(1).optional(),
+  PARTICIPANT_ROLE_ASSIGNMENT_TRUSTED_PUBLIC_KEY_FILES: z.string().min(1).optional(),
+  PARTICIPANT_ROLE_ASSIGNMENT_TIMEOUT_MS: z.coerce.number().int().positive().default(5000),
+  PARTICIPANT_INITIAL_PLATFORM_TRUST_KEY_FILE: z.string().min(1).optional(),
   PARTICIPANT_IDENTITY_INTERNAL_TOKEN_FILE: z.string().min(1),
   PARTICIPANT_LOCAL_PRIVACY_DOMAIN_ID: z.uuid(),
   PARTICIPANT_ENVELOPE_SIGNING_PROVIDER_URL: z.url().optional(),
@@ -73,6 +90,11 @@ const identityContext = z.object({
   authorityEnvelopeId: z.uuid(),
   authorityEpoch: epoch,
   delegationEpoch: epoch,
+  foundationPolicyDigest: z
+    .string()
+    .regex(/^sha256:[0-9a-f]{64}$/u)
+    .optional(),
+  foundationFacts: z.literal('NOT_REQUIRED').optional(),
   stepUpVerifiedAt: z.string().datetime().nullable(),
 });
 const authorityContext = identityContext.omit({
@@ -136,6 +158,16 @@ export async function readLocalParticipantRuntimeConfig(
     }
   }
   const parsed = configSchema.parse(environment);
+  const roleAssignment = [
+    parsed.PARTICIPANT_ROLE_ASSIGNMENT_ADDRESS,
+    parsed.PARTICIPANT_ROLE_ASSIGNMENT_PROTO_FILE,
+    parsed.PARTICIPANT_ROLE_ASSIGNMENT_CA_FILE,
+    parsed.PARTICIPANT_ROLE_ASSIGNMENT_CLIENT_CERT_FILE,
+    parsed.PARTICIPANT_ROLE_ASSIGNMENT_CLIENT_KEY_FILE,
+    parsed.PARTICIPANT_ROLE_ASSIGNMENT_TRUSTED_PUBLIC_KEY_FILES,
+  ];
+  if (roleAssignment.some(Boolean) && !roleAssignment.every(Boolean))
+    throw new Error('Incomplete Participant role-assignment client configuration');
   return {
     ...parsed,
     databasePassword: await secret(parsed.PARTICIPANT_DATABASE_PASSWORD_FILE),
@@ -178,7 +210,14 @@ export function createLocalParticipantIdentityAdapters(
       // Owner execution budget; signed authority and authentication freshness remain unchanged.
       signal: AbortSignal.timeout(localQaExecutionTimeoutMs(5_000)),
     });
-    if (!response.ok) throw new Error('identity authorization denied');
+    if (!response.ok) {
+      if (path === '/internal/v1/local/policy/authorize') {
+        process.stderr.write(
+          `${JSON.stringify({ boundary: 'participant_policy_authorization', status: response.status })}\n`,
+        );
+      }
+      throw new Error('identity authorization denied');
+    }
     return response.json();
   };
 
@@ -188,7 +227,7 @@ export function createLocalParticipantIdentityAdapters(
       if (sessionToken === undefined) return undefined;
       try {
         const context = identityContext.parse(
-          await request('/internal/v1/local/session/validate', { sessionToken }),
+          await request('/internal/v1/local/session/validate', { sessionToken, view: 'actor' }),
         );
         if (
           context.contextMode === 'PLATFORM'
@@ -215,6 +254,28 @@ export function createLocalParticipantIdentityAdapters(
   };
 
   const signals: AuthoritySignalAdapter = {
+    async selectRead(input) {
+      try {
+        const context = authorityContext.parse(
+          await request('/internal/v1/local/policy/authorize', {
+            sessionToken: input.actor.sessionToken,
+            privacyDomainId: input.target.privacyDomainId,
+            actionIntentId: input.target.actionIntentId,
+            resourceId: input.target.resourceId,
+            participantReadScope: input.participantReadScope,
+            stepUpRequired: false,
+            recordActivity: false,
+          }),
+        );
+        return context.participantId === input.actor.participantId &&
+          context.principalId === input.actor.principalId &&
+          context.sessionId === input.actor.sessionId
+          ? context.assignmentId
+          : undefined;
+      } catch {
+        return undefined;
+      }
+    },
     async resolve(input) {
       try {
         const context = authorityContext.parse(
@@ -223,10 +284,15 @@ export function createLocalParticipantIdentityAdapters(
             privacyDomainId: input.target.privacyDomainId,
             actionIntentId: input.target.actionIntentId,
             resourceId: input.target.resourceId,
+            recordActivity: false,
+            ...(input.participantReadScope
+              ? { participantReadScope: input.participantReadScope }
+              : {}),
             stepUpRequired:
-              input.effective.envelope.stepUpRequired ||
-              input.effective.assignment.stepUpRequired ||
-              input.effective.delegations.some((delegation) => delegation.stepUpRequired),
+              !input.verificationProbe &&
+              (input.effective.envelope.stepUpRequired ||
+                input.effective.assignment.stepUpRequired ||
+                input.effective.delegations.some((delegation) => delegation.stepUpRequired)),
           }),
         );
         const bound =
@@ -246,8 +312,29 @@ export function createLocalParticipantIdentityAdapters(
             resourceId: input.target.resourceId,
           },
           platformPermits: bound,
-          policyAvailable: bound,
-          factsAvailable: bound,
+          initialPlatformProvisioning:
+            bound &&
+            input.actor.platform === true &&
+            input.effective.delegations.length === 0 &&
+            input.effective.envelope.resourceIds.includes(
+              'urn:openpc:platform:participant-provisioning',
+            ) &&
+            input.effective.assignment.resourceIds.includes(
+              'urn:openpc:platform:participant-provisioning',
+            ),
+          initialParticipantAdministration:
+            bound &&
+            input.actor.platform !== true &&
+            input.effective.delegations.length === 0 &&
+            input.effective.envelope.resourceIds.includes(
+              `urn:openpc:participant:${input.actor.participantId}:administration`,
+            ) &&
+            input.effective.assignment.resourceIds.includes(
+              `urn:openpc:participant:${input.actor.participantId}:administration`,
+            ),
+          policyAvailable: bound && context.foundationPolicyDigest !== undefined,
+          factsAvailable: false,
+          factsNotRequired: bound && context.foundationFacts === 'NOT_REQUIRED',
           factsTampered: false,
           existenceVisible: bound,
           payloadVisible: bound,
@@ -295,6 +382,9 @@ export function createLocalParticipantIdentityAdapters(
           context.principalEpoch !== input.actor.boundPrincipalEpoch ||
           context.authorityEpoch !== input.actor.boundEnvelopeEpoch
         ) {
+          process.stderr.write(
+            `${JSON.stringify({ boundary: 'participant_policy_authorization', stage: 'context_mismatch' })}\n`,
+          );
           return undefined;
         }
         return {
@@ -312,7 +402,18 @@ export function createLocalParticipantIdentityAdapters(
           authorityEpoch: context.authorityEpoch,
           delegationEpoch: context.delegationEpoch,
         };
-      } catch {
+      } catch (error) {
+        process.stderr.write(
+          `${JSON.stringify({
+            boundary: 'participant_policy_authorization',
+            stage: 'proposal',
+            error: error instanceof z.ZodError ? 'invalid_authority_context' : 'request_failed',
+            fields:
+              error instanceof z.ZodError
+                ? error.issues.map((issue) => issue.path.join('.'))
+                : undefined,
+          })}\n`,
+        );
         return undefined;
       }
     },
@@ -352,6 +453,9 @@ export function createLocalParticipantIdentityAdapters(
         }
         return {
           privacyDomainId: proof.privacyDomainId,
+          assignmentId: proof.assignmentId,
+          assignmentEpoch: proof.assignmentEpoch,
+          authorityEnvelopeId: proof.authorityEnvelopeId,
           approvalRequestId: proof.approvalRequestId,
           checkerPrincipalId: proof.checkerPrincipalId,
           signerCredentialId: proof.signerCredentialId,
@@ -404,17 +508,47 @@ export async function buildLocalParticipantRuntime(
   config: LocalParticipantRuntimeConfig,
   fetchImplementation: FetchImplementation = fetch,
 ) {
+  const testTtlPolicy = runtimeTestTtlPolicy();
+  if (testTtlPolicy)
+    process.stdout.write(
+      `${JSON.stringify({ boundary: 'test_ttl_configuration', ...testTtlPolicy })}\n`,
+    );
   const pool = new Pool({
     host: config.PARTICIPANT_DATABASE_HOST,
     port: config.PARTICIPANT_DATABASE_PORT,
     database: config.PARTICIPANT_DATABASE_NAME,
     user: config.PARTICIPANT_DATABASE_USER,
     password: config.databasePassword,
-    options: `-c openpc.local_qa_runtime=${config.OPENPC_LOCAL_RUNTIME_QA_FIXTURE ?? '0'}`,
+    options: `-c openpc.local_qa_runtime=${config.OPENPC_LOCAL_RUNTIME_QA_FIXTURE ?? '0'} ${testTtlPostgresOptions(testTtlPolicy)}`,
     max: 4,
   });
   handleDatabaseIdleErrors(pool);
   const adapters = createLocalParticipantIdentityAdapters(config, fetchImplementation);
+  const roleClient = config.PARTICIPANT_ROLE_ASSIGNMENT_ADDRESS
+    ? createParticipantRoleAssignmentClient({
+        protoPath: config.PARTICIPANT_ROLE_ASSIGNMENT_PROTO_FILE!,
+        address: config.PARTICIPANT_ROLE_ASSIGNMENT_ADDRESS,
+        serverCa: await readFile(config.PARTICIPANT_ROLE_ASSIGNMENT_CA_FILE!),
+        clientCertificate: await readFile(config.PARTICIPANT_ROLE_ASSIGNMENT_CLIENT_CERT_FILE!),
+        clientPrivateKey: await readFile(config.PARTICIPANT_ROLE_ASSIGNMENT_CLIENT_KEY_FILE!),
+        timeoutMs: config.PARTICIPANT_ROLE_ASSIGNMENT_TIMEOUT_MS,
+      })
+    : undefined;
+  const roleAssignmentKeys = roleClient
+    ? await Promise.all(
+        config
+          .PARTICIPANT_ROLE_ASSIGNMENT_TRUSTED_PUBLIC_KEY_FILES!.split(',')
+          .map((path) => readFile(path)),
+      )
+    : undefined;
+  const roleAssignmentRuntime =
+    roleClient && roleAssignmentKeys
+      ? {
+          signApproved: roleClient.signApproved,
+          verifySigned: createParticipantRoleAssignmentVerifier(roleAssignmentKeys),
+          verifySignedV2: createParticipantRoleAssignmentV2Verifier(roleAssignmentKeys),
+        }
+      : undefined;
   const envelopeConfig = [
     config.PARTICIPANT_ENVELOPE_SIGNING_PROVIDER_URL,
     config.PARTICIPANT_ENVELOPE_SIGNING_PROVIDER_CA_FILE,
@@ -489,7 +623,9 @@ export async function buildLocalParticipantRuntime(
       : undefined,
     adapters.directoryGroups,
     initialEnvelopeActivation,
+    roleAssignmentRuntime,
   );
+  if (roleClient) app.addHook('onClose', async () => roleClient.close());
   if (initialEnvelopeActivation)
     app.addHook('onClose', async () => initialEnvelopeActivation.provider.close());
   let rotation: IdentityEnvelopeRotationRuntime | undefined;

@@ -7,12 +7,12 @@ pub struct SchemaIdentity {
     pub purpose_separator: &'static str,
 }
 
-/// Semantic version of the facts schema family.
+/// The accepted semantic version for the C17 facts schema family.
 pub const FACT_SCHEMA_VERSION_V1: &str = "1.0.0";
 
-/// SHA-256 of the authenticated normative fact-bridge definition.
+/// SHA-256 of the authenticated C17 `SPECIFICATIONS/FACTS/fact-bridge.md`.
 ///
-/// The schema tuple is `(numeric ID, semantic version, schema digest)`
+/// C17 fixes the schema tuple as `(numeric ID, semantic version, schema digest)`
 /// but does not publish a separate per-type JSON Schema digest for the fact
 /// family. Binding the live owner to the authenticated normative definition
 /// removes caller-selected digests without inventing an alternate schema.
@@ -24,7 +24,7 @@ pub const FACT_BRIDGE_SCHEMA_DIGEST_V1: [u8; 32] = [
 pub const RELATIONSHIP_CANDIDATE_SCHEMA_ID: u32 = 21_102;
 pub const RELATIONSHIP_FACT_SCHEMA_ID: u32 = 21_103;
 pub const RELATIONSHIP_SHARD_SCHEMA_ID: u32 = 21_104;
-/// Authenticated relationship schema definition, shared by its registered types.
+/// Authenticated C17 relationship-schemas.md, shared by its registered types.
 pub const RELATIONSHIP_SCHEMA_DIGEST_V1: [u8; 32] = [
     0xb8, 0x6e, 0xea, 0xf4, 0x6d, 0x4d, 0x23, 0xb0, 0x47, 0xea, 0xb6, 0x1e, 0x5e, 0x8e, 0x7a, 0x5d,
     0xfd, 0x8e, 0x74, 0x52, 0x58, 0x82, 0x00, 0x5b, 0x31, 0x6a, 0x93, 0xfb, 0x77, 0x12, 0x5d, 0x38,
@@ -163,6 +163,7 @@ pub fn fact_schema_identity(schema_id: u32) -> Option<SchemaIdentity> {
     FACT_SCHEMA_IDENTITIES
         .iter()
         .chain(RELATIONSHIP_SCHEMA_IDENTITIES.iter())
+        .chain(crate::PTV_SCHEMA_IDENTITIES.iter())
         .copied()
         .find(|identity| identity.numeric_schema_id == schema_id)
 }

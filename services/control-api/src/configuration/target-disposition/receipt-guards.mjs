@@ -37,6 +37,21 @@ BEGIN
   'credential_id',authority.credential_id::text,'principal_id',principal::text,'credential_epoch',authority.credential_epoch,
   'principal_epoch',authority.principal_epoch,'certificate_digest',identity->>'certificate_digest')
  THEN RAISE EXCEPTION 'TARGET-DISPOSITION-IDENTITY'; END IF;
+ -- Exact immutable replay is an authenticated observation. It neither advances
+ -- the disposition nor grants serving authority, and needs no mutation fence.
+ IF kind='ACK' THEN
+  SELECT a.signed_acknowledgement INTO prior
+   FROM control.runtime_target_disposition_acknowledgement a
+   JOIN control.runtime_target_disposition_delivery d
+    USING(participant_id,privacy_domain_id,runtime_target_id,delivery_digest)
+   WHERE a.participant_id=pid AND a.privacy_domain_id=privacy AND a.runtime_target_id=target
+    AND a.delivery_digest='sha256:'||(receipt_claims->>'delivery_digest')
+    AND d.revision=(receipt_claims->>'disposition_revision')::bigint;
+  IF FOUND THEN
+   IF prior IS DISTINCT FROM wire THEN RAISE EXCEPTION 'TARGET-DISPOSITION-REPLAY-CONFLICT'; END IF;
+   RETURN false;
+  END IF;
+ END IF;
  IF NOT pg_try_advisory_xact_lock(hashtextextended('runtime-target-disposition:'||pid::text||':'||privacy::text||':'||target::text,0))
  THEN RAISE EXCEPTION 'PC-DATA-6007'; END IF;
  wire_digest:='sha256:'||encode(sha256(wire),'hex');
@@ -86,6 +101,30 @@ BEGIN
   INSERT INTO control.runtime_target_disposition_acknowledgement(participant_id,privacy_domain_id,runtime_target_id,
    delivery_digest,claims,signed_acknowledgement,acknowledgement_digest)
   VALUES(pid,privacy,target,delivery.delivery_digest,receipt_claims,wire,wire_digest);
+  -- Recover only the retained predecessor of a terminal, provably unstarted
+  -- activation. The signed ACK and this projection commit atomically. Preserve
+  -- the failed work and last observed_at; no serving observation is invented.
+  IF delivery.claims->>'action'='Restore' AND delivery.claims->'cause'->>'kind'='Activation' THEN
+   IF NOT pg_try_advisory_xact_lock_shared(hashtextextended('module-admission:'||pid::text||':'||privacy::text,0))
+    OR NOT pg_try_advisory_xact_lock(hashtextextended('openpc-policy-generations:'||pid::text||':'||privacy::text,0))
+    OR NOT pg_try_advisory_xact_lock(hashtextextended('evidence-lifecycle:'||pid::text,0))
+   THEN RAISE EXCEPTION 'PC-DATA-6007'; END IF;
+   UPDATE control.runtime_target t SET desired_generation_digest=t.active_generation_digest,
+    state='ACTIVE_MATCHED',revision=t.revision+1,updated_at=clock_timestamp()
+   FROM control.configuration_work cause
+   WHERE t.participant_id=pid AND t.privacy_domain_id=privacy AND t.runtime_target_id=target
+    AND t.state='FAILED' AND t.active_generation_digest='sha256:'||(head.restoration_proof->>'capsuleDigest')
+    AND t.policy_generation_digest='sha256:'||(head.restoration_proof->>'policyGenerationDigest')
+    AND cause.participant_id=pid AND cause.privacy_domain_id=privacy AND cause.runtime_target_id=target
+    AND cause.configuration_work_id::text=delivery.claims->'cause'->>'work_id'
+    AND cause.operation_id::text=delivery.claims->'cause'->>'operation_id'
+    AND cause.work_kind='RUNTIME_ACTIVATION' AND cause.state='FAILED' AND cause.completed_at IS NOT NULL
+    AND cause.execution_started_at IS NULL AND cause.execution_attempt_id IS NULL
+    AND t.desired_generation_digest=cause.generation_digest
+    AND NOT EXISTS(SELECT 1 FROM control.configuration_work w WHERE w.participant_id=pid
+     AND w.privacy_domain_id=privacy AND w.runtime_target_id=target AND w.work_kind='RUNTIME_ACTIVATION'
+     AND w.state IN ('PENDING','LEASED','RECONCILING'));
+  END IF;
  END IF;
  RETURN true;
 END $$;

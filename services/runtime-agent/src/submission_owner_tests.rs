@@ -66,6 +66,12 @@ async fn postgres_tls_cigl_generation_revocation() {
     run_submission_owner(SubmissionCase::GenerationRevocation).await;
 }
 
+#[tokio::test]
+#[ignore = "requires the isolated public CIGL source producer with real SQL approvals and mTLS"]
+async fn postgres_tls_single_public_cigl_analysis_source() {
+    run_submission_owner_mode(SubmissionCase::InitialAnalysis, true).await;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SubmissionCase {
     Complete,
@@ -74,9 +80,40 @@ enum SubmissionCase {
 }
 
 async fn run_submission_owner(case: SubmissionCase) {
+    run_submission_owner_mode(case, false).await;
+}
+
+async fn run_submission_owner_mode(case: SubmissionCase, public_source_only: bool) {
     let analysis_only = case == SubmissionCase::InitialAnalysis;
     let root = std::env::var("OPENPC_ASTRA05_DECISION_OWNER_ROOT").unwrap();
     let root = Path::new(&root);
+    if public_source_only {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        assert!(case == SubmissionCase::InitialAnalysis);
+        assert_eq!(
+            std::env::var("OPENPC_CIGL_PUBLIC_ANALYSIS").as_deref(),
+            Ok("1")
+        );
+        assert_eq!(
+            std::env::var("OPENPC_RUNTIME_GENERATION_RETRY_QUALIFICATION").as_deref(),
+            Ok("1")
+        );
+        assert_eq!(root.canonicalize().unwrap(), root);
+        let metadata = fs::symlink_metadata(root).unwrap();
+        assert!(metadata.is_dir() && !metadata.is_symlink());
+        assert_eq!(metadata.uid(), fs::metadata("/proc/self").unwrap().uid());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+        for name in [
+            "analysis-request.json",
+            "analysis-receipt.json",
+            "single-public-analysis-source-verified.json",
+        ] {
+            assert!(
+                !root.join(name).exists(),
+                "fresh public producer output required: {name}"
+            );
+        }
+    }
     let f: WalletFixture = serde_json::from_slice(
         &fs::read(std::env::var("OPENPC_ASTRA07_WALLET_PUBLICATION_FIXTURE").unwrap()).unwrap(),
     )
@@ -427,6 +464,35 @@ async fn run_submission_owner(case: SubmissionCase) {
             receipt.analysis().clone()
         };
         assert_eq!(analyze_current(&t).await.unresolved_count(), 0);
+        if public_source_only {
+            let receipt = fs::read(root.join("analysis-receipt.json")).unwrap();
+            assert!(!receipt.is_empty());
+            assert!(
+                submissions
+                    .lookup_transaction(&transactions[0], &owner)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(!root.join("submissions.json").exists());
+            let proof = serde_json::json!({
+                "supportingSourceQualificationOnly": true,
+                "participantId": f.participant_id,
+                "privacyDomainId": f.privacy_domain_id,
+                "receiptDigest": format!("sha256:{}", Digest::of(&receipt).as_str()),
+                "requestBudgetMs": 5000,
+                "authenticationFreshnessMs": 60000,
+                "submissionEffect": "NONE",
+                "repeatedLocalMatrix": "NOT_SELECTED",
+                "fullGenuinePositive": "OPEN",
+                "liveBusinessAcceptance": "OPEN"
+            });
+            fs::write(
+                root.join("single-public-analysis-source-verified.json"),
+                serde_json::to_vec(&proof).unwrap(),
+            )
+            .unwrap();
+            return;
+        }
         if analysis_only {
             for (name, mode) in [
                 ("initial-analysis", target::CiglFixture::Initial),

@@ -1,5 +1,6 @@
 //! Side-effect-free preparation of a module generation transition. Inputs are
 //! materialized by Module Registry from verified releases under its scope fence.
+use pc_module_sdk::generated::MODULE_COUNT;
 use crate::{pc_cbor_1, pc_cbor_1_digest, semantics::uuid_v7};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -177,7 +178,7 @@ pub fn simulate(input: &Input) -> Result<serde_json::Value, String> {
         _ => return Err("unsupported module transition".into()),
     };
     if input.modules.is_empty()
-        || input.modules.len() > 33
+        || input.modules.len() > MODULE_COUNT
         || input.revision == 0
         || input.revision == u64::MAX
         || (!disable && input.disable_observation.is_some())
@@ -224,7 +225,9 @@ pub fn simulate(input: &Input) -> Result<serde_json::Value, String> {
         validate_disable_observation(input, root)?;
     }
     for module in &input.modules {
-        if module.generation != 1
+        // A newly installed root is generation 1 (checked above), while its
+        // already enabled dependencies may have a governed successor generation.
+        if module.generation == 0
             || !module.module_id.starts_with("pc.")
             || ![
                 &module.manifest_digest,

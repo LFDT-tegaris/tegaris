@@ -6,7 +6,7 @@ use crate::{
     admission::{StateAdmissionError, StateFactBridge},
     candidate_feed::{CandidateFeedError, CandidateFeedReader, CandidateReadScope},
     source_authority::FactSourceAuthority,
-    workload_authority::{FactIdentityTrust, FactWorkloadAuthenticator},
+    workload_authority::{FactIdentityTrust, FactWorkloadAuthenticator, PeerAuthenticationError},
 };
 use openpc_multi_rpc::provider_connection::{
     ConnectionRegistry, DestinationPolicy, EndpointDescriptor, LocalTlsMaterial, NetworkRange,
@@ -24,6 +24,7 @@ use std::{
 };
 use uuid::Uuid;
 
+mod ptv;
 mod secret_recipient;
 mod selection;
 pub use selection::CandidateSelection;
@@ -31,11 +32,14 @@ pub use selection::CandidateSelection;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DeploymentInput {
+    #[serde(default)]
+    ptv: Option<ptv::PtvDeploymentInput>,
     version: u32,
     participant_id: Uuid,
     privacy_domain_id: Uuid,
     runtime_target_id: Uuid,
-    candidate_database_url_file: PathBuf,
+    #[serde(default)]
+    candidate_database_url_file: Option<PathBuf>,
     #[serde(default)]
     candidate_secret_recipient: Option<secret_recipient::SecretRecipientInput>,
     control_database_url_file: PathBuf,
@@ -59,7 +63,7 @@ struct DeploymentInput {
 
 pub struct DeployedFactBridge {
     input: DeploymentInput,
-    candidates: CandidateFeedReader,
+    candidates: Option<CandidateFeedReader>,
     sources: FactSourceAuthority,
     identity_trust: FactIdentityTrust,
     providers: ConnectionRegistry,
@@ -88,7 +92,7 @@ fn database_url(path: &Path) -> Result<String, String> {
     Ok(text.trim().into())
 }
 
-/// RecoverGap uses the existing public projection recovery operation.
+/// C17 RecoverGap uses the existing public projection recovery operation.
 /// These references are untrusted until current Control and workload validation.
 #[derive(Clone, Debug, Deserialize, serde::Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -146,11 +150,17 @@ impl DeployedFactBridge {
         {
             eprintln!("OPS_SECRET_OBSERVATION_CLEANUP|UNKNOWN");
         }
-        self.candidates.close().await;
+        if let Some(candidates) = &self.candidates {
+            candidates.close().await;
+        }
     }
 
     pub(crate) fn candidate_connections_closed(&self) -> bool {
-        self.candidate_connections_terminal.load(Ordering::Acquire) || self.candidates.is_closed()
+        self.candidate_connections_terminal.load(Ordering::Acquire)
+            || self
+                .candidates
+                .as_ref()
+                .is_some_and(CandidateFeedReader::is_closed)
     }
 
     async fn authenticated_candidates(&self) -> Result<&CandidateFeedReader, CandidateFeedError> {
@@ -163,12 +173,14 @@ impl DeployedFactBridge {
             }
         };
         self.candidates
+            .as_ref()
+            .ok_or(CandidateFeedError::Scope)?
             .authenticate(&authenticator, self.input.participant_id)
             .await
     }
 
     /// Background and per-acquisition checks use the real installed-recipient
-    /// endpoint. Failure permanently closes this instance's candidate pool.
+    /// endpoint. A rejected authority closes this instance's candidate pool.
     pub(crate) async fn check_candidate_secret_recipient(&self) -> Result<(), CandidateFeedError> {
         if let Some(recipient) = &self.input.candidate_secret_recipient
             && (self.candidate_connections_closed()
@@ -177,16 +189,19 @@ impl DeployedFactBridge {
             self.close_candidate_connections().await;
             return Err(CandidateFeedError::Authentication);
         }
-        if self.refresh_operations_observation().await.is_err() {
-            self.close_candidate_connections().await;
-            return Err(CandidateFeedError::Authentication);
+        if let Err(error) = self.refresh_operations_observation().await {
+            if !matches!(error, CandidateFeedError::AuthenticationUnavailable) {
+                self.close_candidate_connections().await;
+            }
+            return Err(error);
         }
         Ok(())
     }
 
-    async fn refresh_operations_observation(&self) -> Result<(), String> {
+    async fn refresh_operations_observation(&self) -> Result<(), CandidateFeedError> {
+        let rejected = |_| CandidateFeedError::Authentication;
         if self.candidate_connections_closed() {
-            return Err("fact observation instance closed".into());
+            return Err(CandidateFeedError::Authentication);
         }
         let Some(recipient) = &self.input.candidate_secret_recipient else {
             return Ok(());
@@ -196,9 +211,9 @@ impl DeployedFactBridge {
         }
         let mut slot = self.operations_observation.lock().await;
         if self.candidate_connections_closed() {
-            return Err("fact observation instance closed".into());
+            return Err(CandidateFeedError::Authentication);
         }
-        let now = openpc_multi_rpc::provider_probe_source::now_ms()?;
+        let now = openpc_multi_rpc::provider_probe_source::now_ms().map_err(rejected)?;
         if slot
             .as_ref()
             .is_some_and(|observation| observation.fresh(now))
@@ -206,18 +221,24 @@ impl DeployedFactBridge {
             return Ok(());
         }
         if let Some(previous) = slot.take() {
-            previous.close().await?;
+            previous.close().await.map_err(rejected)?;
         }
         // Existing real workload authentication precedes the new no-effect DB
         // check. Neither this observation nor the secret grants Fact actions.
         self.input
-            .authenticator()?
+            .authenticator()
+            .map_err(rejected)?
             .authenticate_peer(self.input.participant_id)
             .await
-            .map_err(|_| "fact observation workload unavailable")?;
-        *slot = Some(recipient.observe_use(&self.input).await?);
+            .map_err(|error| match error {
+                PeerAuthenticationError::Deadline | PeerAuthenticationError::Unavailable => {
+                    CandidateFeedError::AuthenticationUnavailable
+                }
+                PeerAuthenticationError::Rejected => CandidateFeedError::Authentication,
+            })?;
+        *slot = Some(recipient.observe_use(&self.input).await.map_err(rejected)?);
         if self.candidate_connections_closed() {
-            return Err("fact observation instance closed".into());
+            return Err(CandidateFeedError::Authentication);
         }
         Ok(())
     }
@@ -406,14 +427,26 @@ impl DeployedFactBridge {
         let identity_trust =
             FactIdentityTrust::new(&public_keys, profile, input.identity_signer_id.clone())
                 .map_err(|_| "fact identity trust rejected")?;
+        // A PTV journal source does not acquire an indexer candidate-store secret.
+        // Existing indexer deployments retain their original acquisition checks.
+        if input.candidate_database_url_file.is_none()
+            && (input.ptv.is_none() || input.candidate_secret_recipient.is_some())
+        {
+            return Err("fact source configuration rejected".into());
+        }
         // Fail startup before opening stores when endpoint/key preparation fails.
         input.authenticator()?;
         if let Some(recipient) = &input.candidate_secret_recipient {
             recipient.authorize(&input, true).await?;
         }
-        let candidates =
-            CandidateFeedReader::prepare(&database_url(&input.candidate_database_url_file)?)
-                .map_err(|_| "fact candidate connection rejected")?;
+        let candidates = input
+            .candidate_database_url_file
+            .as_deref()
+            .map(|path| {
+                CandidateFeedReader::prepare(&database_url(path)?)
+                    .map_err(|_| "fact candidate connection rejected".to_owned())
+            })
+            .transpose()?;
         let sources =
             FactSourceAuthority::connect(&database_url(&input.control_database_url_file)?)
                 .await
@@ -435,7 +468,7 @@ impl DeployedFactBridge {
         };
         if let Err(failure) = bridge.refresh_operations_observation().await {
             bridge.close_candidate_connections().await;
-            return Err(failure);
+            return Err(failure.to_string());
         }
         Ok(bridge)
     }

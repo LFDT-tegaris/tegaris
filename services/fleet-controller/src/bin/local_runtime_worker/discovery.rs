@@ -19,6 +19,22 @@ async fn required(tx: &mut Transaction<'_, Postgres>, target: &str) -> Result<bo
         .bind(target).fetch_one(&mut **tx).await
 }
 
+// An Envoy reconnect also needs the lifecycle fence. Never withdraw the
+// current target or pin activation sources waiting for the first connection.
+pub(super) async fn connected(pool: &PgPool, config: &Config, target: &str) -> WorkerResult<bool> {
+    let mut tx = pool.begin().await.map_err(|_| "discovery preflight unavailable")?;
+    set_context(&mut tx, config).await?;
+    let current: bool = sqlx::query_scalar(
+        "select not requires_authenticated_discovery or coalesce(openpc.runtime_target_discovery_current(
+           participant_id,privacy_domain_id,runtime_target_id),false) from control.runtime_target
+         where participant_id=openpc.current_participant_id() and privacy_domain_id=openpc.current_privacy_domain_id()
+           and runtime_target_id=$1::text::uuid")
+        .bind(target).fetch_one(&mut *tx).await
+        .map_err(|e| owned_transaction_error_at(e, "discovery preflight rejected"))?;
+    tx.rollback().await.map_err(|_| "discovery preflight release failed")?;
+    Ok(current)
+}
+
 impl DiscoveryOwner {
     async fn observe_once(
         &self,
@@ -45,6 +61,15 @@ impl DiscoveryOwner {
         {
             return Ok(());
         }
+        // The connection trigger needs this same exclusive lifecycle fence.
+        // Wait before authority/root locks, never at the trigger's late TRY.
+        sqlx::query("set local lock_timeout='3s'").execute(&mut *tx).await
+            .map_err(|error| ObservationFailure::database("lifecycle_limits", error))?;
+        sqlx::query("set local statement_timeout='5s'").execute(&mut *tx).await
+            .map_err(|error| ObservationFailure::database("lifecycle_limits", error))?;
+        sqlx::query("select pg_advisory_xact_lock(hashtextextended('evidence-lifecycle:'||openpc.current_participant_id()::text,0))")
+            .execute(&mut *tx).await
+            .map_err(|error| ObservationFailure::database("lifecycle", error))?;
         let certificate = format!("sha256:{}", identity.certificate_fingerprint.as_str());
         // Authority roots precede the generation fence and mutable target rows.
         let credential = sqlx::query("select credential_id::text,credential_epoch,principal_epoch from openpc.lock_runtime_discovery_authority($1::text::uuid,$2)")
@@ -175,6 +200,47 @@ impl<'a> ActivationDiscovery<'a> {
             valid_until_ms: u64::try_from(until)
                 .map_err(|_| "discovery activation expiry invalid")?,
         })
+    }
+
+    /// Hold the selected import/module fences through the native effect. The
+    /// durable work CAS has committed before this exclusive source fence is
+    /// acquired; holding it first would block that CAS on its second connection.
+    pub(super) async fn retain_input(&mut self, work: &ClaimedWork, deadline: tokio::time::Instant) -> WorkerResult<()> {
+        // Roll back the entire acquisition on contention, keeping the original
+        // discovery fence. Never repeat the committed intent or native effect.
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(RUNTIME_ARTIFACT_BUSY.into());
+            }
+            let mut attempt = self.transaction.begin().await
+                .map_err(|_| "activation input savepoint unavailable")?;
+            let result = tokio::time::timeout_at(deadline, Self::lock_input(&mut attempt, work)).await;
+            match result {
+                Ok(Ok(())) => return attempt.commit().await.map_err(|_| "activation input release failed".into()),
+                Ok(Err(error)) if error == RUNTIME_ARTIFACT_BUSY => {
+                    attempt.rollback().await.map_err(|_| "activation input rollback failed")?;
+                    tokio::time::sleep_until((tokio::time::Instant::now() + Duration::from_millis(25)).min(deadline)).await;
+                }
+                Ok(Err(error)) => return Err(error),
+                Err(_) => return Err(RUNTIME_ARTIFACT_BUSY.into()),
+            }
+        }
+    }
+
+    async fn lock_input(tx: &mut Transaction<'_, Postgres>, work: &ClaimedWork) -> WorkerResult<()> {
+        let locked: bool = sqlx::query_scalar("select pg_try_advisory_xact_lock_shared(hashtextextended('module-admission:'||openpc.current_participant_id()::text||':'||openpc.current_privacy_domain_id()::text,0)) and pg_try_advisory_xact_lock_shared(hashtextextended('openpc-policy-generations:'||openpc.current_participant_id()::text||':'||openpc.current_privacy_domain_id()::text,0))")
+            .fetch_one(&mut **tx).await.map_err(|e| owned_transaction_error_at(e, "activation input fence unavailable"))?;
+        if !locked {
+            return Err(RUNTIME_ARTIFACT_BUSY.into());
+        }
+        let found: Option<i32> = sqlx::query_scalar("select 1 from control.runtime_configuration_input i join control.runtime_configuration_input_current_metadata current_input using(runtime_configuration_input_id) where i.runtime_configuration_input_id=$1::text::uuid and i.participant_id=$2::text::uuid and i.privacy_domain_id=$3::text::uuid and 'sha256:'||encode(i.configuration_digest,'hex')=$4 for share of i")
+            .bind(&work.configuration_input_id).bind(&work.participant_id).bind(&work.privacy_domain_id)
+            .bind(format!("sha256:{}",work.configuration_digest.as_str())).fetch_optional(&mut **tx)
+            .await.map_err(|e| owned_transaction_error_at(e, "activation input readback unavailable"))?;
+        if found != Some(1) {
+            return Err(activation_lifetime::NEEDS_FRESH_SOURCES.into());
+        }
+        Ok(())
     }
 
     pub(super) fn activate<T>(

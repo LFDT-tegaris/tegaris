@@ -60,12 +60,6 @@ impl InstalledSources {
             target_verification_key: &self.target_key,
         }
     }
-    pub(super) fn activation_proof(self) -> (Vec<u8>, Vec<u8>) {
-        (
-            self.custody.activation_token,
-            self.custody.activation_receipt,
-        )
-    }
 }
 impl InstalledCustody {
     pub(super) fn configuration(
@@ -80,14 +74,23 @@ impl InstalledCustody {
 
 /// Analysis additionally requires its installed target key. Ordinary transport
 /// restoration reads the same authenticated custody without claiming analysis.
+fn source_rejected(stage: &str, error: &RuntimeError) {
+    eprintln!(
+        "{{\"boundary\":\"cigl_installed_source\",\"stage\":\"{}\",\"pc_code\":\"{}\"}}",
+        stage,
+        error.pc_code()
+    );
+}
+
 pub(super) fn load_installed_sources(
     config: &Config,
     target: &str,
     capsule_digest: &Digest,
 ) -> RuntimeResult<InstalledSources> {
-    let key = target_key(target)?;
+    let key = target_key(target).inspect_err(|e| source_rejected("target_trust", e))?;
     Ok(InstalledSources {
-        custody: load_installed_custody(config, target, capsule_digest)?,
+        custody: load_installed_custody(config, target, capsule_digest)
+            .inspect_err(|e| source_rejected("verified_custody", e))?,
         target_key: key,
     })
 }
@@ -97,8 +100,11 @@ pub(super) fn load_installed_custody(
     target: &str,
     capsule_digest: &Digest,
 ) -> RuntimeResult<InstalledCustody> {
-    let owners = prior_governed_owners(config, target, Some(capsule_digest))
-        .map_err(|_| RuntimeError::InvalidAuthorization)?
+    let (owners, journal) = prior_governed_owners(config, target, Some(capsule_digest))
+        .map_err(|reason| {
+            eprintln!("cigl bootstrap source unavailable: {reason}");
+            RuntimeError::InvalidAuthorization
+        })?
         .ok_or(RuntimeError::InvalidAuthorization)?;
     let stable = Digest::of(b"OpenPC R1 runtime primary registry v1");
     let fleet = RuntimeWireSigner::from_secret_bytes(config.fleet_key)?;
@@ -128,9 +134,7 @@ pub(super) fn load_installed_custody(
                 .public_key_bytes(),
             &directory,
             Some(capsule_digest),
-            &GovernedOrBootstrapAdmission {
-                governed: observed_admission("identity", owners.identity),
-            },
+            &journal,
             |capsule, artifacts, token, receipt| {
                 Ok((
                     capsule.clone(),
@@ -151,8 +155,13 @@ pub(super) fn load_installed_custody(
     })
 }
 
-async fn compile(pool: &PgPool, config: &Config, work: &CompilationWork) -> RuntimeResult<()> {
-    let sources = load_installed_sources(config, &work.target_runtime_id, &work.capsule_digest)?;
+async fn compile(
+    pool: &PgPool,
+    config: &Config,
+    work: &CompilationWork,
+) -> RuntimeResult<profile_store::StoreOutcome> {
+    let sources =
+        load_installed_sources(config, &work.target_runtime_id, &work.source_capsule_digest)?;
     let signer = PurposeSigner::from_secret_bytes(PURPOSE, config.fleet_key)?;
     profile_store::compile_and_commit(pool, work, &sources.borrowed(), &signer).await
 }

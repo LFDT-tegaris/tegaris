@@ -1,8 +1,8 @@
 {
   "name": "@openpc/participant-service",
   "version": "2.0.0-r1",
-  "license": "Apache-2.0",
   "private": true,
+  "license": "Apache-2.0",
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
@@ -15,6 +15,8 @@
     "test": "vitest run --config vitest.config.ts"
   },
   "dependencies": {
+    "@grpc/grpc-js": "1.14.4",
+    "@grpc/proto-loader": "0.8.1",
     "@openpc/security-kernel": "workspace:*",
     "fastify": "5.10.0",
     "pg": "8.23.0",

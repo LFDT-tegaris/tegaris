@@ -1,4 +1,5 @@
 //! Only a confirmed database abort may repeat a discovery observation.
+//! Local lock/statement timeouts abort the same bounded observation, not authority.
 use std::{future::Future, time::Duration};
 
 #[derive(Debug)]
@@ -29,7 +30,10 @@ impl ObservationFailure {
     }
 
     pub fn retryable(&self) -> bool {
-        self.stage != "rollback" && self.sqlstate.as_deref() == Some("40001")
+        self.stage != "rollback"
+            && (self.sqlstate.as_deref() == Some("40001")
+                || (self.stage != "commit"
+                    && matches!(self.sqlstate.as_deref(), Some("55P03" | "57014"))))
     }
 }
 

@@ -1,25 +1,92 @@
-# Contributing
+# Contributing to Tegaris
 
-Start with the [development guide](docs/development/README.md). For a substantial change, open an issue describing the problem, expected behavior and proposed approach before writing the implementation.
+Start with the [project licenses](LICENSING.md) before submitting code.
+Use the [security guide](SECURITY.md) for suspected vulnerabilities.
 
-The [contribution priorities](CONTRIBUTION_PROPOSAL.md) describe useful areas of work. Use the [proposal guide](docs/development/proposals.md) for changes to behavior, interfaces or deployment requirements.
+## Find the owner of a change
 
-## Pull requests
+| Area                                                      | Starting point                                                                                                                     |
+| --------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| Browser and backend for frontend                          | [Admin Web](apps/admin-web/README.md)                                                                                              |
+| Identity, Participant administration and policy authoring | [Identity](services/identity-service/), [Participant](services/participant-service/), [module registry](services/module-registry/) |
+| Publication and installation                              | [Control API](services/control-api/), [Fleet](services/fleet-controller/)                                                          |
+| Protected requests and transaction visibility             | [Runtime](services/runtime-agent/), [Broker](services/broker/), [Multi-RPC](services/multi-rpc/), [Fact](services/fact-service/)   |
+| Shared contracts                                          | [Schemas](schemas/), [protocol definitions](proto/), [Rust crates](crates/), [TypeScript packages](packages/)                      |
 
-Keep a pull request focused on one problem. Explain what changes for the user and how you checked it. Include screenshots for visible interface changes and note any remaining limitations.
+To run the application locally, start with [Docker setup](deploy/local/README.md).
+For host development, use a Git checkout with the versions in
+[package.json](package.json) and [rust-toolchain.toml](rust-toolchain.toml).
+The reference development environment uses Ubuntu 24.04, Node.js 24.19.0, pnpm 11.20.0
+and Rust 1.98.0. The project wrapper uses Bash and a systemd user session.
+Host commands such as installation, linting and contract generation run
+without Docker. If Node is outside your shell search path, set
+`OPENPC_NODE_BIN` to the absolute path of the pinned Node executable.
+For commands that use containers, select a Docker workload profile or pass
+`--external-memory-gib` to the wrapper. Nested commands
+share the parent workload’s resource limits and Docker checks.
 
-Run formatting, type checks and tests for the affected packages. Changes to access control, privacy, cryptography or migrations also need tests for rejected inputs and recovery behavior. A UI change should work with the keyboard and show useful loading, empty and error states.
+## Install dependencies and check a change
 
-Use synthetic data in examples and tests. Do not commit credentials, customer material, deployment-specific configuration or private diagnostic logs.
+Read the [trace prerequisites](policies/modules/README.md#private-trace-qualification) before running full test suites. Service builds and the local installation use the supplied manifests.
 
-## Development practices
+Run commands from the repository root. The workspace and contract tools
+have separate dependency installations.
 
-- Use the versions pinned in the repository.
-- Keep public API contracts and their generated clients consistent.
-- Add a migration for schema changes; leave existing migration files unchanged.
-- Preserve operation identity when recovering an uncertain write.
-- Review dependencies and retain their license notices.
-- Keep comments about behavior and constraints; remove redundant narration.
+```sh
+pnpm install --frozen-lockfile --ignore-scripts --strict-peer-dependencies
+```
+
+This installs the dependencies for the [JavaScript source checks](docs/development/testing.md#check-the-source-tree). For Rust development, also run `cargo fetch --locked`.
+
+The [resource wrapper](scripts/maintenance/run-bounded.sh) checks free space on its scratch filesystem before starting a command. The default focused profile requires 60 GiB free, including a 50 GiB reserve. Larger jobs can require more. The direct installation commands above do not use this wrapper.
+
+Choose checks that cover the files you touched. These commands check formatting,
+lint the workspace and run package checks.
+
+```sh
+pnpm run format
+pnpm run lint
+pnpm run check
+bash scripts/maintenance/run-project.sh -- cargo fmt --all -- --check
+```
+
+The [compact installer](migrations/postgres/compact-v1/README.md) uses a
+packaged schema. For migration generation, use a disposable checkout with
+the complete migration history and Explorer journals.
+
+The [contract tools](scripts/contracts/) run from the repository root.
+Use `pnpm run generate` for the public API contracts and security kernel.
+It leaves the checked-in [module registry outputs](policies/modules/README.md)
+intact. Regenerating those outputs requires the authenticated C17 package.
+
+On Linux x86-64, install the isolated AsyncAPI CLI and pinned Protobuf tools
+before checking contracts. Choose an absolute scratch directory outside
+both the checkout and `/tmp`. The generator checks the resolved path,
+including symlinks. The check regenerates files in the working tree.
+
+```sh
+export OPENPC_PNC_TMP_ROOT="$HOME/.cache/openpc/contracts"
+export OPENPC_C17_TOOLCHAIN_BIN="$PWD/.openpc-toolchain/bin"
+pnpm run contracts:install
+bash scripts/maintenance/run-project.sh -- bash scripts/ci/install-contract-toolchain.sh "$OPENPC_C17_TOOLCHAIN_BIN"
+pnpm run contracts:check
+```
+
+Keep the [conformance fixtures](tests/conformance/bootstrap/) with their tests.
+Change the source definition and regenerate its outputs together. Review
+the consumers of any changed schema or serialized field.
+
+## Verify a contribution
+
+Run the [source checks](docs/development/testing.md#check-the-source-tree)
+from the repository root. Select [focused tests](tests/README.md) for the
+affected components and record the results with the revision you tested.
+
+Full policy and native trace checks require the
+[private trace datasets](policies/modules/README.md#private-trace-qualification).
+To verify the original delivery, follow the
+[source qualification instructions](docs/source-distribution.md) before
+running `pnpm run test:c17`.
 
 ## DCO sign-off
 
@@ -31,56 +98,28 @@ git commit -s
 
 A sign-off certifies the contribution's origin. It is different from a cryptographic commit signature. Do not add another person's sign-off.
 
-Code contributions follow the project's Apache-2.0 licensing commitment. Retain existing copyright and third-party notices.
+Code and examples, including samples in documentation, use the [Apache License 2.0](LICENSE). Retain existing copyright and third-party notices.
 
-Documentation contributions use [CC-BY-4.0](LICENSES/CC-BY-4.0.txt), consistent with the [LFDT Labs charter](https://github.com/LF-Decentralized-Trust-labs/governance/blob/main/lf-decentralized-trust-labs_Charter.pdf). Code examples use Apache-2.0. See [licensing](LICENSES/README.md) for scope and third-party notices.
+Documentation and community prose use [CC-BY-4.0](LICENSES/CC-BY-4.0.txt), consistent with the [LFDT Labs charter](https://github.com/LF-Decentralized-Trust-labs/governance/blob/main/lf-decentralized-trust-labs_Charter.pdf). See [licensing](LICENSES/README.md) for scope and third-party notices.
 
-## Review
+## Prepare a review
 
-A committer other than the author reviews each change. Security-sensitive changes need a reviewer familiar with the affected boundary. Reviewers check behavior, compatibility, tests and documentation before merging.
+Open an issue for a substantial change and link it in the pull request. A committer other than the author must review the change. Involve a reviewer familiar with any affected security, privacy, migration or contract boundary. Include denial and recovery tests where those boundaries change.
 
-See [GOVERNANCE.md](GOVERNANCE.md) for project decisions and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for community expectations. Report vulnerabilities through [SECURITY.md](SECURITY.md), rather than a public issue.
+Keep each change focused. Explain the user-visible effect, list the checks
+you ran and describe any skipped checks. For authorization changes, distinguish
+approval, Runtime installation and the result of a protected request.
+For UI changes, include a redacted screenshot when it helps explain the change.
 
-## Prepare your development environment
+Review the staged diff for generated local data, private paths and credentials.
+Keep local environment files, wallet material, database contents and private
+test evidence out of the change. Before sharing a source archive, review the
+[distribution checklist](docs/source-distribution.md).
 
-Follow the [local setup guide](docs/getting-started.md) using the pinned toolchain and a private data directory outside the checkout. Record the base revision and inspect existing working-tree changes before starting. Keep dependencies locked unless the contribution explicitly changes them.
+## Proposing a release change
 
-Choose the smallest independently reviewable behavior. Identify the owning component and affected consumers. For a substantial change, use the [proposal guide](docs/development/proposals.md) before implementation; for a focused defect, provide a failing reproduction in the issue or pull request.
-
-## What to include in a pull request
-
-| Item          | Reviewer needs                                                           |
-| ------------- | ------------------------------------------------------------------------ |
-| Problem       | The actor's task, concrete failure and impact                            |
-| Behavior      | The resulting user/API behavior, including rejection and recovery cases  |
-| Scope         | Affected components, interfaces, storage and deployment assumptions      |
-| Compatibility | Existing clients/data, migration requirements and known breaking changes |
-| Validation    | Exact commands or scenarios, results and unrun checks                    |
-| Documentation | Updated setup, reference, user, operational and release guidance         |
-| UI evidence   | Relevant rendered views, keyboard checks and narrow-screen behavior      |
-
-Keep private operational history and customer material out of the description. Explain the final change as if the reviewer has not read earlier conversations. If scope changes during review, update the description and acceptance criteria.
-
-## Tests and evidence
-
-Follow the [testing guide](docs/development/testing.md). Static checks and unit tests come first; database, runtime and browser evidence are required when the changed behavior crosses those boundaries.
-
-Include denied requests and forbidden effects for access-control changes. Preserve original intent and readback in retry/recovery tests. A test that fails for an unrelated prerequisite does not establish the intended security property.
-
-State limitations directly. A screenshot, a test count or a successfully built image cannot establish complete product readiness. Keep failed or unrun required checks visible until resolved.
-
-## Documentation standards
-
-Write for a developer who has no private project context. Explain prerequisites, actor/role, inputs, steps, expected outcomes, failure handling and cleanup or recovery. Use real supported commands, synthetic examples and links to the relevant contract.
-
-For bank-facing guidance, make trust boundaries, identity/custody assumptions, operational ownership and evidence requirements explicit. Avoid marketing claims, invented performance figures and assertions of regulatory compliance.
-
-Use descriptive headings, consistent terms and tables where they help comparison. Remove repetitive introductions and statements that merely narrate the code. Keep technical identifiers when readers need them to locate an interface or resource.
-
-Run `python3 scripts/docs/check-docs.py` and the applicable formatting check. The checker validates required guides, repository-relative file targets and Markdown section links. Update incoming section links when renaming a heading. A link check does not prove an example works; test commands against the intended environment and record any limits.
-
-## Review and maintenance after merge
-
-Respond to review comments with the resulting correction or a reasoned explanation. Preserve meaningful test evidence when updating the branch. Do not resolve a disagreement by silently removing a required check.
-
-After merge, watch relevant checks and help correct regressions introduced by the change. Update release notes when behavior, configuration or compatibility changes. Security corrections follow the private process until coordinated disclosure is appropriate.
+Follow the [code of conduct](CODE_OF_CONDUCT.md). Use the [proposal guide](docs/development/proposals.md) to agree on a
+concrete outcome before changing stored data, policy behavior or interfaces.
+Follow [project governance](GOVERNANCE.md) for upstream decisions. Contributors
+must confirm their own right to contribute and supply their own sign-offs.
+The snapshot import does not supply missing author sign-offs.

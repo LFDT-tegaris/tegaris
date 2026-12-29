@@ -45,6 +45,14 @@ pub(super) struct Rejection<'a> {
     pub signer: &'a PurposeSigner,
 }
 
+/// Constructed synchronously by the authenticated command owner while its
+/// custody transaction is open. It contains no assertion, key or raw transaction.
+#[derive(Debug)]
+pub(super) struct HandoffEnvelope {
+    pub signed_bytes: Vec<u8>,
+    pub body_digest: Digest,
+}
+
 pub(super) async fn scoped(
     pool: &PgPool,
     participant: &str,
@@ -133,7 +141,8 @@ pub(super) async fn handoff(
     participant: &str,
     privacy: &str,
     rejection: Option<Rejection<'_>>,
-) -> Result<Option<u64>> {
+    seal: impl FnOnce(u64) -> Result<HandoffEnvelope>,
+) -> Result<Option<HandoffEnvelope>> {
     let mut fields = serde_json::Map::new();
     for (key, value) in binding.as_object().ok_or_else(failure)? {
         let mut column = String::new();
@@ -244,10 +253,16 @@ pub(super) async fn handoff(
         where attempt_id=($1->>'attempt_id')::uuid and state='RESERVED' and expires_at>clock_timestamp()
         returning floor(extract(epoch from handoff_at)*1000)::bigint"#)
         .bind(json!({"attempt_id":expected["attempt_id"]})).fetch_one(&mut *claim).await.map_err(|_| failure())?;
+    let envelope = seal(u64::try_from(at).map_err(|_| failure())?)?;
+    sqlx::query("insert into control.deployment_handoff_envelope(attempt_id,command_id,participant_id,privacy_domain_id,signed_bytes,envelope_digest,body_source_digest) values(($1->>'attempt_id')::uuid,($1->>'command_id')::uuid,($1->>'participant_id')::uuid,($1->>'privacy_domain_id')::uuid,$2,$3,$4)")
+        .bind(&expected).bind(&envelope.signed_bytes)
+        .bind(format!("sha256:{}", Digest::of(&envelope.signed_bytes).as_str()))
+        .bind(format!("sha256:{}", envelope.body_digest.as_str()))
+        .execute(&mut *claim).await.map_err(|_| failure())?;
     claim.commit().await.map_err(|_| failure())?;
     // Do not retry commit. Reconnect sees HANDOFF and returns no transition.
     tx.commit().await.map_err(|_| failure())?;
-    Ok(Some(u64::try_from(at).map_err(|_| failure())?))
+    Ok(Some(envelope))
 }
 
 /// Expiry asserts only that this exact approved command never obtained custody.
@@ -277,7 +292,7 @@ async fn reject_unheld(
     participant: &str,
     privacy: &str,
     reason: Reason,
-) -> Result<Option<u64>> {
+) -> Result<Option<HandoffEnvelope>> {
     let rejection = rejection.ok_or_else(failure)?;
     sqlx::query("select openpc.lock_deployment_command($1::text::uuid)")
         .bind(&rejection.command.command_id)
@@ -339,8 +354,12 @@ mod tests {
             "saltNamespaceDigest":null,"effectiveSalt":null,"artifactDigest":d,"initCodeHash":hash,
             "intentDigest":d,"profileDigest":d,"generationDigest":d,"transactionHash":hash,"preparedRecordDigest":d,"expiresAt":expiry});
         let (a, b) = tokio::join!(
-            handoff(&pool, &binding, 9, &participant, &privacy, None),
-            handoff(&pool, &binding, 9, &participant, &privacy, None)
+            handoff(&pool, &binding, 9, &participant, &privacy, None, |_| Err(
+                failure()
+            )),
+            handoff(&pool, &binding, 9, &participant, &privacy, None, |_| Err(
+                failure()
+            ))
         );
         // Caller-created reservation bytes cannot establish a public prepared
         // intent or an enabled module generation. Both concurrent attempts deny.
@@ -349,9 +368,11 @@ mod tests {
         pool.close().await;
         let pool = PgPool::connect(&url).await.unwrap();
         assert!(
-            handoff(&pool, &binding, 9, &participant, &privacy, None)
-                .await
-                .is_err()
+            handoff(&pool, &binding, 9, &participant, &privacy, None, |_| Err(
+                failure()
+            ))
+            .await
+            .is_err()
         );
         for field in [
             "transactionHash",
@@ -369,9 +390,11 @@ mod tests {
                 _ => json!("2099-01-01T00:00:00.000Z"),
             };
             assert!(
-                handoff(&pool, &changed, 9, &participant, &privacy, None)
-                    .await
-                    .is_err(),
+                handoff(&pool, &changed, 9, &participant, &privacy, None, |_| Err(
+                    failure()
+                ))
+                .await
+                .is_err(),
                 "{field}"
             );
         }
@@ -383,15 +406,19 @@ mod tests {
         other["participantId"] = json!(foreign);
         other["privacyDomainId"] = json!(foreign_privacy);
         assert_eq!(
-            handoff(&pool, &other, 9, &foreign, &foreign_privacy, None)
-                .await
-                .unwrap_err(),
+            handoff(&pool, &other, 9, &foreign, &foreign_privacy, None, |_| Err(
+                failure()
+            ))
+            .await
+            .unwrap_err(),
             failure()
         );
         assert!(
-            handoff(&pool, &binding, 9, &participant, &privacy, None)
-                .await
-                .is_err()
+            handoff(&pool, &binding, 9, &participant, &privacy, None, |_| Err(
+                failure()
+            ))
+            .await
+            .is_err()
         );
         let mut tx = scoped(&pool, &participant, &privacy).await.unwrap();
         let count: i64 = sqlx::query_scalar(

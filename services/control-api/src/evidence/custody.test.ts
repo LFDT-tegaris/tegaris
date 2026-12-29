@@ -51,7 +51,7 @@ async function root() {
   return directory;
 }
 
-describe('encrypted evidence segment and sink custody', () => {
+describe('C17 SEM-053–058 encrypted evidence segment and sink custody', () => {
   it('rejects padded sequence text without normalizing its durable identity', () => {
     for (const value of ['0', '9007199254740993', '18446744073709551615']) {
       expect(sequence.parse(value)).toBe(value);

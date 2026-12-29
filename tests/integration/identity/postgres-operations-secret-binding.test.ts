@@ -536,7 +536,7 @@ const probeEnabled =
 
 // Framework-neutral assertions are shared with the actual Node host launcher.
 // @ts-expect-error This feature-local JavaScript owner has no declaration-generation seam.
-import * as runtimeAssertions from '../local-runtime/fact-secret-operations.mjs';
+import * as runtimeAssertions from '../runtime-fixtures/fact-secret-operations.mjs';
 export const assertOperationsSecretBindingRuntime =
   runtimeAssertions.assertOperationsSecretBindingRuntime;
 export const assertOperationsSecretBindingUnavailable =

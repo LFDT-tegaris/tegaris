@@ -1,3 +1,5 @@
+import { envelopeContextForBytes } from '../../../../packages/security-kernel/src/identity-envelope/contexts.js';
+import { participantEnvelopeSigningProfileDigest } from '../../../../packages/security-kernel/src/identity-envelope/participant-generated.js';
 import type { PoolClient } from 'pg';
 import {
   identityEnvelopeSigningProfileDigest,
@@ -33,6 +35,8 @@ export interface IdentityEnvelopeSigningKeyRow {
   trust_preimage: Buffer;
   trust_digest: Buffer;
   now_ns: string;
+  signing_purpose_code?: number;
+  selected_profile_digest?: Buffer;
 }
 /** Use the caller's real scoped transaction. Locks current lifecycle/identity
  * rows; no new connection, privileged role, provider call or authority seed.
@@ -40,10 +44,17 @@ export interface IdentityEnvelopeSigningKeyRow {
 export async function fenceIdentityEnvelopeSigningTrust(
   client: PoolClient,
   scope: { participantId: string; privacyDomainId: string; environmentId: string },
+  proposalBytes?: Buffer,
 ) {
+  const participant =
+    proposalBytes !== undefined && envelopeContextForBytes(proposalBytes).purposeCode === 377;
+  const purposeCode = participant ? 377 : 371;
+  const profileDigest = participant
+    ? participantEnvelopeSigningProfileDigest
+    : identityEnvelopeSigningProfileDigest;
   await client.query('select openpc.assert_request_context(true)');
   const result = await client.query<IdentityEnvelopeSigningKeyRow>(
-    `select key.*,floor(extract(epoch from clock_timestamp())*1000000)::numeric*1000 as now_ns
+    `select key.*,profile.profile_digest as selected_profile_digest,floor(extract(epoch from clock_timestamp())*1000000)::numeric*1000 as now_ns
       from control.identity_envelope_signing_selection selection
       join control.identity_envelope_signing_grant grant_row
         on grant_row.participant_id=selection.participant_id and grant_row.privacy_domain_id=selection.privacy_domain_id
@@ -59,7 +70,7 @@ export async function fenceIdentityEnvelopeSigningTrust(
       join control.participant participant on participant.participant_id=key.participant_id
      where selection.participant_id=$1 and selection.privacy_domain_id=$2 and selection.environment_id=$3
        and selection.profile_digest=$4 and selection.admission_version>0 and key.environment_id=$3
-       and key.signing_purpose_code=371 and profile.signing_purpose_code=371
+       and key.signing_purpose_code=$5 and profile.signing_purpose_code=$5
        and lifecycle.state='ACTIVE' and key.valid_from_ns<=floor(extract(epoch from clock_timestamp())*1000000)*1000
        and key.valid_until_ns>floor(extract(epoch from clock_timestamp())*1000000)*1000
        and credential.state='ACTIVE' and credential.kind='WORKLOAD_MTLS' and credential.credential_epoch=key.workload_credential_epoch
@@ -71,7 +82,8 @@ export async function fenceIdentityEnvelopeSigningTrust(
       scope.participantId,
       scope.privacyDomainId,
       scope.environmentId,
-      Buffer.from(identityEnvelopeSigningProfileDigest.slice(7), 'hex'),
+      Buffer.from(profileDigest.slice(7), 'hex'),
+      purposeCode,
     ],
   );
   const row = result.rows[0];
@@ -85,6 +97,18 @@ export async function fenceIdentityEnvelopeSigningTrust(
 /** Authenticate immutable public provenance. This grants no current signing
  * eligibility; callers must separately enforce selection, lifecycle and epochs. */
 export function authenticatedIdentityEnvelopeSigningTrust(row: IdentityEnvelopeSigningKeyRow) {
+  const participant = row.signing_purpose_code === 377;
+  if (row.signing_purpose_code !== undefined && ![371, 377].includes(row.signing_purpose_code))
+    throw new IdentityEnvelopeSigningUnavailable();
+  const profileDigest = participant
+    ? participantEnvelopeSigningProfileDigest
+    : identityEnvelopeSigningProfileDigest;
+  if (
+    (participant && !row.selected_profile_digest) ||
+    (row.selected_profile_digest &&
+      !row.selected_profile_digest.equals(Buffer.from(profileDigest.slice(7), 'hex')))
+  )
+    throw new IdentityEnvelopeSigningUnavailable();
   const trust: IdentityEnvelopeSigningTrust = {
     participantId: row.participant_id,
     privacyDomainId: row.privacy_domain_id,
@@ -104,10 +128,14 @@ export function authenticatedIdentityEnvelopeSigningTrust(row: IdentityEnvelopeS
     secretClass: row.secret_class,
     secretReference: row.secret_reference,
     secretVersion: row.secret_version,
-    purpose: 'pc.cose.identity-authority-envelope.v1',
-    profileId: 'pc.identity.authority-envelope.v1',
+    purpose: participant
+      ? 'pc.cose.participant-authority-envelope.v1'
+      : 'pc.cose.identity-authority-envelope.v1',
+    profileId: participant
+      ? 'pc.identity.participant-authority-envelope.v1'
+      : 'pc.identity.authority-envelope.v1',
     profileVersion: 1,
-    profileDigest: identityEnvelopeSigningProfileDigest,
+    profileDigest,
   };
   try {
     if (

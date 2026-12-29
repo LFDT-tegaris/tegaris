@@ -25,7 +25,6 @@ const dependencyDigest = `sha256:${'b2'.repeat(32)}`;
 const contractMethodPolicyId = '018f0000-0000-7000-8000-000000000701';
 const versionId = '018f0000-0000-7000-8000-000000000921';
 const operator = {
-  sessionId: '018f0000-0000-7000-8000-000000000702',
   sessionToken: '018f0000-0000-7000-8000-000000000101.session',
   role: 'operator',
   principalId: '018f0000-0000-7000-8000-000000000111',
@@ -554,6 +553,8 @@ it('forwards exact deployment simulation bytes in the authenticated context and 
   const body = {
     policyVersionId: versionId,
     deploymentPolicyId: contractMethodPolicyId,
+    workloadId: `urn:openpc:workload:${requestId}`,
+    runtimeTargetId: `urn:openpc:resource:${correlationId}`,
     method: 'eth_sendRawTransaction',
     signedTransaction: '0x02abcd',
   };
@@ -584,6 +585,8 @@ it('forwards exact deployment simulation bytes in the authenticated context and 
     policyVersionId: versionId,
     request: {
       deploymentPolicyId: body.deploymentPolicyId,
+      workloadId: body.workloadId,
+      runtimeTargetId: body.runtimeTargetId,
       method: body.method,
       signedTransaction: body.signedTransaction,
     },
@@ -592,6 +595,10 @@ it('forwards exact deployment simulation bytes in the authenticated context and 
     { ready: true },
     { evaluatedAtMs: 0 },
     { approval: 'APPROVED' },
+    { workloadId: undefined },
+    { runtimeTargetId: undefined },
+    { workloadPrediction: { roles: ['deployer'] } },
+    { deploymentContext: { riskClass: 'HIGH' } },
     { method: 'eth_call' },
   ]) {
     fetchMock.mockResolvedValueOnce(Response.json(operator));
@@ -781,3 +788,56 @@ it('rejects a CSRF token issued for a different policy action before any owner m
   expect(denied?.status).toBe(403);
   expect(fetchMock).toHaveBeenCalledTimes(3);
 });
+
+it.each([true, false])(
+  'forwards only the confirmed owner rollback marker (%s)',
+  async (confirmed) => {
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(Response.json(operator, { status: 201 }));
+    const cookie = await loginCookie();
+    fetchMock.mockResolvedValueOnce(Response.json(operator));
+    const csrf = await actionCsrf(cookie, 'create-version');
+    fetchMock
+      .mockResolvedValueOnce(Response.json(operator))
+      .mockResolvedValueOnce(Response.json({ csrfToken: 'identity-csrf-token-0000000000000001' }))
+      .mockResolvedValueOnce(
+        Response.json(
+          {
+            type: 'https://errors.openpc.local/pc-policy-2003',
+            code: 'PC-POLICY-2003',
+            status: 422,
+            title: confirmed
+              ? 'Policy document rejected before version creation'
+              : 'Policy request rejected',
+            truthState: 'FAILED',
+            retryable: false,
+            privateDetail: 'PRIVATE_OWNER_DETAIL',
+          },
+          { status: 422, headers: { 'Content-Type': 'application/problem+json; charset=utf-8' } },
+        ),
+      );
+    const response = await localPolicyAction(
+      mutationRequest(
+        cookie,
+        localPolicyActions.createVersion,
+        {
+          semanticVersion: '3.0.0',
+          semanticDocument: { invalid: true },
+          reason: 'Validate a rejected immutable document.',
+        },
+        csrf,
+      ),
+      'policy-author-compose-simulate',
+      'create-version',
+    );
+    expect(response?.status).toBe(400);
+    const body = await response?.json();
+    expect(body.title).toBe(
+      confirmed
+        ? 'Policy document rejected before version creation'
+        : 'The requested process is unavailable.',
+    );
+    expect(JSON.stringify(body)).not.toContain('PRIVATE_OWNER_DETAIL');
+  },
+);

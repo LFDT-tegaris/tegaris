@@ -2,14 +2,18 @@ import type { PoolClient } from 'pg';
 import { identityActorKeyDigest } from '../domain/identity-runtime-authorization.js';
 import type { AuthorizationEvidenceContext } from './authorization-evidence-store.js';
 import { workloadRenewalPolicyOperations } from '../../../../packages/security-kernel/src/workload-renewal-operations.js';
+import { moduleSuccessorOperation } from '../../../../packages/security-kernel/src/module-mutation-operations.js';
+import { runtimeCeilingOperation } from '../../../../packages/security-kernel/src/runtime-ceiling-operation.js';
 
 /** Explicit receipt-input admission; shared by the TypeScript and database owners. */
 export const governedReceiptOperationIds: readonly string[] = [
+  runtimeCeilingOperation.catalogOperationId,
   ...workloadRenewalPolicyOperations.map((operation) => operation.catalogOperationId),
   'MOD-OP-REGISTER',
   'MOD-OP-INSTALL',
   'MOD-OP-ENABLE',
   'MOD-OP-DISABLE',
+  moduleSuccessorOperation.catalogOperationId,
   'CFG-OP-CREATE-EVIDENCE-HOLD',
   'CFG-OP-RELEASE-EVIDENCE-HOLD',
   'CFG-OP-CREATE-PARTICIPANT-EVIDENCE-HOLD',

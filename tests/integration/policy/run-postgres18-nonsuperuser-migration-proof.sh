@@ -2,15 +2,9 @@
 set -euo pipefail
 
 readonly repository_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
-source "$repository_root/scripts/maintenance/local-runtime-images.sh"
+source "$repository_root/scripts/maintenance/integration-resources.sh"
 openpc_require_execution database
-# Historical prefixes live only in a separate, authenticated test source view.
-if [ -f "$repository_root/migrations/postgres/baseline-v1/install.sql" ]; then
-  legacy_parent="$(mktemp -d "${OPENPC_LOCAL_RUNTIME_TMP_ROOT:?}/tegaris-legacy-proof.XXXXXX")"
-  exec python3 "$repository_root/scripts/migrations/legacy-test-view.py" \
-    --directory "$legacy_parent/source" --command bash "tests/integration/policy/run-postgres18-nonsuperuser-migration-proof.sh" "$@"
-fi
-
+. "$repository_root/tests/fixtures/installation/require-migrations.sh"
 readonly container_name="openpc-i03-r5-migration-proof"
 readonly postgres_password="openpc_i03_r5_admin_local_only"
 readonly migrator_password="openpc_i03_r5_migrator_local_only"
@@ -39,10 +33,10 @@ docker exec "${container_name}" pg_isready -U postgres -d "${database_name}" >/d
 admin_psql=(docker exec -i -e "PGPASSWORD=${postgres_password}" "${container_name}" \
   psql -X -v ON_ERROR_STOP=1 -q -U postgres -d "${database_name}")
 
-for migration in "${repository_root}"/migrations/postgres/identity/[0-9][0-9][0-9][0-9]_*.sql; do
+for migration in "$OPENPC_TEST_MIGRATION_ROOT"/migrations/postgres/identity/[0-9][0-9][0-9][0-9]_*.sql; do
   "${admin_psql[@]}" <"${migration}" >/dev/null 2>&1
 done
-for migration in "${repository_root}"/migrations/postgres/control-api/[0-9][0-9][0-9][0-9]_*.sql; do
+for migration in "$OPENPC_TEST_MIGRATION_ROOT"/migrations/postgres/control-api/[0-9][0-9][0-9][0-9]_*.sql; do
   "${admin_psql[@]}" <"${migration}" >/dev/null 2>&1
 done
 
@@ -60,9 +54,9 @@ migrator_psql=(docker exec -i -e "PGPASSWORD=${migrator_password}" "${container_
 # every later generated policy migration execute under the non-superuser migrator -> owner path.
 {
   printf '%s\n' 'SET ROLE openpc_control_owner;'
-  sed '1,2d' "${repository_root}/migrations/postgres/policy/0000_yummy_plazm.sql"
+  sed '1,2d' "$OPENPC_TEST_MIGRATION_ROOT/migrations/postgres/policy/0000_yummy_plazm.sql"
 } | "${migrator_psql[@]}" >/dev/null 2>&1
-for migration in "${repository_root}"/migrations/postgres/policy/000[1-9]_*.sql; do
+for migration in "$OPENPC_TEST_MIGRATION_ROOT"/migrations/postgres/policy/000[1-9]_*.sql; do
   {
     printf '%s\n' 'SET ROLE openpc_control_owner;'
     sed -n '1,$p' "${migration}"
@@ -188,6 +182,6 @@ SQL
 
 printf '%s\n' 'OPENPC_I03_R5_NONSUPERUSER_MIGRATION_PROOF|PASS'
 printf 'POSTGRES_IMAGE|postgres:18.6|%s\n' "$(docker inspect --format '{{.Image}}' "${container_name}")"
-for migration in "${repository_root}"/migrations/postgres/policy/000*.sql; do
+for migration in "$OPENPC_TEST_MIGRATION_ROOT"/migrations/postgres/policy/000*.sql; do
   printf 'POLICY_MIGRATION|%s|%s\n' "$(basename "${migration}")" "$(sha256sum "${migration}" | cut -d' ' -f1)"
 done

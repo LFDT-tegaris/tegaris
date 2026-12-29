@@ -1,8 +1,35 @@
 # Validation guide for application and platform teams
 
-Use this guide to plan and record integration testing. It defines questions and evidence to collect; it is not a certification checklist or a claim that the current release satisfies every criterion.
+Use this guide to plan and record integration testing. It defines questions and evidence to collect. It is not a certification checklist or a claim that the current release satisfies every criterion.
 
-For v0.9.0, begin with the [getting-started checks](../releases/v0.9.0.md#getting-started-checks) and its known issues. It covers source setup, workspace access, console inspection and selected component tests. The functional, privacy, recovery and operational scenarios below are a broader assessment plan, not a list of completed release checks.
+## Start with the v0.10.0 candidate
+
+1. Verify the [named archive](../releases/README.md). Use a clean Linux host
+   and inspect Compose paths, published ports, networks and image names.
+2. Verify the installer offline from the source root.
+
+   ```sh
+   python3 scripts/migrations/history.py
+   (cd migrations/postgres && sha256sum --strict --quiet -c compact-v1/INSTALL.sha256)
+   docker compose --env-file /dev/null -f compose.yaml config --quiet
+   ```
+
+3. Follow [local setup](../../deploy/local/README.md). Record image IDs, the
+   four completed jobs and all service probes. Check the UI, session and
+   identity discovery, and Fact readiness. Compare the control, Fact and
+   candidate-index migration records with the installer inputs.
+4. Follow [onboarding](../../deploy/local/onboarding.md) in order. For a
+   packaging check, use the signed installation ID while preparation remains
+   valid. Verify all 13 manifests in the normal-events profile, their signatures,
+   ordered dependencies, image IDs and mounted trust. Stop before activation
+   unless application qualification is authorized.
+5. For a broader evaluation, record browser and RPC outcomes separately
+   using [the testing guide](../development/testing.md). Never infer
+   authorization, upgrade safety or recovery from container health.
+6. Dispose only of the isolated evaluation resources. Retain a redacted
+   [candidate record](../../RELEASE.md#candidate-record) with the exact revision.
+
+Read the [release notes](../releases/v0.10.0.md) first. Treat any step that needs a deployment, account or fixture outside this distribution as a separate check. The matrix below describes proposed work.
 
 ## Establish scope and ownership
 
@@ -40,7 +67,7 @@ Select applicable scenarios from the actual release. Mark unsupported scenarios 
 
 ## Evidence record
 
-For each scenario, record:
+Keep the following information with each scenario.
 
 1. Source revision and deployed artifact identifiers.
 2. Actor, organization, resource and relevant policy/release versions.
@@ -48,7 +75,7 @@ For each scenario, record:
 4. Expected decision, durable effect and permitted disclosure.
 5. Exact command or user steps.
 6. Observed response and authoritative state readback.
-7. Result: passed, failed, not run or outside scope.
+7. Mark the result as passed, failed, not run or outside scope.
 8. Limitations, owner and follow-up action.
 
 Keep private environment details in the institution's evidence system. Public issues should contain a reduced synthetic reproduction, not exported test archives.
@@ -57,7 +84,7 @@ Keep private environment details in the institution's evidence system. Public is
 
 Use one synthetic application workflow throughout the session. Prepare a permitted actor, an actor without the required permission and a reviewer who is independent of the requester. Keep each account separate. Agree which contract method and inputs will succeed, which will be rejected and what information each actor may receive.
 
-Before inviting an audience, rehearse on the exact deployed revision. Confirm sign-in, existing-authenticator verification, organization selection and the authority needed by each actor. Check certificate and signing-credential validity for the session and its preparation period. Follow the [certificate lifecycle guide](../operations/certificates.md) if renewal is needed; a valid public HTTPS certificate alone does not establish internal signing continuity.
+Before inviting an audience, rehearse on the exact deployed revision. Confirm sign-in, existing-authenticator verification, organization selection and the authority needed by each actor. Check certificate and signing-credential validity for the session and its preparation period. Follow the [certificate lifecycle guide](../operations/certificates.md) if renewal is needed. A valid public HTTPS certificate alone does not establish internal signing continuity.
 
 Prepare the contract, ABI, network binding and synthetic inputs through their supported workflows. Record any policy versions, approvals or activations created before the session. Explain that starting state to the audience so a prepared record is not mistaken for a change performed during the demonstration.
 
@@ -65,16 +92,16 @@ Prepare the contract, ABI, network binding and synthetic inputs through their su
 
 Use the [console guide](../user-guide/README.md) for the detailed controls and required permissions.
 
-| Step                     | Presenter action                                                                                                                       | Observable result                                                                                                            |
-| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| Enter the workspace      | Sign in, verify the existing authenticator and select the intended organization.                                                       | The account and working context are visible; no record from another context remains selected.                                |
-| Establish the resource   | Open **Contracts & ABI** and inspect the prepared contract, network binding and method.                                                | The displayed contract, network and typed arguments match the agreed workflow.                                               |
-| Inspect the policy       | Open **Policies** and select the immutable version being evaluated.                                                                    | Its scope and disclosure rules match the permitted actor and intended operation.                                             |
-| Compare decisions        | In **Simulation**, run the permitted input and the agreed denied input against that version.                                           | Both results identify the selected version and can be compared with the expected decisions.                                  |
-| Review independently     | In **Approvals & releases**, have the separate reviewer inspect and approve the exact proposed change, if this is part of the session. | The review identifies the correct requester, reviewer and version. Required authentication is completed.                     |
-| Observe activation       | Publish through the supported release workflow and inspect the intended runtime target, or inspect the activation prepared earlier.    | The target's observed state identifies the selected version. An accepted publication is recorded separately from activation. |
-| Exercise the application | In **Contract interactions**, or through the configured test application, submit the permitted request and its denied counterpart.     | The permitted request has its expected outcome. The denied request produces no protected effect or disclosure.               |
-| Inspect the evidence     | In **Evidence & operations**, inspect the original operations and their available evidence.                                            | References connect the requests, selected policy and authoritative outcomes without exposing confidential inputs.            |
+| Step                     | Presenter action                                                                                                                    | Observable result                                                                                                            |
+| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| Enter the workspace      | Sign in, verify the existing authenticator and select the intended organization.                                                    | The account and working context are visible. No record from another context remains selected.                                |
+| Establish the resource   | Open the contract catalogue and inspect the prepared contract, network binding and method.                                          | The displayed contract, network and typed arguments match the agreed workflow.                                               |
+| Inspect the policy       | Open **Policies** and select the immutable version being evaluated.                                                                 | Its scope and disclosure rules match the permitted actor and intended operation.                                             |
+| Compare decisions        | Using policy simulation, compare the permitted input and the agreed denied input against that version.                              | Both results identify the selected version and can be compared with the expected decisions.                                  |
+| Review independently     | During review, have the separate reviewer inspect and approve the exact proposed change, if this is part of the session.            | The review identifies the correct requester, reviewer and version. Required authentication is completed.                     |
+| Observe activation       | Publish through the supported release workflow and inspect the intended runtime target, or inspect the activation prepared earlier. | The target's observed state identifies the selected version. An accepted publication is recorded separately from activation. |
+| Exercise the application | Through the configured test application, submit the permitted request and its denied counterpart.                                   | The permitted request has its expected outcome. The denied request produces no protected effect or disclosure.               |
+| Inspect the evidence     | Inspect the original operations and their available evidence.                                                                       | References connect the requests, selected policy and authoritative outcomes without exposing confidential inputs.            |
 
 If an independent review or activation was prepared earlier, show its existing record and state that clearly. Do not describe a simulation as a runtime request or approval as activation. Mark unavailable or unsupported steps in the test record.
 

@@ -1,6 +1,6 @@
 //! Wire-compatible projections of Envoy v1.39.0 discovery.proto and base.proto.
 //! https://github.com/envoyproxy/envoy/tree/v1.39.0/api/envoy/service/discovery/v3
-//! Unknown optional Envoy metadata is not interpreted as OpenPC authority.
+//! Unknown optional Envoy metadata is not interpreted as Tegaris authority.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Node {
     #[prost(string, tag = "1")]

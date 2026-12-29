@@ -4,11 +4,15 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 
 import { NextRequest } from 'next/server';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { encodeBffSession, openBffPayload, type IdentitySession } from './local-runtime';
-import type { GrantReview } from '../../../../components/grant-workflow-contract';
-import { mutateGrantWorkbench, readGrantWorkbench } from './local-grant-workbench';
+import type { GrantReview } from '../../../../lib/workbench-shared/components/grant-workflow-contract';
+import {
+  mutateGrantWorkbench,
+  readGrantWorkbench,
+  type GrantOriginalSelector,
+} from './local-grant-workbench';
 
 const participantId = '018f0000-0000-7000-8000-000000000101';
 const privacyDomainId = '018f0000-0000-7000-8000-000000000201';
@@ -147,7 +151,6 @@ async function preview(
   groupId?: string,
   names?: { assignmentId: string; resourceReservationId: string },
   resourceIds?: string[],
-  platformScopeReplacementId?: string,
 ) {
   vi.spyOn(globalThis, 'fetch')
     .mockResolvedValueOnce(Response.json(operator))
@@ -177,7 +180,6 @@ async function preview(
           revision: '1',
           state: 'ACTIVE',
           semanticDigest: `sha256:${'a'.repeat(64)}`,
-          ...(platformScopeReplacementId ? { platformScopeReplacementId } : {}),
         },
         operationId: null,
       }),
@@ -193,19 +195,6 @@ async function preview(
   expect(response.status).toBe(201);
   return (await response.json()) as GrantReview;
 }
-it('accepts the native pending handoff reference on an active source envelope', async () => {
-  const value = await preview(
-    undefined,
-    undefined,
-    undefined,
-    '018f0000-0000-7000-8000-000000000813',
-  );
-  expect(value.review.proposedGrant).toMatchObject({
-    authorityEnvelopeId: envelopeId,
-    principalId: viewer.principalId,
-  });
-});
-
 it('binds an explicitly planned assignment and reserved approval to the reviewed grant', async () => {
   const names = {
     assignmentId: '018f0000-0000-7000-8000-000000000811',
@@ -418,4 +407,289 @@ it('rejects an oversized grant command before staging or owner mutation', async 
   );
   expect(r.status).toBe(400);
   expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+describe('original grant custody readback', () => {
+  const grantId = '018f0000-0000-7000-8000-000000000901';
+  function fixture(
+    kind: 'assignment' | 'delegation' = 'assignment',
+    mutation: 'CREATE' | 'REVOKE' = 'CREATE',
+  ) {
+    const permission = scope();
+    const common = {
+      ...permission,
+      id: grantId,
+      participantId,
+      state: mutation === 'CREATE' ? 'ACTIVE' : 'REVOKED',
+      delegationEpoch: '0',
+      scopeDigest: sha256({ participantId, ...permission }),
+    };
+    const proposedGrant =
+      kind === 'assignment'
+        ? { ...common, principalId: viewer.principalId, authorityEnvelopeId: envelopeId }
+        : {
+            ...common,
+            parentId: envelopeId,
+            granteeId: viewer.principalId,
+            grantorId: operator.principalId,
+          };
+    const candidateDigest =
+      mutation === 'REVOKE'
+        ? sha256({ kind, targetId: grantId })
+        : sha256({
+            ...proposedGrant,
+            ...(kind === 'assignment' ? { assignmentId: grantId } : { delegationId: grantId }),
+          });
+    const selector: GrantOriginalSelector = {
+      principalId: operator.principalId,
+      participantId,
+      privacyDomainId,
+      phase: 'COMMIT',
+      kind,
+      mutation,
+      grantId,
+      candidateDigest,
+      expectedRevision: mutation === 'CREATE' ? '0' : '2',
+      approvalRequestId: approvalId,
+    };
+    return {
+      selector,
+      detail: {
+        proposedGrant,
+        candidateDigest,
+        resourceId: grantId,
+        kind,
+        mutation,
+        expectedRevision: selector.expectedRevision,
+        state: 'CONSUMED',
+        expiresAt: '2020-01-01T00:00:00.000Z',
+      },
+      head: {
+        effect: { ...proposedGrant, state: 'REVOKED', delegationEpoch: '8' },
+        revision: '9',
+        operationId,
+      },
+      currentApproval: {
+        ...approval(candidateDigest, 'APPROVED'),
+        actionIntentId:
+          mutation === 'CREATE'
+            ? 'ACT-PARTICIPANT_CREATE_MEMBER-V1'
+            : 'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1',
+      },
+    };
+  }
+  function query(value: GrantOriginalSelector) {
+    return new URLSearchParams({
+      originalPrincipalId: value.principalId,
+      originalParticipantId: value.participantId,
+      originalPrivacyDomainId: value.privacyDomainId,
+      originalPhase: value.phase,
+      originalKind: value.kind,
+      originalMutation: value.mutation,
+      originalGrantId: value.grantId,
+      originalCandidateDigest: value.candidateDigest,
+      originalRevision: value.expectedRevision,
+      ...(value.approvalRequestId ? { originalApprovalRequestId: value.approvalRequestId } : {}),
+    });
+  }
+  function readRequest(value: GrantOriginalSelector, session = operator, params = query(value)) {
+    return new NextRequest(`http://127.0.0.1:8080/api/v1/ui/grant-workbench?${params}`, {
+      headers: {
+        cookie: `openpc_local_runtime_session=${encodeBffSession(session, Buffer.from('cookie'.repeat(32)))}`,
+      },
+    });
+  }
+  function owners(
+    value: ReturnType<typeof fixture>,
+    options: {
+      session?: IdentitySession;
+      drift?: Partial<IdentitySession>;
+      detail?: unknown;
+      head?: unknown;
+      currentApproval?: unknown;
+      missing?: boolean;
+    } = {},
+  ) {
+    let validated = 0;
+    const session = options.session ?? operator;
+    return vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+      const path = decodeURIComponent(new URL(String(url)).pathname);
+      if (path === '/internal/v1/local/session/validate') {
+        validated++;
+        expect(JSON.parse(String(init?.body)).sessionToken).toBe(session.sessionToken);
+        return Response.json({ ...session, ...(validated > 1 ? options.drift : {}) });
+      }
+      expect(init?.method ?? 'GET').toBe('GET');
+      if (path.includes('/grant-proposals/')) {
+        expect(path.endsWith(value.selector.candidateDigest)).toBe(true);
+        return options.missing
+          ? new Response(null, { status: 404 })
+          : Response.json(options.detail ?? value.detail);
+      }
+      if (path.includes('/approval-requests/'))
+        return Response.json(options.currentApproval ?? value.currentApproval);
+      if (path.endsWith(`/${grantId}`)) return Response.json(options.head ?? value.head);
+      throw new Error('Unexpected original grant transport owner');
+    });
+  }
+  it.each([
+    ['assignment', 'CREATE'],
+    ['assignment', 'REVOKE'],
+    ['delegation', 'CREATE'],
+    ['delegation', 'REVOKE'],
+  ] as const)(
+    'reads exact consumed %s %s without replay and labels a newer head separately',
+    async (kind, mutation) => {
+      const value = fixture(kind, mutation),
+        fetcher = owners(value);
+      const response = await readGrantWorkbench(readRequest(value.selector));
+      expect(response?.status).toBe(200);
+      expect(response?.headers.get('cache-control')).toBe('no-store');
+      const result = await response!.json();
+      expect(result.original).toEqual({
+        selector: value.selector,
+        outcome: 'CONSUMED',
+        candidateState: 'CONSUMED',
+        approvalState: 'APPROVED',
+        currentGrant: value.head,
+      });
+      expect(result.original.operationId).toBeUndefined();
+      expect(
+        fetcher.mock.calls.filter(([url]) => String(url).includes('/session/validate')),
+      ).toHaveLength(2);
+      expect(fetcher.mock.calls.some(([url]) => String(url).includes('/session/csrf'))).toBe(false);
+    },
+  );
+  it.each([
+    'PROPOSED',
+    'APPROVAL_REQUESTED',
+    'APPROVED',
+    'EXPIRED',
+    'CANCELLED',
+    'unknown-private-state',
+  ])(
+    'preserves %s as unresolved without using a current-head operation as proof',
+    async (state) => {
+      const value = fixture();
+      owners(value, { detail: { ...value.detail, state } });
+      const response = await readGrantWorkbench(readRequest(value.selector));
+      expect(response?.status).toBe(200);
+      const result = await response!.json();
+      expect(result.original.outcome).toBe('UNRESOLVED');
+      expect(result.original.currentGrant).toBeUndefined();
+      expect(JSON.stringify(result)).not.toContain('unknown-private-state');
+    },
+  );
+  it.each(['principalId', 'participantId', 'privacyDomainId'] as const)(
+    'denies a foreign selector %s before public reads',
+    async (field) => {
+      const value = fixture(),
+        fetcher = owners(value);
+      const response = await readGrantWorkbench(
+        readRequest({ ...value.selector, [field]: grantId }),
+      );
+      expect(response?.ok).toBe(false);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    },
+  );
+  it.each([
+    { resourceId: envelopeId },
+    { candidateDigest: `sha256:${'f'.repeat(64)}` },
+    { kind: 'delegation' },
+    { mutation: 'REVOKE' },
+    { expectedRevision: '1' },
+  ])('denies a substituted original proposal tuple %#', async (changed) => {
+    const value = fixture();
+    owners(value, { detail: { ...value.detail, ...changed } });
+    expect((await readGrantWorkbench(readRequest(value.selector)))?.ok).toBe(false);
+  });
+  it.each(['id', 'participantId', 'privacyDomainIds'] as const)(
+    'denies a foreign current grant %s',
+    async (field) => {
+      const value = fixture();
+      owners(value, {
+        head: {
+          ...value.head,
+          effect: {
+            ...value.head.effect,
+            [field]: field === 'privacyDomainIds' ? [grantId] : envelopeId,
+          },
+        },
+      });
+      expect((await readGrantWorkbench(readRequest(value.selector)))?.ok).toBe(false);
+    },
+  );
+  it.each([
+    'sessionId',
+    'principalId',
+    'participantId',
+    'privacyDomainId',
+    'contextEpoch',
+    'contextMode',
+  ] as const)('fences raw session %s after native readback', async (field) => {
+    const value = fixture();
+    owners(value, {
+      drift: {
+        [field]: field === 'contextEpoch' ? '9' : field === 'contextMode' ? 'PLATFORM' : grantId,
+      },
+    });
+    expect((await readGrantWorkbench(readRequest(value.selector)))?.ok).toBe(false);
+  });
+  it('allows only observation from a current replacement session with the same principal and scope', async () => {
+    const value = fixture(),
+      session = {
+        ...operator,
+        sessionId: grantId,
+        sessionToken: `${participantId}.${grantId}`,
+        contextEpoch: '3',
+      };
+    owners(value, { session });
+    const response = await readGrantWorkbench(readRequest(value.selector, session));
+    expect(response?.status).toBe(200);
+    expect(await response!.json()).toMatchObject({
+      actor: { sessionId: grantId },
+      original: { outcome: 'CONSUMED' },
+    });
+  });
+  it.each([
+    { candidateDigest: `sha256:${'e'.repeat(64)}` },
+    { makerSubjectRef: `urn:openpc:resource:${viewer.principalId}` },
+    { approvalRequestId: `urn:openpc:resource:${grantId}` },
+  ])('denies substituted known approval metadata %#', async (changed) => {
+    const value = fixture();
+    owners(value, { currentApproval: { ...value.currentApproval, ...changed } });
+    expect((await readGrantWorkbench(readRequest(value.selector)))?.ok).toBe(false);
+  });
+  it('keeps a missing original as unavailable, never as proof that no command was sent', async () => {
+    const value = fixture();
+    owners(value, { missing: true });
+    const response = await readGrantWorkbench(readRequest(value.selector));
+    expect(response?.status).toBe(404);
+    expect(JSON.stringify(await response!.json())).not.toContain('CONSUMED');
+  });
+  it.each(['-1', '01', '18446744073709551616', 'not-a-revision'])(
+    'rejects invalid original revision %s',
+    async (revision) => {
+      const value = fixture(),
+        fetcher = owners(value);
+      const response = await readGrantWorkbench(
+        readRequest({ ...value.selector, expectedRevision: revision }),
+      );
+      expect(response?.ok).toBe(false);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    },
+  );
+  it.each(['cursor', 'grantId', 'approvalRequestId', 'unexpected'])(
+    'denies mixed original selector with %s',
+    async (field) => {
+      const value = fixture(),
+        params = query(value.selector),
+        fetcher = owners(value);
+      params.set(field, grantId);
+      expect((await readGrantWorkbench(readRequest(value.selector, operator, params)))?.ok).toBe(
+        false,
+      );
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    },
+  );
 });

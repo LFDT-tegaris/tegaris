@@ -65,19 +65,10 @@ export async function assertNativeValueAuthorityLocks(
     // The definer gains no general visibility outside the guarded trigger.
     await locker.query('begin');
     await locker.query('set local role openpc_control_owner');
-    // Wallet access is trigger-only; identity policies additionally require a context.
-    expect(
-      (await locker.query('select count(*)::int n from control.wallet_binding')).rows[0].n,
-    ).toBe(0);
-    for (const table of ['principal', 'credential']) {
-      await locker.query('savepoint missing_context');
-      await expect(
-        locker.query(`select count(*)::int n from control.${table}`),
-      ).rejects.toMatchObject({
-        code: 'P0001',
-        message: 'DATA-6001-CONTEXT-INVALID',
-      });
-      await locker.query('rollback to savepoint missing_context');
+    for (const table of ['wallet_binding', 'principal', 'credential']) {
+      expect((await locker.query(`select count(*)::int n from control.${table}`)).rows[0].n).toBe(
+        0,
+      );
     }
   } finally {
     await locker.query('rollback');

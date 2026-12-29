@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod analysis;
 pub mod grants;
+pub mod policy_renewal;
 pub mod profile;
 pub mod program;
 pub mod settings;

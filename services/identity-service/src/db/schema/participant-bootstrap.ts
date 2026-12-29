@@ -25,7 +25,9 @@ export const participantBootstrapCustody = control
       participantId: uuid('participant_id')
         .notNull()
         .references(() => participants.participantId, { onDelete: 'restrict' }),
-      participantEpoch: bigint('participant_epoch', { mode: 'bigint' }).notNull(),
+      participantEpoch: bigint('participant_epoch', {
+        mode: 'bigint',
+      }).notNull(),
       custodyGeneration: bigint('custody_generation', { mode: 'bigint' })
         .notNull()
         .default(sql`1`),
@@ -57,6 +59,7 @@ export const participantBootstrapCustody = control
     },
     (table) => [
       unique('bootstrap_participant_epoch_uq').on(table.participantId, table.participantEpoch),
+      unique('bootstrap_participant_mandate_uq').on(table.participantId, table.mandateId),
       unique('bootstrap_provenance_uq').on(
         table.participantId,
         table.mandateId,

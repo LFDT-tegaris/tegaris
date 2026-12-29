@@ -69,28 +69,23 @@ export const operationsSourceProfiles = Object.freeze(
   ),
 );
 
-/** Fixed receiving authority for the initial public configuration inputs. This
- * provenance authenticates the published inputs; it makes no archive claim. */
-export const publicOperationsSourceAnchor = Object.freeze({
-  sourceProfile: 'PUBLIC_OPERATIONS_SOURCE_V1',
-  inventoryDigest: 'sha256:e467be325380375f53f5ae7a91cb56c24c2dbe02c383156aed97ffa8350547e6',
-  inventoryBytes: 1189,
-  schemaPath: 'config/schema/effective-configuration.schema.json',
-  schemaDigest: operationsSourceAnchor.schemaDigest,
-  schemaBytes: operationsSourceAnchor.schemaBytes,
+const receipt = Object.freeze({
+  schemaVersion: '4.0',
+  receiptId: operationsSourceAnchor.receiptId,
+  packageId: operationsSourceAnchor.packageId,
+  archive: {
+    filename: 'openpc-complete-implementation-handoff-r1-c17-20260827-final.zip',
+    bytes: operationsSourceAnchor.archiveBytes,
+    sha256: operationsSourceAnchor.archiveDigest.slice(7),
+  },
+  launchPrompt: {
+    filename: 'OPENPC_C17_INITIAL_IMPLEMENTATION_PROMPT.md',
+    bytes: 8015,
+    sha256: '0296d48739fcb975c11f35d8ca9a1486d9a7482d620d32a0c50261fe527f3578',
+  },
+  verifier: { path: 'OPERATING_INSTRUCTIONS/verify_package.py', expectedDisposition: 'PASS' },
+  trustModel: 'TRUSTED_USER_TRANSFER_PLUS_OUT_OF_BAND_SHA256; NOT_A_PUBLIC_KEY_SIGNATURE',
 });
-export const publicOperationsSourceProfiles = Object.freeze(
-  Object.fromEntries(
-    Object.entries(operationsSourceProfiles).map(([profile, entry]) => [
-      profile,
-      Object.freeze({ ...entry, path: `config/profiles/${profile}.yaml` }),
-    ]),
-  ),
-);
-
-const legacyReceiptCanonicalDigest =
-  'sha256:86b68d4355b2305590c80fb2ab4adeb0f521bc61f63ce635f2e64948475be490';
-
 const fail = () => {
   throw new InstallationConfigError('C17_SOURCE_AUTHENTICATION_FAILED');
 };
@@ -108,6 +103,56 @@ function exact(value, keys) {
     fail();
 }
 
+function verifySourceFiles(input) {
+  const selected =
+    typeof input.profile === 'string' && Object.hasOwn(operationsSourceProfiles, input.profile)
+      ? operationsSourceProfiles[input.profile]
+      : undefined;
+  if (!selected) fail();
+  const schemaBytes = bounded(input.schemaBytes, operationsSourceAnchor.schemaBytes),
+    profileBytes = bounded(input.profileBytes, 65536);
+  if (
+    sha256(schemaBytes) !== operationsSourceAnchor.schemaDigest ||
+    schemaBytes.length !== operationsSourceAnchor.schemaBytes ||
+    sha256(profileBytes) !== selected.digest ||
+    profileBytes.length !== selected.bytes
+  )
+    fail();
+  const profile = parseNamedProfile(profileBytes),
+    schema = parseConfigurationJson(schemaBytes);
+  if (
+    profile.profile !== input.profile ||
+    schema.$id !== 'urn:openpc:schema:effective-configuration:1.0' ||
+    sha256(Buffer.from(canonicalJson(profile))) !== selected.canonicalDigest
+  )
+    fail();
+  return { schemaBytes, profileBytes, selected };
+}
+
+export function authenticatePublicOperationsSources(input) {
+  try {
+    exact(input, ['schemaBytes', 'profileBytes', 'profile']);
+    const { schemaBytes, profileBytes, selected } = verifySourceFiles(input);
+    const kind = 'PUBLIC_OPERATIONS_SOURCE_V1';
+    return Object.freeze({
+      identity: Object.freeze({
+        kind,
+        profile: input.profile,
+        configurationSchemaDigest: operationsSourceAnchor.schemaDigest,
+        namedProfileDigest: selected.digest,
+      }),
+      custody: Object.freeze({
+        kind,
+        version: 1,
+        schemaHex: schemaBytes.toString('hex'),
+        profileHex: profileBytes.toString('hex'),
+      }),
+    });
+  } catch {
+    throw new InstallationConfigError('PUBLIC_SOURCE_AUTHENTICATION_FAILED');
+  }
+}
+
 /** Pure source authentication only. No archive code is executed, no full archive
  * is rehashed per generation, and no readiness/qualification is manufactured.
  * The caller MUST keep custody private; identity is the only disclosure shape.
@@ -115,26 +160,13 @@ function exact(value, keys) {
  * and binds the real immutable installation and selected generation. */
 export function authenticateOperationsSources(input) {
   try {
-    if (input && Object.hasOwn(input, 'sourceProfile'))
-      return authenticatePublicOperationsSources(input);
     exact(input, ['receiptBytes', 'manifestBytes', 'schemaBytes', 'profileBytes', 'profile']);
-    const selected =
-      typeof input.profile === 'string' && Object.hasOwn(operationsSourceProfiles, input.profile)
-        ? operationsSourceProfiles[input.profile]
-        : undefined;
-    if (!selected) fail();
+    const { schemaBytes, profileBytes, selected } = verifySourceFiles(input);
     const receiptBytes = bounded(input.receiptBytes, 4096),
-      manifestBytes = bounded(input.manifestBytes, operationsSourceAnchor.manifestBytes),
-      schemaBytes = bounded(input.schemaBytes, operationsSourceAnchor.schemaBytes),
-      profileBytes = bounded(input.profileBytes, 65536);
+      manifestBytes = bounded(input.manifestBytes, operationsSourceAnchor.manifestBytes);
     if (
-      sha256(Buffer.from(canonicalJson(parseConfigurationJson(receiptBytes)))) !==
-        legacyReceiptCanonicalDigest ||
-      sha256(manifestBytes) !== operationsSourceAnchor.manifestDigest ||
-      sha256(schemaBytes) !== operationsSourceAnchor.schemaDigest ||
-      schemaBytes.length !== operationsSourceAnchor.schemaBytes ||
-      sha256(profileBytes) !== selected.digest ||
-      profileBytes.length !== selected.bytes
+      canonicalJson(parseConfigurationJson(receiptBytes)) !== canonicalJson(receipt) ||
+      sha256(manifestBytes) !== operationsSourceAnchor.manifestDigest
     )
       fail();
     const manifest = parseConfigurationJson(manifestBytes, operationsSourceAnchor.manifestBytes);
@@ -158,14 +190,6 @@ export function authenticateOperationsSources(input) {
       )
         fail();
     }
-    const profile = parseNamedProfile(profileBytes),
-      schema = parseConfigurationJson(schemaBytes);
-    if (
-      profile.profile !== input.profile ||
-      schema.$id !== 'urn:openpc:schema:effective-configuration:1.0' ||
-      sha256(Buffer.from(canonicalJson(profile))) !== selected.canonicalDigest
-    )
-      fail();
     return Object.freeze({
       identity: Object.freeze({
         receiptId: operationsSourceAnchor.receiptId,
@@ -187,80 +211,4 @@ export function authenticateOperationsSources(input) {
   } catch {
     fail();
   }
-}
-
-/** Explicit public source selection. Unknown/mixed profiles fail without a
- * fallback to another trust source. Caller-provided anchors are never accepted. */
-function authenticatePublicOperationsSources(input) {
-  exact(input, ['sourceProfile', 'inventoryBytes', 'schemaBytes', 'profileBytes', 'profile']);
-  if (input.sourceProfile !== publicOperationsSourceAnchor.sourceProfile) fail();
-  const selected =
-    typeof input.profile === 'string' &&
-    Object.hasOwn(publicOperationsSourceProfiles, input.profile)
-      ? publicOperationsSourceProfiles[input.profile]
-      : undefined;
-  if (!selected) fail();
-  const inventoryBytes = bounded(input.inventoryBytes, publicOperationsSourceAnchor.inventoryBytes);
-  const schemaBytes = bounded(input.schemaBytes, publicOperationsSourceAnchor.schemaBytes);
-  const profileBytes = bounded(input.profileBytes, selected.bytes);
-  if (
-    inventoryBytes.length !== publicOperationsSourceAnchor.inventoryBytes ||
-    sha256(inventoryBytes) !== publicOperationsSourceAnchor.inventoryDigest ||
-    schemaBytes.length !== publicOperationsSourceAnchor.schemaBytes ||
-    sha256(schemaBytes) !== publicOperationsSourceAnchor.schemaDigest ||
-    profileBytes.length !== selected.bytes ||
-    sha256(profileBytes) !== selected.digest
-  )
-    fail();
-  const inventory = parseConfigurationJson(
-    inventoryBytes,
-    publicOperationsSourceAnchor.inventoryBytes,
-  );
-  exact(inventory, ['schema', 'schemaVersion', 'sourceProfile', 'files']);
-  if (
-    inventory.schema !== 'pc.operations.public-source-inventory' ||
-    inventory.schemaVersion !== 1 ||
-    inventory.sourceProfile !== publicOperationsSourceAnchor.sourceProfile ||
-    !Array.isArray(inventory.files) ||
-    inventory.files.length !== 6
-  )
-    fail();
-  const members = [
-    {
-      path: publicOperationsSourceAnchor.schemaPath,
-      digest: publicOperationsSourceAnchor.schemaDigest,
-      bytes: publicOperationsSourceAnchor.schemaBytes,
-    },
-    ...Object.values(publicOperationsSourceProfiles),
-  ];
-  for (const expected of members) {
-    const matches = inventory.files.filter((entry) => entry.path === expected.path);
-    if (matches.length !== 1) fail();
-    exact(matches[0], ['path', 'digest', 'bytes']);
-    if (matches[0].digest !== expected.digest || matches[0].bytes !== expected.bytes) fail();
-  }
-  const profile = parseNamedProfile(profileBytes),
-    schema = parseConfigurationJson(schemaBytes);
-  if (
-    profile.profile !== input.profile ||
-    schema.$id !== 'urn:openpc:schema:effective-configuration:1.0' ||
-    sha256(Buffer.from(canonicalJson(profile))) !== selected.canonicalDigest
-  )
-    fail();
-  return Object.freeze({
-    identity: Object.freeze({
-      sourceProfile: publicOperationsSourceAnchor.sourceProfile,
-      inventoryDigest: publicOperationsSourceAnchor.inventoryDigest,
-      profile: input.profile,
-      configurationSchemaDigest: publicOperationsSourceAnchor.schemaDigest,
-      namedProfileDigest: selected.digest,
-    }),
-    custody: Object.freeze({
-      version: 2,
-      sourceProfile: publicOperationsSourceAnchor.sourceProfile,
-      inventoryHex: inventoryBytes.toString('hex'),
-      schemaHex: schemaBytes.toString('hex'),
-      profileHex: profileBytes.toString('hex'),
-    }),
-  });
 }

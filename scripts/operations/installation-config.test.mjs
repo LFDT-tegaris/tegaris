@@ -45,7 +45,7 @@ import {
 } from './installation-config-materialize.mjs';
 import { checkInstallationConfig, parseInstallationArguments } from './installation-config.mjs';
 
-// Ordinary CI exercises the shipped installation schema and profiles. An explicitly bound
+// Ordinary CI exercises the shipped C17 schema and profiles. An explicitly bound
 // external archive additionally checks their original bytes; neither grants readiness.
 const c17Root = process.env.OPENPC_C17_PACKAGE_ROOT;
 const scratchRoot = process.env.OPENPC_PNC_TMP_ROOT;
@@ -642,7 +642,7 @@ test('test installation binds the exact Fact candidate consumer while unresolved
     'utf8',
   );
   const preparation = await readFile(
-    new URL('../../tests/integration/local-runtime/runtime-configuration.sh', import.meta.url),
+    new URL('../../tests/integration/runtime-fixtures/fact-configuration.sh', import.meta.url),
     'utf8',
   );
   const container = await readFile(
@@ -689,7 +689,7 @@ test('shared runtime preparation never writes or falls back to a static candidat
       'bash',
       [
         '-c',
-        'set -euo pipefail; source tests/integration/local-runtime/runtime-configuration.sh; data_root=$1; secret_root=$2; export OPENPC_LOCAL_RUNTIME_FACT_SECRET_RECIPIENT_CONFIG=$3; openpc_prepare_fact_database_files',
+        'set -euo pipefail; source tests/integration/runtime-fixtures/fact-configuration.sh; data_root=$1; secret_root=$2; export OPENPC_LOCAL_RUNTIME_FACT_SECRET_RECIPIENT_CONFIG=$3; openpc_prepare_fact_database_files',
         'fact-secret-preparation',
         data,
         secrets,
@@ -716,9 +716,7 @@ test('shared runtime preparation never writes or falls back to a static candidat
   assert.equal(await readFile(join(config, 'candidate-url'), 'utf8'), 'retained-owner');
 });
 
-// Source authentication is independent of the signed SITE_FILE. These use the
-// shipped original accepted manifest; an explicit external archive may also be
-// bound. Neither a synthetic manifest nor a caller digest grants source authority.
+// A valid site signature does not authenticate the installation sources.
 test('C17 source verifier rejects self-consistent forged receipt/manifest and caller trust overrides', async () => {
   const { authenticateOperationsSources, operationsSourceAnchor } =
     await import('./installation-source-authentication.mjs');
@@ -749,3 +747,111 @@ test('C17 source verifier rejects self-consistent forged receipt/manifest and ca
   fails(() => authenticateOperationsSources(accessor));
   assert.equal(called, false);
 });
+
+test('shipped schema and named profiles match the pinned installation sources', async () => {
+  const { operationsSourceAnchor, operationsSourceProfiles } =
+    await import('./installation-source-authentication.mjs');
+  assert.equal(schemaBytes.length, operationsSourceAnchor.schemaBytes);
+  assert.equal(sha256(schemaBytes), operationsSourceAnchor.schemaDigest);
+  assert.deepEqual([...profiles.keys()].sort(), [
+    'development',
+    'local',
+    'production',
+    'staging',
+    'test',
+  ]);
+  assert.deepEqual(Object.keys(operationsSourceProfiles).sort(), [...profiles.keys()].sort());
+  for (const [name, selected] of profiles) {
+    const expected = operationsSourceProfiles[name];
+    assert.equal(selected.bytes.length, expected.bytes);
+    assert.equal(sha256(selected.bytes), expected.digest);
+    assert.equal(sha256(Buffer.from(canonicalJson(selected.value))), expected.canonicalDigest);
+  }
+});
+
+test(
+  'actual archive-bound source authentication covers all five profiles and byte/projection tampering',
+  { skip: !c17Root },
+  async () => {
+    const { authenticateOperationsSources, operationsSourceAnchor, operationsSourceProfiles } =
+      await import('./installation-source-authentication.mjs');
+    const receiptBytes = await readFile(join(c17Root, '..', 'OPENPC_C17_DELIVERY_RECEIPT.json'));
+    const manifestBytes = await readFile(join(c17Root, 'PACKAGE_MANIFEST.json'));
+    assert.equal(sha256(manifestBytes), operationsSourceAnchor.manifestDigest);
+    assert.equal(
+      operationsSourceAnchor.archiveDigest,
+      'sha256:36242402f8ace4b1cff124385b0be45e8e2a2c1fed9ceb980be2644052309ed5',
+    );
+    assert.deepEqual(Object.keys(operationsSourceProfiles).sort(), [
+      'development',
+      'local',
+      'production',
+      'staging',
+      'test',
+    ]);
+    for (const [profile, selected] of profiles) {
+      const input = {
+        receiptBytes,
+        manifestBytes,
+        schemaBytes,
+        profileBytes: selected.bytes,
+        profile,
+      };
+      const result = authenticateOperationsSources(input);
+      assert.equal(result.identity.profile, profile);
+      assert.equal(result.identity.configurationSchemaDigest, sha256(schemaBytes));
+      assert.equal(result.identity.namedProfileDigest, sha256(selected.bytes));
+      assert.equal(
+        sha256(Buffer.from(canonicalJson(selected.value))),
+        operationsSourceProfiles[profile].canonicalDigest,
+      );
+      assert.equal(result.custody.manifestHex, manifestBytes.toString('hex'));
+      assert.equal(result.custody.schemaHex, schemaBytes.toString('hex'));
+      assert.equal(result.custody.profileHex, selected.bytes.toString('hex'));
+      assert.ok(
+        Object.isFrozen(result) &&
+          Object.isFrozen(result.identity) &&
+          Object.isFrozen(result.custody),
+      );
+      assert.doesNotMatch(
+        JSON.stringify(result.identity),
+        /Hex|schemaBytes|profileBytes|manifestBytes|secret:\/\//u,
+      );
+      assert.ok(
+        !Object.hasOwn(result.identity, 'verified') &&
+          !Object.hasOwn(result.identity, 'startupAllowed'),
+      );
+      const changedSchema = structuredClone(schema);
+      changedSchema.properties.settings.properties['security.audit_reason_required'].default =
+        false;
+      for (const changed of [
+        { schemaBytes: bytes(changedSchema) },
+        { schemaBytes: Buffer.concat([schemaBytes, Buffer.from(' ')]) },
+        {
+          profileBytes: Buffer.from(
+            selected.bytes
+              .toString()
+              .replace('immutableAfterStart: true', 'immutableAfterStart: false'),
+          ),
+        },
+        { profileBytes: profiles.get(profile === 'test' ? 'local' : 'test').bytes },
+        { manifestBytes: bytes({ ...JSON.parse(manifestBytes), packageId: 'caller-package' }) },
+        {
+          receiptBytes: bytes({ ...JSON.parse(receiptBytes), trustModel: 'PUBLIC_KEY_SIGNATURE' }),
+        },
+        { receiptBytes: Buffer.from('{"receiptId":"x","receiptId":"y"}') },
+        { manifestBytes: Buffer.alloc(operationsSourceAnchor.manifestBytes + 1) },
+        { profileBytes: Buffer.alloc(65537) },
+      ])
+        fails(
+          () => authenticateOperationsSources({ ...input, ...changed }),
+          'C17_SOURCE_AUTHENTICATION_FAILED',
+        );
+      // Mutating caller bytes after return cannot change PRIVATE stored custody.
+      const copy = Buffer.from(selected.bytes);
+      const isolated = authenticateOperationsSources({ ...input, profileBytes: copy });
+      copy.fill(0);
+      assert.equal(isolated.custody.profileHex, selected.bytes.toString('hex'));
+    }
+  },
+);

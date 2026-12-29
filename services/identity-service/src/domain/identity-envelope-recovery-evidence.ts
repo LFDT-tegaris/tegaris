@@ -1,10 +1,35 @@
 import { createHash } from 'node:crypto';
 import { encodeIdentityAuthContextAssertionPayload } from '@openpc/security-kernel';
-import { canonicalAuthorizationDigestBytes } from '../contracts/authorization.js';
+import {
+  canonicalAuthorizationDigestBytes,
+  canonicalAuthorizationDigest,
+} from '../contracts/authorization.js';
 import type { IdentityEnvelopeRecoveryEnrollment } from '../contracts/identity-envelope-recovery.js';
 import type { IdentityRuntimeEvidenceSigner } from './identity-kernel.js';
 import { identityActorKeyDigest } from './identity-runtime-authorization.js';
 import { PlatformRecoveryError } from './platform-recovery-policy.js';
+
+/** Omitting this field preserves every V1 public view. Signed V2 custody, not
+ * a caller payload, supplies the explicit issuer/pending-Root review. */
+export function identityEnvelopeIssuerReplacementReviewFields(
+  enrollment: IdentityEnvelopeRecoveryEnrollment,
+) {
+  return enrollment.schemaVersion === 2
+    ? {
+        issuerReplacement: {
+          mode: enrollment.issuerTransition,
+          enrollmentDigest: canonicalAuthorizationDigest(enrollment),
+          pendingReplacement: enrollment.pendingReplacement,
+          replacementPrincipalId: enrollment.issuerPrincipalId,
+          replacementCredentialId: enrollment.request.workloadCredentialId,
+          replacementPublicKeyDigest: enrollment.issuerCredentialPublicKeyDigest,
+          oldTrustDigest: enrollment.oldTrustDigest,
+          signerEnvironmentId: enrollment.request.environmentId,
+          installationEnvironmentId: enrollment.installationEnvironmentId,
+        },
+      }
+    : {};
+}
 
 /** Purpose338 authenticates recovery evidence. It never signs a purpose371
  * envelope or grants ordinary administrator/runtime authority. */

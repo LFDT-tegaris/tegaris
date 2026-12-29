@@ -9,7 +9,8 @@ const scope = () => ({
   participantId: uuid('participant_id').notNull(),
   privacyDomainId: uuid('privacy_domain_id').notNull(),
 });
-const factTypes = "'CONTRACT_STATE_CALL','RELATIONSHIP','EXTERNAL_DECISION'";
+const factTypes =
+  "'CONTRACT_STATE_CALL','RELATIONSHIP','EXTERNAL_DECISION','TRANSACTION_VISIBILITY'";
 
 /** Immutable transactional consumer inbox. This proves local custody, never
  * current Fact readiness, sink export or the Fleet consumer's acknowledgement. */

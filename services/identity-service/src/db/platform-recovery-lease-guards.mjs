@@ -159,7 +159,6 @@ RETURNS boolean LANGUAGE sql STABLE SECURITY INVOKER SET search_path=pg_catalog,
   WHERE a.participant_id=participant AND a.privacy_domain_id=privacy AND a.approval_request_id=approval_id
    AND openpc.matches_participant(participant) AND openpc.matches_privacy(privacy)
    AND fresh.intent->>'schema'='pc.identity.platform-recovery-intent' AND fresh.intent ? 'continuation'
-   AND NOT (fresh.intent ? 'completionSourceDigest')
    AND openpc.platform_recovery_envelope_current(selected)
    AND principal::text=fresh.intent#>>'{preparation,administrators,0,principalId}'
    AND c.maker_principal_id=principal AND a.subject_type='CONFIGURATION_CANDIDATE'
@@ -250,6 +249,36 @@ DECLARE selected control.authority_envelope;
 BEGIN
  SELECT * INTO selected FROM control.authority_envelope e WHERE e.participant_id=participant AND e.authority_envelope_id=selected_envelope;
  IF NOT FOUND THEN RETURN false; END IF;
+ -- The named initial Platform provisioning scope only applies to its own
+ -- signed direct operator grant and UUID-shaped administration targets.
+ IF selected.representation='LEGACY' AND selected.principal_id=principal
+  AND 'urn:openpc:platform:participant-provisioning'=ANY(resources)
+  AND resources<@selected.resource_ids AND action=ANY(selected.action_intent_ids)
+  AND target ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+  AND EXISTS(SELECT 1 FROM control.platform_initial_installation i
+   JOIN control.platform_initial_operator o ON o.installation_id=i.installation_id AND o.participant_id=i.participant_id
+    AND o.principal_id=principal AND o.state='ENROLLED'
+   WHERE i.state='ACTIVE' AND i.platform_context_id=selected.platform_context_id
+    AND i.participant_id=participant AND selected.platform_authority_epoch=1)
+ THEN RETURN true; END IF;
+ -- A confirmed initial Participant administrator can use only the named
+ -- Participant administration scope from its own direct bootstrap grant.
+ IF selected.representation='LEGACY' AND selected.principal_id=principal
+  AND ('urn:openpc:participant:'||participant::text||':administration')=ANY(resources)
+  AND resources<@selected.resource_ids AND action=ANY(selected.action_intent_ids)
+  AND cardinality(selected.runtime_capability_ids)=0 AND selected.onward_delegation_depth=0
+  AND target ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+  AND openpc.matches_participant(participant)
+  AND EXISTS (SELECT 1 FROM control.participant_bootstrap_custody custody
+   JOIN control.participant_bootstrap_invitee invitee ON invitee.participant_id=custody.participant_id AND invitee.mandate_id=custody.mandate_id
+   JOIN control.session session ON session.participant_id=invitee.participant_id AND session.principal_id=invitee.membership_id
+   WHERE custody.participant_id=participant AND custody.mandate_id=selected.bootstrap_mandate_id AND custody.state='ACCEPTED'
+    AND invitee.membership_id=principal AND invitee.state='ACTIVE' AND session.session_id=authenticated_session
+    AND session.state='ACTIVE' AND ((session.context_mode='PARTICIPANT' AND openpc.matches_privacy(session.privacy_domain_id))
+      OR (session.context_mode='PLATFORM' AND session.privacy_domain_id IS NULL
+        AND action IN ('ACT-IDENTITY_CREATE_SESSION-V1','ACT-IDENTITY_DELETE_SESSION-V1','ACT-IDENTITY_UPDATE_STEP_UP-V1')
+        AND target IN (participant::text,session.session_id::text))))
+ THEN RETURN true; END IF;
  IF selected.representation<>'RECOVERY_V1' THEN
   RETURN openpc.administration_resource_permits(resources,target,action,participant,principal,authenticated_session);
  END IF;

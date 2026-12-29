@@ -216,6 +216,7 @@ describe('participant mutation candidate boundary', () => {
         return {
           ...proposal,
           ...input,
+          assignmentEpoch: proposal.assignmentRowVersion,
           checkerPrincipalId: ids.checker,
           signerCredentialId: ids.credential,
           evidenceCbor: Buffer.from('approval'),
@@ -448,6 +449,7 @@ describe('participant mutation candidate boundary', () => {
           principalEpoch: '2',
           assignmentId: ids.assignment,
           assignmentRowVersion: '5',
+          assignmentEpoch: proposal.assignmentRowVersion,
           authorityEnvelopeId: ids.envelope,
           authorityEpoch: '3',
           delegationEpoch: '6',

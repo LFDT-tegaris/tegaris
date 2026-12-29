@@ -54,7 +54,7 @@ export const identityRuntimeAuthoritySets = control
         columns: [t.participantId, t.privacyDomainId],
         foreignColumns: [privacyDomains.participantId, privacyDomains.privacyDomainId],
       }),
-      check('identity_runtime_authority_set_domain_ck', sql`${t.domainCode} in (4,6,7,9)`),
+      check('identity_runtime_authority_set_domain_ck', sql`${t.domainCode} in (3,4,6,7,9)`),
       participantIsolationPolicy(t.participantId),
       privacyDomainIsolationPolicy(t.participantId, t.privacyDomainId),
     ],
@@ -124,6 +124,7 @@ export const identityRuntimeSnapshots = control
       profilePayload: bytea('profile_payload').notNull(),
       profileCose: bytea('profile_cose').notNull(),
       profileDigest: bytea('profile_digest').notNull(),
+      profileRegistryDigest: bytea('profile_registry_digest'),
       issuedAtNs: u64('issued_at_ns').notNull(),
       expiresAtNs: u64('expires_at_ns').notNull(),
       actorCount: smallint('actor_count').notNull(),
@@ -156,12 +157,49 @@ export const identityRuntimeSnapshots = control
         sql`octet_length(${t.manifestDigest})=32 and octet_length(${t.profileDigest})=32 and octet_length(${t.sourceStateDigest})=32`,
       ),
       check(
+        'identity_runtime_profile_registry_ck',
+        sql`${t.profileRegistryDigest} is null or octet_length(${t.profileRegistryDigest})=32`,
+      ),
+      check(
         'identity_runtime_snapshot_time_ck',
         sql`${t.issuedAtNs}>=0 and ${t.expiresAtNs}>${t.issuedAtNs} and ${t.expiresAtNs}<=18446744073709551615`,
       ),
       check(
         'identity_runtime_snapshot_count_ck',
         sql`${t.actorCount} between 1 and 8192 and ${t.shardCount} between 1 and 256`,
+      ),
+      participantIsolationPolicy(t.participantId),
+      privacyDomainIsolationPolicy(t.participantId, t.privacyDomainId),
+    ],
+  )
+  .enableRLS();
+
+/** Exact signed definitions for mixed actors. Inline legacy evidence is retained. */
+export const identityRuntimeSnapshotProfiles = control
+  .table(
+    'identity_runtime_snapshot_profile',
+    {
+      participantId: uuid('participant_id').notNull(),
+      privacyDomainId: uuid('privacy_domain_id').notNull(),
+      snapshotId: uuid('snapshot_id').notNull(),
+      profileDigest: bytea('profile_digest').notNull(),
+      profilePayload: bytea('profile_payload').notNull(),
+      profileCose: bytea('profile_cose').notNull(),
+    },
+    (t) => [
+      primaryKey({ name: 'identity_runtime_profile_pk', columns: [t.snapshotId, t.profileDigest] }),
+      foreignKey({
+        name: 'identity_runtime_profile_snapshot_fk',
+        columns: [t.participantId, t.privacyDomainId, t.snapshotId],
+        foreignColumns: [
+          identityRuntimeSnapshots.participantId,
+          identityRuntimeSnapshots.privacyDomainId,
+          identityRuntimeSnapshots.snapshotId,
+        ],
+      }),
+      check(
+        'identity_runtime_profile_bytes_ck',
+        sql`octet_length(${t.profileDigest})=32 and octet_length(${t.profilePayload}) between 1 and 32768 and octet_length(${t.profileCose}) between 1 and 32768`,
       ),
       participantIsolationPolicy(t.participantId),
       privacyDomainIsolationPolicy(t.participantId, t.privacyDomainId),

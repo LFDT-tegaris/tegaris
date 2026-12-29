@@ -1,0 +1,307 @@
+{
+  "$schema": "../module-manifest.schema.json",
+  "apiVersion": "openpc.io/module-manifest/v1",
+  "capabilities": {
+    "crossCuttingRequirements": [
+      "XCAP-AUTHORITY-INTERSECTION",
+      "XCAP-TERMINAL-DENIAL",
+      "XCAP-EXACT-COMPATIBILITY",
+      "XCAP-LOCAL-FACT-ADMISSION",
+      "XCAP-CLAIM-CEILINGS",
+      "XCAP-MIGRATION",
+      "XCAP-OBSERVABILITY",
+      "XCAP-SECURITY-PRIVACY",
+      "XCAP-CONFORMANCE",
+      "XCAP-PORTABILITY",
+      "XCAP-MODULE-GOVERNANCE"
+    ],
+    "provided": [
+      {
+        "capabilityId": "urn:openpc:module-capability:pc-privacy-explorer",
+        "providerModuleId": "pc.privacy-explorer",
+        "traceSetId": "TS-MOD-MANIFEST",
+        "version": "1.0.0"
+      }
+    ],
+    "required": [
+      {
+        "capabilityId": "urn:openpc:module-capability:pc-external-decision-facts",
+        "providerModuleId": "pc.external-decision-facts",
+        "traceSetId": "TS-MOD-DEPENDENCY",
+        "version": "1.0.0"
+      },
+      {
+        "capabilityId": "urn:openpc:module-capability:pc-policy-selective-disclosure",
+        "providerModuleId": "pc.policy.selective-disclosure",
+        "traceSetId": "TS-MOD-DEPENDENCY",
+        "version": "1.0.0"
+      },
+      {
+        "capabilityId": "urn:openpc:module-capability:pc-runtime",
+        "providerModuleId": "pc.runtime",
+        "traceSetId": "TS-MOD-DEPENDENCY",
+        "version": "1.0.0"
+      }
+    ]
+  },
+  "certification": {
+    "executionState": "SPECIFIED_NOT_IMPLEMENTED",
+    "requestedLevel": "GOVERNED",
+    "targetProfiles": [
+      "local",
+      "development",
+      "test",
+      "staging",
+      "production"
+    ],
+    "traceSetId": "TS-MOD-MANIFEST"
+  },
+  "claimCeilingIds": [
+    "CC-GLOBAL-AUTHORITY-TRUTH",
+    "CC-EXACT-COMPATIBILITY-PROFILE",
+    "CC-ADMITTED-LOCAL-FACT-SOURCE-NEUTRAL",
+    "CC-PC-SEPARATE-PRODUCT-INTEGRATION",
+    "CC-NUMERIC-SLA-CERTIFICATION",
+    "CC-ACCESSIBILITY-RESPONSIVE-EXPLAINABILITY"
+  ],
+  "compatibility": {
+    "controlApi": "1.0.0",
+    "freezeId": "C03-ARCHITECTURE-SHARED-PRIMITIVES-FREEZE-20260824-01",
+    "guardPlan": "1.0.0",
+    "manifestSchemaDigest": "sha256:21652374923edec1a2b71f444c40540105dea49256189d678075e1bd2bcaa043",
+    "matchingRule": "EXACT_VERSION_AND_DIGEST",
+    "runtimeCapsule": "1.0.0",
+    "semanticKernel": "1.0.0",
+    "stackLockDigest": "sha256:11c0a9c1f86bb5f6840850030a9c930c3ace58fde02dab814552965d29a40ac1",
+    "stackLockId": "OPENPC-STACK-LOCK-C03-20260824-01",
+    "uiShell": "1.0.0"
+  },
+  "configuration": {
+    "emptyReason": "NO_C03_MODULE_SPECIFIC_CONFIGURATION_KEY_ASSIGNED",
+    "fields": [],
+    "inlineSecrets": "FORBIDDEN",
+    "schemaId": "urn:openpc:schema:module-config:pc-privacy-explorer:v1",
+    "schemaVersion": "1.0.0",
+    "traceSetId": "TS-MOD-OPERATIONS",
+    "unknownKeys": "REJECT"
+  },
+  "conflicts": {
+    "declaredEmpty": true,
+    "moduleIds": [],
+    "traceSetId": "TS-MOD-DEPENDENCY"
+  },
+  "conformance": {
+    "negativeTestIds": [
+      "C04-MODULE-PC-PRIVACY-EXPLORER-REJECT-CYCLE",
+      "C04-MODULE-PC-PRIVACY-EXPLORER-REJECT-MISSING_DEPENDENCY",
+      "C04-MODULE-PC-PRIVACY-EXPLORER-REJECT-INCOMPATIBLE_VERSION",
+      "C04-MODULE-PC-PRIVACY-EXPLORER-REJECT-DIGEST_MISMATCH",
+      "C04-MODULE-PC-PRIVACY-EXPLORER-REJECT-CONFLICTING_PROVIDER",
+      "C04-MODULE-PC-PRIVACY-EXPLORER-REJECT-ACTIVE_DEPENDENT",
+      "C04-MODULE-PC-PRIVACY-EXPLORER-REJECT-UNCLOSED_DATA_CUSTODY",
+      "C04-MODULE-PC-PRIVACY-EXPLORER-REJECT-FUTURE_HOST_AS_R1"
+    ],
+    "requiredTestIds": [
+      "C04-MODULE-PC-PRIVACY-EXPLORER-POSITIVE",
+      "C04-MODULE-PC-PRIVACY-EXPLORER-NEGATIVE",
+      "C04-MODULE-PC-PRIVACY-EXPLORER-UNKNOWN",
+      "C04-MODULE-PC-PRIVACY-EXPLORER-STALE",
+      "C04-MODULE-PC-PRIVACY-EXPLORER-UNAVAILABLE",
+      "C04-MODULE-PC-PRIVACY-EXPLORER-TAMPERED",
+      "C04-MODULE-PC-PRIVACY-EXPLORER-PARTIAL",
+      "C04-MODULE-PC-PRIVACY-EXPLORER-CONFLICT",
+      "C04-MODULE-PC-PRIVACY-EXPLORER-REORG",
+      "C04-MODULE-PC-PRIVACY-EXPLORER-REPLAY",
+      "C04-MODULE-PC-PRIVACY-EXPLORER-ROLLBACK",
+      "C04-MODULE-PC-PRIVACY-EXPLORER-RECOVERY",
+      "C04-MODULE-PC-PRIVACY-EXPLORER-RETIREMENT",
+      "C04-MODULE-PC-PRIVACY-EXPLORER-UNINSTALL"
+    ],
+    "traceSetId": "TS-MOD-OPERATIONS"
+  },
+  "dataOwnership": {
+    "crossModuleWrite": "FORBIDDEN",
+    "namespace": "urn:openpc:module-data:pc-privacy-explorer",
+    "physicalStoreIdsOwned": [],
+    "physicalStoreOwnerRule": "C03_LOGICAL_SERVICE_OWNERSHIP_UNCHANGED",
+    "retentionRule": "OWNER_TRANSACTION_AND_LEGAL_HOLD_BOUND",
+    "traceSetId": "TS-MOD-LIFECYCLE"
+  },
+  "dependencies": [
+    {
+      "capabilityId": "urn:openpc:module-capability:pc-external-decision-facts",
+      "providerModuleId": "pc.external-decision-facts",
+      "traceSetId": "TS-MOD-DEPENDENCY",
+      "version": "1.0.0",
+      "edgeId": "INSTALL-pc.external-decision-facts-BEFORE-pc.privacy-explorer",
+      "manifestDigest": "sha256:38d9c19c28f54772b5e1a7760ecbe414afc51f3527495305b4a1ac6e252cb99d",
+      "moduleId": "pc.external-decision-facts"
+    },
+    {
+      "capabilityId": "urn:openpc:module-capability:pc-policy-selective-disclosure",
+      "providerModuleId": "pc.policy.selective-disclosure",
+      "traceSetId": "TS-MOD-DEPENDENCY",
+      "version": "1.0.0",
+      "edgeId": "INSTALL-pc.policy.selective-disclosure-BEFORE-pc.privacy-explorer",
+      "manifestDigest": "sha256:6f7797af2ee2a5b0c98e0ab944d04a3e42c01830ce5d780f5a44a676de1f32f1",
+      "moduleId": "pc.policy.selective-disclosure"
+    },
+    {
+      "capabilityId": "urn:openpc:module-capability:pc-runtime",
+      "providerModuleId": "pc.runtime",
+      "traceSetId": "TS-MOD-DEPENDENCY",
+      "version": "1.0.0",
+      "edgeId": "INSTALL-pc.runtime-BEFORE-pc.privacy-explorer",
+      "manifestDigest": "sha256:a3176fd00ff2eb34639e789eacb1210cd17d7e609fe04a69074c61700303bde5",
+      "moduleId": "pc.runtime"
+    }
+  ],
+  "deployment": {
+    "boundaryIds": [],
+    "declaredExecutionHostIds": [
+      "DU-PC-COMPILER",
+      "DU-PC-CONTROL",
+      "DU-PC-RUNTIME"
+    ],
+    "futureOnlyExecutionHostIds": [],
+    "r1AdmittedExecutionHostIds": [
+      "DU-PC-COMPILER",
+      "DU-PC-CONTROL",
+      "DU-PC-RUNTIME"
+    ],
+    "traceSetId": "TS-MOD-MANIFEST"
+  },
+  "events": [
+    {
+      "id": "MOD-EVT-LIFECYCLE-REQUESTED",
+      "schemaVersion": "1.0",
+      "traceSetId": "TS-MOD-LIFECYCLE",
+      "type": "openpc.module.lifecycle.requested.v1"
+    },
+    {
+      "id": "MOD-EVT-STATE-CHANGED",
+      "schemaVersion": "1.0",
+      "traceSetId": "TS-MOD-LIFECYCLE",
+      "type": "openpc.module.state.changed.v1"
+    },
+    {
+      "id": "MOD-EVT-ADMISSION-REJECTED",
+      "schemaVersion": "1.0",
+      "traceSetId": "TS-MOD-DEPENDENCY",
+      "type": "openpc.module.admission.rejected.v1"
+    }
+  ],
+  "kind": "OpenPCModule",
+  "lifecycle": {
+    "dataDisposition": "ENUMERATE_EXPORT_ARCHIVE_HOLD_DELETE_OR_CRYPTO_ERASE",
+    "migrationProfiles": [
+      "MIG-GREENFIELD-V1",
+      "MIG-PREDECESSOR-V1"
+    ],
+    "operations": [
+      {
+        "actionIntentId": "ACT-MODULE_CREATE_INSTALL-V1",
+        "id": "MOD-OP-INSTALL",
+        "traceSetId": "TS-MOD-LIFECYCLE"
+      },
+      {
+        "actionIntentId": "ACT-MODULE_ACTIVATE_RESOURCE-V1",
+        "id": "MOD-OP-ENABLE",
+        "traceSetId": "TS-MOD-LIFECYCLE"
+      },
+      {
+        "actionIntentId": "ACT-MODULES_UPDATE_RESOURCE-V1",
+        "id": "MOD-OP-DISABLE",
+        "traceSetId": "TS-MOD-LIFECYCLE"
+      },
+      {
+        "actionIntentId": "ACT-MODULES_UPDATE_RESOURCE-V1",
+        "id": "MOD-OP-UPGRADE",
+        "traceSetId": "TS-MOD-LIFECYCLE"
+      },
+      {
+        "actionIntentId": "ACT-MODULES_UPDATE_RESOURCE-V1",
+        "id": "MOD-OP-DOWNGRADE",
+        "traceSetId": "TS-MOD-LIFECYCLE"
+      },
+      {
+        "actionIntentId": "ACT-MODULES_UPDATE_RESOURCE-V1",
+        "id": "MOD-OP-ROLLBACK",
+        "traceSetId": "TS-MOD-LIFECYCLE"
+      },
+      {
+        "actionIntentId": "ACT-MODULE_UNINSTALL_RESOURCE-V1",
+        "id": "MOD-OP-UNINSTALL",
+        "traceSetId": "TS-MOD-LIFECYCLE"
+      }
+    ],
+    "traceSetId": "TS-MOD-LIFECYCLE"
+  },
+  "metadata": {
+    "description": "Enable OpenPC-controlled private Explorer sign-in and reads for a participant.",
+    "displayName": "Privacy Explorer",
+    "id": "pc.privacy-explorer",
+    "immutableAfterRelease": true,
+    "license": "Apache-2.0",
+    "moduleType": "BASE",
+    "riskTier": "HIGH",
+    "version": "1.0.0"
+  },
+  "observability": {
+    "authoritative": false,
+    "privacy": "NO_SECRET_OR_DENIED_RESOURCE_DISCLOSURE",
+    "signals": [
+      {
+        "id": "module_lifecycle_total",
+        "traceSetId": "TS-MOD-OPERATIONS"
+      },
+      {
+        "id": "module_admission_failures_total",
+        "traceSetId": "TS-MOD-OPERATIONS"
+      },
+      {
+        "id": "module_operation_duration_seconds",
+        "traceSetId": "TS-MOD-OPERATIONS"
+      }
+    ],
+    "traceSetId": "TS-MOD-OPERATIONS"
+  },
+  "policyContract": {
+    "compositionMode": "TYPED_DETERMINISTIC_INTERSECTION",
+    "priorityRule": "CONSTRAINED_WITHIN_NON_TERMINAL_PEERS_ONLY",
+    "simulatorParity": "SAME_EVALUATOR_AND_IMMUTABLE_INPUTS",
+    "terminalBounds": "PLATFORM_PARTICIPANT_DELEGATION_SCOPE_EPOCH_PRIVACY_DENIAL",
+    "traceSetId": "TS-MOD-POLICY"
+  },
+  "scope": {
+    "futureComponentsExcluded": [],
+    "nonLeakage": "EXISTENCE_AND_PAYLOAD_SEPARATE",
+    "r1Disposition": "R1",
+    "terminalDenial": "MONOTONIC_TERMINAL"
+  },
+  "secretAbsenceReason": "NO_SECRET_VALUE_OR_REFERENCE_EMBEDDED_IN_SPECIFICATION_MANIFEST",
+  "secrets": [],
+  "services": {
+    "absenceReason": "NO_C03_MODULE_TO_LOGICAL_SERVICE_OWNERSHIP_EDGE",
+    "logicalServiceIdsOwned": [],
+    "traceSetId": "TS-MOD-MANIFEST"
+  },
+  "supplyChain": {
+    "artifactDigest": null,
+    "buildReceiptId": null,
+    "provenanceDigest": null,
+    "releaseEvidenceState": "SPECIFIED_NOT_BUILT",
+    "requiredBeforeAdmission": true,
+    "sbomDigest": null,
+    "signature": null,
+    "traceSetId": "TS-MOD-MANIFEST"
+  },
+  "traceSetId": "TS-MOD-MANIFEST",
+  "ui": {
+    "absenceReason": "NO_C03_UI_CONTRIBUTION_OWNERSHIP_ASSIGNED",
+    "contributions": [],
+    "directBackendAccess": "FORBIDDEN",
+    "remoteCode": "FORBIDDEN",
+    "traceSetId": "TS-MOD-MANIFEST"
+  }
+}

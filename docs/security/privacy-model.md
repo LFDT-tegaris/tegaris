@@ -27,7 +27,7 @@ Use at least two independent organizations in an integration test. Test the same
 
 Isolation includes list results, search, resource details, exports, events, error responses and recovery/status paths. A denied object lookup should not reveal protected existence through a different title, timing-dependent message or broader collection query.
 
-Changing the selected organization in the browser must not retain data or pending actions from the previous context. Client-side state cleanup supports usability; server-side authorization remains the enforcement boundary.
+Changing the selected organization in the browser must not retain data or pending actions from the previous context. Client-side state cleanup supports usability. Server-side authorization remains the enforcement boundary.
 
 ## Policy lifecycle and independent review
 
@@ -41,7 +41,33 @@ Step-up authentication must be tied to the operation and lifetime defined by its
 
 Where a decision depends on external or indexed observations, identify the source, observation time, required freshness, chain reference and applicable finality assumptions. Define what the application does if any prerequisite is unavailable.
 
-Test reorganization and replay cases where relevant to the selected feature. A previously observed event may no longer be valid for a later decision. Reconnection must resume from the supported durable position and reauthorize access; it must not turn a prior subscription into permanent visibility.
+Test reorganization and replay cases where relevant to the selected feature. A previously observed event may no longer be valid for a later decision. Reconnection must resume from the supported durable position and reauthorize access. It must not turn a prior subscription into permanent visibility.
+
+## Who can see a transaction?
+
+Consider a protected submission by A that names only B in `privateFor`.
+The [submission schema](../../schemas/json/ptv-signed-submission.schema.json)
+describes the additional proxy parameter. The provider receives the signed
+transaction. The audience is recorded separately.
+
+| Caller                 | Recorded audience | Requirement for a later read                         |
+| ---------------------- | ----------------- | ---------------------------------------------------- |
+| A, the sender          | Yes               | Current permission for the requested disclosure      |
+| B, the named recipient | Yes               | Current permission for the requested disclosure      |
+| C, an unrelated viewer | No                | A Viewer role alone cannot add C to this transaction |
+
+An empty or omitted audience selects the sender alone. A destination address
+does not automatically grant visibility. Removing B’s current Viewer permission
+can deny a historical read without rewriting the original audience. Transaction
+details and receipts have distinct RPC rules. A Writer assignment alone does
+not give the sender Viewer rights.
+
+## Logs
+
+Historical log queries and live subscriptions require their own Event
+permissions. Seeing a log within an authorized receipt does not grant a
+standalone log query or subscription. Keep raw payloads, wallet associations
+and subscription results out of public reports.
 
 ## Failure and recovery behavior
 
@@ -64,7 +90,7 @@ Exclude passwords, authorization codes, session cookies, private keys and confid
 
 ## Map the deployed data path
 
-Review the topology used by the application, including paths outside the console. A useful starting point is:
+Review the topology used by the application, including paths outside the console. Use this checklist to document the paths.
 
 ```mermaid
 flowchart LR
@@ -80,7 +106,7 @@ Adapt this diagram to the selected deployment. Identify the owner, authenticatio
 
 Check where the full request and unfiltered result can be observed. Include the application, browser or service traces, runtime, RPC provider, node operators, indexing systems, log collectors and exported evidence. Filtering the response sent to an application does not remove information already available to a provider or a network participant.
 
-Inventory alternative access to the same information: direct RPC listeners, explorer endpoints, subscriptions, exports, debug interfaces, backups and replicated chain state. Restricting the console alone cannot protect these paths. Where underlying data remains readable, document that limit explicitly and assess whether the institution needs a separate confidentiality mechanism.
+Inventory alternative access to the same information through direct RPC listeners, explorer endpoints, subscriptions, exports, debug interfaces, backups and replicated chain state. Restricting the console alone cannot protect these paths. Where underlying data remains readable, document that limit explicitly and assess whether the institution needs a separate confidentiality mechanism.
 
 ## Prepare a disclosure test matrix
 
@@ -88,26 +114,26 @@ Use synthetic records with distinct values so that an unexpected field or anothe
 
 | Case                                       | Setup                                                                                                   | Evidence to inspect                                                                                                                |
 | ------------------------------------------ | ------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| Authorized read                            | The admitted application has the required scope and the selected policy permits the request.            | The returned record and fields match the declared projection; the result belongs to the selected network and contract binding.     |
+| Authorized read                            | The admitted application has the required scope and the selected policy permits the request.            | The returned record and fields match the declared projection. The result belongs to the selected network and contract binding.     |
 | Same organization, insufficient permission | Another admitted actor in the same organization lacks the required operation or disclosure grant.       | No protected result or unintended effect is returned. Membership alone does not substitute for the missing grant.                  |
 | Different organization                     | An independently authenticated application requests the same resource using its own legitimate context. | Lists, details, subscriptions and errors preserve the expected organization boundary.                                              |
-| Changed selection                          | The user changes organization, privacy domain or network while earlier requests are still pending.      | Earlier results and pending actions do not appear under the new selection; late responses cannot restore the prior context's data. |
+| Changed selection                          | The user changes organization, privacy domain or network while earlier requests are still pending.      | Earlier results and pending actions do not appear under the new selection. Late responses cannot restore the prior context's data. |
 | Expired credential                         | A previously admitted credential has passed its validity limit.                                         | The request fails at the expected identity boundary without application execution.                                                 |
-| Revoked grant with a valid credential      | Keep the credential valid and revoke the relevant permission through the supported owner.               | A fresh request is rejected because of the grant's state; expiry or a transport failure is not the reason for rejection.           |
+| Revoked grant with a valid credential      | Keep the credential valid and revoke the relevant permission through the supported owner.               | A fresh request is rejected because of the grant's state. Expiry or a transport failure is not the reason for rejection.           |
 | Unavailable policy prerequisite            | Make one required observation unavailable in the controlled test.                                       | The application receives the contract's constrained failure result rather than a broader response or an assumed permission.        |
 | Reconnect or replay                        | Reconnect a subscription or reconcile a request using its original supported identity.                  | Current authorization is evaluated and durable position/outcome is preserved without duplicate execution or expanded disclosure.   |
 
-Use the endpoint's actual error contract when writing assertions. A `403`, timeout or empty result does not by itself prove the intended boundary: confirm the request reached the relevant owner with otherwise valid prerequisites. For a denied write, inspect the authoritative operation and affected resource to establish that no unauthorized effect occurred.
+Use the endpoint's actual error contract when writing assertions. A `403`, timeout or empty result does not by itself prove the intended boundary. Confirm the request reached the relevant owner with otherwise valid prerequisites. For a denied write, inspect the authoritative operation and affected resource to establish that no unauthorized effect occurred.
 
 For field-level disclosure, compare the complete returned structure with the expected structure. Hiding a table column or suppressing a field in a screenshot does not establish that the API omitted it. Include nested values, arrays, associated receipts and error details in the comparison where they belong to the selected interface.
 
-For event-derived visibility, record the selected chain reference and finality rule. Test the supported behavior after a relevant reorganization or invalidation. A prior delivery is evidence of what the caller received at that time; it is not permanent authorization to read later events or revised records.
+For event-derived visibility, record the selected chain reference and finality rule. Test the supported behavior after a relevant reorganization or invalidation. A prior delivery is evidence of what the caller received at that time. It is not permanent authorization to read later events or revised records.
 
 ## Keep review evidence useful and proportionate
 
 Retain enough information to distinguish authentication, permission, policy evaluation, execution and disclosure outcomes. Use the operation's supported identifiers, correlation references and permitted diagnostics. Reconcile a lost response against the original durable operation before submitting another intent.
 
-Keep exact expected and observed synthetic outputs with the test. A successful response, a valid signed record and the currently active runtime configuration establish different facts; record the observation needed by the application workflow. The [integration guide](../development/integration.md) explains workload authentication and application requests, while the [API reference](../reference/interfaces.md) explains operation status and contract locations.
+Keep exact expected and observed synthetic outputs with the test. A successful response, a valid signed record and the currently active runtime configuration establish different facts. Record the observation needed by the application workflow. The [integration guide](../development/integration.md) explains workload authentication and application requests, while the [API reference](../reference/interfaces.md) explains operation status and contract locations.
 
 Store sensitive assessment evidence under institutional access and retention controls. Public issues and contribution discussions should contain a minimal synthetic reproduction, the affected revision and the boundary that failed. Do not attach production records, private network details, reusable credentials or unredacted exports to demonstrate a defect.
 

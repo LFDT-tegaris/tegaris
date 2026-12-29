@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import { readClosedPlatformApprovalSource } from './platform-recovery-closed-approval.js';
 import type { PoolClient } from 'pg';
 import {
   platformAdministrationRecoveryEnrollment,
@@ -14,7 +13,6 @@ import {
   PlatformRecoveryError,
   assertPlatformRecoverySource,
   platformRecoverySourceCeiling,
-  type PlatformRecoverySource,
 } from '../domain/platform-recovery-policy.js';
 import { localRootExpiryRecoveryReceiptView } from '../contracts/local-root-expiry-recovery.js';
 import { readCurrentPlatformScope } from './platform-envelope-scope.js';
@@ -22,10 +20,10 @@ import type { RecoveryCustodyEnrollment } from '../domain/platform-recovery-cere
 import { discoveryCertificateRecoveryEnrollment } from '../contracts/discovery-certificate-recovery.js';
 import { readDiscoveryCertificateRecoverySource } from './discovery-certificate-recovery-source.js';
 import { readCompletedRootExpiryRecoverySource } from './root-expiry-recovery-command.js';
+import { readCurrentPlatformRecoveryRootAncestry } from './root-expiry-recovery-ancestry.js';
 import {
   readPendingPlatformRecoveryContinuation,
   readPendingPlatformRecoveryExpiry,
-  readUneffectedPlatformRecoveryPredecessor,
 } from './platform-recovery-continuation.js';
 import type { IdentityRuntimeAssertionVerifier } from '../domain/identity-kernel.js';
 
@@ -325,24 +323,54 @@ export async function readRootExpiryPlatformAdministration<
     usable: v.usable,
     grantable: v.grantable,
   }));
-  const rootExpiryPendingBridge: PlatformRecoverySource['rootExpiryPendingBridge'] =
-    receipt.enrollment.schemaVersion === 2 && latestResult
-      ? {
-          pending: receipt.enrollment.pending,
-          rootEpoch: latestResult.rootEpoch,
-          rootRevision: latestResult.rootRevision,
-          rootDigest: latestResult.rootDigest,
-          receipt: {
-            recoveryId: enrollment.source.recoveryId,
-            enrollmentId: enrollment.source.enrollmentId,
-            activationOperationId: enrollment.source.activationOperationId,
-            receiptDigest: enrollment.source.receiptDigest,
+  const ancestryBridge =
+    receipt.enrollment.schemaVersion === 3
+      ? await readCurrentPlatformRecoveryRootAncestry(
+          client,
+          {
+            participantId: enrollment.participantId,
+            privacyDomainId: enrollment.privacyDomainId,
+            platformContextId: enrollment.platformContextId,
+            installationDigest: receipt.enrollment.installationDigest,
+            installationEnvironmentId: receipt.enrollment.installationEnvironmentId,
           },
-        }
+          receipt.enrollment.pending,
+          verifier,
+        )
       : undefined;
+  if (
+    ancestryBridge &&
+    canonicalAuthorizationDigest(
+      references.slice(0, ancestryBridge.rootAncestry.receipts.length).map((link) => ({
+        enrollmentId: link.enrollmentId,
+        recoveryId: link.recoveryId,
+        activationOperationId: link.activationOperationId,
+        receiptDigest: link.receiptDigest,
+      })),
+    ) !==
+      canonicalAuthorizationDigest(
+        [...ancestryBridge.rootAncestry.receipts].reverse().map((link) => ({
+          enrollmentId: link.enrollmentId,
+          recoveryId: link.recoveryId,
+          activationOperationId: link.activationOperationId,
+          receiptDigest: link.receiptDigest,
+        })),
+      )
+  )
+    throw deny();
   const source = {
     root,
-    ...(rootExpiryPendingBridge ? { rootExpiryPendingBridge } : {}),
+    ...(ancestryBridge ? { rootExpiryPendingBridge: ancestryBridge } : {}),
+    ...(receipt.enrollment.schemaVersion === 2 && latestResult
+      ? {
+          rootExpiryPendingBridge: {
+            pending: receipt.enrollment.pending,
+            rootEpoch: latestResult.rootEpoch,
+            rootRevision: latestResult.rootRevision,
+            rootDigest: latestResult.rootDigest,
+          },
+        }
+      : {}),
     ...state.rows[0],
     now: new Date(state.rows[0].now),
     rootDigest: root.platformAuthorityDigest,
@@ -522,11 +550,10 @@ export async function enrollPlatformRecovery(
       assurance: enrollment.assurance,
     };
   }
-  const recovered =
+  const source =
     enrollment.schemaVersion !== 1
       ? await readRootExpiryPlatformAdministration(client, enrollment, options.verifier)
-      : undefined;
-  const source = recovered ?? (await readExpiredPlatformAdministration(client, enrollment));
+      : await readExpiredPlatformAdministration(client, enrollment);
   assertPlatformRecoverySource({
     ...source,
     enrollment,
@@ -538,22 +565,11 @@ export async function enrollPlatformRecovery(
   });
   if (enrollment.schemaVersion === 4) {
     await readPendingPlatformRecoveryExpiry(client, enrollment, options.verifier);
-    if (enrollment.source.closedApproval)
-      await readClosedPlatformApprovalSource(client, enrollment, options.verifier);
     if (source.pendingReplacementId !== enrollment.source.pendingExpiry.preparation.replacementId)
       throw deny();
   } else if (enrollment.schemaVersion === 3) {
     await readPendingPlatformRecoveryContinuation(client, enrollment, options.verifier);
     if (source.pendingReplacementId !== enrollment.source.continuation.replacementId) throw deny();
-  } else if (enrollment.schemaVersion === 2 && enrollment.uneffectedPredecessor) {
-    await readUneffectedPlatformRecoveryPredecessor(
-      client,
-      enrollment,
-      options.verifier,
-      recovered?.rootExpiryPendingBridge,
-    );
-    if (source.pendingReplacementId !== enrollment.uneffectedPredecessor.replacementId)
-      throw deny();
   } else if (source.pendingReplacementId !== null) throw deny();
   await assertPlatformRecoverySigners(client, enrollment, options.localQaEnabled);
   return {

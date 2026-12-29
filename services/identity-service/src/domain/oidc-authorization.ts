@@ -1,4 +1,8 @@
 import {
+  configuredDurationMs,
+  runtimeTestTtlPolicy,
+} from '../../../../packages/security-kernel/src/test-ttl-policy.js';
+import {
   localQaExecutionTimeoutMs,
   localQaDurationMultiplier,
 } from '../../../../packages/security-kernel/src/local-qa-duration-profile.js';
@@ -12,7 +16,7 @@ export interface OidcClientConfiguration {
   readonly redirectUri: string;
 }
 export interface OidcAuthorization extends OidcClientConfiguration {
-  readonly durationProfile?: 'LOCAL_QA_10X';
+  readonly durationProfile?: 'LOCAL_QA_10X' | 'LOCAL_TEST';
   readonly expiresAt?: string;
   readonly transactionId: string;
   readonly state: string;
@@ -35,6 +39,7 @@ export interface OidcExchangeContext extends OidcClientConfiguration {
 export interface OidcRow {
   purpose: 'SESSION' | 'INVITATION';
   selected_participant_id: string | null;
+  expected_identity_digest: Buffer | null;
   transaction_id: string;
   state_digest: Buffer;
   nonce_digest: Buffer;
@@ -57,9 +62,12 @@ export async function persistOidcAuthorization(
   now: Date,
   purpose: OidcRow['purpose'],
   selectedParticipantId?: string,
+  expectedIdentityDigest?: string,
 ): Promise<OidcAuthorizationStart> {
   const transactionId = localOperationId();
-  const expiresAt = new Date(now.getTime() + localQaExecutionTimeoutMs(300_000));
+  const expiresAt = new Date(
+    now.getTime() + configuredDurationMs('oidcTransactionMs', localQaExecutionTimeoutMs(300_000)),
+  );
   const state = token(),
     nonce = token(),
     codeVerifier = token(),
@@ -68,8 +76,8 @@ export async function persistOidcAuthorization(
   await client.query(
     `insert into control.oidc_transaction
       (transaction_id,state_digest,nonce_digest,code_verifier_digest,browser_session_digest,
-       code_challenge,issuer,client_id,redirect_uri,expires_at,selected_participant_id,purpose)
-      values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+       code_challenge,issuer,client_id,redirect_uri,expires_at,selected_participant_id,purpose,expected_identity_digest)
+      values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
     [
       transactionId,
       sha(state),
@@ -83,6 +91,7 @@ export async function persistOidcAuthorization(
       expiresAt,
       selectedParticipantId ?? null,
       purpose,
+      expectedIdentityDigest ? Buffer.from(expectedIdentityDigest.slice(7), 'hex') : null,
     ],
   );
   return {
@@ -93,6 +102,7 @@ export async function persistOidcAuthorization(
       codeChallenge,
       ...configuration,
       expiresAt: expiresAt.toISOString(),
+      ...(runtimeTestTtlPolicy() ? { durationProfile: 'LOCAL_TEST' as const } : {}),
       ...(localQaDurationMultiplier(process.env) === 10
         ? { durationProfile: 'LOCAL_QA_10X' as const }
         : {}),

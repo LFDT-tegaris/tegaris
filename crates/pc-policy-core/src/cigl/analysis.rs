@@ -157,8 +157,9 @@ impl MethodAnalysisV1 {
     }
 }
 
-/// Index existing admitted policies, without inventing method authority. Only
-/// the root's exact tenant/workload/generation/chain environment participates.
+/// Index admitted methods by address and selector without granting access.
+/// Only configured policies matching the root's tenant, privacy domain,
+/// workload, generation, artifact, chain, network and genesis qualify.
 pub struct MethodAnalysisIndex<'a> {
     methods: BTreeMap<([u8; 20], [u8; 4]), Vec<&'a ValidatedInvocationPolicy>>,
 }

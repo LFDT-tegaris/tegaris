@@ -23,8 +23,8 @@ vi.mock('../../../participant-service/src/identity-envelope-rotation-consumer.js
 }));
 vi.mock('./identity-envelope-recovery-rotation-prepare.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./identity-envelope-recovery-rotation-prepare.js')>()),
-  resolveIdentityEnvelopeRecoveryRotationPhase: owner.publish,
-  resolveIdentityEnvelopeRecoveryDistributedDescriptor: owner.distributed,
+  publishIdentityEnvelopeRecoveryRotationPhase: owner.publish,
+  readIdentityEnvelopeRecoveryDistributedDescriptor: owner.distributed,
 }));
 beforeEach(() => vi.resetAllMocks());
 function row(trust: ReturnType<typeof identityEnvelopeEffectiveProofFixture>['trust']) {

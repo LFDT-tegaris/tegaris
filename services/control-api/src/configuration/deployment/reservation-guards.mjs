@@ -22,7 +22,7 @@ BEGIN
   OR NEW.sender_nonce IS NULL OR EXISTS(
    SELECT 1 FROM control.deployment_address_reservation held
    WHERE held.chain_id=NEW.chain_id AND held.genesis_digest=NEW.genesis_digest
-    AND held.sender_address=NEW.sender_address AND held.sender_nonce IS NULL AND held.state<>'EXPIRED') THEN
+    AND held.sender_address=NEW.sender_address AND held.sender_nonce IS NULL AND held.state NOT IN ('EXPIRED','CLOSED_NO_START')) THEN
   RAISE EXCEPTION 'PC-DATA-6004';
  END IF;
  RETURN NEW;
@@ -76,6 +76,14 @@ BEGIN
  ELSIF TG_OP='DELETE' THEN
   RAISE EXCEPTION 'PC-DATA-6004';
  ELSE
+  IF OLD.state='HANDOFF' AND NEW.state='CLOSED_NO_START' THEN
+   IF (to_jsonb(NEW)-'state') IS DISTINCT FROM (to_jsonb(OLD)-'state')
+    OR NOT EXISTS(SELECT 1 FROM control.deployment_result result WHERE result.command_id=OLD.command_id
+      AND result.participant_id=OLD.participant_id AND result.privacy_domain_id=OLD.privacy_domain_id
+      AND convert_from(result.signed_bytes,'UTF8')::jsonb->>'purpose'='openpc:deployment-no-start-closure:v1')
+   THEN RAISE EXCEPTION 'PC-DATA-6004'; END IF;
+   RETURN NEW;
+  END IF;
   IF (to_jsonb(NEW)-ARRAY['state','handoff_at','expired_at']) IS DISTINCT FROM
      (to_jsonb(OLD)-ARRAY['state','handoff_at','expired_at']) OR OLD.state<>'RESERVED' THEN
    RAISE EXCEPTION 'PC-DATA-6004';
@@ -99,7 +107,7 @@ CREATE TRIGGER deployment_address_reservation_guard BEFORE INSERT OR UPDATE OR D
 INSERT INTO control.deployment_address_claim
  (attempt_id,participant_id,privacy_domain_id,chain_id,genesis_digest,address,active)
  SELECT reservation.attempt_id,reservation.participant_id,reservation.privacy_domain_id,
-  reservation.chain_id,reservation.genesis_digest,claimed.address,reservation.state<>'EXPIRED'
+  reservation.chain_id,reservation.genesis_digest,claimed.address,reservation.state NOT IN ('EXPIRED','CLOSED_NO_START')
  FROM control.deployment_address_reservation reservation
  CROSS JOIN LATERAL unnest(ARRAY[reservation.contract_address,reservation.helper_address]) claimed(address)
  WHERE claimed.address IS NOT NULL AND reservation.predecessor_command_id IS NULL
@@ -118,7 +126,7 @@ BEGIN
    SELECT NEW.attempt_id,NEW.participant_id,NEW.privacy_domain_id,NEW.chain_id,NEW.genesis_digest,address,true
    FROM unnest(ARRAY[NEW.contract_address,NEW.helper_address]) claimed(address)
    WHERE address IS NOT NULL ORDER BY address;
- ELSIF NEW.state='EXPIRED' THEN
+ ELSIF NEW.state IN ('EXPIRED','CLOSED_NO_START') THEN
   UPDATE control.deployment_address_claim SET active=false
    WHERE attempt_id=NEW.attempt_id AND participant_id=NEW.participant_id AND privacy_domain_id=NEW.privacy_domain_id;
  END IF;

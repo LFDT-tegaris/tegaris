@@ -23,6 +23,7 @@ struct Fixture {
 fn configuration(source: &ConfiguredCiglSettings) -> ActiveInvocationConfigurationV1 {
     let payload = source.to_cbor().unwrap();
     ActiveInvocationConfigurationV1 {
+        participant_scope: None,
         workload_scope: None,
         visibility_resources: Vec::new(),
         schema_version: "1.0".into(),
@@ -39,7 +40,7 @@ fn configuration(source: &ConfiguredCiglSettings) -> ActiveInvocationConfigurati
             rpc_method: "eth_call".into(),
             request_class: RequestClass::Read,
             chain_id: "92870".into(),
-            network_id: "devnet".into(),
+            network_id: "watr-testnet".into(),
             genesis_digest: Digest::of("genesis"),
             contract_address: [1; 20],
             proxy_address: None,
@@ -126,7 +127,7 @@ async fn postgres_cigl_settings_source_requires_exact_public_provenance() {
             _ => {
                 changed.definition.scope = SettingsScope::Chain {
                     chain_id: "92870".into(),
-                    network_id: "devnet".into(),
+                    network_id: "watr-testnet".into(),
                     genesis_digest: format!("sha256:{}", Digest::of("genesis").as_str()),
                 }
             }
@@ -178,7 +179,7 @@ async fn postgres_cigl_settings_source_requires_exact_public_provenance() {
                 &source.participant_id,
                 &source.privacy_domain_id,
                 "92870",
-                "devnet",
+                "watr-testnet",
                 &Digest::of("genesis")
             )
             .unwrap(),
@@ -191,7 +192,7 @@ async fn postgres_cigl_settings_source_requires_exact_public_provenance() {
     chain.definition.mode = pc_policy_core::cigl::settings::GovernanceMode::Off;
     chain.definition.scope = SettingsScope::Chain {
         chain_id: "92870".into(),
-        network_id: "devnet".into(),
+        network_id: "watr-testnet".into(),
         genesis_digest: format!("sha256:{}", Digest::of("genesis").as_str()),
     };
     chain.definition_digest = chain.definition.digest().unwrap();
@@ -212,9 +213,9 @@ async fn postgres_cigl_settings_source_requires_exact_public_provenance() {
         )
         .unwrap();
         for (network, genesis, expected) in [
-            ("devnet", Digest::of("genesis"), &chain),
+            ("watr-testnet", Digest::of("genesis"), &chain),
             ("different network", Digest::of("genesis"), &source),
-            ("devnet", Digest::of("other genesis"), &source),
+            ("watr-testnet", Digest::of("other genesis"), &source),
         ] {
             assert_eq!(
                 installed

@@ -1,0 +1,27 @@
+{
+  "moduleId": "pc.privacy-explorer",
+  "version": "1.0.0",
+  "displayName": "Privacy Explorer",
+  "description": "Enable OpenPC-controlled private Explorer sign-in and reads for a participant.",
+  "requiredModuleIds": [
+    "pc.external-decision-facts",
+    "pc.policy.selective-disclosure",
+    "pc.runtime"
+  ],
+  "featureModuleIds": {
+    "contractMethods": [
+      "pc.policy.contract-method",
+      "pc.policy.argument-guard"
+    ],
+    "historicalEvents": [
+      "pc.policy.event-visibility"
+    ],
+    "dynamicEvents": [
+      "pc.policy.dynamic-event-visibility",
+      "pc.policy.dynamic-event-ordering"
+    ],
+    "namedTransactions": [
+      "pc.policy.ptv"
+    ]
+  }
+}

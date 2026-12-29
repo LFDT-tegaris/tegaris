@@ -1,3 +1,4 @@
+import { approvalResumeRequestSchema, approvalResumePurposeSchema } from '@openpc/security-kernel';
 import { createHash, createPublicKey } from 'node:crypto';
 import { z } from 'zod';
 import {
@@ -99,9 +100,7 @@ export const expiredDiscoveryCertificateRecoveryEnrollment = z
  * must authenticate every receipt and the original administrator rows. */
 export const rootExpiryDiscoveryCertificateRecoveryEnrollment = z
   .strictObject({
-    ...z
-      .strictObject(rootExpiryPlatformRecoveryEnrollment.shape)
-      .omit({ uneffectedPredecessor: true }).shape,
+    ...rootExpiryPlatformRecoveryEnrollment.shape,
     schema: z.literal('pc.identity.discovery-certificate-recovery-enrollment'),
     assurance: z.literal('LOCAL_QA_VIRTUAL_AUTHENTICATOR'),
     certificateRecovery: discoveryCertificateRecovery,
@@ -174,24 +173,11 @@ export type DiscoveryCertificateRecoveryIntent = z.infer<typeof discoveryCertifi
 export const discoveryApprovalResumeReason =
   'Resume the retained Discovery certificate rotation with fresh custody and independent approval.';
 
-export const discoveryApprovalResume = z.strictObject({
-  command: z.literal('RESUME'),
-  actionIntentId: z.literal('ACT-APPROVAL_REQUESTS_UPDATE_RESOURCE-V1'),
-  actionIntentDigest: digest,
-  expectedRevision: revision,
-  predecessorCandidateId: id,
-  expectedAttempt: z.string().regex(/^[1-9][0-9]*$/u),
-  candidateDigest: digest,
-  reason: z.string().min(1).max(1024),
-});
+// Compatibility exports retain the existing Discovery import surface. The
+// request contract is shared; Foundation renewal has its own owner eligibility.
+export const discoveryApprovalResume = approvalResumeRequestSchema;
 export type DiscoveryApprovalResume = z.infer<typeof discoveryApprovalResume>;
-export const discoveryApprovalResumePurpose = discoveryApprovalResume.extend({
-  approvalRequestId: z
-    .string()
-    .regex(
-      /^urn:openpc:resource:[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u,
-    ),
-});
+export const discoveryApprovalResumePurpose = approvalResumePurposeSchema;
 export type DiscoveryApprovalResumePurpose = z.infer<typeof discoveryApprovalResumePurpose>;
 
 export const discoveryCertificateRotationCandidateSchema = z.strictObject({

@@ -11,12 +11,8 @@ import {
 } from './platform-recovery-enrollment.js';
 import { readPendingPlatformRecoveryContinuation } from './platform-recovery-continuation.js';
 import { readPlatformRecoverySession } from './platform-recovery-proof.js';
-import {
-  createPlatformRecoveryCase,
-  readPlatformRecoveryCeremony,
-} from './platform-recovery-case.js';
+import { createPlatformRecoveryCase } from './platform-recovery-case.js';
 import { assertPlatformRecoveryRoles } from './platform-recovery-role.js';
-import { platformRecoveryLeaseActions } from '../domain/platform-recovery-lease.js';
 import { envelopeFixtureId as id } from '../../../../packages/security-kernel/src/identity-envelope/fixture.js';
 vi.mock('./platform-recovery-enrollment.js', () => ({
   readExpiredPlatformAdministration: vi.fn(),
@@ -28,10 +24,7 @@ vi.mock('./platform-recovery-continuation.js', () => ({
 }));
 vi.mock('./platform-recovery-proof.js', () => ({ readPlatformRecoverySession: vi.fn() }));
 vi.mock('./platform-recovery-role.js', () => ({ assertPlatformRecoveryRoles: vi.fn() }));
-beforeEach(() => {
-  vi.clearAllMocks();
-  vi.mocked(assertPlatformRecoveryRoles).mockReset();
-});
+beforeEach(() => vi.clearAllMocks());
 function fixture(failure?: string) {
   const { source, intent } = platformRecoveryFixture();
   vi.mocked(readExpiredPlatformAdministration).mockResolvedValue({
@@ -167,94 +160,6 @@ it('rejects business scope widening before proposal persistence', async () => {
   expect(v.writes).toHaveLength(0);
 });
 
-it.each(['CREATE', 'CEREMONY'] as const)(
-  'rejects a LOW-only submitted intent with valid source roles before %s effects',
-  async (phase) => {
-    const v = fixture();
-    const roles = v.intent.preparation.administrators.map((admin) => ({
-      roleId: `urn:openpc:role:${admin.roleId}`,
-      version: '1',
-      actions: [...platformRecoveryLeaseActions],
-    }));
-    for (const scope of [
-      v.source.root.grantable,
-      v.intent.preparation.successorScope,
-      ...v.intent.preparation.administrators.flatMap((admin) => [admin.usable, admin.grantable]),
-    ]) {
-      scope.administration.actionIntentIds = [...platformRecoveryLeaseActions];
-      scope.administration.riskClasses = ['HIGH', 'LOW'];
-    }
-    for (const [index, admin] of v.intent.preparation.administrators.entries()) {
-      admin.roleDigest = canonicalAuthorizationDigest({
-        domain: 'pc.identity.envelope-role-binding.v1',
-        participantId: v.source.enrollment.participantId,
-        role: roles[index],
-      });
-      Object.assign(v.source.originalAdministrators[index]!, structuredClone(admin));
-    }
-    const narrowed = structuredClone(v.intent);
-    narrowed.preparation.administrators[0]!.usable.administration.riskClasses = ['LOW'];
-    const realRoles = await vi.importActual<typeof import('./platform-recovery-role.js')>(
-      './platform-recovery-role.js',
-    );
-    vi.mocked(assertPlatformRecoveryRoles).mockImplementation(
-      realRoles.assertPlatformRecoveryRoles,
-    );
-    const baseQuery = (
-      v.client as unknown as { query: (sql: string, values: unknown[]) => Promise<unknown> }
-    ).query;
-    const query = vi.fn(async (sql: string, values: unknown[]) => {
-      if (sql.includes('control.action_intent')) {
-        const rows = platformRecoveryLeaseActions.map((action_intent_id) => ({
-          action_intent_id,
-          risk_class: action_intent_id === 'ACT-PARTICIPANT_ACTIVATE_CONTEXT-V1' ? 'HIGH' : 'LOW',
-        }));
-        return { rowCount: rows.length, rows };
-      }
-      if (sql.includes('from control.authority_role')) {
-        const index = v.intent.preparation.administrators.findIndex(
-          (admin) => admin.roleId === values[1],
-        );
-        return { rowCount: 1, rows: [{ role: roles[index] }] };
-      }
-      if (sql.startsWith('select intent,intent_digest,planned_record_ids,state'))
-        return {
-          rowCount: 1,
-          rows: [
-            {
-              intent: narrowed,
-              intent_digest: Buffer.from(canonicalAuthorizationDigest(narrowed).slice(7), 'hex'),
-              planned_record_ids: v.source.plannedRecordIds,
-              state: 'REQUESTED',
-            },
-          ],
-        };
-      return baseQuery(sql, values);
-    });
-    const client = { query } as never;
-    await expect(
-      phase === 'CREATE'
-        ? createPlatformRecoveryCase(
-            client,
-            v.actor,
-            v.source.enrollment.enrollmentId,
-            narrowed.preparation,
-            true,
-          )
-        : readPlatformRecoveryCeremony(
-            client,
-            v.actor,
-            v.source.enrollment.enrollmentId,
-            narrowed.recoveryId,
-            true,
-          ),
-    ).rejects.toThrow('Platform recovery unavailable');
-    expect(assertPlatformRecoveryRoles).toHaveBeenCalledTimes(2);
-    expect(v.writes).toHaveLength(0);
-    expect(query.mock.calls.every(([sql]) => sql.startsWith('select'))).toBe(true);
-  },
-);
-
 it('bounds configured QA custody by the persisted enrollment and never extends the input preparation', async () => {
   const v = fixture();
   const preparation = structuredClone(v.intent.preparation);
@@ -270,51 +175,6 @@ it('bounds configured QA custody by the persisted enrollment and never extends t
   expect(result.intent.lifetimes).toMatchObject({ profile: 'LOCAL_QA', leaseMs: 3600000 });
   expect(preparation).toEqual(v.intent.preparation);
 });
-
-it.each([
-  [0, 'usable'],
-  [0, 'grantable'],
-  [1, 'usable'],
-  [1, 'grantable'],
-] as const)(
-  'bounds a fresh case by administrator %s %s expiry after SOURCE and CREATE clocks differ',
-  async (index, dimension) => {
-    const v = fixture();
-    const preparedAt = v.source.now.getTime();
-    const rootUntil = (BigInt(preparedAt + 7_200_000) * 1_000_000n).toString();
-    v.source.enrollment.validFrom = new Date(preparedAt).toISOString();
-    v.source.enrollment.validUntil = new Date(preparedAt + 3_600_000).toISOString();
-    v.source.root.grantable.validUntilNs = rootUntil;
-    v.intent.preparation.successorScope.validUntilNs = rootUntil;
-    for (const administrator of v.intent.preparation.administrators) {
-      for (const scope of [administrator.usable, administrator.grantable]) {
-        scope.validFromNs = (BigInt(preparedAt + 60_000) * 1_000_000n).toString();
-        scope.validUntilNs = (BigInt(preparedAt + 3_600_000) * 1_000_000n).toString();
-      }
-    }
-    const expectedUntil = new Date(preparedAt + 3_599_000).toISOString();
-    v.intent.preparation.administrators[index]![dimension].validUntilNs = (
-      BigInt(Date.parse(expectedUntil)) * 1_000_000n
-    ).toString();
-    v.source.now.setTime(preparedAt + 3);
-    const preparation = structuredClone(v.intent.preparation);
-    const result = await createPlatformRecoveryCase(
-      v.client,
-      v.actor,
-      v.source.enrollment.enrollmentId,
-      preparation,
-      true,
-      { profile: 'LOCAL_QA', leaseMs: 3_600_000, administratorMs: 3_600_000 },
-    );
-    expect(result).toMatchObject({ state: 'DRAFT', authority: 'NONE' });
-    expect(result.intent.validUntil).toBe(expectedUntil);
-    expect(Date.parse(result.intent.validUntil) - Date.parse(result.intent.validFrom)).toBeLessThan(
-      3_600_000,
-    );
-    expect(preparation).toEqual(v.intent.preparation);
-    expect(v.writes).toHaveLength(1);
-  },
-);
 
 function continuationFixture() {
   const v = pendingPlatformRecoveryFixture();

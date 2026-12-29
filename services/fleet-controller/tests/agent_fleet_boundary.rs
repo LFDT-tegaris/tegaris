@@ -332,3 +332,126 @@ fn gate4_rollback_is_a_new_signed_generation_with_exact_predecessor() {
     );
     assert_eq!(agent.active_generation().unwrap().unwrap().2, 3);
 }
+
+#[path = "support/canonical_custody.rs"]
+mod canonical_preparation_fixture;
+
+#[test]
+fn canonical_live_preparation_requires_exact_original_bytes_after_interruption() {
+    use canonical_preparation_fixture::{CanonicalHarness, now_ns};
+    use openpc_fleet_controller::{
+        canonical_target::CanonicalTargetCoordinator, envoy_resources::ProtectedListenerConfig,
+    };
+    use openpc_runtime_agent::RuntimeWireSigner;
+    use std::sync::Arc;
+
+    struct OwnedDirectory(std::path::PathBuf);
+    impl Drop for OwnedDirectory {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+    let directory =
+        OwnedDirectory(std::env::temp_dir().join(format!("preparation-{}", uuid::Uuid::now_v7())));
+    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+        .create(&directory.0)
+        .unwrap();
+    let fleet_signer = RuntimeWireSigner::from_secret_bytes([32; 32]).unwrap();
+    let agent_signer = RuntimeWireSigner::from_secret_bytes([33; 32]).unwrap();
+    let identity = TargetIdentity {
+        target_id: "target-1".into(),
+        uri_san: "spiffe://openpc.local/runtime-target/target-1".into(),
+        certificate_fingerprint: digest("canonical-preparation-fixture"),
+        workload_epoch: 1,
+    };
+    let new_fleet = || {
+        let fleet = Arc::new(
+            FleetController::new(
+                [32; 32],
+                &PurposeSigner::from_secret_bytes(PURPOSE_ACTIVATION_RECEIPT_V1, [33; 32])
+                    .unwrap()
+                    .verifier()
+                    .sec1_bytes(),
+                30_000,
+            )
+            .unwrap()
+            .with_canonical_trust(
+                &fleet_signer.verifier().public_key_bytes(),
+                &agent_signer.verifier().public_key_bytes(),
+            )
+            .unwrap(),
+        );
+        fleet.register_target(identity.clone(), &identity).unwrap();
+        fleet
+    };
+    let listener = || ProtectedListenerConfig {
+            event_socket_lifetime_ms: None,
+        target_id: "target-1",
+        capsule_id: "capsule-1",
+        capsule_generation: 1,
+        request_timeout_ms: 1000,
+        bind_address: "127.0.0.1",
+        port: 18443,
+        pds_socket: "/runtime/pds.sock",
+        broker_socket: "/runtime/broker.sock",
+        certificate_file: "/runtime/server.crt",
+        private_key_file: "/runtime/server.key",
+        workload_ca_file: "/runtime/ca.crt",
+    };
+    let original = CanonicalHarness::prepare(new_fleet(), directory.0.as_path(), listener());
+    let journal = directory.0.as_path().join("activation/activation.json");
+    let original_bytes = std::fs::read(&journal).unwrap();
+    let original_digest = original.prepared.capsule_digest().unwrap();
+    assert!(
+        original
+            .coordinator
+            .activate(&original.prepared, now_ns())
+            .is_err()
+    );
+    let resumed = CanonicalTargetCoordinator::new(new_fleet(), Arc::clone(&original.agent));
+    let mut rebuilt = original.capsule.clone();
+    rebuilt.issued_at_ns += 1;
+    rebuilt.not_before_ns += 1;
+    let error = resumed
+        .prepare(
+            fleet_signer.sign_capsule(&rebuilt).unwrap(),
+            original.artifacts.clone(),
+            "occurrence-1",
+            listener(),
+            now_ns(),
+        )
+        .err()
+        .unwrap();
+    assert_eq!(error, RuntimeError::GenerationMismatch);
+    assert_eq!(
+        std::fs::read(&journal).unwrap(),
+        original_bytes,
+        "failed rebuilt retry must preserve live signed preparation"
+    );
+    let prepared = resumed
+        .prepare(
+            fleet_signer.sign_capsule(&original.capsule).unwrap(),
+            original.artifacts.clone(),
+            "occurrence-1",
+            listener(),
+            now_ns(),
+        )
+        .unwrap();
+    assert_eq!(prepared.capsule_digest().unwrap(), original_digest);
+    assert_eq!(
+        std::fs::read(&journal).unwrap(),
+        original_bytes,
+        "exact original recovery must not rewrite custody"
+    );
+    assert!(
+        resumed.activate(&prepared, now_ns()).is_err(),
+        "recovered preparation still needs a new authentic ACK barrier and one-use token"
+    );
+    assert!(
+        original
+            .agent
+            .replay_canonical_receipts()
+            .unwrap()
+            .is_empty()
+    );
+}

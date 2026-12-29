@@ -39,7 +39,7 @@ vi.mock('./identity-envelope-recovery-readback.js', () => ({
 }));
 vi.mock('./identity-envelope-recovery-rotation.js', () => ({
   resolveIdentityEnvelopeRecoveryRotationOperation: owner.resolve,
-  authenticateIdentityEnvelopeRecoveryRotationCreation: owner.creation,
+  createIdentityEnvelopeRecoveryRotation: owner.creation,
 }));
 vi.mock('./identity-envelope-rotation-successor-source.js', () => ({
   captureIdentityEnvelopeRotationSuccessorSource: owner.successor,
@@ -383,10 +383,11 @@ it('commits only one exact READY step and attempt; the queue response claims no 
   expect(changed[1]![1]).toContainEqual(f.attempt.digest);
   expect(owner.creation).toHaveBeenCalledWith(
     expect.anything(),
-    { kind: 'CURRENT', actor: f.actor },
-    f.enrollment,
-    f.lease,
+    f.actor,
+    f.enrollment.enrollmentId,
+    f.lease.recoveryId,
     f.lease.creationOperationId,
+    true,
     expect.anything(),
   );
   expect(owner.plan.mock.calls[0]![0]).toMatchObject({

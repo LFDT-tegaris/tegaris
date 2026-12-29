@@ -1,4 +1,4 @@
-//! Exact renewal wire and cryptographic proof. Present policy, attestation and
+//! Exact post-C17 renewal wire/crypto proof. Present policy, attestation and
 //! signing admission are separate durable owners; these values grant nothing.
 use crate::{
     identity_envelope::{DomainUuid, Hash32, Identifier, Nanos, Positive, Unsigned, Wire, digest},

@@ -1,5 +1,5 @@
 export type OperationsSourceProfile = 'local' | 'development' | 'test' | 'staging' | 'production';
-export interface LegacyOperationsSourceCustody {
+export interface OperationsSourceCustody {
   readonly version: 1;
   readonly receiptId: string;
   readonly archiveDigest: string;
@@ -7,7 +7,7 @@ export interface LegacyOperationsSourceCustody {
   readonly schemaHex: string;
   readonly profileHex: string;
 }
-export interface LegacyOperationsSourceIdentity {
+export interface OperationsSourceIdentity {
   readonly receiptId: string;
   readonly archiveDigest: string;
   readonly manifestDigest: string;
@@ -44,38 +44,24 @@ export function authenticateOperationsSources(input: {
   schemaBytes: Uint8Array;
   profileBytes: Uint8Array;
   profile: OperationsSourceProfile;
-}): Readonly<{ identity: LegacyOperationsSourceIdentity; custody: LegacyOperationsSourceCustody }>;
+}): Readonly<{ identity: OperationsSourceIdentity; custody: OperationsSourceCustody }>;
 
 export interface PublicOperationsSourceCustody {
-  readonly version: 2;
-  readonly sourceProfile: 'PUBLIC_OPERATIONS_SOURCE_V1';
-  readonly inventoryHex: string;
+  readonly version: 1;
+  readonly kind: 'PUBLIC_OPERATIONS_SOURCE_V1';
   readonly schemaHex: string;
   readonly profileHex: string;
 }
-export interface PublicOperationsSourceIdentity {
-  readonly sourceProfile: 'PUBLIC_OPERATIONS_SOURCE_V1';
-  readonly inventoryDigest: string;
-  readonly profile: OperationsSourceProfile;
-  readonly configurationSchemaDigest: string;
-  readonly namedProfileDigest: string;
-}
-export type OperationsSourceCustody = LegacyOperationsSourceCustody | PublicOperationsSourceCustody;
-export type OperationsSourceIdentity =
-  LegacyOperationsSourceIdentity | PublicOperationsSourceIdentity;
-export const publicOperationsSourceAnchor: Readonly<{
-  sourceProfile: 'PUBLIC_OPERATIONS_SOURCE_V1';
-  inventoryDigest: string;
-  inventoryBytes: number;
-  schemaPath: string;
-  schemaDigest: string;
-  schemaBytes: number;
-}>;
-export const publicOperationsSourceProfiles: typeof operationsSourceProfiles;
-export function authenticateOperationsSources(input: {
-  sourceProfile: 'PUBLIC_OPERATIONS_SOURCE_V1';
-  inventoryBytes: Uint8Array;
+export function authenticatePublicOperationsSources(input: {
   schemaBytes: Uint8Array;
   profileBytes: Uint8Array;
   profile: OperationsSourceProfile;
-}): Readonly<{ identity: PublicOperationsSourceIdentity; custody: PublicOperationsSourceCustody }>;
+}): Readonly<{
+  identity: Readonly<
+    Pick<
+      OperationsSourceIdentity,
+      'profile' | 'configurationSchemaDigest' | 'namedProfileDigest'
+    > & { kind: PublicOperationsSourceCustody['kind'] }
+  >;
+  custody: PublicOperationsSourceCustody;
+}>;

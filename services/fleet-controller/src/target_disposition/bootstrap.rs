@@ -15,7 +15,7 @@ impl TargetDispositionStore {
             .bind(format!("sha256:{}", peer.certificate_fingerprint.as_str()))
             .fetch_one(&mut **tx)
             .await
-            .map_err(|_| unavailable())?;
+            .map_err(discovery_authority_error)?;
         let credential: String = authority
             .try_get("credential_id")
             .map_err(|_| unavailable())?;
@@ -43,67 +43,6 @@ impl TargetDispositionStore {
         };
         current_identity.validate().map_err(|_| unavailable())?;
         Ok(current_identity)
-    }
-
-    /// Read-only composition for the pending observed denial. This cannot
-    /// produce a serving bootstrap or authorize an ordinary source transition.
-    pub(super) async fn expired_credential_binding_in(
-        &self,
-        tx: &mut Transaction<'_, Postgres>,
-        peer: &crate::TargetIdentity,
-    ) -> Result<(TargetDispositionBootstrap, String)> {
-        let row=sqlx::query("select binding,rotation_operation_id::text from openpc.expired_denial_credential_bootstrap($1::text::uuid,$2)")
-            .bind(&peer.target_id).bind(format!("sha256:{}",peer.certificate_fingerprint.as_str()))
-            .fetch_one(&mut **tx).await.map_err(database_error)?;
-        let binding: TargetDispositionBootstrap =
-            serde_json::from_value(row.try_get("binding").map_err(|_| unavailable())?)
-                .map_err(|_| unavailable())?;
-        let rotation: String = row
-            .try_get("rotation_operation_id")
-            .map_err(|_| unavailable())?;
-        binding
-            .validate_identity_lineage()
-            .map_err(|_| unavailable())?;
-        if binding.target.participant_id != self.participant
-            || binding.target.privacy_domain_id != self.privacy
-            || binding.target.target_id != peer.target_id
-            || binding.target.certificate_digest != peer.certificate_fingerprint
-            || binding.credential_predecessor.is_none()
-        {
-            return Err(unavailable());
-        }
-        Ok((binding, rotation))
-    }
-
-    pub(super) async fn bootstrap_for_expired_credential_denial(
-        &self,
-        peer: &crate::TargetIdentity,
-        capsule: &openpc_runtime_agent::RuntimeCapsule,
-        rotation: &str,
-    ) -> Result<TargetDispositionBootstrap> {
-        let mut tx = self.pool.begin().await.map_err(|_| unavailable())?;
-        let result = async {
-            self.context(&mut tx).await?;
-            let (binding, operation) = self.expired_credential_binding_in(&mut tx, peer).await?;
-            if operation != rotation
-                || capsule.target_runtime_id != peer.target_id
-                || binding.source.runtime_configuration_generation_id != capsule.capsule_id
-                || binding.source.capsule_digest != capsule.digest().map_err(|_| unavailable())?
-                || binding.source.predecessor_capsule_digest != capsule.previous_capsule_digest
-            {
-                return Err(unavailable());
-            }
-            Ok(binding)
-        }
-        .await;
-        let released = tx.rollback().await;
-        match result {
-            Err(error) => Err(error),
-            Ok(binding) => {
-                released.map_err(|_| unavailable())?;
-                Ok(binding)
-            }
-        }
     }
 
     pub async fn bootstrap_for_activation(
@@ -141,6 +80,7 @@ impl TargetDispositionStore {
           'original_execution_attempt_id',w.execution_attempt_id::text) as source
           from control.configuration_work w join control.runtime_configuration_input i
            on i.participant_id=w.participant_id and i.privacy_domain_id=w.privacy_domain_id
+           and i.runtime_configuration_input_id=w.runtime_configuration_input_id
            and i.configuration_digest=decode(substring(w.configuration_digest from 8),'hex')
           where w.participant_id=openpc.current_participant_id() and w.privacy_domain_id=openpc.current_privacy_domain_id()
            and w.runtime_target_id=$1::text::uuid and w.runtime_configuration_generation_id=$2::text::uuid

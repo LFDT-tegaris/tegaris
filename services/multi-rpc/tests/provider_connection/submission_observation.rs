@@ -239,6 +239,7 @@ fn owned_with_cigl(
         workload_peer_binding_digest: Some(d()),
         preflight_witness_digest: Some(d()),
         cigl_post_mine,
+        constructor_cigl: None,
         chain: Some(SubmissionChain {
             chain_environment_id: "chain-1".into(),
             network_id: "test".into(),

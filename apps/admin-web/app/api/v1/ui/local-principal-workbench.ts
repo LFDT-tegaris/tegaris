@@ -6,7 +6,6 @@ import {
   approvalDecisionAction,
   approvalPageSchema,
   approveGovernanceRequest,
-  checkerPrincipalId,
   contextAdmitted,
   csrf,
   digest,
@@ -16,8 +15,6 @@ import {
   ownerJson,
   participantAction,
   principalCreateAction,
-  participantId,
-  privacyDomainId,
   publicHeaders,
   publicOperationSchema,
   timestampSchema,
@@ -42,7 +39,7 @@ const revision = z.string().regex(/^(?:0|[1-9][0-9]*)$/u);
 const principal = z
   .object({
     principalId: uuidSchema,
-    participantId: z.literal(participantId),
+    participantId: uuidSchema,
     displayLabel: z.string().min(1).max(160),
     kind: z.enum(['USER', 'WALLET', 'WORKLOAD', 'PLATFORM_OPERATOR']),
     state: z.enum(['PROVISIONED', 'ACTIVE', 'SUSPENDED', 'REVOKED', 'OFFBOARDED']),
@@ -70,7 +67,7 @@ const membershipReadback = z
       .object({
         membershipId: uuidSchema,
         identitySubjectId: uuidSchema,
-        participantId: z.literal(participantId),
+        participantId: uuidSchema,
         state: principal.shape.state,
         revision,
         membershipEpoch: revision,
@@ -124,7 +121,12 @@ const previewSchema = z.discriminatedUnion('command', [
     .strict(),
 ]);
 const tokenSchema = z.discriminatedUnion('command', [
-  z.object({ command: z.literal('SUBMIT'), reviewToken: z.string().min(80).max(65536) }).strict(),
+  z
+    .object({
+      command: z.literal('SUBMIT'),
+      reviewToken: z.string().min(80).max(65536),
+    })
+    .strict(),
   z
     .object({
       command: z.literal('COMMIT'),
@@ -168,6 +170,7 @@ export async function readPrincipalCatalogue(request: NextRequest) {
       search: z.string().trim().max(160).default(''),
       state: z.enum(['ALL', ...principal.shape.state.options]).default('ALL'),
       kind: z.enum(['ALL', ...principal.shape.kind.options]).default('ALL'),
+      view: z.enum(['full', 'summary']).default('full'),
       after: uuidSchema.optional(),
       limit: z.coerce.number().int().min(1).max(50).default(25),
     })
@@ -177,12 +180,13 @@ export async function readPrincipalCatalogue(request: NextRequest) {
     search: query.data.search,
     state: query.data.state,
     kind: query.data.kind,
+    view: query.data.view,
     limit: String(query.data.limit),
     ...(query.data.after ? { after: query.data.after } : {}),
   });
   const schema = z.strictObject({
     items: z
-      .array(readback.extend({ effect: record.extend({ participantId: uuidSchema }) }))
+      .array(query.data.view === 'summary' ? z.object({ effect: principal }).strict() : readback)
       .max(query.data.limit),
     nextCursor: uuidSchema.nullable(),
     completeness: z.literal('COMPLETE'),
@@ -234,6 +238,7 @@ function responseReview(value: Review, runtime: LocalConfig) {
   return {
     reviewToken: sealBffPayload(value, runtime.cookieKey, 'principal-review'),
     review: {
+      reviewExpiresAt: value.issuedAt + 1_800_000,
       mutation: value.mutation,
       proposedPrincipal: value.proposedPrincipal,
       reason: value.reason,
@@ -258,7 +263,8 @@ function openReview(token: string, runtime: LocalConfig, session: IdentitySessio
     Date.now() - parsed.data.issuedAt >= 1800000 ||
     parsed.data.sessionId !== session.sessionId ||
     parsed.data.principalId !== session.principalId ||
-    parsed.data.contextEpoch !== session.contextEpoch
+    parsed.data.contextEpoch !== session.contextEpoch ||
+    parsed.data.proposedPrincipal.participantId !== session.participantId
   )
     return undefined;
   return parsed.data;
@@ -310,6 +316,11 @@ async function readPrincipalWithIdentity(
 ) {
   const value = await readOwner(runtime, session, `principals/${principalId}`, readback, request);
   if (isResponse(value)) return value;
+  if (
+    value.effect.participantId !== session.participantId ||
+    value.effect.principalId !== principalId
+  )
+    return safeProblem('PC-INTEGRATION-5001', request);
   const { identitySubjectId, membershipId } = value.effect;
   if (!identitySubjectId && !membershipId) return { ...value, humanIdentity: undefined };
   if (!identitySubjectId || membershipId !== principalId)
@@ -332,6 +343,8 @@ async function readPrincipalWithIdentity(
   if (isResponse(membership)) return membership;
   if (
     subject.effect.identitySubjectId !== identitySubjectId ||
+    subject.membership.participantId !== session.participantId ||
+    membership.effect.participantId !== session.participantId ||
     subject.membership.principalId !== principalId ||
     subject.membership.identitySubjectId !== identitySubjectId ||
     subject.membership.membershipId !== membershipId ||
@@ -347,7 +360,10 @@ async function readPrincipalWithIdentity(
     membership.operationId !== value.operationId
   )
     return safeProblem('PC-DATA-6007', request);
-  return { ...value, humanIdentity: { ...subject.effect, ...membership.effect } };
+  return {
+    ...value,
+    humanIdentity: { ...subject.effect, ...membership.effect },
+  };
 }
 
 export async function readPrincipalWorkbench(request: NextRequest) {
@@ -355,6 +371,18 @@ export async function readPrincipalWorkbench(request: NextRequest) {
   if (!runtime) return undefined;
   const session = await authenticated(request, runtime);
   if (!session || !contextAdmitted(session)) return safeProblem('PC-AUTH-0005', request);
+  const limit = z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(50)
+    .safeParse(request.nextUrl.searchParams.get('limit') ?? '50');
+  const read = request.nextUrl.searchParams.get('read');
+  if (
+    !limit.success ||
+    (read !== null && read !== 'resource' && read !== 'summary' && read !== 'principal-summary')
+  )
+    return safeProblem('PC-DATA-6004', request);
   const cursor = request.nextUrl.searchParams.get('cursor');
   const principalId = request.nextUrl.searchParams.get('principalId');
   if (
@@ -362,13 +390,129 @@ export async function readPrincipalWorkbench(request: NextRequest) {
     (principalId && !uuidSchema.safeParse(principalId).success)
   )
     return safeProblem('PC-DATA-6004', request);
-  const filter = `${session.role === 'viewer' ? 'checkerSubjectRef' : 'makerSubjectRef'}:eq:urn:openpc:resource:${session.principalId}`;
-  const response = await fetch(
-    `${runtime.publicApiUrl}/api/v1/approval-requests?limit=50&sort=-updatedAt&filter=${encodeURIComponent(filter)}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`,
-    { cache: 'no-store', headers: publicHeaders(runtime, session) },
-  ).catch(() => undefined);
-  const page = await ownerJson(response, approvalPageSchema, request);
+  const detailId = request.nextUrl.searchParams.get('detailApprovalId');
+  if (read === 'principal-summary') {
+    if (!principalId || cursor || detailId) return safeProblem('PC-DATA-6004', request);
+    const value = await readOwner(runtime, session, `principals/${principalId}`, readback, request);
+    if (isResponse(value)) return value;
+    if (
+      value.effect.participantId !== session.participantId ||
+      value.effect.principalId !== principalId
+    )
+      return safeProblem('PC-INTEGRATION-5001', request);
+    return NextResponse.json(
+      {
+        actor: {
+          role: session.role,
+          sessionId: session.sessionId,
+          principalId: session.principalId,
+          participantId: session.participantId,
+          privacyDomainId: session.privacyDomainId,
+          contextEpoch: session.contextEpoch,
+        },
+        principal: {
+          principalId: value.effect.principalId,
+          participantId: value.effect.participantId,
+          displayLabel: value.effect.displayLabel,
+        },
+      },
+      { headers: noStore },
+    );
+  }
+  if (read === 'summary' && (detailId || principalId)) return safeProblem('PC-DATA-6004', request);
+  if (detailId && !uuidSchema.safeParse(detailId).success)
+    return safeProblem('PC-DATA-6004', request);
+  const selected = detailId ? await approval(runtime, session, detailId, request) : undefined;
+  if (isResponse(selected)) return selected;
+  const page = selected
+    ? { items: [selected], nextCursor: null, completeness: 'COMPLETE' as const }
+    : read === 'resource'
+      ? { items: [], nextCursor: null, completeness: 'COMPLETE' as const }
+      : await ownerJson(
+          await fetch(
+            `${runtime.publicApiUrl}/api/v1/approval-requests?family=principal&limit=${limit.data}&sort=-updatedAt${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`,
+            { cache: 'no-store', headers: publicHeaders(runtime, session) },
+          ).catch(() => undefined),
+          approvalPageSchema,
+          request,
+        );
   if (isResponse(page)) return page;
+  if (read === 'summary') {
+    const digests = [...new Set(page.items.map((item) => item.candidateDigest))];
+    const summarySchema = z.strictObject({
+      items: z
+        .array(
+          z.strictObject({
+            candidateDigest: digestSchema,
+            resourceId: uuidSchema,
+            mutation,
+            state: z.string(),
+            label: z.string().min(1).max(160),
+            kind: principal.shape.kind,
+          }),
+        )
+        .max(50),
+    });
+    const summaries = digests.length
+      ? await readOwner(
+          runtime,
+          session,
+          `principal-proposal-summaries?${new URLSearchParams({ digests: digests.join(',') })}`,
+          summarySchema,
+          request,
+        )
+      : { items: [] };
+    if (isResponse(summaries)) return summaries;
+    if (
+      summaries.items.some((item) => !digests.includes(item.candidateDigest)) ||
+      new Set(summaries.items.map((item) => item.candidateDigest)).size !== summaries.items.length
+    )
+      return safeProblem('PC-INTEGRATION-5001', request);
+    const byDigest = new Map(summaries.items.map((item) => [item.candidateDigest, item]));
+    const current = await authenticated(request, runtime);
+    if (
+      !current ||
+      !contextAdmitted(current) ||
+      ['sessionId', 'principalId', 'participantId', 'privacyDomainId', 'contextEpoch'].some(
+        (field) =>
+          current[field as keyof IdentitySession] !== session[field as keyof IdentitySession],
+      )
+    )
+      return safeProblem('PC-AUTH-0005', request);
+    return NextResponse.json(
+      {
+        actor: {
+          role: session.role,
+          sessionId: session.sessionId,
+          principalId: session.principalId,
+          participantId: session.participantId,
+          privacyDomainId: session.privacyDomainId,
+          contextEpoch: session.contextEpoch,
+        },
+        approvals: page.items.flatMap((item) => {
+          const summary = byDigest.get(item.candidateDigest);
+          return summary
+            ? [
+                {
+                  approvalRequestId: item.approvalRequestId,
+                  candidateDigest: item.candidateDigest,
+                  state: item.state,
+                  summary: {
+                    candidateDigest: summary.candidateDigest,
+                    mutation: summary.mutation,
+                    state: summary.state,
+                    label: summary.label,
+                  },
+                },
+              ]
+            : [];
+        }),
+        nextCursor: page.nextCursor,
+        completeness: page.completeness,
+      },
+      { headers: noStore },
+    );
+  }
   const approvals = [];
   for (const item of page.items) {
     const detail = await readOwner(
@@ -379,9 +523,16 @@ export async function readPrincipalWorkbench(request: NextRequest) {
       request,
     );
     if (isResponse(detail)) {
+      if (detailId) return detail;
       if ([403, 404].includes(detail.status)) continue;
       return detail;
     }
+    if (
+      detail.candidateDigest !== item.candidateDigest ||
+      detail.resourceId !== detail.proposedPrincipal.principalId ||
+      detail.proposedPrincipal.participantId !== session.participantId
+    )
+      return safeProblem('PC-INTEGRATION-5001', request);
     approvals.push({
       ...item,
       proposal: detail,
@@ -399,6 +550,21 @@ export async function readPrincipalWorkbench(request: NextRequest) {
       },
     });
   }
+  if (detailId)
+    return NextResponse.json(
+      {
+        actor: {
+          role: session.role,
+          sessionId: session.sessionId,
+          principalId: session.principalId,
+          participantId: session.participantId,
+          privacyDomainId: session.privacyDomainId,
+          contextEpoch: session.contextEpoch,
+        },
+        approval: approvals[0],
+      },
+      { headers: noStore },
+    );
   const effect = principalId
     ? await readPrincipalWithIdentity(runtime, session, principalId, request)
     : undefined;
@@ -409,8 +575,8 @@ export async function readPrincipalWorkbench(request: NextRequest) {
         role: session.role,
         sessionId: session.sessionId,
         principalId: session.principalId,
-        participantId,
-        privacyDomainId,
+        participantId: session.participantId,
+        privacyDomainId: session.privacyDomainId,
         contextEpoch: session.contextEpoch,
       },
       approvals,
@@ -432,13 +598,14 @@ export async function mutatePrincipalWorkbench(request: NextRequest) {
   const raw = parsePublicCommand(await request.text());
   const input = previewSchema.safeParse(raw);
   if (input.success) {
-    if (session.role !== 'operator') return safeProblem('PC-AUTH-0005', request);
     const command = input.data;
     const old =
       command.command === 'PREVIEW_PROVISION'
         ? undefined
         : await readOwner(runtime, session, `principals/${command.principalId}`, readback, request);
     if (isResponse(old)) return old;
+    if (old && old.effect.participantId !== session.participantId)
+      return safeProblem('PC-INTEGRATION-5001', request);
     if (
       old &&
       (old.effect.principalId === session.principalId ||
@@ -452,7 +619,7 @@ export async function mutatePrincipalWorkbench(request: NextRequest) {
     const id = old?.effect.principalId ?? responseIds().requestId;
     const proposedPrincipal = principal.parse({
       principalId: id,
-      participantId,
+      participantId: session.participantId,
       displayLabel:
         command.command === 'PREVIEW_PROVISION' ? command.displayLabel : old!.effect.displayLabel,
       kind: command.command === 'PREVIEW_PROVISION' ? command.kind : old!.effect.kind,
@@ -482,14 +649,21 @@ export async function mutatePrincipalWorkbench(request: NextRequest) {
       ),
       idempotencyKey: `principal-workbench-${responseIds().requestId}`,
     });
-    return NextResponse.json(responseReview(value, runtime), { status: 201, headers: noStore });
+    return NextResponse.json(responseReview(value, runtime), {
+      status: 201,
+      headers: noStore,
+    });
   }
   const approve = approveSchema.safeParse(raw);
   if (approve.success) {
-    if (session.role !== 'viewer') return safeProblem('PC-AUTH-0005', request);
     const current = await approval(runtime, session, approve.data.approvalRequestId, request);
     if (isResponse(current)) return current;
-    if (current.candidateDigest !== approve.data.candidateDigest)
+    if (
+      current.candidateDigest !== approve.data.candidateDigest ||
+      current.makerSubjectRef === `urn:openpc:resource:${session.principalId}` ||
+      (current.checkerSubjectRef !== null &&
+        current.checkerSubjectRef !== `urn:openpc:resource:${session.principalId}`)
+    )
       return safeProblem('PC-DATA-6007', request);
     const detail = await readOwner(
       runtime,
@@ -499,12 +673,19 @@ export async function mutatePrincipalWorkbench(request: NextRequest) {
       request,
     );
     if (isResponse(detail)) return detail;
+    if (
+      detail.proposedPrincipal.participantId !== session.participantId ||
+      detail.resourceId !== detail.proposedPrincipal.principalId ||
+      detail.candidateDigest !== current.candidateDigest
+    )
+      return safeProblem('PC-INTEGRATION-5001', request);
     if (Date.parse(detail.expiresAt) <= Date.now()) return safeProblem('PC-DATA-6007', request);
-    return approveGovernanceRequest(runtime, session, approve.data.approvalRequestId, request);
+    return approveGovernanceRequest(runtime, session, approve.data.approvalRequestId, request, {
+      allowUnassignedChecker: true,
+    });
   }
   const token = tokenSchema.safeParse(raw);
   if (!token.success) return safeProblem('PC-DATA-6004', request);
-  if (session.role !== 'operator') return safeProblem('PC-AUTH-0005', request);
   const value = openReview(token.data.reviewToken, runtime, session);
   if (!value) return safeProblem('PC-DATA-6007', request);
   if (token.data.command === 'SUBMIT') {
@@ -514,7 +695,7 @@ export async function mutatePrincipalWorkbench(request: NextRequest) {
       value,
       '00000000-0000-7000-8000-000000000000',
     );
-    if (staged?.status !== 409) return ownerFailure(staged, request);
+    if (staged?.status !== 409 && staged?.status !== 403) return ownerFailure(staged, request);
     const detail = await readOwner(
       runtime,
       session,
@@ -546,7 +727,7 @@ export async function mutatePrincipalWorkbench(request: NextRequest) {
         actionIntentDigest: approvalCreateAction.digest,
         candidateDigest: value.candidateDigest,
         makerSubjectRef: `urn:openpc:resource:${session.principalId}`,
-        checkerSubjectRef: `urn:openpc:resource:${checkerPrincipalId}`,
+        checkerSubjectRef: null,
         reason: value.reason,
       }),
     }).catch(() => undefined);
@@ -585,16 +766,30 @@ export async function mutatePrincipalWorkbench(request: NextRequest) {
     if (isResponse(committed)) return committed;
     if (
       committed.principalId !== value.proposedPrincipal.principalId ||
+      committed.participantId !== session.participantId ||
       committed.state !== 'OFFBOARDED'
     )
       return safeProblem('PC-INTEGRATION-5001', request);
-    // The Participant epoch has advanced. Readback must use a fresh authenticated context.
+    // Removal revokes the target's sessions, not the independent maker's.
+    const effect = await readPrincipalWithIdentity(
+      runtime,
+      session,
+      committed.principalId,
+      request,
+    );
+    if (isResponse(effect))
+      return NextResponse.json(
+        {
+          truthState: 'READBACK_UNAVAILABLE',
+          principalId: committed.principalId,
+          reconciliation: 'READ_AUTHORITATIVE_EFFECT',
+        },
+        { status: 202, headers: noStore },
+      );
+    if (effect.effect.state !== 'OFFBOARDED' || effect.effect.revision !== committed.revision)
+      return safeProblem('PC-INTEGRATION-5001', request);
     return NextResponse.json(
-      {
-        truthState: 'REAUTH_REQUIRED',
-        principalId: committed.principalId,
-        reconciliation: 'SIGN_IN_THEN_READ_AUTHORITATIVE_EFFECT',
-      },
+      { ...effect, truthState: 'SUCCESS' },
       { status: 202, headers: noStore },
     );
   }

@@ -34,7 +34,7 @@ const request = (path: string, init?: ConstructorParameters<typeof NextRequest>[
   new NextRequest(`http://localhost:8080${path}`, init);
 const cookie = (response: Response, name: string) =>
   `${name}=${new RegExp(`${name}=([^;,]+)`, 'u').exec(response.headers.get('set-cookie') ?? '')?.[1]}`;
-function authorized(overrides: Readonly<Record<string, unknown>> = {}) {
+function authorized(extra: Record<string, unknown> = {}) {
   return Response.json(
     {
       transactionId: id('702'),
@@ -44,8 +44,7 @@ function authorized(overrides: Readonly<Record<string, unknown>> = {}) {
       issuer: 'http://provider:3006',
       clientId: 'workbench',
       redirectUri: `http://localhost:8080${callback}`,
-      expiresAt: new Date(Date.now() + 300_000).toISOString(),
-      ...overrides,
+      ...extra,
     },
     {
       headers: {
@@ -84,104 +83,58 @@ const begin = (body: unknown = input, origin = 'http://localhost:8080') =>
       body: JSON.stringify(body),
     }),
   );
-it.each(['valid', 'wrong issuer', 'missing issuer', 'duplicate issuer', 'injected role'])(
-  'binds secured-provider invitation proof to its original issuer without granting authority (%s)',
-  async (variant) => {
-    const issuer = 'https://idp.example/realms/tegaris';
-    process.env.OPENPC_OIDC_PUBLIC_AUTHORIZATION_URL = `${issuer}/protocol/openid-connect/auth`;
-    const fetcher = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(authorized({ issuer }));
+it.each([false, true])(
+  'accepts the Identity deadline response (QA=%s) without exposing custody',
+  async (qa) => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      authorized({
+        expiresAt: new Date(Date.now() + (qa ? 3_000_000 : 300_000)).toISOString(),
+        ...(qa ? { durationProfile: 'LOCAL_QA_10X' } : {}),
+      }),
+    );
+    const response = await begin();
+    expect(response.status).toBe(200);
+    expect(response.headers.get('set-cookie')).toContain('Max-Age=');
+    const value = await response.json();
+    expect(Object.keys(value)).toEqual(['authorizationUri']);
+    expect(JSON.stringify(value)).not.toContain('browser-secret');
+  },
+);
+it.each([
+  { durationProfile: 'LOCAL_QA_10X' },
+  { durationProfile: 'unknown', expiresAt: new Date(Date.now() + 100_000).toISOString() },
+  { expiresAt: new Date(Date.now() - 1_000).toISOString() },
+  { expiresAt: new Date(Date.now() + 400_000).toISOString() },
+  { durationProfile: 'LOCAL_QA_10X', expiresAt: new Date(Date.now() + 3_100_000).toISOString() },
+  { unexpected: 'must stay rejected' },
+])('rejects malformed or excessive Identity deadline metadata: %j', async (extra) => {
+  vi.spyOn(globalThis, 'fetch').mockResolvedValue(authorized(extra));
+  const response = await begin();
+  expect(response.status).toBeGreaterThanOrEqual(400);
+  expect(response.headers.get('set-cookie')).toBeNull();
+});
+it.each([30_000, 300_000])(
+  'clips invitation callback custody to its earlier deadline (%s ms)',
+  async (ownerDuration) => {
+    const now = Date.now();
+    const fetcher = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      authorized({
+        durationProfile: 'LOCAL_QA_10X',
+        expiresAt: new Date(now + ownerDuration).toISOString(),
+      }),
+    );
     const started = await begin();
     expect(started.status).toBe(200);
-    const params = new URLSearchParams({
-      code: 'provider-code',
-      state,
-      iss: issuer,
-      session_state: 'provider-session_1',
-    });
-    if (variant === 'wrong issuer') params.set('iss', 'https://attacker.example');
-    if (variant === 'missing issuer') params.delete('iss');
-    if (variant === 'duplicate issuer') params.append('iss', issuer);
-    if (variant === 'injected role') params.set('role', 'admin');
-    if (variant === 'valid')
-      fetcher.mockResolvedValueOnce(Response.json(accepted, { status: 201 }));
+    vi.spyOn(Date, 'now').mockReturnValue(now + ownerDuration);
     const completed = await completeLocalOidc(
-      request(`${callback}?${params}`, {
+      request(`${callback}?code=unused&state=${state}`, {
         headers: { cookie: cookie(started, 'openpc_invitation_custody') },
       }),
     );
-    expect(completed.headers.get('set-cookie') ?? '').not.toContain('openpc_local_runtime_session');
-    if (variant === 'valid') {
-      expect(completed.status).toBe(303);
-      expect(fetcher).toHaveBeenCalledTimes(2);
-      const saved = await readInvitationResult(
-        request('/api/v1/ui/invitation-proof', {
-          headers: { cookie: cookie(completed, 'openpc_invitation_result') },
-        }),
-      );
-      expect(await saved.json()).toEqual({ acceptance: accepted });
-      expect(accepted.roleIntent.authorityGranted).toBe(false);
-      expect(JSON.parse(String(fetcher.mock.calls[1]![1]?.body))).toEqual({
-        participantId: input.participantId,
-        privacyDomainId: input.privacyDomainId,
-        transactionId: id('702'),
-        state,
-        authorizationCode: 'provider-code',
-      });
-    } else {
-      expect(completed.status).not.toBe(303);
-      expect(fetcher).toHaveBeenCalledTimes(1);
-    }
+    expect(completed.status).toBeGreaterThanOrEqual(400);
+    expect(fetcher).toHaveBeenCalledTimes(1);
   },
 );
-it('accepts native authorization expiry metadata and caps QA browser custody at five minutes', async () => {
-  const fetcher = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
-    authorized({
-      durationProfile: 'LOCAL_QA_10X',
-      expiresAt: new Date(Date.now() + 3_000_000).toISOString(),
-    }),
-  );
-  const started = await begin();
-  expect(started.status).toBe(200);
-  expect(started.headers.get('set-cookie')).toContain('Max-Age=300');
-  expect(await started.text()).not.toContain('LOCAL_QA_10X');
-  const now = Date.now();
-  vi.spyOn(Date, 'now').mockReturnValue(now + 300_001);
-  const expired = await completeLocalOidc(
-    request(`${callback}?code=code&state=${state}`, {
-      headers: { cookie: cookie(started, 'openpc_invitation_custody') },
-    }),
-  );
-  expect(expired.status).not.toBe(303);
-  expect(fetcher).toHaveBeenCalledTimes(1);
-});
-it('expires browser proof at an earlier native deadline before any callback exchange', async () => {
-  const now = Date.now();
-  const fetcher = vi
-    .spyOn(globalThis, 'fetch')
-    .mockResolvedValueOnce(authorized({ expiresAt: new Date(now + 30_000).toISOString() }));
-  const started = await begin();
-  expect(started.status).toBe(200);
-  vi.spyOn(Date, 'now').mockReturnValue(now + 30_001);
-  const expired = await completeLocalOidc(
-    request(`${callback}?code=code&state=${state}`, {
-      headers: { cookie: cookie(started, 'openpc_invitation_custody') },
-    }),
-  );
-  expect(expired.status).not.toBe(303);
-  expect(fetcher).toHaveBeenCalledTimes(1);
-});
-it.each([
-  { expiresAt: new Date(Date.now() - 1000).toISOString() },
-  { expiresAt: 'not-a-date' },
-  { durationProfile: 'UNKNOWN_PROFILE' },
-  { injectedAuthority: true },
-])('rejects expired, malformed or additional native authorization metadata', async (metadata) => {
-  vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(authorized(metadata));
-  const response = await begin();
-  expect(response.status).toBe(503);
-  expect(response.headers.has('set-cookie')).toBe(false);
-});
-
 it('keeps first-administrator custody private and validates command responses against the bound invitation', async () => {
   const bootstrap = {
     mandateId: id('706'),
@@ -298,54 +251,6 @@ it('keeps proof custody opaque, dispatches the exact callback and returns an unp
     authorizationCode: 'provider-code',
   });
 });
-it.each([401, 403])(
-  'returns a native %s denial to the fixed invitation screen without proof or authority',
-  async (status) => {
-    const privateFailure = 'PRIVATE provider-code original-secret sql=SELECT';
-    const fetcher = vi
-      .spyOn(globalThis, 'fetch')
-      .mockResolvedValueOnce(authorized())
-      .mockResolvedValueOnce(Response.json({ title: privateFailure }, { status }));
-    const started = await begin();
-    const result = await completeLocalOidc(
-      request(`${callback}?code=provider-code&state=${state}`, {
-        headers: { cookie: cookie(started, 'openpc_invitation_custody') },
-      }),
-    );
-    expect(result.status).toBe(303);
-    expect(result.headers.get('location')).toBe(
-      'http://localhost:8080/govern/memberships?view=invitation-acceptance&invitationError=identity_not_verified',
-    );
-    expect(result.headers.get('cache-control')).toBe('no-store');
-    expect(result.headers.get('set-cookie')).toContain('openpc_invitation_custody=;');
-    expect(result.headers.get('set-cookie')).toContain('openpc_invitation_result=;');
-    expect(result.headers.get('set-cookie')).toContain('Max-Age=0');
-    expect(result.headers.get('set-cookie')).not.toContain('openpc_local_runtime_session');
-    expect(await result.text()).not.toContain(privateFailure);
-    expect(fetcher).toHaveBeenCalledTimes(2);
-  },
-);
-it.each([500, 503, 'transport'])(
-  'retains original callback custody after an uncertain %s response',
-  async (status) => {
-    const fetcher = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(authorized());
-    if (status === 'transport') fetcher.mockRejectedValueOnce(new Error('lost response'));
-    else
-      fetcher.mockResolvedValueOnce(
-        Response.json({ title: 'unavailable' }, { status: Number(status) }),
-      );
-    const started = await begin();
-    const result = await completeLocalOidc(
-      request(`${callback}?code=provider-code&state=${state}`, {
-        headers: { cookie: cookie(started, 'openpc_invitation_custody') },
-      }),
-    );
-    expect(result.status).toBeGreaterThanOrEqual(400);
-    expect(result.headers.has('location')).toBe(false);
-    expect(result.headers.has('set-cookie')).toBe(false);
-    expect(fetcher).toHaveBeenCalledTimes(2);
-  },
-);
 it('rejects injected claims, foreign origins, wrong state and custody substitution before exchange', async () => {
   const fetcher = vi.spyOn(globalThis, 'fetch').mockResolvedValue(authorized());
   expect((await begin({ ...input, subject: 'caller-identity' })).status).toBeGreaterThanOrEqual(

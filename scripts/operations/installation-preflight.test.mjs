@@ -330,7 +330,7 @@ describe('installation preflight native render', () => {
         '--env-file',
         '/dev/null',
         '-f',
-        join(root, 'deploy/compose/local/compose.yaml'),
+        join(root, 'tests/fixtures/installation/compose.render.yaml'),
         'config',
         '--format',
         'json',
@@ -866,7 +866,7 @@ describe('installation preflight native render', () => {
     );
     reject(() => prepareInstallationPreflight(input), 'PREFLIGHT_CONSUMED_CONFIGURATION_MISMATCH');
     // The fixture OIDC topology currently consumes HTTP; canonical installation requires HTTPS.
-    // Keep the HTTPS requirement; do not silently convert the accepted setting.
+    // The mismatch remains real, instead of silently converting the accepted C17 setting.
     reject(
       () => prepareInstallationPreflight(fixture(['identity-service'])),
       'PREFLIGHT_CONSUMED_CONFIGURATION_MISMATCH',
@@ -916,8 +916,8 @@ describe('installation preflight native render', () => {
 
   test('helper remains aligned with the existing image and consumed configuration owners', async () => {
     const [imageOwner, factCompose, control, identity, worker] = await Promise.all([
-      readFile(join(root, 'scripts/maintenance/local-runtime-images.sh'), 'utf8'),
-      readFile(join(root, 'deploy/compose/local/compose.yaml'), 'utf8'),
+      readFile(join(root, 'scripts/maintenance/integration-resources.sh'), 'utf8'),
+      readFile(join(root, 'tests/fixtures/installation/compose.render.yaml'), 'utf8'),
       readFile(join(root, 'services/control-api/src/local-runtime.ts'), 'utf8'),
       readFile(join(root, 'services/identity-service/src/local-runtime.ts'), 'utf8'),
       readFile(join(root, 'services/fleet-controller/src/bin/local_runtime_worker.rs'), 'utf8'),

@@ -1,7 +1,6 @@
 //! Immutable CloudEvent identity over the original admitted Fact. This is
 //! producer custody only; no materialization call marks a consumer delivered.
 use super::*;
-use pc_facts_core::FactSubject;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -142,11 +141,7 @@ async fn source_material<'a>(
         privacy_domain_id: privacy,
         candidate_id: candidate,
         generation_id: stored.try_get("generation_id")?,
-        fact_type: match record.identity.typed_subject {
-            FactSubject::ContractStateCall { .. } => "CONTRACT_STATE_CALL",
-            FactSubject::Relationship { .. } => "RELATIONSHIP",
-            FactSubject::ExternalDecision { .. } => "EXTERNAL_DECISION",
-        },
+        fact_type: record.identity.typed_subject.fact_type(),
         event_id,
         signed_fact_digest: crate::signing::shard::digest_text(&pc_facts_core::sha256(
             &stored.try_get::<Vec<u8>, _>("cose_sign1")?,

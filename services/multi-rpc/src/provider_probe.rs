@@ -3,7 +3,9 @@
 //! ACTIVE certification. A successful probe alone never grants that state.
 use crate::{
     normalization::parse_strict_json,
-    provider_connection::{ConnectionLease, ConnectionRecord, ConnectionRegistry},
+    provider_connection::{
+        ConnectionLease, ConnectionRecord, ConnectionRegistry, HttpExchangeDiagnostic,
+    },
 };
 use pc_runtime_types::Digest;
 use serde::Serialize;
@@ -55,37 +57,10 @@ pub struct EventLogProbePlan {
 pub struct BlockHeaderProbePlan {
     pub expected_header_digest: Digest,
     pub unknown_block_number: u64,
-    #[serde(default, skip_serializing_if = "MissingHeaderResponse::is_default")]
-    pub unknown_block_response: MissingHeaderResponse,
-}
-
-/// The corpus chooses one missing-header response. Other failures cannot certify it.
-#[derive(Clone, Copy, Debug, Default, serde::Deserialize, Serialize)]
-pub enum MissingHeaderResponse {
-    #[default]
-    Null,
-    UnfinalizedDataRejected,
-}
-
-impl MissingHeaderResponse {
-    fn is_default(&self) -> bool {
-        matches!(self, Self::Null)
-    }
-
-    fn validate(self, value: &Value) -> Result<(), ProbeError> {
-        match self {
-            Self::Null if result(value)?.is_null() => Ok(()),
-            Self::UnfinalizedDataRejected => {
-                error_code(value, -32000)?;
-                if value["error"]["message"] == "cannot query unfinalized data" {
-                    Ok(())
-                } else {
-                    Err(ProbeError::Exactness)
-                }
-            }
-            Self::Null => Err(ProbeError::Exactness),
-        }
-    }
+    /// An explicitly pinned server denial for an unavailable height. Absence
+    /// retains the original null-result expectation and encoding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown_block_error_code: Option<i64>,
 }
 impl HashPinnedCallProbePlan {
     pub fn content_digest(&self) -> Result<Digest, ProbeError> {
@@ -127,8 +102,23 @@ pub struct HashPinnedCallObservation {
     exchanges: Vec<ProbeExchange>,
     admission_scope: &'static str,
     historical_reorg_conformance: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    read_block_authority: Option<crate::read_block_authority::ReadBlockAuthority>,
 }
 impl HashPinnedCallObservation {
+    /// The native source owner attaches the separately governed request bounds
+    /// only after the genuine qualification sample has passed. Legacy direct
+    /// observations retain their original serialized bytes.
+    pub fn with_read_block_authority(
+        mut self,
+        authority: Option<crate::read_block_authority::ReadBlockAuthority>,
+    ) -> Result<Self, ProbeError> {
+        if let Some(value) = &authority {
+            value.validate().map_err(|_| ProbeError::Profile)?;
+        }
+        self.read_block_authority = authority;
+        Ok(self)
+    }
     pub fn connection(&self) -> &ConnectionRecord {
         &self.connection
     }
@@ -193,6 +183,7 @@ struct Probe<'a> {
     per_request_timeout: Duration,
     deadline: Instant,
     exchanges: Vec<ProbeExchange>,
+    phase: &'static str,
 }
 impl Probe<'_> {
     fn acquire(&self) -> Result<ConnectionLease, ProbeError> {
@@ -210,29 +201,104 @@ impl Probe<'_> {
         Ok(lease)
     }
     async fn rpc(&mut self, method: &str, params: Value) -> Result<Value, ProbeError> {
+        let started = Instant::now();
+        let index = self.exchanges.len();
+        let log = |stage: &str,
+                   outcome: &str,
+                   category: Option<&str>,
+                   detail: Option<&str>,
+                   status: Option<u16>| {
+            eprintln!(
+                "{}",
+                json!({
+                    "event": "provider_probe_http_exchange",
+                    "providerProfileId": self.connection.provider_id,
+                    "connectionGeneration": self.connection.dispatcher_generation,
+                    "phase": self.phase,
+                    "exchangeIndex": index,
+                    "method": method,
+                    "stage": stage,
+                    "outcome": outcome,
+                    "category": category,
+                    "detail": detail,
+                    "httpStatus": status,
+                    "elapsedMs": started.elapsed().as_millis(),
+                })
+            );
+        };
         if Instant::now() >= self.deadline {
+            log(
+                "before_exchange",
+                "FAILED",
+                Some("DEADLINE_EXHAUSTED"),
+                None,
+                None,
+            );
             return Err(ProbeError::Deadline);
         }
-        let id = format!("openpc-probe-{}", self.exchanges.len());
+        let id = format!("openpc-probe-{index}");
         let request = serde_json::to_vec(
             &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
         )
         .map_err(|_| ProbeError::Profile)?;
         let request_digest = Digest::of(&request);
-        let lease = self.acquire()?;
+        let lease = self.acquire().inspect_err(|_| {
+            log(
+                "acquire_connection",
+                "FAILED",
+                Some("CONNECTION_UNAVAILABLE_OR_CHANGED"),
+                None,
+                None,
+            );
+        })?;
+        let connection = lease.connection().map_err(|error| {
+            log(
+                "open_connection_snapshot",
+                "FAILED",
+                Some(error.diagnostic_category()),
+                None,
+                None,
+            );
+            ProbeError::Transport
+        })?;
         let deadline = self.deadline.min(Instant::now() + self.per_request_timeout);
-        let response = lease
-            .connection()
-            .map_err(|_| ProbeError::Transport)?
-            .post_json(request, deadline)
+        let mut diagnostic = HttpExchangeDiagnostic::default();
+        let response = connection
+            .post_probe_json(request, deadline, &mut diagnostic)
             .await
-            .map_err(|_| ProbeError::Transport)?;
-        let value = parse_strict_json(&response, 8).map_err(|_| ProbeError::Exactness)?;
+            .map_err(|error| {
+                log(
+                    diagnostic.stage,
+                    "FAILED",
+                    Some(error.diagnostic_category()),
+                    diagnostic.detail,
+                    diagnostic.status,
+                );
+                ProbeError::Transport
+            })?;
+        let value = parse_strict_json(&response, 8).map_err(|_| {
+            log(
+                "decode_json",
+                "FAILED",
+                Some("INVALID_JSON"),
+                None,
+                diagnostic.status,
+            );
+            ProbeError::Exactness
+        })?;
         if value.get("id") != Some(&Value::String(id))
             || value.get("jsonrpc") != Some(&Value::String("2.0".into()))
         {
+            log(
+                "validate_envelope",
+                "FAILED",
+                Some("INVALID_RPC_ENVELOPE"),
+                None,
+                diagnostic.status,
+            );
             return Err(ProbeError::Exactness);
         }
+        log("rpc_envelope", "RECEIVED", None, None, diagnostic.status);
         self.exchanges.push(ProbeExchange {
             request_digest,
             response_digest: Digest::of(response),
@@ -332,7 +398,11 @@ impl Probe<'_> {
                     json!([format!("0x{:x}", header.unknown_block_number), false]),
                 )
                 .await?;
-            header.unknown_block_response.validate(&missing)?;
+            if let Some(code) = header.unknown_block_error_code {
+                error_code(&missing, code)?;
+            } else if !result(&missing)?.is_null() {
+                return Err(ProbeError::Exactness);
+            }
         }
         if let Some(log) = &plan.event_log {
             if plan.block_header.is_none() {
@@ -443,6 +513,9 @@ pub async fn probe_hash_pinned_call(
         || plan.block_header.as_ref().is_some_and(|header| {
             header.unknown_block_number <= plan.block_number
                 || header.expected_header_digest.as_str().len() != 64
+                || header
+                    .unknown_block_error_code
+                    .is_some_and(|code| !(-32099..=-32000).contains(&code))
         })
     {
         return Err(ProbeError::Profile);
@@ -460,6 +533,7 @@ pub async fn probe_hash_pinned_call(
         per_request_timeout: plan.per_request_timeout,
         deadline,
         exchanges: Vec::new(),
+        phase: "initial_sample",
     };
     probe.round(plan).await?;
     // No lease is held across the observation window: cutover/quarantine is
@@ -471,8 +545,10 @@ pub async fn probe_hash_pinned_call(
         return Err(ProbeError::Deadline);
     }
     sleep_until(repeat_at).await;
+    probe.phase = "repeated_sample";
     probe.round(plan).await?;
     // Recheck chain/client identity after the last method response as well.
+    probe.phase = "final_identity";
     probe.chain(plan).await?;
     let completed_at_ms = wall_time()?;
     if completed_at_ms < started_at_ms || Instant::now() >= deadline {
@@ -496,5 +572,6 @@ pub async fn probe_hash_pinned_call(
         } else {
             "NOT_TESTED"
         },
+        read_block_authority: None,
     })
 }

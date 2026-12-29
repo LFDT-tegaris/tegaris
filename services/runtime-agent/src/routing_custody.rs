@@ -82,6 +82,7 @@ pub struct RoutingArtifactAdmission {
     participant: String,
     privacy: String,
     remaining: Arc<dyn ArtifactAdmission>,
+    policy_lineage: Option<crate::data_refresh::DataRefreshLineage>,
 }
 pub struct InstalledRoutingAuthority {
     routing: RoutingSnapshotSource,
@@ -91,6 +92,13 @@ pub struct AdmittedRequestRoute<'a> {
     pub assignment: &'a RoutingAssignment,
     pub certification: &'a ProviderCertification,
 }
+// Route selection metadata is not an executable request or caller proof.
+struct RouteIntent<'a> {
+    method: &'a str,
+    class: pc_runtime_types::RequestClass,
+    transport: pc_runtime_types::Transport,
+    response_budget_bytes: u64,
+}
 fn decode<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> RuntimeResult<T> {
     let value: T = ciborium::de::from_reader(bytes).map_err(|_| RuntimeError::InvalidInput)?;
     if pc_cbor_1(&value) != bytes {
@@ -98,6 +106,100 @@ fn decode<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> RuntimeResult<T> {
     }
     Ok(value)
 }
+/// Compare all approved route and certification fields except their validity
+/// windows. The base bytes are read through its original signed components.
+pub fn verify_provider_evidence_refresh<'a>(
+    verifier: &RuntimeWireVerifier,
+    signer: &str,
+    base: &'a RuntimeCapsule,
+    next: &'a RuntimeCapsule,
+    artifacts: &'a BTreeMap<Digest, Vec<u8>>,
+) -> RuntimeResult<BTreeSet<Digest>> {
+    if base.routing_snapshot_digest == next.routing_snapshot_digest
+        && base.provider_certification_registry_digest
+            == next.provider_certification_registry_digest
+    {
+        return Ok(BTreeSet::new());
+    }
+    let read = |capsule: &'a RuntimeCapsule, artifact_id: &str, definition: &[u8]| {
+        let binding = AuthoritySourceBinding {
+            artifact_id: artifact_id.into(),
+            artifact_class: 1,
+            source_media_type: "application/cbor".into(),
+            definition_digest: Digest::of(definition),
+            signer_id: signer.into(),
+            maximum_source_bytes: 4 * 1024 * 1024,
+        };
+        let (component, header, bytes) = binding.in_capsule(verifier, capsule, artifacts)?;
+        Ok::<_, RuntimeError>((
+            component.content_digest.clone(),
+            header.source_content_sha256,
+            bytes,
+        ))
+    };
+    let routes = |capsule| {
+        read(
+            capsule,
+            "openpc.routing.snapshot",
+            b"openpc.routing.snapshot-source.v1",
+        )
+    };
+    let certifications = |capsule| {
+        read(
+            capsule,
+            "openpc.provider.certification",
+            b"openpc.provider-certification.source.v1",
+        )
+    };
+    let (base_route, base_route_source, original_routes) = routes(base)?;
+    let (base_cert, base_cert_source, original_certifications) = certifications(base)?;
+    let (_, _, new_routes) = routes(next)?;
+    let (_, _, new_certifications) = certifications(next)?;
+    let mut original_routes: RoutingSnapshotSource = decode(original_routes)?;
+    let mut original_certifications: ProviderCertificationSource = decode(original_certifications)?;
+    let new_routes: RoutingSnapshotSource = decode(new_routes)?;
+    let new_certifications: ProviderCertificationSource = decode(new_certifications)?;
+    if original_routes.assignments.len() != new_routes.assignments.len()
+        || original_certifications.certifications.len() != new_certifications.certifications.len()
+    {
+        return Err(RuntimeError::GenerationMismatch);
+    }
+    for (original, renewed) in original_routes
+        .assignments
+        .iter_mut()
+        .zip(&new_routes.assignments)
+    {
+        if renewed.valid_until_ns < next.hard_expiry_ns {
+            return Err(RuntimeError::ExpiredAuthorization);
+        }
+        original.valid_until_ns = renewed.valid_until_ns;
+    }
+    for (original, renewed) in original_certifications
+        .certifications
+        .iter_mut()
+        .zip(&new_certifications.certifications)
+    {
+        if renewed.valid_from_ns > next.not_before_ns
+            || renewed.valid_until_ns < next.hard_expiry_ns
+        {
+            return Err(RuntimeError::ExpiredAuthorization);
+        }
+        original.valid_from_ns = renewed.valid_from_ns;
+        original.valid_until_ns = renewed.valid_until_ns;
+    }
+    if pc_cbor_1(&original_routes) != pc_cbor_1(&new_routes)
+        || pc_cbor_1(&original_certifications) != pc_cbor_1(&new_certifications)
+    {
+        return Err(RuntimeError::GenerationMismatch);
+    }
+    Ok(BTreeSet::from([
+        base_route,
+        base_route_source,
+        base_cert,
+        base_cert_source,
+    ]))
+}
+
 impl RoutingArtifactAdmission {
     pub fn new(
         verifier: RuntimeWireVerifier,
@@ -122,13 +224,55 @@ impl RoutingArtifactAdmission {
             participant,
             privacy,
             remaining,
+            policy_lineage: None,
         })
+    }
+    /// Host-installed ancestry metadata, never a request-selectable bypass.
+    /// Its signed base and unchanged-policy binding are verified at admission.
+    pub fn with_data_refresh_lineage(
+        mut self,
+        lineage: Option<crate::data_refresh::DataRefreshLineage>,
+    ) -> Self {
+        self.policy_lineage = lineage;
+        self
     }
     pub fn admit(
         &self,
         capsule: &RuntimeCapsule,
         artifacts: &BTreeMap<Digest, Vec<u8>>,
     ) -> RuntimeResult<(InstalledRoutingAuthority, BTreeSet<Digest>)> {
+        self.admit_with_lineage(capsule, artifacts, self.policy_lineage.as_ref())
+    }
+    /// Request routing follows the same locked native generation as Identity
+    /// and PTV, rather than retaining the process's startup refresh lineage.
+    pub fn admit_active(
+        &self,
+        active: &crate::ActiveCapsuleLease<'_>,
+    ) -> RuntimeResult<(InstalledRoutingAuthority, BTreeSet<Digest>)> {
+        self.admit_with_lineage(
+            active.capsule(),
+            active.artifacts()?,
+            active.policy_lineage()?,
+        )
+    }
+    fn admit_with_lineage(
+        &self,
+        capsule: &RuntimeCapsule,
+        artifacts: &BTreeMap<Digest, Vec<u8>>,
+        lineage: Option<&crate::data_refresh::DataRefreshLineage>,
+    ) -> RuntimeResult<(InstalledRoutingAuthority, BTreeSet<Digest>)> {
+        let policy_context;
+        let capsule = if let Some(lineage) = lineage {
+            let (base, _) = lineage.verify_historical_base(&self.verifier, capsule)?;
+            policy_context = {
+                let mut current = capsule.clone();
+                current.generation = base.generation;
+                current
+            };
+            &policy_context
+        } else {
+            capsule
+        };
         let (rc, rh, rb) = self
             .routing
             .in_capsule(&self.verifier, capsule, artifacts)
@@ -188,6 +332,7 @@ impl RoutingArtifactAdmission {
                             1..=3
                         )
                         | ("eth_sendRawTransaction", 3, 4)
+                        | ("eth_subscribe" | "eth_unsubscribe", 1, 1..=3)
                         | ("eth_getTransactionReceipt", 4, 1..=4)
                 )
                 || !matches!(
@@ -197,7 +342,7 @@ impl RoutingArtifactAdmission {
                 || a.canonical_generation == 0
                 || a.invalidation_generation == 0
                 || a.valid_until_ns <= capsule.not_before_ns
-                || !assignment_keys.insert((&a.runtime_binding_id, &a.method))
+                || !assignment_keys.insert((&a.runtime_binding_id, &a.method, a.purpose))
             {
                 eprintln!(
                     "runtime_routing_admission stage=assignment_constraints index={} reason=InvalidAuthorization",
@@ -411,11 +556,126 @@ impl InstalledRoutingAuthority {
         genesis_digest: &str,
     ) -> RuntimeResult<AdmittedRequestRoute<'_>> {
         request.validate_digest()?;
+        self.select_chain_intent(
+            binding,
+            RouteIntent {
+                method: &request.method,
+                class: request.class,
+                transport: request.transport,
+                response_budget_bytes: request.response_budget_bytes,
+            },
+            chain_id,
+            network_id,
+            genesis_digest,
+        )
+    }
+
+    pub(crate) fn select_event_companion(
+        &self,
+        resource: &pc_policy_core::visibility_policy::AdmittedVisibilityResource,
+        request: &RuntimeRequest,
+    ) -> RuntimeResult<AdmittedRequestRoute<'_>> {
+        request.validate_digest()?;
+        pc_policy_core::visibility_policy::read_resource(std::slice::from_ref(resource), request)?;
+        if request.class != pc_runtime_types::RequestClass::Subscription
+            || request.transport != pc_runtime_types::Transport::WebSocket
+        {
+            return Err(RuntimeError::InvalidAuthorization);
+        }
+        self.select_event_read(resource, request.response_budget_bytes)
+    }
+
+    pub(crate) fn select_event_read(
+        &self,
+        resource: &pc_policy_core::visibility_policy::AdmittedVisibilityResource,
+        response_budget_bytes: u64,
+    ) -> RuntimeResult<AdmittedRequestRoute<'_>> {
+        let binding = resource
+            .contract_binding
+            .as_ref()
+            .ok_or(RuntimeError::Denied)?;
+        self.select_chain_intent(
+            resource.selector.resource_id(),
+            RouteIntent {
+                method: pc_runtime_types::event::LOGS_METHOD,
+                class: pc_runtime_types::RequestClass::Read,
+                transport: pc_runtime_types::Transport::Http,
+                response_budget_bytes,
+            },
+            &binding.chain_id,
+            &binding.network_id,
+            &binding.genesis_digest,
+        )
+    }
+
+    pub(crate) fn select_event_subscription(
+        &self,
+        resource: &pc_policy_core::visibility_policy::AdmittedVisibilityResource,
+        response_budget_bytes: u64,
+    ) -> RuntimeResult<AdmittedRequestRoute<'_>> {
+        let binding = resource
+            .contract_binding
+            .as_ref()
+            .ok_or(RuntimeError::Denied)?;
+        self.select_chain_intent(
+            resource.selector.resource_id(),
+            RouteIntent {
+                method: pc_runtime_types::event::SUBSCRIBE_METHOD,
+                class: pc_runtime_types::RequestClass::Subscription,
+                transport: pc_runtime_types::Transport::WebSocket,
+                response_budget_bytes,
+            },
+            &binding.chain_id,
+            &binding.network_id,
+            &binding.genesis_digest,
+        )
+    }
+
+    pub(crate) fn explorer_method_route(
+        &self,
+        policy: &pc_policy_core::invocation::ValidatedInvocationPolicy,
+    ) -> RuntimeResult<AdmittedRequestRoute<'_>> {
+        let method = policy.artifact();
+        self.select_chain_intent(
+            policy.configured_identity()?.runtime_binding_id(),
+            RouteIntent {
+                method: &method.rpc_method,
+                class: method.request_class,
+                transport: pc_runtime_types::Transport::Http,
+                // A definition display does not admit an RPC response.
+                response_budget_bytes: 0,
+            },
+            &method.chain_id,
+            &method.network_id,
+            &format!("sha256:{}", method.genesis_digest.as_str()),
+        )
+    }
+
+    fn select_chain_intent(
+        &self,
+        binding: &str,
+        request: RouteIntent<'_>,
+        chain_id: &str,
+        network_id: &str,
+        genesis_digest: &str,
+    ) -> RuntimeResult<AdmittedRequestRoute<'_>> {
+        // Receipt reads and mining observation can share the same binding,
+        // method and endpoint. Only select_observation may use purpose 4.
+        let purpose = match request.class {
+            pc_runtime_types::RequestClass::Read | pc_runtime_types::RequestClass::Subscription => {
+                1
+            }
+            pc_runtime_types::RequestClass::Write => 3,
+        };
         let assignment = self
             .routing
             .assignments
             .iter()
-            .find(|a| a.runtime_binding_id == binding && a.method == request.method)
+            .find(|a| {
+                a.runtime_binding_id == binding
+                    && a.method == request.method
+                    && a.purpose == purpose
+            })
             .ok_or(RuntimeError::Denied)?;
         let certification = self
             .certification
@@ -433,7 +693,7 @@ impl InstalledRoutingAuthority {
         .map_err(|_| RuntimeError::InvalidAuthorization)?;
         // Exact form and effect select the retry law. A signed write can never
         // borrow a read profile even when its endpoint and chain are identical.
-        let (idempotency, data_class) = match (request.method.as_str(), request.class) {
+        let (idempotency, data_class) = match (request.method, request.class) {
             ("eth_call", pc_runtime_types::RequestClass::Read) => (
                 pc_provider_api::IdempotencyClass::IdempotentRead,
                 "STATE_CALL",
@@ -449,16 +709,50 @@ impl InstalledRoutingAuthority {
                 pc_provider_api::IdempotencyClass::IdempotentRead,
                 "EVENT_LOG",
             ),
+            (
+                pc_runtime_types::event::SUBSCRIBE_METHOD
+                | pc_runtime_types::event::UNSUBSCRIBE_METHOD,
+                pc_runtime_types::RequestClass::Subscription,
+            ) if request.transport == pc_runtime_types::Transport::WebSocket => (
+                pc_provider_api::IdempotencyClass::StatefulSession,
+                pc_provider_api::WS_LOG_EVENT_DATA_CLASS,
+            ),
             ("eth_sendRawTransaction", pc_runtime_types::RequestClass::Write) => (
                 pc_provider_api::IdempotencyClass::GovernedWrite,
                 "transaction",
             ),
             _ => return Err(RuntimeError::Denied),
         };
+        // A mixed installation uses one certified, zero-retry provider for both
+        // forms. Only an independently selected signed-send route can establish
+        // that installation; provider capability alone cannot grant a read.
+        let governed_state_call = request.method == "eth_call"
+            && request.class == pc_runtime_types::RequestClass::Read
+            && profile.idempotency == pc_provider_api::IdempotencyClass::GovernedWrite
+            && assignment.purpose == 1
+            && assignment.endpoint_role == 1
+            && assignment.risk_class == "LOW"
+            && profile.response_schema_digest
+                == crate::provider_response::call_result_response_schema_digest()
+            && profile.normalization_rule_digest
+                == crate::provider_response::call_result_normalization_rule_digest()
+            && self.routing.assignments.iter().any(|write| {
+                write.method == "eth_sendRawTransaction"
+                    && write.purpose == 3
+                    && write.endpoint_role == 4
+                    && write.risk_class == "HIGH"
+                    && write.provider_profile_id == assignment.provider_profile_id
+                    && write.endpoint_id == assignment.endpoint_id
+                    && write.chain_environment_id == assignment.chain_environment_id
+                    && write.canonical_generation == assignment.canonical_generation
+                    && write.invalidation_generation == assignment.invalidation_generation
+                    && write.coherence_group_digest == assignment.coherence_group_digest
+                    && write.valid_until_ns >= assignment.valid_until_ns
+            });
         if profile.chain_id != chain_id
             || profile.network_id != network_id
             || profile.genesis_hash != genesis_digest
-            || profile.idempotency != idempotency
+            || (profile.idempotency != idempotency && !governed_state_call)
             || !pc_provider_api::provider_profile_admission_enabled(&profile)
             || profile.route_plan != pc_provider_api::RoutePlanDraftV1::SingleExact
             || profile.read_retry_budget != 0

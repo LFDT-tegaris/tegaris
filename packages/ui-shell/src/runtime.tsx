@@ -1,14 +1,7 @@
 'use client';
 
 import { QueryClient, QueryClientProvider, useQueryClient } from '@tanstack/react-query';
-import {
-  createContext,
-  useContext,
-  useEffect,
-  useMemo,
-  useState,
-  type PropsWithChildren,
-} from 'react';
+import { createContext, useContext, useEffect, useMemo, type PropsWithChildren } from 'react';
 
 import type { UiEvent } from './contracts';
 
@@ -30,8 +23,9 @@ function createClient(): QueryClient {
 
 function RuntimeOwner({
   children,
-  processEventsEnabled,
-}: PropsWithChildren<{ processEventsEnabled: boolean }>) {
+  eventsEnabled,
+  subscribeToEvents,
+}: PropsWithChildren<{ eventsEnabled: boolean; subscribeToEvents: boolean }>) {
   const queryClient = useQueryClient();
   const resetProtectedState = () => queryClient.clear();
   const handleEvent = (event: UiEvent) => {
@@ -43,7 +37,11 @@ function RuntimeOwner({
   };
 
   useEffect(() => {
-    if (!processEventsEnabled) return;
+    if (!eventsEnabled) {
+      queryClient.clear();
+      return;
+    }
+    if (!subscribeToEvents) return;
     const source = new EventSource('/api/v1/ui/events', { withCredentials: true });
     source.onmessage = (message) => {
       try {
@@ -60,7 +58,7 @@ function RuntimeOwner({
       }
     };
     return () => source.close();
-  }, [queryClient, processEventsEnabled]);
+  }, [eventsEnabled, subscribeToEvents, queryClient]);
 
   const runtime = useMemo<UiRuntime>(() => ({ handleEvent, resetProtectedState }), [queryClient]);
   return <UiRuntimeContext.Provider value={runtime}>{children}</UiRuntimeContext.Provider>;
@@ -68,12 +66,17 @@ function RuntimeOwner({
 
 export function UiRuntimeProvider({
   children,
-  processEventsEnabled = true,
-}: PropsWithChildren<{ processEventsEnabled?: boolean }>) {
-  const [queryClient] = useState(createClient);
+  eventsEnabled = true,
+  subscribeToEvents = true,
+  resetKey = 0,
+}: PropsWithChildren<{ eventsEnabled?: boolean; subscribeToEvents?: boolean; resetKey?: number }>) {
+  const queryClient = useMemo(createClient, [resetKey]);
+  useEffect(() => () => queryClient.clear(), [queryClient]);
   return (
     <QueryClientProvider client={queryClient}>
-      <RuntimeOwner processEventsEnabled={processEventsEnabled}>{children}</RuntimeOwner>
+      <RuntimeOwner eventsEnabled={eventsEnabled} subscribeToEvents={subscribeToEvents}>
+        {children}
+      </RuntimeOwner>
     </QueryClientProvider>
   );
 }

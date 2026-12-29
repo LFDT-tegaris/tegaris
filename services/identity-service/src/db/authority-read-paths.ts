@@ -16,6 +16,7 @@ export function authorityReadPaths(
   actionIntentId: string,
   resourceIds: readonly string[],
   riskClass: string,
+  sessionId?: string,
 ) {
   return client.query<AuthorityPath>(
     `with recursive targets as (select unnest($5::text[]) resource_id), authority_chain as (
@@ -28,11 +29,11 @@ export function authorityReadPaths(
               and e.valid_from<=clock_timestamp()
               and (e.valid_until is null or e.valid_until>clock_timestamp())
               and $3=any(e.privacy_domain_ids) and $4=any(e.action_intent_ids)
-              and openpc.administration_resource_permits(e.resource_ids,target.resource_id,$4,$1,$2,null,e.authority_envelope_id)
+              and openpc.administration_resource_permits(e.resource_ids,target.resource_id,$4,$1,$2,$7::uuid,e.authority_envelope_id)
               and $6=any(e.risk_classes)
             where a.participant_id=$1 and a.state='ACTIVE' and a.valid_during @> clock_timestamp()
               and $3=any(a.privacy_domain_ids) and $4=any(a.action_intent_ids)
-              and openpc.administration_resource_permits(a.resource_ids,target.resource_id,$4,$1,$2,null,a.authority_envelope_id)
+              and openpc.administration_resource_permits(a.resource_ids,target.resource_id,$4,$1,$2,$7::uuid,a.authority_envelope_id)
               and $6=any(a.risk_classes)
            union all
            select c.resource_id,c.assignment_id,d.delegation_id,c.delegation_path||d.delegation_id,
@@ -50,6 +51,14 @@ export function authorityReadPaths(
          )
          select resource_id,assignment_id,delegation_path from authority_chain
           where terminal_principal_id=$2 order by cardinality(delegation_path) desc`,
-    [participantId, principalId, privacyDomainId, actionIntentId, resourceIds, riskClass],
+    [
+      participantId,
+      principalId,
+      privacyDomainId,
+      actionIntentId,
+      resourceIds,
+      riskClass,
+      sessionId ?? null,
+    ],
   );
 }

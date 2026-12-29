@@ -18,6 +18,7 @@ async fn deployment_preflight_fault_table_uses_pinned_observations_and_never_sub
     let state = Digest::of("state");
     let mut cases = vec![
         (TransactionCreate, "ok", 12),
+        (TransactionCreate, "head-advance", 12),
         (Create, "ok", 14),
         (Create2, "ok", 13),
         (Create2, "factory-code", 7),
@@ -81,8 +82,12 @@ async fn deployment_preflight_fault_table_uses_pinned_observations_and_never_sub
                     json!({"number":"0x0","hash":format!("0x{}",hashes[0].as_str())})
                 },
                 "eth_getBlockByNumber" => {
-                    assert_eq!(request["params"],json!(["latest",false]));
+                    if mode=="head-advance" && request["params"][0]=="latest" {
+                        json!({"number":"0x11","hash":format!("0x{}","77".repeat(32)),"stateRoot":format!("0x{}",hashes[2].as_str()),"gasLimit":"0x1000000","baseFeePerGas":"0x1"})
+                    } else {
+                    assert_eq!(request["params"],json!(["0x10",false]));
                     json!({"number":"0x10","hash":format!("0x{}",hashes[1].as_str()),"stateRoot":format!("0x{}",hashes[2].as_str()),"gasLimit":"0x1000000","baseFeePerGas":"0x1"})
+                    }
                 },
                 "eth_getCode" | "eth_getTransactionCount" | "eth_getBalance" => {
                     assert_eq!(request["params"][1],selected);
@@ -227,7 +232,7 @@ async fn deployment_preflight_fault_table_uses_pinned_observations_and_never_sub
             &revalidate,
         )
         .await;
-        if mode == "ok" {
+        if mode == "ok" || mode == "head-advance" {
             let proof = result.unwrap();
             assert_eq!(proof.address(), &address);
             proof

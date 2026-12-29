@@ -1,11 +1,17 @@
 import type { Pool, PoolClient } from 'pg';
 import type { IdentityRuntimeVerifier } from '../../../../identity-service/src/domain/identity-runtime-crypto.js';
-import type { PrivacyExplorerExportProfileV1 } from '../../contracts/privacy-explorer-adapter.js';
+import type { z } from 'zod';
 import { validateExplorerProfile } from '../../privacy-explorer/profile-registration.js';
 import { AtomicConfigurationMutation } from '../persistence/atomic-mutation.js';
 import { ScopedConfigurationRead, type ReadContext } from '../persistence/scoped-read.js';
 import { ConfigurationRepositoryError, type MutationContext } from '../persistence/types.js';
-import { explorerProfileResponseSchema } from './profile-contract.js';
+import { readRequiredParticipantModuleClosure } from '../../../../module-registry/src/db/module-lifecycle-store.js';
+import type { RetainedModuleReleaseVerifier } from '../../../../module-registry/src/domain/module-release.js';
+import { privacyExplorerModuleId } from '../../../../module-registry/src/generated/contracts.js';
+import {
+  registeredProfileResponseSchema,
+  explorerProfileDefinitionSchema,
+} from './profile-contract.js';
 
 export async function lockExplorerProfile(
   client: PoolClient,
@@ -42,13 +48,38 @@ export async function loadRegisteredExplorerProfile(
 export class ExplorerProfileRepository {
   private readonly mutations: AtomicConfigurationMutation;
   private readonly reads: ScopedConfigurationRead;
-  constructor(pool: Pool, verifier?: IdentityRuntimeVerifier) {
+  constructor(
+    pool: Pool,
+    verifier?: IdentityRuntimeVerifier,
+    private readonly verifyRelease?: RetainedModuleReleaseVerifier,
+  ) {
     this.mutations = new AtomicConfigurationMutation(pool, verifier);
     this.reads = new ScopedConfigurationRead(pool);
   }
-  create(context: MutationContext, input: PrivacyExplorerExportProfileV1) {
-    const profile = validateExplorerProfile(input);
+  private async requireInstallation(client: PoolClient, context: MutationContext | ReadContext) {
+    await readRequiredParticipantModuleClosure(
+      client,
+      context.authorization.participantId,
+      context.authorization.privacyDomainId,
+      privacyExplorerModuleId,
+      this.verifyRelease,
+      false,
+      true,
+    );
+  }
+
+  create(context: MutationContext, input: z.output<typeof explorerProfileDefinitionSchema>) {
+    const profile = explorerProfileDefinitionSchema.parse(input);
+    if (
+      'kind' in profile &&
+      (profile.participantId !== context.authorization.participantId ||
+        profile.privacyDomainId !== context.authorization.privacyDomainId)
+    )
+      throw new ConfigurationRepositoryError('PC-AUTH-0005');
     return this.mutations.execute(context, async (client, registrationId, operationId) => {
+      await this.requireInstallation(client, context);
+      if (Date.parse(profile.maximumDeadlineAt) <= Date.now())
+        throw new ConfigurationRepositoryError('PC-DATA-6004');
       await client.query(
         `insert into control.privacy_explorer_profile
         (registration_id,participant_id,privacy_domain_id,profile,profile_digest,publication_operation_id,publication_authority_digest)
@@ -93,7 +124,8 @@ export class ExplorerProfileRepository {
     });
   }
   get(context: ReadContext) {
-    return this.reads.execute(context, async (client) => {
+    return this.reads.executeModuleRead(context, async (client) => {
+      await this.requireInstallation(client, context);
       const selected = await client.query<Record<string, unknown>>(
         `select registration_id::text as "registrationId",profile,profile_digest as "profileDigest",
         state,revision::text,publication_operation_id::text as "publicationOperationId",publication_authority_digest as "publicationAuthorityDigest",
@@ -107,7 +139,7 @@ export class ExplorerProfileRepository {
       );
       const row = selected.rows[0];
       if (selected.rowCount !== 1 || !row) throw new ConfigurationRepositoryError('PC-AUTH-0005');
-      return explorerProfileResponseSchema.parse({
+      return registeredProfileResponseSchema.parse({
         ...row,
         registrationId: `urn:openpc:resource:${row.registrationId}`,
         runtimePermission: 'NONE_WITHOUT_ACTIVE_POLICY',

@@ -5,7 +5,7 @@ fn grant() -> NativeValueAuthorizationV1 {
     let mut grant: NativeValueAuthorizationV1 = serde_json::from_value(json!({
         "authorizationId":"native:test-1", "participantId":"participant:1",
         "participantEpoch":u64::MAX, "actorSubjectId":"actor:1",
-        "chainEnvironmentId":"chain:devnet", "chainId":"92870",
+        "chainEnvironmentId":"chain:watr-testnet", "chainId":"92870",
         "genesisHash":"11".repeat(32), "purpose":"CONTRACT_CREATION_ENDOWMENT",
         "amountMode":"MAXIMUM", "maxAmountWei":"10", "oneUse":true, "used":false,
         "policyDecisionDigest":"22".repeat(32), "validUntil":"2030-01-01T00:00:00Z",
@@ -124,7 +124,7 @@ fn native_value_document_is_closed_canonical_and_preserves_full_epoch() {
     // Independent Python sorted-key JSON/SHA-256 oracle, including uint64::MAX.
     assert_eq!(
         grant.semantic_digest.as_str(),
-        "1f698cd70b8d061aa746d4aa4a570594fdeb858c3bd218c15397fedf561f85bc"
+        "dc876e22757ac8b41a0db750062beda10cecd02714655e0ab13dac9f56032b11"
     );
     let encoded = canonical_bytes(&grant).unwrap();
     assert!(
@@ -205,7 +205,7 @@ fn native_value_amount_comparison_retains_all_256_bits() {
         intersect_creation_endowment(Some(&grant), &scope(&grant), &[255; 32], &[255; 32], 1)
             .is_err()
     );
-    // The decimal grammar allows 78 digits. A maximum larger than uint256
+    // C17's decimal grammar allows 78 digits. A maximum larger than uint256
     // remains an upper bound; it must never wrap into a smaller integer.
     grant.max_amount_wei = "9".repeat(78);
     grant.semantic_digest = grant.computed_digest().unwrap();

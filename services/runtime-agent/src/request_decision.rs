@@ -22,7 +22,7 @@ impl LocalDecisionOwner for CapturedRequestRoute {
         self.validate_state(fence.state())?;
         let state = fence.state();
         let submission_witness_digest =
-            self.validate_write_preflight(fence.request_lease(), fence.fact_lease())?;
+            self.validate_required_preflight(fence.request_lease(), fence.fact_lease())?;
         let admitted = state.route_for_request(request)?;
         let grant = fence.authorization();
         let valid_until_ms = fence
@@ -41,14 +41,21 @@ impl LocalDecisionOwner for CapturedRequestRoute {
         if valid_until_ms <= wall_clock_ns()? / 1_000_000 {
             return Err(RuntimeError::ExpiredAuthorization);
         }
+        let visibility_read = if request.visibility.is_some() {
+            match state.authorize_visibility_read(request, grant, self.evidence.anchor.anchor()) {
+                Ok(proof) => Some(proof),
+                // Keep the acquired decision reservation for a scoped policy
+                // miss. PDS commits DENY_TERMINAL when this proof is absent;
+                // returning here would interrupt custody and produce an unbound
+                // denial instead. Source/integrity failures remain errors.
+                Err(RuntimeError::Denied) => None,
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
         let projection = LocalDecisionState {
-            visibility_read: request
-                .visibility
-                .as_ref()
-                .map(|_| {
-                    state.authorize_visibility_read(request, grant, self.evidence.anchor.anchor())
-                })
-                .transpose()?,
+            visibility_read,
             deployment_policy: request
                 .deployment
                 .as_ref()
@@ -75,6 +82,9 @@ impl LocalDecisionOwner for CapturedRequestRoute {
     }
 }
 impl LocalDecisionLease for RequestDecisionLease<'_> {
+    fn wallet_request_context(&self) -> RuntimeResult<Option<openpc_pds::WalletRequestContext>> {
+        self.fence.request_lease().wallet_request_context()
+    }
     fn state(&self) -> &LocalDecisionState {
         &self.projection
     }
@@ -83,7 +93,7 @@ impl LocalDecisionLease for RequestDecisionLease<'_> {
         self.route.validate_state(self.fence.state())?;
         if self
             .route
-            .validate_write_preflight(self.fence.request_lease(), self.fence.fact_lease())?
+            .validate_required_preflight(self.fence.request_lease(), self.fence.fact_lease())?
             != self.projection.submission_witness_digest
         {
             return Err(RuntimeError::GenerationMismatch);
@@ -108,7 +118,12 @@ impl LocalDecisionLease for RequestDecisionLease<'_> {
                 return Err(RuntimeError::InvalidAuthorization);
             }
         }
-        self.fence.commit(decision)
+        self.fence.commit(decision)?;
+        if decision.effect == DecisionEffect::AllowForward {
+            self.route
+                .record_read_commit(decision, self.projection.submission_witness_digest.as_ref())?;
+        }
+        Ok(())
     }
 }
 
@@ -118,29 +133,6 @@ impl CapturedRequestRoute {
         state: &crate::target_state::TargetStateLease<'_>,
         grant: &crate::identity_state::WorkloadAuthorization,
     ) -> RuntimeResult<RuntimeBindings> {
-        let capsule = state.active().capsule();
-        let admitted = state.route_for_request(self.request.decoded().request())?;
-        let active = capsule.digest()?;
-        let scope = grant.authorization.facts();
-        Ok(RuntimeBindings {
-            participant_id: scope.participant_id.clone(),
-            privacy_domain_id: scope.privacy_domain_id.clone(),
-            workload_id: scope.workload_id.clone(),
-            target_id: capsule.target_runtime_id.clone(),
-            active_generation_digest: active.clone(),
-            observed_generation_digest: active,
-            policy_generation_digest: capsule.policy_bundle_digest.clone(),
-            expected_policy_generation_digest: capsule.policy_bundle_digest.clone(),
-            fact_generation_digest: capsule.policy_fact_state_digest.clone(),
-            expected_fact_generation_digest: capsule.policy_fact_state_digest.clone(),
-            route_profile_digest: capsule.routing_snapshot_digest.clone(),
-            expected_route_profile_digest: capsule.routing_snapshot_digest.clone(),
-            eligible_provider_profile_ids: vec![admitted.certification.provider_profile_id.clone()],
-            provider_profile_digest: admitted.certification.provider_artifact_digest.clone(),
-            expected_provider_profile_digest: admitted
-                .certification
-                .provider_artifact_digest
-                .clone(),
-        })
+        state.runtime_bindings(self.request.decoded().request(), grant)
     }
 }

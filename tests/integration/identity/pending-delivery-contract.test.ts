@@ -44,7 +44,7 @@ function identityInput() {
   };
 }
 
-describe('pending-delivery generated contract boundary', () => {
+describe('P00 pending-delivery generated contract boundary', () => {
   it('pins the immutable source, addendum, ordered tuple, and internal identifiers', () => {
     expect(pendingDeliveryAuthority).toEqual({
       sharedSchemaSha256: 'bc1ed970a22ffcdd2cb7ad39f2ac2fab4fbeb77f18c5612972d078832674769a',
@@ -75,7 +75,7 @@ describe('pending-delivery generated contract boundary', () => {
     });
   });
 
-  it('accepts the exact primitive language and rejects isolated boundary mutations', () => {
+  it('accepts the exact C17 primitive language and rejects isolated boundary mutations', () => {
     expect(FullyScopedPendingDeliveryIdentity.create(identityInput()).snapshot()).toMatchObject({
       chainId: pendingDeliveryLimits.uint64Maximum,
       profileVersion: '1.2.3-alpha..local+proof',

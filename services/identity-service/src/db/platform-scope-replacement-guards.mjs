@@ -98,6 +98,7 @@ GRANT EXECUTE ON FUNCTION openpc.platform_scope_pending_record_digest(control.pl
 CREATE OR REPLACE FUNCTION openpc.platform_scope_pending_root_bridge_current(r control.platform_scope_replacement,
  next_epoch numeric,next_revision numeric,next_digest bytea)
 RETURNS boolean LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=pg_catalog,control SET row_security=on AS $$
+DECLARE ancestry jsonb;
 BEGIN
  PERFORM openpc.assert_request_context(true);
  IF to_regclass('control.root_expiry_recovery_scope') IS NULL THEN RETURN false; END IF;
@@ -107,6 +108,11 @@ BEGIN
     OR (r.state='SUPERSEDED' AND r.row_version=2 AND r.superseded_by IS NOT NULL))
   OR num_nonnulls(r.commit_operation_id,r.commit_candidate_id,r.commit_approval_id,r.readiness_digest,r.committed_at)<>0
  THEN RETURN false; END IF;
+ ancestry:=openpc.platform_scope_pending_root_ancestry(r.platform_context_id,to_jsonb(r));
+ IF ancestry IS NOT NULL THEN
+  RETURN ancestry->>'rootEpoch'=next_epoch::text AND ancestry->>'rootRevision'=next_revision::text
+   AND ancestry->>'rootDigest'='sha256:'||encode(next_digest,'hex');
+ END IF;
  RETURN EXISTS(SELECT 1 FROM control.root_expiry_recovery_scope s
  JOIN control.root_expiry_recovery_case c ON c.recovery_id=s.recovery_id AND c.participant_id=s.owner_participant_id
   AND c.privacy_domain_id=s.installation_privacy_domain_id AND c.state='COMPLETED' AND c.operation_id=s.activation_operation_id

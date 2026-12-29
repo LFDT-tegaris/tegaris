@@ -220,7 +220,12 @@ impl SecretRecipientInput {
             challenge.key1,
             challenge.key2,
         )?;
-        let database_url = super::database_url(&input.candidate_database_url_file)?;
+        let database_url = super::database_url(
+            input
+                .candidate_database_url_file
+                .as_deref()
+                .ok_or(FAILURE)?,
+        )?;
         let mut database =
             tokio::time::timeout(Duration::from_secs(5), PgConnection::connect(&database_url))
                 .await
@@ -276,7 +281,11 @@ impl SecretRecipientInput {
             || self.version.is_empty()
             || self.version.len() > 128
             || !self.reference.ends_with(&format!("#{}", self.version))
-            || input.candidate_database_url_file.to_str() != Some("/fact-bridge/candidate-url")
+            || input
+                .candidate_database_url_file
+                .as_deref()
+                .and_then(|path| path.to_str())
+                != Some("/fact-bridge/candidate-url")
             || Digest::parse(self.server_certificate_digest.as_str()).as_ref()
                 != Ok(&self.server_certificate_digest)
         {

@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { Pool, type PoolClient } from 'pg';
 import { expect, it } from 'vitest';
@@ -21,7 +22,7 @@ import {
   installInitialOperationsEnvironment,
   withInstallationTransaction,
 } from '../../../scripts/operations/installation-generation-store.mjs';
-import { readPublicOperationsSources } from '../../../scripts/operations/read-public-installation-sources.mjs';
+import { authenticateOperationsSources } from '../../../scripts/operations/installation-source-authentication.mjs';
 import { localOperationId as id } from '../../../services/identity-service/src/domain/local-operation-id.js';
 import { fenceEnvelopePlatformScope } from '../../../services/identity-service/src/db/platform-envelope-scope.js';
 import { runScopedTransaction } from '../../../services/identity-service/src/db/scoped-transaction.js';
@@ -36,12 +37,21 @@ const hash = (bytes: Buffer | string) =>
 async function initialInput(environmentId: string) {
   const schemaBytes = await readFile('config/schema/effective-configuration.schema.json'),
     profileBytes = await readFile('config/profiles/local.yaml');
-  const sourceAuthentication = (
-    await readPublicOperationsSources({
-      sourceProfile: 'PUBLIC_OPERATIONS_SOURCE_V1',
-      profile: 'local',
-    })
-  ).custody;
+  const root = process.env.OPENPC_C17_PACKAGE_ROOT;
+  const sourceAuthentication = authenticateOperationsSources({
+    receiptBytes: await readFile(
+      join(
+        root ? join(root, '..') : 'config/source-authentication',
+        'OPENPC_C17_DELIVERY_RECEIPT.json',
+      ),
+    ),
+    manifestBytes: await readFile(
+      join(root ?? 'config/source-authentication', 'PACKAGE_MANIFEST.json'),
+    ),
+    schemaBytes,
+    profileBytes,
+    profile: 'local',
+  }).custody;
   const key = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
   return {
     schemaBytes,

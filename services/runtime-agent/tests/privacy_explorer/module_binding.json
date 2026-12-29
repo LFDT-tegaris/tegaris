@@ -1,0 +1,23 @@
+{
+  "registration": {
+    "registration_id": "demo-v3",
+    "scope_id": "demo-chain",
+    "chain_id": "31337",
+    "genesis_hash": "0x1212121212121212121212121212121212121212121212121212121212121212"
+  },
+  "scope": {
+    "participant_id": "018f0000-0000-7000-8000-000000000021",
+    "privacy_domain_id": "018f0000-0000-7000-8000-000000000022",
+    "target_id": "018f0000-0000-7000-8000-000000000023"
+  },
+  "members": [
+    [
+      "pc.privacy-explorer",
+      "018f0000-0000-7000-8000-000000000001",
+      "1",
+      "sha256:48481fe2ee9336301066da4b502442388683f1eda91f7dafddfe1791c5a4fbd4",
+      "sha256:8a3a4b7e4999aaf79c45c3cedfb2c91cf1fd8538af4b6d9c466acac36f20aed8"
+    ]
+  ],
+  "expected_digest": "a1c815323f817dc32c72273bcb16dc5c417f51fb973c445cf0cea866e4bdceee"
+}

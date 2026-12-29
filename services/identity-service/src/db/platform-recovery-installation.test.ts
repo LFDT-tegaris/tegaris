@@ -21,7 +21,10 @@ import {
   rootExpiryPlatformRecoveryFixture,
   pendingPlatformRecoveryFixture,
 } from '../domain/platform-recovery.test-fixture.js';
-import { identityEnvelopeRecoveryFixture } from '../domain/identity-envelope-recovery.test-fixture.js';
+import {
+  identityEnvelopeRecoveryFixture,
+  identityEnvelopeIssuerReplacementFixture,
+} from '../domain/identity-envelope-recovery.test-fixture.js';
 import { localRootExpiryRecoveryFixture } from '../domain/local-root-expiry-recovery.test-fixture.js';
 import {
   installRootExpiryRecoveryTrust,
@@ -717,3 +720,42 @@ it.each(['short-password', 'foreign-login', 'malformed-password', 'raw-newline']
     expect(f.connect).not.toHaveBeenCalled();
   },
 );
+
+it.each(['V1', 'V2'] as const)(
+  'binds explicitly admitted %s signer QA custody to the native transaction',
+  async (version) => {
+    const f =
+      version === 'V1'
+        ? identityEnvelopeRecoveryFixture()
+        : identityEnvelopeIssuerReplacementFixture();
+    for (const input of [f.trust, f.signed]) {
+      const v = setup();
+      vi.mocked(installIdentityEnvelopeRecoveryReceivingTrust).mockResolvedValue(v.result as never);
+      vi.mocked(enrollIdentityEnvelopeRecovery).mockResolvedValue(v.result as never);
+      await installPlatformRecoveryEnrollment(v.pool, input, { localQaEnabled: true });
+      const setting = v.statements.indexOf("select set_config('openpc.local_qa_runtime','1',true)");
+      expect(setting).toBeGreaterThan(-1);
+      expect(setting).toBeLessThan(v.statements.indexOf('commit'));
+    }
+  },
+);
+it.each(['trust', 'enrollment'] as const)(
+  'rejects unsigned QA opt-in for signer %s before opening a transaction',
+  async (kind) => {
+    const f = identityEnvelopeIssuerReplacementFixture(),
+      v = setup();
+    await expect(
+      installPlatformRecoveryEnrollment(v.pool, kind === 'trust' ? f.trust : f.signed),
+    ).rejects.toThrow(/OPS_CONFIG_INVALID/u);
+    expect(v.statements).toEqual([]);
+  },
+);
+it('does not turn production signer receiving trust into QA admission', async () => {
+  const f = identityEnvelopeRecoveryFixture(),
+    v = setup();
+  vi.mocked(installIdentityEnvelopeRecoveryReceivingTrust).mockResolvedValue(v.result as never);
+  await installPlatformRecoveryEnrollment(v.pool, { ...f.trust, profile: 'PRODUCTION' });
+  expect(v.statements.some((sql) => sql.includes("set_config('openpc.local_qa_runtime'"))).toBe(
+    false,
+  );
+});

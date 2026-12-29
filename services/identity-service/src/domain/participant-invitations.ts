@@ -1,7 +1,12 @@
 import type { PoolClient } from 'pg';
+import { isDeepStrictEqual } from 'node:util';
 import type { InvitationCandidate } from '../contracts/invitation-operations.js';
 import { IdentityKernelError } from './identity-errors.js';
 import type { InvitationAuthority } from './invitation-authority.js';
+import {
+  readInvitationRoleSnapshot,
+  requireInvitationRoleSnapshot,
+} from './participant-role-snapshot.js';
 
 interface InvitationRow {
   invitation_id: string;
@@ -9,9 +14,10 @@ interface InvitationRow {
   privacy_domain_id: string;
   display_name: string;
   recipient_issuer: string;
-  recipient_subject: string;
+  recipient_subject: string | null;
+  recipient_email: string | null;
   recipient_audience: string;
-  intended_role_id: string;
+  intended_role_id: string | null;
   created_by_principal_id: string;
   state: 'PENDING' | 'REVOKED' | 'ACCEPTED';
   token_version: string;
@@ -23,6 +29,9 @@ interface InvitationRow {
   observed_at: Date;
   accepted_membership_id: string | null;
   accepted_at: Date | null;
+  acceptance_result: {
+    roleIntent?: { roleId?: string; authorityGranted?: boolean };
+  } | null;
 }
 
 function readback(row: InvitationRow | undefined) {
@@ -34,10 +43,16 @@ function readback(row: InvitationRow | undefined) {
     displayName: row.display_name,
     recipient: {
       issuer: row.recipient_issuer,
-      subject: row.recipient_subject,
+      ...(row.recipient_subject ? { subject: row.recipient_subject } : {}),
+      ...(row.recipient_email ? { email: row.recipient_email } : {}),
       audience: row.recipient_audience,
     },
-    roleIntent: { roleId: row.intended_role_id, authorityGranted: false as const },
+    roleIntent: {
+      ...(row.intended_role_id ? { roleId: row.intended_role_id } : {}),
+      authorityGranted:
+        row.acceptance_result?.roleIntent?.roleId === row.intended_role_id &&
+        row.acceptance_result.roleIntent.authorityGranted === true,
+    },
     createdByPrincipalId: row.created_by_principal_id,
     state:
       row.state === 'PENDING' && row.expires_at <= row.observed_at
@@ -61,6 +76,40 @@ function readback(row: InvitationRow | undefined) {
 }
 export type ParticipantInvitation = ReturnType<typeof readback>;
 
+/** The caller fences the exact invitation before reading this list projection. */
+export async function readParticipantInvitationSummary(
+  client: PoolClient,
+  participantId: string,
+  privacyDomainId: string,
+  invitationId: string,
+) {
+  const selected = await client.query<{
+    invitation_id: string;
+    display_name: string;
+    state: InvitationRow['state'];
+    expires_at: Date;
+    created_at: Date;
+    observed_at: Date;
+  }>(
+    `select invitation_id,display_name,state,expires_at,created_at,clock_timestamp() observed_at
+     from control.participant_invitation
+     where participant_id=$1 and privacy_domain_id=$2 and invitation_id=$3 for share`,
+    [participantId, privacyDomainId, invitationId],
+  );
+  const row = selected.rows[0];
+  if (!row) throw new IdentityKernelError('PC-IDENTITY-1008');
+  return {
+    invitationId: row.invitation_id,
+    displayName: row.display_name,
+    state:
+      row.state === 'PENDING' && row.expires_at <= row.observed_at
+        ? ('EXPIRED' as const)
+        : row.state,
+    createdAt: row.created_at.toISOString(),
+    expiresAt: row.expires_at.toISOString(),
+  };
+}
+
 export async function readParticipantInvitation(
   client: PoolClient,
   participantId: string,
@@ -70,7 +119,7 @@ export async function readParticipantInvitation(
   return readback(
     (
       await client.query<InvitationRow>(
-        `select invitation.*,acceptance.membership_id accepted_membership_id,acceptance.accepted_at,clock_timestamp() observed_at
+        `select invitation.*,acceptance.membership_id accepted_membership_id,acceptance.accepted_at,acceptance.result acceptance_result,clock_timestamp() observed_at
          from control.participant_invitation invitation left join control.participant_invitation_acceptance acceptance
           on acceptance.participant_id=invitation.participant_id and acceptance.privacy_domain_id=invitation.privacy_domain_id and acceptance.invitation_id=invitation.invitation_id and acceptance.token_version=invitation.token_version
      where invitation.participant_id=$1 and invitation.privacy_domain_id=$2 and invitation.invitation_id=$3 for share of invitation`,
@@ -110,11 +159,18 @@ export async function mutateParticipantInvitation(
     throw new IdentityKernelError('PC-IDENTITY-1002');
   if (change.mutation !== 'REVOKE') {
     const role = change.mutation === 'CREATE' ? change.intendedRoleId : current!.roleIntent.roleId;
-    const eligible = await client.query(
-      `select authority_role_id from control.authority_role where participant_id=$1 and authority_role_id=$2 and state='ACTIVE' for share`,
-      [participantId, role],
-    );
-    if (eligible.rowCount !== 1) throw new IdentityKernelError('PC-IDENTITY-1002');
+    if (!role && candidate.roleSnapshot) throw new IdentityKernelError('PC-IDENTITY-1002');
+    if (role) {
+      const snapshot = requireInvitationRoleSnapshot(candidate);
+      const currentRole = await readInvitationRoleSnapshot(
+        client,
+        participantId,
+        privacyDomainId,
+        role,
+      );
+      if (!isDeepStrictEqual(snapshot, currentRole))
+        throw new IdentityKernelError('PC-IDENTITY-1002');
+    }
   }
   if (change.mutation === 'REVOKE') {
     await client.query(
@@ -140,17 +196,18 @@ export async function mutateParticipantInvitation(
     if (change.mutation === 'CREATE') {
       await client.query(
         `insert into control.participant_invitation
-        (invitation_id,participant_id,privacy_domain_id,display_name,recipient_issuer,recipient_subject,recipient_audience,intended_role_id,created_by_principal_id,expires_at,last_mutation_operation_id)
-        values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+        (invitation_id,participant_id,privacy_domain_id,display_name,recipient_issuer,recipient_subject,recipient_email,recipient_audience,intended_role_id,created_by_principal_id,expires_at,last_mutation_operation_id)
+        values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
         [
           change.invitationId,
           participantId,
           privacyDomainId,
           change.displayName,
           candidate.issuer,
-          change.recipientSubject,
+          change.recipientSubject ?? null,
+          change.recipientEmail ?? null,
           candidate.audience,
-          change.intendedRoleId,
+          change.intendedRoleId ?? null,
           principalId,
           deadline,
           operationId,

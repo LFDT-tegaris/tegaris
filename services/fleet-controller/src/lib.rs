@@ -20,6 +20,8 @@ pub mod indexer_publication;
 pub mod qualified_receipts;
 pub mod runtime_artifact_source;
 pub mod runtime_configuration_input;
+pub mod runtime_data_refresh;
+pub mod runtime_receipts;
 pub mod runtime_tls;
 pub mod target_disposition;
 pub mod target_disposition_transport;
@@ -150,7 +152,7 @@ impl FleetController {
         })
     }
 
-    /// Primary runtime trust is separate from compatibility command/receipt keys.
+    /// Primary C17 trust is separate from compatibility command/receipt keys.
     pub fn with_canonical_trust(
         mut self,
         fleet_public_key: &[u8],
@@ -213,9 +215,47 @@ impl FleetController {
         Ok(())
     }
 
+    /// Transport installation only; caller must hold current credential-owner authority.
+    /// Keep the governed snapshot and signed history; old peer requests no longer match.
+    pub fn rebind_target_credential(
+        &self,
+        predecessor: &Digest,
+        successor: TargetIdentity,
+    ) -> RuntimeResult<()> {
+        let mut targets = self
+            .targets
+            .lock()
+            .map_err(|_| RuntimeError::RuntimeUnavailable)?;
+        let record = targets
+            .get_mut(&successor.target_id)
+            .ok_or(RuntimeError::TargetIdentity)?;
+        if record.identity == successor {
+            return Ok(());
+        }
+        if &record.identity.certificate_fingerprint != predecessor
+            || record.identity.uri_san != successor.uri_san
+            || successor.workload_epoch == 0
+        {
+            return Err(RuntimeError::TargetIdentity);
+        }
+        record.identity = successor;
+        record.request_observed_generation = None;
+        record.heartbeat_generation = None;
+        record.heartbeat_at_ms = None;
+        Ok(())
+    }
+
     pub fn command_generation(
         &self,
         desired: DesiredGeneration,
+    ) -> RuntimeResult<SignedEnvelope<DesiredGeneration>> {
+        self.command_generation_replacing(desired, None)
+    }
+
+    fn command_generation_replacing(
+        &self,
+        desired: DesiredGeneration,
+        replaced: Option<(&TargetIdentity, &Digest, &Digest)>,
     ) -> RuntimeResult<SignedEnvelope<DesiredGeneration>> {
         let mut targets = self
             .targets
@@ -224,6 +264,24 @@ impl FleetController {
         let target = targets
             .get_mut(&desired.target_id)
             .ok_or(RuntimeError::TargetIdentity)?;
+        if let Some((identity, capsule, version)) = replaced {
+            if &target.identity != identity
+                || target.desired.as_ref().is_none_or(|current| {
+                    &current.capsule_digest != capsule || &current.xds_snapshot_digest != version
+                })
+                || target.canonical_activation_receipt.is_some()
+            {
+                return Err(RuntimeError::GenerationMismatch);
+            }
+            if matches!(
+                target.state,
+                TargetState::XdsAckedNotActive | TargetState::Activating
+            ) {
+                Self::transition(target, TargetState::Failed)?;
+            } else if !matches!(target.state, TargetState::Nacked | TargetState::Failed) {
+                return Err(RuntimeError::GenerationMismatch);
+            }
+        }
         if !matches!(
             target.state,
             TargetState::Discovered
@@ -452,6 +510,27 @@ impl FleetController {
         }
         target.activation_receipt = Some(receipt.claims.clone());
         Ok(target.state)
+    }
+
+    /// A delayed observation of a committed predecessor cannot converge a
+    /// newer desired preparation. This read grants no activation or readiness.
+    pub fn request_observation_is_current(
+        &self,
+        target_id: &str,
+        generation: &Digest,
+    ) -> RuntimeResult<bool> {
+        let targets = self
+            .targets
+            .lock()
+            .map_err(|_| RuntimeError::RuntimeUnavailable)?;
+        let target = targets.get(target_id).ok_or(RuntimeError::TargetIdentity)?;
+        Ok(matches!(
+            target.state,
+            TargetState::Activating | TargetState::ActiveMatched
+        ) && target
+            .desired
+            .as_ref()
+            .is_some_and(|desired| &desired.capsule_digest == generation))
     }
 
     pub fn observe_request_generation(
@@ -994,6 +1073,7 @@ mod tests {
 mod provider_probe_source;
 pub mod provider_probe_worker;
 pub mod routing_publication;
+pub mod runtime_explorer;
 pub mod runtime_target;
 pub mod runtime_target_observation;
 pub mod runtime_target_service;

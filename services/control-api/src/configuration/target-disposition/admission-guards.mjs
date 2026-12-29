@@ -12,6 +12,7 @@ DECLARE pid uuid; privacy uuid; principal uuid; identity record; current_target 
  observation control.runtime_activation_observation; input control.runtime_configuration_input;
  head control.runtime_target_disposition_admission; delivery control.runtime_target_disposition_delivery;
  original_inputs uuid[]; material jsonb; digest text; next_revision bigint; recovery boolean:=false;
+ confirmation_recovery boolean:=false;
 BEGIN
  PERFORM openpc.assert_runtime_target_disposition_owner();
  PERFORM openpc.assert_request_context(true);
@@ -38,7 +39,7 @@ BEGIN
  -- This owner performs no provider effect and never fabricates a new attempt.
  IF cause.state<>'LEASED' OR cause.lease_owner IS DISTINCT FROM worker OR cause.lease_until<=clock_timestamp()
   OR cause.execution_started_at IS NOT NULL OR cause.execution_attempt_id IS NOT NULL
-  OR cause.predecessor_digest IS NULL OR NOT openpc.runtime_work_predecessor_matches(cause.configuration_work_id)
+  OR cause.predecessor_digest IS NULL OR cause.predecessor_digest IS DISTINCT FROM current_target.active_generation_digest
   OR current_target.desired_generation_digest IS DISTINCT FROM cause.generation_digest
   OR current_target.state<>'STAGING'
  THEN RAISE EXCEPTION 'TARGET-DISPOSITION-CAUSE-UNAVAILABLE'; END IF;
@@ -52,6 +53,11 @@ BEGIN
     AND head.binding->'cause'->>'work_id'=cause.configuration_work_id::text
     AND head.binding->'cause'->>'operation_id'=cause.operation_id::text
     AND openpc.runtime_unsigned_withdrawal_recoverable(target,(head.revision-1)::bigint,
+     'sha256:'||(head.binding->'cause'->>'abandoned_admission_digest')))
+   OR (head.binding->'cause'->>'kind'='UndeliveredConfirmationRecovery'
+    AND head.binding->'cause'->>'work_id'=cause.configuration_work_id::text
+    AND head.binding->'cause'->>'operation_id'=cause.operation_id::text
+    AND openpc.runtime_undelivered_confirmation_recoverable(target,(head.revision-1)::bigint,
      'sha256:'||(head.binding->'cause'->>'abandoned_admission_digest'))))
  THEN
   -- Retry returns the original admission; it does not rotate identity/epochs or
@@ -63,9 +69,11 @@ BEGIN
  IF coalesce(head.revision,0)<>wanted_previous THEN RAISE EXCEPTION 'TARGET-DISPOSITION-CAS'; END IF;
  IF head.revision IS NOT NULL THEN
   recovery:=openpc.runtime_unsigned_withdrawal_recoverable(target,head.revision::bigint,head.admission_digest);
+  confirmation_recovery:=openpc.runtime_undelivered_confirmation_recoverable(target,head.revision::bigint,head.admission_digest);
   SELECT * INTO STRICT delivery FROM control.runtime_target_disposition_delivery d
    WHERE d.participant_id=pid AND d.privacy_domain_id=privacy AND d.runtime_target_id=target
-    AND d.revision=head.revision-CASE WHEN recovery THEN 1 ELSE 0 END;
+    AND d.revision=CASE WHEN confirmation_recovery THEN (head.binding->>'previous_revision')::bigint
+      WHEN recovery THEN head.revision-1 ELSE head.revision END;
   IF NOT EXISTS(SELECT 1 FROM control.runtime_target_disposition_acknowledgement a
    WHERE a.participant_id=pid AND a.privacy_domain_id=privacy AND a.runtime_target_id=target
     AND a.delivery_digest=delivery.delivery_digest)
@@ -73,29 +81,31 @@ BEGIN
  END IF;
  SELECT * INTO STRICT observation FROM control.runtime_activation_observation o
   WHERE o.participant_id=pid AND o.privacy_domain_id=privacy AND o.runtime_target_id=target
-   AND o.capsule_digest=cause.predecessor_digest;
+   AND (o.capsule_digest=current_target.active_generation_digest OR EXISTS(
+    SELECT 1 FROM control.runtime_data_refresh_observation r
+    WHERE r.participant_id=pid AND r.privacy_domain_id=privacy AND r.runtime_target_id=target
+     AND r.original_work_id=o.configuration_work_id
+     AND r.capsule_digest=current_target.active_generation_digest
+     AND r.xds_version_digest=current_target.xds_version_digest
+     AND r.source_proof->'source'->>'original_work_id'=o.configuration_work_id::text
+     AND 'sha256:'||(r.source_proof->'source'->>'capsule_digest')=o.capsule_digest));
  SELECT * INTO STRICT original FROM control.configuration_work w
   WHERE w.participant_id=pid AND w.privacy_domain_id=privacy AND w.configuration_work_id=observation.configuration_work_id
    AND w.runtime_target_id=target AND w.runtime_configuration_generation_id=observation.runtime_configuration_generation_id
    AND w.operation_id=observation.operation_id AND w.execution_attempt_id=observation.execution_attempt_id
    AND w.execution_started_at IS NOT NULL AND w.work_kind='RUNTIME_ACTIVATION'
    AND w.generation_digest=observation.generation_digest AND w.xds_version_digest=observation.xds_version_digest
-   AND ((w.state='COMPLETED' AND w.result_receipt_digest=observation.activation_receipt_digest)
-    OR(w.state='FAILED' AND w.configuration_work_id=cause.denied_predecessor_work_id
-     AND w.result_receipt->>'outcome'='EXPIRED_OBSERVED_DENIED'
-     AND w.result_receipt->>'originalReceiptDigest'=observation.activation_receipt_digest
-     AND EXISTS(SELECT 1 FROM control.runtime_denied_predecessor c WHERE c.configuration_work_id=w.configuration_work_id
-      AND c.participant_id=pid AND c.privacy_domain_id=privacy AND c.runtime_target_id=target
-      AND c.capsule_digest=observation.capsule_digest))) FOR SHARE;
+   AND w.state='COMPLETED' AND w.result_receipt_digest=observation.activation_receipt_digest FOR SHARE;
  SELECT array_agg(i.runtime_configuration_input_id) INTO original_inputs FROM control.runtime_configuration_input i
   WHERE i.participant_id=pid AND i.privacy_domain_id=privacy
+   AND i.runtime_configuration_input_id=original.runtime_configuration_input_id
    AND i.configuration_digest=decode(substring(original.configuration_digest from 8),'hex');
  IF coalesce(cardinality(original_inputs),0)<>1 THEN RAISE EXCEPTION 'TARGET-DISPOSITION-INPUT-CARDINALITY'; END IF;
  SELECT * INTO STRICT input FROM control.runtime_configuration_input i
   WHERE i.participant_id=pid AND i.privacy_domain_id=privacy AND i.runtime_configuration_input_id=original_inputs[1] FOR SHARE;
  next_revision:=wanted_previous+1;
  material:=jsonb_build_object('version',1,'action','Withdraw','revision',next_revision,
-  'previous_revision',wanted_previous-CASE WHEN recovery THEN 1 ELSE 0 END,
+  'previous_revision',coalesce(delivery.revision,0),
   'previous_delivery_digest',substring(delivery.delivery_digest from 8),
   'target',jsonb_build_object('participant_id',pid::text,'privacy_domain_id',privacy::text,'target_id',target::text,
    'credential_id',identity.credential_id::text,'principal_id',principal::text,'credential_epoch',identity.credential_epoch,
@@ -108,12 +118,20 @@ BEGIN
    'predecessor_capsule_digest',substring(original.predecessor_digest from 8),
    'original_work_id',original.configuration_work_id::text,'original_operation_id',original.operation_id::text,
    'original_execution_attempt_id',original.execution_attempt_id::text),
-  'cause',CASE WHEN recovery THEN jsonb_build_object('kind','UnsignedWithdrawalRecovery',
+  'cause',CASE WHEN recovery OR confirmation_recovery THEN jsonb_build_object('kind',
+   CASE WHEN recovery THEN 'UnsignedWithdrawalRecovery' ELSE 'UndeliveredConfirmationRecovery' END,
    'work_id',cause.configuration_work_id::text,'operation_id',cause.operation_id::text,
    'abandoned_revision',head.revision,'abandoned_admission_digest',substring(head.admission_digest from 8))
    ELSE jsonb_build_object('kind','Activation','work_id',cause.configuration_work_id::text,
    'operation_id',cause.operation_id::text,'execution_attempt_id',NULL) END);
- IF recovery AND (material->'source' IS DISTINCT FROM head.binding->'source'
+ IF confirmation_recovery AND head.revision>delivery.revision+1 THEN
+  material:=jsonb_set(material,'{cause,undelivered_admissions}',(
+   SELECT jsonb_agg(jsonb_build_object('revision',a.revision,'admission_digest',substring(a.admission_digest from 8))
+    ORDER BY a.revision) FROM control.runtime_target_disposition_admission a
+   WHERE a.participant_id=pid AND a.privacy_domain_id=privacy AND a.runtime_target_id=target
+    AND a.revision>delivery.revision AND a.revision<=head.revision));
+ END IF;
+ IF (recovery OR confirmation_recovery) AND (material->'source' IS DISTINCT FROM head.binding->'source'
   OR material->'target' IS DISTINCT FROM head.binding->'target'
   OR cause.configuration_work_id::text=head.binding->'cause'->>'work_id')
  THEN RAISE EXCEPTION 'TARGET-DISPOSITION-RECOVERY-BINDING'; END IF;

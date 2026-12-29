@@ -31,6 +31,15 @@ pub struct CreationInspection {
     opcode_trace_digest: Digest,
 }
 impl CreationInspection {
+    pub(super) fn binding_digest(&self) -> &Digest {
+        &self.binding_digest
+    }
+    pub(super) fn call_trace_digest(&self) -> &Digest {
+        &self.call_trace_digest
+    }
+    pub(super) fn opcode_trace_digest(&self) -> &Digest {
+        &self.opcode_trace_digest
+    }
     pub fn address(&self) -> &[u8; 20] {
         &self.address
     }

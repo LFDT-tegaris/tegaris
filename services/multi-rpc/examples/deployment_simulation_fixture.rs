@@ -5,6 +5,9 @@ use openpc_multi_rpc::signed_transaction::SignedTransaction;
 use serde_json::json;
 use sha3::{Digest, Keccak256};
 
+#[path = "support/watr_deployment_wallet.rs"]
+mod watr;
+
 // Supporting test readback only: authority still comes from real activation
 // and request admission. Use the installed lease, not a newer Identity head.
 fn activation_lifetime() -> Result<(), Box<dyn std::error::Error>> {
@@ -168,6 +171,17 @@ fn sign(
     )
 }
 
+fn sign_with_fees(
+    key: &SigningKey,
+    chain: u64,
+    nonce: u64,
+    destination: Option<&[u8; 20]>,
+    data: &[u8],
+    fees: [u64; 3],
+) -> Vec<u8> {
+    sign_with_fees_and_value(key, chain, nonce, destination, data, fees, 0)
+}
+
 fn sign_with_fees_and_value(
     key: &SigningKey,
     chain: u64,
@@ -212,6 +226,9 @@ fn hex(bytes: &[u8]) -> String {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if args.first().is_some_and(|value| value == "--watr") {
+        return watr::wallet(&args[1..]);
+    }
     if args.first().is_some_and(|value| value == "--verify") {
         return verify_activation(&args[1..]);
     }

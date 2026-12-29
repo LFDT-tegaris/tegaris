@@ -5,6 +5,7 @@ import {
   directoryOperations,
 } from '../contracts/directory-operations.js';
 import { IdentityKernelError } from './identity-errors.js';
+import { canonicalAuthorizationDigest } from '../contracts/authorization.js';
 import type { RecoveryProposalBinding } from './recovery-proposal.js';
 
 function bindingSql(binding: RecoveryProposalBinding) {
@@ -99,5 +100,57 @@ export async function readDirectoryProposal(
     ...(row.approval_request_id
       ? { approval: { approvalRequestId: row.approval_request_id, reason: row.reason } }
       : {}),
+  };
+}
+
+export async function readDirectoryProposalSummary(
+  client: PoolClient,
+  participantId: string,
+  privacyDomainId: string,
+  resourceId: string,
+  digest: string,
+  approvalRequestId: string,
+) {
+  const result = await client.query<{
+    maker_principal_id: string;
+    expected_revision: string;
+    state: string;
+    candidate_document: unknown;
+    catalog_operation_id: string;
+  }>(
+    `select m.maker_principal_id,m.expected_revision::text,m.state,m.candidate_document,m.catalog_operation_id
+     from control.mutation_candidate m join control.approval_request a
+       on a.participant_id=m.participant_id and a.privacy_domain_id=m.privacy_domain_id and a.subject_id=m.mutation_candidate_id
+     where m.participant_id=$1 and m.privacy_domain_id=$2 and m.candidate_digest=$3 and a.approval_request_id=$4
+       and m.resource_id=$5 and m.catalog_operation_id=any($6::text[]) for share of m`,
+    [
+      participantId,
+      privacyDomainId,
+      Buffer.from(digest.slice(7), 'hex'),
+      approvalRequestId,
+      resourceId,
+      directoryOperations.map((operation) => operation.id),
+    ],
+  );
+  const row = result.rows[0],
+    candidate = directoryCandidateSchema.safeParse(row?.candidate_document);
+  if (
+    result.rowCount !== 1 ||
+    !row ||
+    !candidate.success ||
+    ('change' in candidate.data
+      ? candidate.data.change.connectorId
+      : candidate.data.connectorId) !== resourceId ||
+    candidate.data.expectedRevision !== row.expected_revision ||
+    directoryCandidateOperation(candidate.data) !== row.catalog_operation_id ||
+    canonicalAuthorizationDigest(candidate.data) !== digest
+  )
+    throw new IdentityKernelError('PC-IDENTITY-1008');
+  return {
+    candidateDigest: digest,
+    approvalRequestId,
+    makerPrincipalId: row.maker_principal_id,
+    catalogOperationId: row.catalog_operation_id,
+    state: row.state,
   };
 }

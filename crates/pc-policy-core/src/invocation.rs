@@ -9,7 +9,14 @@ const WORD: usize = 32;
 const MAX_DECODED_COLLECTION: usize = 4_096;
 
 mod abi_projection;
+mod actor_scope;
+mod generation_schema;
 pub use abi_projection::decode_canonical_abi;
+pub use actor_scope::{InvocationActorScope, PARTICIPANT_EMPTY_CONFIGURATION_SCHEMA};
+pub use generation_schema::{
+    EVENT_LIFECYCLE_GENERATION_SCHEMA, LEGACY_GENERATION_SCHEMA, ROLE_EVENT_GENERATION_SCHEMA,
+    generation_schema_for, is_deny_all_generation,
+};
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum AbiType {
@@ -114,6 +121,8 @@ pub enum ApprovalRequirement {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct InvocationPolicy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_scope: Option<InvocationActorScope>,
     /// Original authored method roles, before intersection with the public RPC
     /// surface. Legacy artifacts cannot infer these from the combined role set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -154,11 +163,21 @@ pub struct InvocationPolicy {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct InvocationConfigurationAssetV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ptv_source: Option<crate::semantics::PtvSourceReference>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ptv_fact_admission_profile: Option<crate::ptv::PtvFactAdmissionProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_scope: Option<InvocationActorScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ptv_recipient_policy: Option<crate::ptv::PtvRecipientPolicy>,
     pub asset_id: String,
     /// Owning control-store binding. Legacy component artifacts omit this and
     /// remain readable, but cannot establish a production authorization scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_binding_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_binding_revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transaction_policy: Option<crate::transaction_policy::TransactionPolicyV1>,
     pub tenant_id: String,
@@ -184,6 +203,8 @@ pub struct InvocationConfigurationAssetV1 {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActiveInvocationConfigurationV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub participant_scope: Option<InvocationActorScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workload_scope: Option<InvocationConfigurationScope>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -213,6 +234,7 @@ pub enum ConfigurationArtifactKind {
     IndexerAcquisitionConfiguration,
     ProjectionPlan,
     FactAdmissionProfile,
+    PtvFactAdmissionProfile,
     CiglProfile,
     CiglSettings,
 }
@@ -289,6 +311,8 @@ pub struct VerifiedWebauthnFact {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct InvocationAuthorization {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor_subject: Option<crate::ptv::PtvSubject>,
     pub participant_id: String,
     pub privacy_domain_id: String,
     pub workload_id: String,
@@ -303,6 +327,10 @@ pub struct ValidatedInvocationPolicy {
     artifact: InvocationPolicy,
     #[serde(skip_serializing_if = "Option::is_none")]
     configured_identity: Option<ConfiguredInvocationIdentity>,
+    /// Preorder descendants from the same admitted configuration. This is
+    /// recovered provenance, never a change to the signed policy artifact.
+    #[serde(skip)]
+    nested_runtime_binding_ids: Vec<Option<String>>,
 }
 
 /// Exact control-store identities recovered from the same configuration entry
@@ -310,11 +338,25 @@ pub struct ValidatedInvocationPolicy {
 /// owning resources; they do not independently grant invocation authority.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ConfiguredInvocationIdentity {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ptv_source: Option<crate::semantics::PtvSourceReference>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ptv_fact_admission_profile: Option<crate::ptv::PtvFactAdmissionProfile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ptv_recipient_policy: Option<crate::ptv::PtvRecipientPolicy>,
     contract_method_policy_id: String,
     runtime_binding_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runtime_binding_revision: Option<u64>,
     transaction_policy: Option<crate::transaction_policy::TransactionPolicyV1>,
 }
 impl ConfiguredInvocationIdentity {
+    pub fn ptv_fact_admission_profile(&self) -> Option<&crate::ptv::PtvFactAdmissionProfile> {
+        self.ptv_fact_admission_profile.as_ref()
+    }
+    pub fn ptv_recipient_policy(&self) -> Option<&crate::ptv::PtvRecipientPolicy> {
+        self.ptv_recipient_policy.as_ref()
+    }
     pub fn contract_method_policy_id(&self) -> &str {
         &self.contract_method_policy_id
     }
@@ -323,6 +365,10 @@ impl ConfiguredInvocationIdentity {
     ) -> RuntimeResult<&crate::transaction_policy::TransactionPolicyV1> {
         self.transaction_policy
             .as_ref()
+            .ok_or(RuntimeError::InvalidAuthorization)
+    }
+    pub fn runtime_binding_revision(&self) -> RuntimeResult<u64> {
+        self.runtime_binding_revision
             .ok_or(RuntimeError::InvalidAuthorization)
     }
     pub fn runtime_binding_id(&self) -> &str {
@@ -351,7 +397,40 @@ impl ValidatedInvocationPolicy {
         Ok(Self {
             artifact,
             configured_identity: None,
+            nested_runtime_binding_ids: Vec::new(),
         })
+    }
+
+    /// Resolve a real workload against the signed configuration's scope.
+    /// Receipt identity always stays bound to the original workload.
+    pub fn load_active_for_workload(
+        configuration_bytes: &[u8],
+        configuration_digest: &Digest,
+        policy_bytes: &[u8],
+        policy_artifact_digest: &Digest,
+        scope: &ActiveInvocationScope<'_>,
+    ) -> RuntimeResult<Vec<Self>> {
+        let workload_id = active_invocation_scope_workload(
+            configuration_bytes,
+            configuration_digest,
+            scope.tenant_id,
+            scope.privacy_domain_id,
+        )?;
+        if scope.workload_id.is_empty()
+            || (!workload_id.is_empty() && workload_id != scope.workload_id)
+        {
+            return Err(RuntimeError::InvalidAuthorization);
+        }
+        Self::load_active(
+            configuration_bytes,
+            configuration_digest,
+            policy_bytes,
+            policy_artifact_digest,
+            &ActiveInvocationScope {
+                workload_id: &workload_id,
+                ..*scope
+            },
+        )
     }
 
     pub fn load_active(
@@ -363,7 +442,6 @@ impl ValidatedInvocationPolicy {
     ) -> RuntimeResult<Vec<Self>> {
         if scope.tenant_id.is_empty()
             || scope.privacy_domain_id.is_empty()
-            || scope.workload_id.is_empty()
             || Digest::of(configuration_bytes) != *configuration_digest
             || Digest::of(policy_bytes) != *policy_artifact_digest
             || *scope.policy_generation_digest == Digest::of([])
@@ -371,7 +449,16 @@ impl ValidatedInvocationPolicy {
             return Err(RuntimeError::InvalidInput);
         }
         let configuration = decode_active_configuration(configuration_bytes, configuration_digest)?;
+        let participant_scope = configuration_participant_scope(
+            &configuration,
+            scope.tenant_id,
+            scope.privacy_domain_id,
+        )?;
+        if scope.workload_id.is_empty() != participant_scope.is_some() {
+            return Err(RuntimeError::InvalidAuthorization);
+        }
         let generation: ActiveInvocationPolicyGenerationV1 = decode_exact(policy_bytes)?;
+        generation_schema::validate_generation_schema(&generation)?;
         crate::fact_condition::validate_conditions(
             &generation.fact_conditions,
             &generation.required_facts,
@@ -380,22 +467,24 @@ impl ValidatedInvocationPolicy {
             crate::semantics::validate_fact_references(&generation.required_facts)
                 .map_err(|_| RuntimeError::InvalidInput)?;
         }
-        if configuration.schema_version != "1.0"
-            || generation.schema_version != "1.0"
+        if (configuration.participant_scope.is_some() && !is_deny_all_generation(&generation))
             || (configuration.assets.is_empty()
                 && configuration.deployment_policies.is_empty()
                 && generation.indexer_policies.is_empty()
-                && generation.visibility_policies.is_empty())
+                && generation.visibility_policies.is_empty()
+                && !is_deny_all_generation(&generation))
             || configuration.assets.len() > MAX_DECODED_COLLECTION
             || (generation.assets.is_empty()
                 && generation.deployment_policies.is_empty()
                 && generation.indexer_policies.is_empty()
-                && generation.visibility_policies.is_empty())
+                && generation.visibility_policies.is_empty()
+                && !is_deny_all_generation(&generation))
             || generation.assets.len() > MAX_DECODED_COLLECTION
             || (generation.root_asset_ids.is_empty() && !generation.assets.is_empty())
             || generation.root_asset_ids.len() > MAX_DECODED_COLLECTION
             || (!generation.visibility_policies.is_empty()
-                && configuration.workload_scope.is_none())
+                && configuration.workload_scope.is_none()
+                && participant_scope.is_none())
         {
             return Err(RuntimeError::InvalidInput);
         }
@@ -485,6 +574,13 @@ impl ValidatedInvocationPolicy {
                     .get(root.as_str())
                     .ok_or(RuntimeError::InvalidInput)?,
             )?;
+            collect_nested_binding_ids(
+                root,
+                &configuration_by_id,
+                &policy_by_id,
+                0,
+                &mut policy.nested_runtime_binding_ids,
+            )?;
             policies.push(policy);
         }
         Ok(policies)
@@ -503,6 +599,9 @@ impl ValidatedInvocationPolicy {
             .as_ref()
             .ok_or(RuntimeError::InvalidAuthorization)
     }
+    pub fn nested_runtime_binding_ids(&self) -> &[Option<String>] {
+        &self.nested_runtime_binding_ids
+    }
     pub fn exposed_contract_address(&self) -> [u8; 20] {
         self.artifact
             .proxy_address
@@ -513,9 +612,92 @@ impl ValidatedInvocationPolicy {
     }
 }
 
+fn collect_nested_binding_ids(
+    asset: &str,
+    configuration: &BTreeMap<&str, &InvocationConfigurationAssetV1>,
+    policies: &BTreeMap<&str, &InvocationPolicyAssetV1>,
+    depth: usize,
+    bindings: &mut Vec<Option<String>>,
+) -> RuntimeResult<()> {
+    if depth > 32 || bindings.len() > MAX_DECODED_COLLECTION {
+        return Err(RuntimeError::BudgetExhausted);
+    }
+    for child in &policies
+        .get(asset)
+        .ok_or(RuntimeError::InvalidInput)?
+        .nested_asset_ids
+    {
+        let identity = configured_identity(
+            configuration
+                .get(child.as_str())
+                .ok_or(RuntimeError::InvalidInput)?,
+        )?;
+        bindings.push(identity.map(|identity| identity.runtime_binding_id().to_owned()));
+        collect_nested_binding_ids(child, configuration, policies, depth + 1, bindings)?;
+    }
+    Ok(())
+}
+
 fn configured_identity(
     asset: &InvocationConfigurationAssetV1,
 ) -> RuntimeResult<Option<ConfiguredInvocationIdentity>> {
+    if let Some(scope) = &asset.actor_scope {
+        scope.validate_context(&asset.tenant_id, &asset.privacy_domain_id)?;
+        if !asset.workload_id.is_empty() {
+            return Err(RuntimeError::InvalidInput);
+        }
+    }
+    let binding_revision = asset
+        .runtime_binding_revision
+        .as_ref()
+        .map(|value| {
+            value
+                .parse::<u64>()
+                .ok()
+                .filter(|revision| *revision > 0 && revision.to_string() == *value)
+                .ok_or(RuntimeError::InvalidInput)
+        })
+        .transpose()?;
+    if let Some(source) = &asset.ptv_source {
+        if asset.ptv_recipient_policy.is_none()
+            || !crate::semantics::uuid_v7(&source.contract_method_policy_id)
+            || source.contract_method_policy_id == asset.asset_id
+            || source
+                .revision
+                .parse::<u64>()
+                .ok()
+                .is_none_or(|v| v == 0 || v.to_string() != source.revision)
+        {
+            return Err(RuntimeError::InvalidInput);
+        }
+    }
+    if asset.ptv_recipient_policy.is_some() && binding_revision.is_none() {
+        return Err(RuntimeError::InvalidInput);
+    }
+    if asset.ptv_recipient_policy.is_some() != asset.ptv_fact_admission_profile.is_some() {
+        return Err(RuntimeError::InvalidInput);
+    }
+    if let Some(profile) = &asset.ptv_fact_admission_profile {
+        profile.validate()?;
+        if profile.participant_id != asset.tenant_id
+            || profile.privacy_domain_id != asset.privacy_domain_id
+            || profile.chain_id != asset.chain_id
+            || profile.network_id != asset.network_id
+            || profile.genesis_digest != asset.genesis_digest
+        {
+            return Err(RuntimeError::GenerationMismatch);
+        }
+    }
+    if let Some(policy) = &asset.ptv_recipient_policy {
+        policy.validate(&asset.tenant_id)?;
+    }
+    if asset.ptv_recipient_policy.is_some()
+        && (asset.runtime_binding_id.is_none()
+            || asset.request_class != RequestClass::Write
+            || asset.rpc_method != "eth_sendRawTransaction")
+    {
+        return Err(RuntimeError::InvalidInput);
+    }
     if let Some(policy) = &asset.transaction_policy {
         policy.validate()?;
         if asset.runtime_binding_id.is_none() {
@@ -529,9 +711,13 @@ fn configured_identity(
         return Err(RuntimeError::InvalidInput);
     }
     Ok(Some(ConfiguredInvocationIdentity {
+        ptv_source: asset.ptv_source.clone(),
         contract_method_policy_id: asset.asset_id.clone(),
         runtime_binding_id: binding.clone(),
+        runtime_binding_revision: binding_revision,
         transaction_policy: asset.transaction_policy.clone(),
+        ptv_recipient_policy: asset.ptv_recipient_policy.clone(),
+        ptv_fact_admission_profile: asset.ptv_fact_admission_profile.clone(),
     }))
 }
 
@@ -579,7 +765,12 @@ pub fn select_active_policy_in_scope<'a>(
         policy.active
             && policy.tenant_id == scope.tenant_id
             && policy.privacy_domain_id == scope.privacy_domain_id
-            && policy.workload_id == scope.workload_id
+            && policy_actor_scope_matches(
+                policy,
+                scope.tenant_id,
+                scope.privacy_domain_id,
+                scope.workload_id,
+            )
             && &policy.policy_generation_digest == scope.policy_generation_digest
             && policy.rpc_method == request.method
             && policy.request_class == request.class
@@ -734,13 +925,83 @@ pub fn load_active_configuration_artifact(
 /// Resolve the workload of the current single-scope compiled configuration.
 /// Runtime target IDs identify custody, and must never substitute for this
 /// workload identity. Mixed scopes require separate compiled bundles.
+/// Resolve explicit Participant applicability without manufacturing a workload
+/// identifier. Legacy workload-only owners continue to reject this new scope.
+pub fn active_invocation_participant_scope(
+    configuration_bytes: &[u8],
+    configuration_digest: &Digest,
+    participant: &str,
+    privacy: &str,
+) -> RuntimeResult<Option<InvocationActorScope>> {
+    configuration_participant_scope(
+        &decode_active_configuration(configuration_bytes, configuration_digest)?,
+        participant,
+        privacy,
+    )
+}
+fn configuration_participant_scope(
+    configuration: &ActiveInvocationConfigurationV1,
+    participant: &str,
+    privacy: &str,
+) -> RuntimeResult<Option<InvocationActorScope>> {
+    if let Some(explicit) = &configuration.participant_scope {
+        actor_scope::validate_empty_participant_configuration(configuration)?;
+        explicit.validate_context(participant, privacy)?;
+        return Ok(Some(explicit.clone()));
+    }
+    let selected = configuration
+        .assets
+        .iter()
+        .find_map(|asset| asset.actor_scope.as_ref());
+    let Some(selected) = selected else {
+        return actor_scope::event_configuration_scope(configuration, participant, privacy);
+    };
+    selected.validate_context(participant, privacy)?;
+    if configuration.workload_scope.is_some()
+        || !configuration.deployment_policies.is_empty()
+        || configuration.assets.iter().any(|asset| {
+            asset.actor_scope.as_ref() != Some(selected)
+                || !asset.workload_id.is_empty()
+                || asset.tenant_id != participant
+                || asset.privacy_domain_id != privacy
+        })
+    {
+        return Err(RuntimeError::InvalidAuthorization);
+    }
+    Ok(Some(selected.clone()))
+}
+
 pub fn active_invocation_workload(
     configuration_bytes: &[u8],
     configuration_digest: &Digest,
     participant_id: &str,
     privacy_domain_id: &str,
 ) -> RuntimeResult<String> {
+    let workload = active_invocation_scope_workload(
+        configuration_bytes,
+        configuration_digest,
+        participant_id,
+        privacy_domain_id,
+    )?;
+    if workload.is_empty() {
+        return Err(RuntimeError::InvalidAuthorization);
+    }
+    Ok(workload)
+}
+
+/// The verified configuration determines lookup scope. An empty value is the
+/// Participant scope marker, independent of the authenticated caller's ID.
+pub fn active_invocation_scope_workload(
+    configuration_bytes: &[u8],
+    configuration_digest: &Digest,
+    participant_id: &str,
+    privacy_domain_id: &str,
+) -> RuntimeResult<String> {
     let configuration = decode_active_configuration(configuration_bytes, configuration_digest)?;
+    if configuration_participant_scope(&configuration, participant_id, privacy_domain_id)?.is_some()
+    {
+        return Ok(String::new());
+    }
     let source_context = if configuration.assets.is_empty()
         && configuration.deployment_policies.is_empty()
         && (configuration.workload_scope.is_none()
@@ -804,16 +1065,17 @@ fn decode_active_configuration(
         return Err(RuntimeError::InvalidInput);
     }
     let configuration: ActiveInvocationConfigurationV1 = decode_exact(configuration_bytes)?;
-    if configuration.schema_version != "1.0"
-        || (configuration.assets.is_empty()
-            && configuration.deployment_policies.is_empty()
-            && configuration.visibility_resources.is_empty()
-            && !(configuration.workload_scope.is_some()
-                && !configuration.resource_artifacts.is_empty()
-                && configuration.resource_artifacts.iter().all(|artifact| {
-                    artifact.artifact_kind == ConfigurationArtifactKind::ProviderProfile
-                }))
-            && crate::indexer_policy::configuration_context(&configuration).is_err())
+    let empty_participant = actor_scope::validate_empty_participant_configuration(&configuration)?;
+    if (configuration.assets.is_empty()
+        && configuration.deployment_policies.is_empty()
+        && configuration.visibility_resources.is_empty()
+        && !(configuration.workload_scope.is_some()
+            && !configuration.resource_artifacts.is_empty()
+            && configuration.resource_artifacts.iter().all(|artifact| {
+                artifact.artifact_kind == ConfigurationArtifactKind::ProviderProfile
+            }))
+        && crate::indexer_policy::configuration_context(&configuration).is_err()
+        && !empty_participant)
         || configuration.assets.len() > MAX_DECODED_COLLECTION
         || configuration.visibility_resources.len() > MAX_DECODED_COLLECTION
     {
@@ -857,6 +1119,9 @@ fn decode_active_configuration(
         }
         if artifact.artifact_kind == ConfigurationArtifactKind::FactAdmissionProfile {
             crate::fact_profile::StateFactProfile::resolve(&configuration, &artifact.artifact_id)?;
+        }
+        if artifact.artifact_kind == ConfigurationArtifactKind::PtvFactAdmissionProfile {
+            crate::ptv::PtvFactAdmissionProfile::resolve(&configuration, &artifact.artifact_id)?;
         }
     }
     Ok(configuration)
@@ -911,6 +1176,7 @@ pub fn encode_active_invocation_configuration(
 pub fn encode_active_invocation_policy_generation(
     value: &ActiveInvocationPolicyGenerationV1,
 ) -> RuntimeResult<Vec<u8>> {
+    generation_schema::validate_generation_schema(value)?;
     encode_exact(value)
 }
 
@@ -921,7 +1187,9 @@ pub fn decode_active_invocation_policy_generation(
     if Digest::of(bytes) != *digest {
         return Err(RuntimeError::InvalidInput);
     }
-    decode_exact(bytes)
+    let generation = decode_exact(bytes)?;
+    generation_schema::validate_generation_schema(&generation)?;
+    Ok(generation)
 }
 
 pub(crate) fn encode_exact<T: Serialize>(value: &T) -> RuntimeResult<Vec<u8>> {
@@ -989,6 +1257,7 @@ fn build_policy(
     }
     visiting.remove(asset_id);
     Ok(InvocationPolicy {
+        actor_scope: configuration.actor_scope.clone(),
         method_required_roles: policy.method_required_roles.clone(),
         nested_call_set_digest: policy.nested_call_set_digest.clone(),
         rpc_denied: policy.rpc_denied,
@@ -1024,9 +1293,27 @@ fn build_policy(
 
 impl ValidatedInvocationAuthorization {
     pub fn try_new(facts: InvocationAuthorization) -> RuntimeResult<Self> {
+        if let Some(subject) = &facts.actor_subject {
+            subject.validate()?;
+            match subject {
+                crate::ptv::PtvSubject::Human { .. } if !facts.workload_id.is_empty() => {
+                    return Err(RuntimeError::InvalidAuthorization);
+                }
+                crate::ptv::PtvSubject::Workload { workload_id }
+                    if workload_id != &facts.workload_id =>
+                {
+                    return Err(RuntimeError::InvalidAuthorization);
+                }
+                _ => {}
+            }
+        }
         if facts.participant_id.is_empty()
             || facts.privacy_domain_id.is_empty()
-            || facts.workload_id.is_empty()
+            || (facts.workload_id.is_empty()
+                && !matches!(
+                    &facts.actor_subject,
+                    Some(crate::ptv::PtvSubject::Human { .. })
+                ))
             || facts.actor_principal_id.is_empty()
             || facts.roles.is_empty()
             || facts.roles.iter().any(String::is_empty)
@@ -1066,11 +1353,17 @@ fn validate_policy_artifact(
     selectors: &mut BTreeMap<[u8; 4], String>,
     signatures: &mut BTreeSet<String>,
 ) -> RuntimeResult<()> {
+    if let Some(scope) = &policy.actor_scope {
+        scope.validate_context(&policy.tenant_id, &policy.privacy_domain_id)?;
+        if !policy.workload_id.is_empty() {
+            return Err(RuntimeError::InvalidInput);
+        }
+    }
     if depth > 16
         || !policy.active
         || policy.tenant_id.is_empty()
         || policy.privacy_domain_id.is_empty()
-        || policy.workload_id.is_empty()
+        || (policy.actor_scope.is_none() && policy.workload_id.is_empty())
         || policy.policy_version.is_empty()
         || policy.rpc_method.is_empty()
         || policy.chain_id.is_empty()
@@ -1083,6 +1376,7 @@ fn validate_policy_artifact(
         || policy.tenant_id != root.tenant_id
         || policy.privacy_domain_id != root.privacy_domain_id
         || policy.workload_id != root.workload_id
+        || policy.actor_scope != root.actor_scope
         || policy.policy_generation_digest != root.policy_generation_digest
         || policy.required_roles.is_empty()
         || policy.required_roles.iter().any(String::is_empty)
@@ -1313,6 +1607,42 @@ pub(crate) fn complete_explicit_rpc_denial(
         && evaluate_invocation_conditions(invocation, policy, authorization, evaluation).is_ok()
 }
 
+/// The trusted caller supplies authenticated actor facts; this predicate only
+/// intersects the explicitly compiled applicability and cannot authenticate them.
+fn policy_actor_matches(policy: &InvocationPolicy, actor: &InvocationAuthorization) -> bool {
+    if policy.actor_scope.is_none()
+        && matches!(
+            &actor.actor_subject,
+            Some(crate::ptv::PtvSubject::Human { .. })
+        )
+    {
+        return false;
+    }
+    policy_actor_scope_matches(
+        policy,
+        &actor.participant_id,
+        &actor.privacy_domain_id,
+        &actor.workload_id,
+    )
+}
+
+fn policy_actor_scope_matches(
+    policy: &InvocationPolicy,
+    participant_id: &str,
+    privacy_domain_id: &str,
+    workload_id: &str,
+) -> bool {
+    match &policy.actor_scope {
+        Some(scope) => {
+            policy.workload_id.is_empty()
+                && scope
+                    .validate_context(participant_id, privacy_domain_id)
+                    .is_ok()
+        }
+        None => !policy.workload_id.is_empty() && policy.workload_id == workload_id,
+    }
+}
+
 fn evaluate_invocation_conditions(
     invocation: &ContractInvocation,
     policy: &ValidatedInvocationPolicy,
@@ -1330,7 +1660,7 @@ fn evaluate_invocation_conditions(
         || policy.request_class != evaluation.request_class
         || policy.tenant_id != authorization.participant_id
         || policy.privacy_domain_id != authorization.privacy_domain_id
-        || policy.workload_id != authorization.workload_id
+        || !policy_actor_matches(policy, authorization)
         || policy.required_roles.is_empty()
         || policy
             .required_roles
@@ -1456,7 +1786,7 @@ fn evaluate_method_constraints(
         || &policy.policy_generation_digest != evaluation.active_policy_generation
         || policy.tenant_id != authorization.participant_id
         || policy.privacy_domain_id != authorization.privacy_domain_id
-        || policy.workload_id != authorization.workload_id
+        || !policy_actor_matches(policy, authorization)
         || required_roles
             .iter()
             .any(|required| !authorization.roles.contains(required))
@@ -1509,7 +1839,7 @@ fn evaluate_method_constraints(
     Ok(())
 }
 
-fn exact_contract_binding(
+pub(crate) fn exact_contract_binding(
     invocation: &ContractInvocation,
     policy: &InvocationPolicy,
 ) -> RuntimeResult<()> {
@@ -1825,6 +2155,7 @@ mod provider_only_configuration_tests {
     fn fixture() -> ActiveInvocationConfigurationV1 {
         let payload = vec![0xa0];
         ActiveInvocationConfigurationV1 {
+            participant_scope: None,
             schema_version: "1.0".into(),
             workload_scope: Some(InvocationConfigurationScope {
                 participant_id: "participant".into(),

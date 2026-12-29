@@ -50,7 +50,15 @@ BEGIN
   SELECT 1 FROM control.participant_bootstrap_custody custody WHERE custody.participant_id=NEW.participant_id
     AND custody.invitation_id=NEW.invitation_id AND custody.state='ACTIVE' AND custody.custody_generation=NEW.token_version
     AND custody.expires_at=NEW.expires_at AND ((NEW.token_version=1 AND custody.created_operation_id=NEW.operation_id
-      AND custody.candidate->>'tokenDigest'='sha256:'||encode(NEW.token_digest,'hex')) OR NEW.token_version>1)) THEN
+      AND custody.candidate->>'tokenDigest'='sha256:'||encode(NEW.token_digest,'hex')) OR NEW.token_version>1))
+  AND NOT EXISTS (
+    SELECT 1 FROM control.participant_bootstrap_custody custody JOIN control.participant_bootstrap_invitee invitee
+      ON invitee.participant_id=custody.participant_id AND invitee.mandate_id=custody.mandate_id
+    WHERE custody.participant_id=NEW.participant_id AND invitee.invitation_id=NEW.invitation_id
+      AND invitee.privacy_domain_id=NEW.privacy_domain_id AND invitee.state='INVITED' AND custody.state='ACTIVE'
+      AND custody.expires_at=NEW.expires_at AND custody.created_operation_id=NEW.operation_id AND NEW.token_version=1
+      AND (CASE invitee.position WHEN 1 THEN custody.candidate->>'tokenDigest'
+        WHEN 2 THEN custody.candidate#>>'{secondAdministrator,tokenDigest}' END)='sha256:'||encode(NEW.token_digest,'hex')) THEN
   RAISE EXCEPTION 'PC-IDENTITY-1005-INVITATION-ISSUANCE-AUTHORITY';
  END IF;
  IF NOT EXISTS (SELECT 1 FROM control.participant_invitation invitation
@@ -85,7 +93,12 @@ BEGIN
         SELECT 1 FROM control.participant_bootstrap_custody custody WHERE custody.participant_id=invitation.participant_id
           AND custody.invitation_id=invitation.invitation_id AND custody.mandate_id=invitation.bootstrap_mandate_id
           AND custody.state='ACCEPTED' AND custody.accepted_membership_id=acceptance.membership_id
-          AND custody.accepted_operation_id=invitation.last_mutation_operation_id)))) THEN
+          AND custody.accepted_operation_id=invitation.last_mutation_operation_id) OR EXISTS (
+        SELECT 1 FROM control.participant_bootstrap_custody custody JOIN control.participant_bootstrap_invitee invitee
+          ON invitee.participant_id=custody.participant_id AND invitee.mandate_id=custody.mandate_id
+        WHERE custody.participant_id=invitation.participant_id AND custody.mandate_id=invitation.bootstrap_mandate_id
+          AND invitee.invitation_id=invitation.invitation_id AND invitee.membership_id=acceptance.membership_id
+          AND invitee.state='ACTIVE' AND custody.state='ACCEPTED' AND custody.accepted_operation_id=invitation.last_mutation_operation_id)))) THEN
   RAISE EXCEPTION 'PC-AUTH-0002';
  END IF;
  RETURN NULL;
@@ -106,6 +119,11 @@ BEGIN
      AND invitation.invitation_id=NEW.invitation_id AND invitation.state='PENDING' AND invitation.expires_at>clock_timestamp()
      AND token.token_version=NEW.token_version AND token.token_digest=NEW.token_digest AND (token.issuance_authority IS NOT NULL OR EXISTS (
        SELECT 1 FROM control.participant_bootstrap_custody custody WHERE custody.participant_id=invitation.participant_id AND custody.invitation_id=invitation.invitation_id
+         AND custody.mandate_id=invitation.bootstrap_mandate_id AND custody.state='ACTIVE' AND custody.expires_at>clock_timestamp()) OR EXISTS (
+       SELECT 1 FROM control.participant_bootstrap_custody custody JOIN control.participant_bootstrap_invitee invitee
+         ON invitee.participant_id=custody.participant_id AND invitee.mandate_id=custody.mandate_id
+       WHERE custody.participant_id=invitation.participant_id AND invitee.invitation_id=invitation.invitation_id
+         AND invitee.privacy_domain_id=invitation.privacy_domain_id AND invitee.state='INVITED'
          AND custody.mandate_id=invitation.bootstrap_mandate_id AND custody.state='ACTIVE' AND custody.expires_at>clock_timestamp()))) THEN
   RAISE EXCEPTION 'PC-AUTH-0002';
  END IF;
@@ -127,7 +145,12 @@ BEGIN
      AND invitation.token_version=NEW.token_version AND ((invitation.state='ACCEPTED' AND invitation.last_mutation_operation_id=NEW.operation_id) OR
        (invitation.state='PENDING' AND EXISTS (SELECT 1 FROM control.participant_bootstrap_custody custody
          WHERE custody.participant_id=invitation.participant_id AND custody.invitation_id=invitation.invitation_id
-           AND custody.mandate_id=invitation.bootstrap_mandate_id AND custody.state='CLAIM_PENDING' AND custody.candidate_membership_id=NEW.membership_id)))
+           AND custody.mandate_id=invitation.bootstrap_mandate_id AND custody.state='CLAIM_PENDING' AND custody.candidate_membership_id=NEW.membership_id)) OR
+       (invitation.state='PENDING' AND EXISTS (SELECT 1 FROM control.participant_bootstrap_custody custody
+         JOIN control.participant_bootstrap_invitee invitee ON invitee.participant_id=custody.participant_id AND invitee.mandate_id=custody.mandate_id
+         WHERE custody.participant_id=invitation.participant_id AND invitee.invitation_id=invitation.invitation_id
+           AND invitee.privacy_domain_id=invitation.privacy_domain_id AND custody.mandate_id=invitation.bootstrap_mandate_id
+           AND custody.state='ACTIVE' AND invitee.state='CLAIM_PENDING' AND invitee.membership_id=NEW.membership_id)))
      AND proof.participant_id=NEW.participant_id AND proof.privacy_domain_id=NEW.privacy_domain_id AND proof.transaction_id=NEW.proof_transaction_id) THEN
   RAISE EXCEPTION 'PC-AUTH-0002';
  END IF;

@@ -5,7 +5,7 @@ import { uuidv7 } from '../../../control-api/src/configuration/governed-mutation
 import { ContractError } from '../domain/errors.js';
 import { moduleDisableReplacementDigest } from '../module-command-contract.js';
 import { readVerifiedModuleLifecycleSnapshot } from './module-lifecycle-snapshot.js';
-import type { ModuleReleaseVerifier } from './module-release-store.js';
+import type { RetainedModuleReleaseVerifier } from './module-release-store.js';
 import {
   assertModuleLifecycleObservationUnchanged,
   freezeModuleLifecycleObservation,
@@ -58,7 +58,7 @@ export async function acquireModuleDisableFence(
   writer: PoolClient,
   context: MutationContext,
   replacementDigest: string,
-  verify: ModuleReleaseVerifier,
+  verify: RetainedModuleReleaseVerifier,
 ): Promise<ModuleDisableFence> {
   if (context.catalogOperationId !== 'MOD-OP-DISABLE') throw new ContractError('PC-MODULE-7008');
   const scope = context.authorization;

@@ -1,4 +1,4 @@
-//! Actor-grantable capabilities from the invocation capability registry v2.
+//! Actor-grantable capabilities from the C17 invocation capability registry v2.
 //! A grant does not establish that an invocation profile is supported or enabled.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

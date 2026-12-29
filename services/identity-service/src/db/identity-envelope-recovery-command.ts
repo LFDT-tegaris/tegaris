@@ -18,6 +18,7 @@ import { activateIdentityEnvelopeRecoveryLease } from './identity-envelope-recov
 import { closeIdentityEnvelopeRecoveryCase } from './identity-envelope-recovery-closure.js';
 import { createIdentityEnvelopeRecoveryRotation } from './identity-envelope-recovery-rotation.js';
 import { queueIdentityEnvelopeRecoveryRotation } from './identity-envelope-recovery-rotation-queue.js';
+import { identityEnvelopeIssuerReplacementReviewFields } from '../domain/identity-envelope-recovery-evidence.js';
 import {
   issuePlatformRecoveryChallenge,
   acceptPlatformRecoveryProof,
@@ -86,6 +87,7 @@ export async function executeIdentityEnvelopeRecoveryCommand(
       purpose: 'IDENTITY_ENVELOPE_SIGNER_REPAIR_ONLY',
       authority: 'NONE',
       request: source.enrollment.request,
+      ...identityEnvelopeIssuerReplacementReviewFields(source.enrollment),
       source: {
         rootEpoch: source.enrollment.rootEpoch,
         rootDigest: source.enrollment.rootDigest,

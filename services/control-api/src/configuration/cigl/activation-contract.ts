@@ -1,6 +1,8 @@
 import { z } from 'zod';
+import { readBlockAuthoritySchema } from './read-block-authority.js';
 import {
   digestSchema,
+  uuidSchema,
   resourceUrnSchema,
   updateRuntimeTargetSchema,
 } from '../resource-contracts.js';
@@ -27,6 +29,19 @@ export const activateCiglProfilesSchema = updateRuntimeTargetSchema
     expectedRevision: revision,
     expectedGenerationDigest: digestSchema,
     participantEpoch: revision,
+    configurationTransition: z
+      .strictObject({
+        expectedConfigurationDigest: digestSchema,
+        configurationInputId: uuidSchema,
+        configurationDigest: digestSchema,
+        writeBudgetProviderId: uuidSchema.optional(),
+        readBlockAuthority: readBlockAuthoritySchema.optional(),
+      })
+      .refine(
+        (transition) => transition.expectedConfigurationDigest !== transition.configurationDigest,
+        'Configuration transition requires a distinct successor input',
+      )
+      .optional(),
     policyRenewal: z
       .strictObject({
         activationOccurrenceRef: resourceRef,

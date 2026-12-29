@@ -1,4 +1,3 @@
-import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { X509Certificate } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -9,7 +8,9 @@ export async function runtimeSnapshotTlsFixture(uriSan: string, serverDnsName?: 
   if (serverDnsName !== undefined && !/^[a-z][a-z0-9-]{0,62}$/u.test(serverDnsName))
     throw new Error('Invalid TLS fixture hostname');
   const parent =
-    process.env.OPENPC_TEST_TMP_ROOT ?? process.env.OPENPC_LOCAL_RUNTIME_TMP_ROOT ?? tmpdir();
+    process.env.OPENPC_TEST_TMP_ROOT ??
+    process.env.OPENPC_LOCAL_RUNTIME_TMP_ROOT ??
+    join(import.meta.dirname, '../../../../Agents/tmp');
   await mkdir(parent, { recursive: true });
   const root = await mkdtemp(join(parent, 'identity-snapshot-tls-'));
   const openssl = (...args: string[]) =>

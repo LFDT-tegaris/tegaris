@@ -1,0 +1,76 @@
+{
+  "schemaVersion": 1,
+  "semanticVersion": "1.0.0",
+  "owner": "pc.fact-bridge",
+  "name": "pc.policy.ptv.facts.v1",
+  "types": [
+    {
+      "typeName": "PtvAdmissionCandidateV1",
+      "schemaId": 21301,
+      "purpose": "openpc:ptv-admission-candidate:v1"
+    },
+    {
+      "typeName": "PtvFactV1",
+      "schemaId": 21302,
+      "purpose": "openpc:ptv-fact:v1"
+    },
+    {
+      "typeName": "PtvShardV1",
+      "schemaId": 21303,
+      "purpose": "openpc:ptv-shard:v1"
+    },
+    {
+      "typeName": "PtvTransactionIndexV1",
+      "schemaId": 21304,
+      "purpose": "openpc:ptv-transaction-index:v1"
+    }
+  ],
+  "wire": {
+    "profile": "PC-CBOR-1",
+    "maximumPayloadBytes": 1048576,
+    "record": "Existing closed FactRecord envelope with a distinct PTV schema identity and TransactionVisibility/TransactionViewers subject/object",
+    "reject": [
+      "unknown or duplicate fields",
+      "noncanonical encoding",
+      "trailing data",
+      "noncanonical or duplicate viewers",
+      "missing sender or receiver",
+      "scope or signed source mismatch"
+    ]
+  },
+  "subject": {
+    "kind": "TRANSACTION_VISIBILITY",
+    "fields": [
+      "runtimeBindingId",
+      "runtimeBindingRevision",
+      "contractMethodPolicyId",
+      "contractMethodPolicyRevision",
+      "transactionHash"
+    ],
+    "identity": "Exact transaction hash remains part of the preserved subject key"
+  },
+  "object": {
+    "kind": "TRANSACTION_VIEWERS",
+    "fields": ["sender", "receiver", "viewers", "normalizedViewerDigest", "admissionDigest"],
+    "subjects": "Canonical Human identitySubjectId or registered Workload workloadId",
+    "maximumViewers": 258,
+    "order": "Strict canonical ActorSubject order; unique; contains both default viewers"
+  },
+  "authorityRules": [
+    "Only Fact Bridge admits authoritative PTV facts; a request, PREPARED journal intent, candidate or tracking record grants no disclosure.",
+    "Admission binds the authenticated durable Broker source and complete immutable admission to independently verified canonical mined transaction and block anchor evidence.",
+    "Participant, privacy, chain, target, actual runtime binding, mapping and policy revisions, normalized viewers and original signed transaction remain exact.",
+    "The ordinary Fact signature, lineage, canonical generation, immutable shard, readiness and currentness owners remain mandatory.",
+    "Runtime reads intersect current caller authority, exact RPC/visibility policy and this transaction's admitted viewers; membership never grants broad read access.",
+    "Initial empty publication is explicit signed empty current state, never a fabricated transaction, source observation or viewer fact. Later publications retain admitted transaction history."
+  ],
+  "transactionIndex": {
+    "scope": ["participantId", "privacyDomainId", "runtimeTargetId", "chainId", "genesisHash"],
+    "entries": "Strict transaction hash order, exact admitted fact and verified immutable shard reference for every retained current transaction",
+    "empty": "A genuine signed zero-entry snapshot uses the same scope, authority, lineage and expiry checks. Lookup remains missing, never permission.",
+    "refresh": "New signatures and observations preserve original immutable facts and signed expiries. No transaction is silently removed by publication of a later transaction."
+  },
+  "factProfile": "The logical PTV fact/source profile uses the exact original contract-method policy ID. Its meaning comes from this registered PTV schema and approved receiver/recipient policy, not the ABI state-result profile. Qualified chain-source publication remains distinct provenance.",
+  "sourceReceipt": "A deterministic, target-pinned Ed25519 COSE candidate captures the existing committed journal projection and original observation window. First admission verifies the exact current governed mapping. An original admitted Fact plus its retained signed candidate can later support independently re-observed fresh Facts under current source/workload authority; original signed bytes and expiries are preserved.",
+  "deliveryReceipt": "The original signed authoritative Fact and its committed provenance are the admission ACK. They grant neither readiness nor transaction disclosure."
+}

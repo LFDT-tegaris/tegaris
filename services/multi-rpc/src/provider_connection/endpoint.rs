@@ -115,6 +115,25 @@ impl EndpointDescriptor {
         policy: &DestinationPolicy,
         resolution: Resolution,
     ) -> Result<PreparedEndpoint, ConnectionError> {
+        self.prepare_scheme(policy, resolution, "https")
+    }
+
+    /// Explicit WSS admission keeps ordinary provider HTTP HTTPS-only. The
+    /// resulting configuration digest includes the original WSS URI.
+    pub fn prepare_websocket(
+        &self,
+        policy: &DestinationPolicy,
+        resolution: Resolution,
+    ) -> Result<PreparedEndpoint, ConnectionError> {
+        self.prepare_scheme(policy, resolution, "wss")
+    }
+
+    fn prepare_scheme(
+        &self,
+        policy: &DestinationPolicy,
+        resolution: Resolution,
+        scheme: &str,
+    ) -> Result<PreparedEndpoint, ConnectionError> {
         let url = Url::parse(&self.normalized_uri).map_err(|_| ConnectionError::Endpoint)?;
         let host = url.host_str().ok_or(ConnectionError::Endpoint)?;
         let ip_host = host
@@ -123,7 +142,7 @@ impl EndpointDescriptor {
             .parse::<IpAddr>()
             .ok();
         let reference = ip_host.map_or_else(|| host.to_owned(), |ip| ip.to_string());
-        if url.scheme() != "https"
+        if url.scheme() != scheme
             || url.as_str() != self.normalized_uri
             || !url.username().is_empty()
             || url.password().is_some()
@@ -149,7 +168,15 @@ impl EndpointDescriptor {
             .iter()
             .any(|v| v.is_empty() || v.len() > 160 || !v.bytes().all(|c| c.is_ascii_graphic()))
             || (ip_host.is_some() && !policy.allow_ip_endpoint)
-            || (ip_host.is_none() && !canonical_fqdn(host))
+            || (ip_host.is_none()
+                && !canonical_fqdn(host)
+                && !(canonical_dns_name(host)
+                    && resolution.addresses.iter().all(|address| {
+                        policy
+                            .private_network_ranges
+                            .iter()
+                            .any(|range| range.contains(*address))
+                    })))
         {
             return Err(ConnectionError::Endpoint);
         }
@@ -268,9 +295,14 @@ impl EndpointDescriptor {
 }
 
 fn canonical_fqdn(host: &str) -> bool {
+    host.contains('.') && canonical_dns_name(host)
+}
+
+// Compose/Kubernetes service names are valid only with an explicit private
+// destination policy. Certificate SAN/pin and exact address checks still apply.
+fn canonical_dns_name(host: &str) -> bool {
     host.is_ascii()
         && host.len() <= 253
-        && host.contains('.')
         && host.split('.').all(|label| {
             !label.is_empty()
                 && label.len() <= 63

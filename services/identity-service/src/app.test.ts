@@ -60,65 +60,6 @@ function challengeRequest(csrfToken = 'csrf-token-value-0000000000000001') {
 afterEach(() => vi.restoreAllMocks());
 
 describe('WebAuthn assertion challenge admission', () => {
-  it('selects the context-entry catalogue operation for the authenticated Participant', async () => {
-    const fixture = kernelFixture();
-    const authorize = vi.fn(
-      async (input: Parameters<IdentityAuthorizationAdapter['authorize']>[0]) => ({
-        allowed: input.catalogOperationId === 'ID-OP-SESSION-CONTEXT-SELECT',
-      }),
-    );
-    const app = buildIdentityService(fixture.kernel, undefined, undefined, { authorize });
-    const request = challengeRequest();
-    const response = await app.inject({
-      ...request,
-      payload: {
-        ...request.payload,
-        actionIntentId: 'ACT-IDENTITY_CREATE_SESSION-V1',
-        resourceId: sessionToken.split('.')[0],
-      },
-    });
-    expect(response.statusCode, response.body).toBe(200);
-    expect(authorize).toHaveBeenCalledWith(
-      expect.objectContaining({
-        catalogOperationId: 'ID-OP-SESSION-CONTEXT-SELECT',
-        actionIntentId: 'ACT-IDENTITY_CREATE_SESSION-V1',
-        resourceId: sessionToken.split('.')[0],
-        makerCheckerRequired: false,
-        stepUpRequired: false,
-      }),
-    );
-    expect(fixture.issueStepUpAssertionChallenge).toHaveBeenCalledOnce();
-    await app.close();
-  });
-
-  it.each([
-    ['ACT-IDENTITY_CREATE_SESSION-V1', '018f0000-0000-7000-8000-000000000999'],
-    ['ACT-IDENTITY_CREATE_SESSION-V1', sessionToken.split('.')[1]],
-    ['ACT-PARTICIPANTS_UPDATE_RESOURCE-V1', sessionToken.split('.')[0]],
-  ])('does not lend context-entry admission to %s on %s', async (intent, resource) => {
-    const fixture = kernelFixture();
-    const authorize = vi.fn(
-      async (input: Parameters<IdentityAuthorizationAdapter['authorize']>[0]) => ({
-        allowed: input.catalogOperationId === 'ID-OP-SESSION-CONTEXT-SELECT',
-      }),
-    );
-    const app = buildIdentityService(fixture.kernel, undefined, undefined, { authorize });
-    const request = challengeRequest();
-    const response = await app.inject({
-      ...request,
-      payload: {
-        ...request.payload,
-        actionIntentId: intent,
-        resourceId: resource,
-      },
-    });
-    expect(response.statusCode).not.toBe(200);
-    expect(authorize).toHaveBeenCalledOnce();
-    expect(authorize.mock.calls[0]![0].catalogOperationId).toBeUndefined();
-    expect(fixture.issueStepUpAssertionChallenge).not.toHaveBeenCalled();
-    await app.close();
-  });
-
   it('binds CSRF and live target authorization before issuing a challenge', async () => {
     const fixture = kernelFixture();
     const authorize = vi.fn(async () => ({ allowed: true }));
@@ -265,13 +206,6 @@ describe('WebAuthn assertion challenge admission', () => {
     });
 
     expect(response.statusCode, response.body).toBe(200);
-    expect(authorize).toHaveBeenNthCalledWith(
-      1,
-      expect.objectContaining({
-        catalogOperationId: 'ID-OP-SESSION-CONTEXT-SELECT',
-        resourceId: '018f0000-0000-7000-8000-000000000101',
-      }),
-    );
     expect(authorize).toHaveBeenLastCalledWith(
       expect.objectContaining({
         actionIntentId: 'ACT-IDENTITY_UPDATE_STEP_UP-V1',

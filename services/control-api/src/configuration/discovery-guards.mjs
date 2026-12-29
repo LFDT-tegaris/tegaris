@@ -163,10 +163,12 @@ CREATE POLICY runtime_discovery_successor_challenge ON control.mfa_challenge FOR
  USING(openpc.matches_participant(participant_id)
   AND openpc.current_action_intent_id()='ACT-RUNTIME_CONFIGURATION_GENERATIONS_ACTIVATE_RESOURCE-V1');
 
-CREATE OR REPLACE FUNCTION openpc.runtime_discovery_credential_predecessor(target uuid,certificate text,source jsonb)
-RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog SET row_security=on AS $$
+CREATE OR REPLACE FUNCTION openpc.runtime_discovery_credential_transition(target uuid,certificate text,source jsonb,wanted_predecessor jsonb)
+RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog SET row_security=on SET join_collapse_limit=1 SET from_collapse_limit=1 AS $$
 DECLARE pid uuid; privacy uuid; authority record; current_credential control.credential; head jsonb;
- previous jsonb; predecessor_identity jsonb; matches integer;
+ previous jsonb; predecessor_identity jsonb; matches integer; renewal_operation uuid; ordinary_successor boolean;
+ rotation_credentials jsonb; rotation_candidates jsonb; rotation_approvals jsonb; rotation_decisions jsonb;
+ rotation_evidence jsonb; rotation_commits jsonb; rotation_events jsonb;
 BEGIN
  PERFORM openpc.assert_runtime_target_disposition_owner();
  SELECT * INTO STRICT authority FROM openpc.lock_runtime_discovery_authority(target,certificate);
@@ -174,8 +176,114 @@ BEGIN
  SELECT * INTO STRICT current_credential FROM control.credential c WHERE c.participant_id=pid AND c.credential_id=authority.credential_id;
  SELECT a.binding->'target' INTO head FROM control.runtime_target_disposition_admission a
   WHERE a.participant_id=pid AND a.privacy_domain_id=privacy AND a.runtime_target_id=target ORDER BY a.revision DESC LIMIT 1;
+ -- A transition owner supplies authenticated retained predecessor custody. It
+ -- must separately fence the latest head; this resolver grants no serving.
+ IF wanted_predecessor IS NOT NULL THEN head:=wanted_predecessor; END IF;
  IF head IS NULL THEN RETURN NULL; END IF;
+ -- No credential succession exists when the authenticated current identity is
+ -- already the retained head. Do not plan unrelated historical recovery joins.
+ IF head=jsonb_build_object('participant_id',pid::text,'privacy_domain_id',privacy::text,
+  'target_id',target::text,'credential_id',current_credential.credential_id::text,'principal_id',current_credential.principal_id::text,
+  'credential_epoch',authority.credential_epoch,'principal_epoch',authority.principal_epoch,
+  'certificate_digest',substring(certificate from 8)) THEN RETURN NULL; END IF;
+ -- Resolve exact rotation provenance separately from signed admission history.
+ -- Combining both RLS-expanded joins creates an unbounded planning problem.
+ -- Read each exact historical source under its own RLS boundary. Combining
+ -- the expanded policies in one join exhausts planning custody under load.
+ SELECT coalesce(jsonb_agg(to_jsonb(r)),'[]') INTO rotation_credentials FROM control.credential r
+  WHERE r.participant_id=pid AND r.credential_id IN(current_credential.credential_id,current_credential.rotated_from_credential_id);
+ SELECT coalesce(jsonb_agg(to_jsonb(r)),'[]') INTO rotation_candidates FROM control.mutation_candidate r
+  WHERE r.participant_id=pid AND r.privacy_domain_id=privacy
+   AND r.resource_id=current_credential.rotated_from_credential_id AND r.catalog_operation_id='ID-OP-WORKLOAD-ROTATE'
+   AND r.state='CONSUMED' AND r.consumed_operation_id IS NOT NULL;
+ SELECT coalesce(jsonb_agg(to_jsonb(r)),'[]') INTO rotation_approvals FROM control.approval_request r
+  WHERE r.participant_id=pid AND r.privacy_domain_id=privacy
+   AND r.subject_id IN(SELECT (v->>'mutation_candidate_id')::uuid FROM jsonb_array_elements(rotation_candidates) v);
+ SELECT coalesce(jsonb_agg(to_jsonb(r)),'[]') INTO rotation_decisions FROM control.approval_decision_record r
+  WHERE r.participant_id=pid AND r.privacy_domain_id=privacy
+   AND r.approval_request_id IN(SELECT (v->>'approval_request_id')::uuid FROM jsonb_array_elements(rotation_approvals) v);
+ SELECT coalesce(jsonb_agg(to_jsonb(r)),'[]') INTO rotation_evidence FROM control.mutation_evidence r
+  WHERE r.participant_id=pid AND r.privacy_domain_id=privacy
+   AND r.operation_id IN(SELECT (v->>'consumed_operation_id')::uuid FROM jsonb_array_elements(rotation_candidates) v);
+ SELECT coalesce(jsonb_agg(to_jsonb(r)),'[]') INTO rotation_commits FROM control.idempotency_record r
+  WHERE r.participant_id=pid AND r.privacy_domain_id=privacy
+   AND r.operation_id IN(SELECT (v->>'consumed_operation_id')::uuid FROM jsonb_array_elements(rotation_candidates) v);
+ SELECT coalesce(jsonb_agg(to_jsonb(r)),'[]') INTO rotation_events FROM control.outbox_event r
+  WHERE r.participant_id=pid AND r.privacy_domain_id=privacy AND r.aggregate_id=current_credential.rotated_from_credential_id;
+ -- Reuse every shared ROTATE provenance predicate over these owner-read rows;
+ -- no request can supply the record sets and no new permission is established.
+ WITH rotation_credential AS (SELECT * FROM jsonb_populate_recordset(null::control.credential,rotation_credentials)),
+ rotation_mutation_candidate AS (SELECT * FROM jsonb_populate_recordset(null::control.mutation_candidate,rotation_candidates)),
+ rotation_approval_request AS (SELECT * FROM jsonb_populate_recordset(null::control.approval_request,rotation_approvals)),
+ rotation_approval_decision_record AS (SELECT * FROM jsonb_populate_recordset(null::control.approval_decision_record,rotation_decisions)),
+ rotation_mutation_evidence AS (SELECT * FROM jsonb_populate_recordset(null::control.mutation_evidence,rotation_evidence)),
+ rotation_idempotency_record AS (SELECT * FROM jsonb_populate_recordset(null::control.idempotency_record,rotation_commits)),
+ rotation_outbox_event AS (SELECT * FROM jsonb_populate_recordset(null::control.outbox_event,rotation_events))
+ SELECT ${workloadCredentialSuccessorSql({
+   sourcePrefix: 'rotation_',
+   participantId: 'pid',
+   privacyDomainId: 'privacy',
+   predecessorId: 'current_credential.rotated_from_credential_id',
+   predecessorEpoch: "(head->>'credential_epoch')::numeric",
+   successorId: 'current_credential.credential_id',
+   successorEpoch: 'authority.credential_epoch',
+ })} INTO ordinary_successor;
  matches:=0;
+ -- Ordinary governed ROTATE is one historical link, never current permission.
+ -- Current transport authority is locked above; original admission/delivery/ack
+ -- remain byte-identical and bound to the exact retained capsule source.
+ FOR predecessor_identity IN SELECT head FROM control.credential predecessor
+ WHERE predecessor.participant_id=pid
+  AND predecessor.credential_id=current_credential.rotated_from_credential_id
+  AND predecessor.principal_id=current_credential.principal_id
+  AND predecessor.audience=current_credential.audience
+  AND predecessor.certificate_der IS NOT NULL
+  AND sha256(predecessor.certificate_der)=predecessor.secret_fingerprint
+  AND authority.principal_epoch=(head->>'principal_epoch')::numeric
+  AND head=jsonb_build_object('participant_id',pid::text,'privacy_domain_id',privacy::text,
+   'target_id',target::text,'credential_id',predecessor.credential_id::text,'principal_id',predecessor.principal_id::text,
+   'credential_epoch',(head->>'credential_epoch')::numeric,'principal_epoch',(head->>'principal_epoch')::numeric,
+   'certificate_digest',encode(predecessor.secret_fingerprint,'hex'))
+  AND ordinary_successor
+  AND EXISTS(SELECT 1 FROM control.runtime_target_disposition_admission original
+   JOIN control.runtime_target_disposition_delivery delivery ON delivery.participant_id=original.participant_id
+    AND delivery.privacy_domain_id=original.privacy_domain_id AND delivery.runtime_target_id=original.runtime_target_id
+    AND delivery.revision=original.revision
+    AND delivery.claims=original.binding||jsonb_build_object('committed_admission_digest',substring(original.admission_digest from 8))
+    AND delivery.delivery_digest='sha256:'||encode(sha256(delivery.signed_delivery),'hex')
+   JOIN control.runtime_target_disposition_acknowledgement ack ON ack.participant_id=delivery.participant_id
+    AND ack.privacy_domain_id=delivery.privacy_domain_id AND ack.runtime_target_id=delivery.runtime_target_id
+    AND ack.delivery_digest=delivery.delivery_digest AND ack.claims->'target'=original.binding->'target'
+    AND ack.acknowledgement_digest='sha256:'||encode(sha256(ack.signed_acknowledgement),'hex')
+   WHERE original.participant_id=pid AND original.privacy_domain_id=privacy AND original.runtime_target_id=target
+    AND original.binding->'source'=runtime_discovery_credential_transition.source
+    AND original.binding->'target'=jsonb_build_object('participant_id',pid::text,'privacy_domain_id',privacy::text,
+     'target_id',target::text,'credential_id',predecessor.credential_id::text,'principal_id',predecessor.principal_id::text,
+     'credential_epoch',(head->>'credential_epoch')::numeric,
+     'principal_epoch',(head->>'principal_epoch')::numeric,
+     'certificate_digest',encode(predecessor.secret_fingerprint,'hex')))
+ LOOP
+  matches:=matches+1; previous:=predecessor_identity;
+ END LOOP;
+ IF matches=1 THEN
+  SELECT DISTINCT candidate.consumed_operation_id INTO STRICT renewal_operation
+   FROM control.mutation_candidate candidate
+   WHERE candidate.participant_id=pid AND candidate.privacy_domain_id=privacy
+    AND candidate.resource_id=(previous->>'credential_id')::uuid
+    AND candidate.catalog_operation_id='ID-OP-WORKLOAD-ROTATE'
+    AND candidate.action_intent_id='ACT-PARTICIPANTS_UPDATE_RESOURCE-V1'
+    AND candidate.state='CONSUMED' AND candidate.consumed_operation_id IS NOT NULL
+    AND candidate.candidate_document=jsonb_build_object('replacedCredentialId',previous->>'credential_id',
+      'credentialId',current_credential.credential_id::text,
+      'publicKeySpkiDer',replace(encode(current_credential.public_key_spki_der,'base64'),E'\\n',''));
+  RETURN jsonb_build_object('predecessor',previous,'operationId',renewal_operation::text);
+ END IF;
+ IF matches<>0 THEN RAISE EXCEPTION 'TARGET-DISPOSITION-CREDENTIAL-SUCCESSOR'; END IF;
+ -- Avoid planning the historical recovery joins unless this exact successor
+ -- has a committed recovery issuance. The full provenance checks still apply.
+ IF EXISTS(SELECT 1 FROM control.discovery_certificate_issuance i
+  WHERE i.participant_id=pid AND i.privacy_domain_id=privacy
+   AND i.successor_credential_id=current_credential.credential_id AND i.state='COMMITTED') THEN
  FOR predecessor_identity IN SELECT jsonb_build_object('participant_id',pid::text,'privacy_domain_id',privacy::text,
   'target_id',target::text,'credential_id',predecessor.credential_id::text,'principal_id',predecessor.principal_id::text,
   'credential_epoch',(recovery.intent#>>'{certificateRecovery,predecessorEpoch}')::numeric,
@@ -277,7 +385,7 @@ BEGIN
     AND ack.delivery_digest=delivery.delivery_digest AND ack.claims->'target'=original.binding->'target'
     AND ack.acknowledgement_digest='sha256:'||encode(sha256(ack.signed_acknowledgement),'hex')
    WHERE original.participant_id=pid AND original.privacy_domain_id=privacy AND original.runtime_target_id=target
-    AND original.binding->'source'=runtime_discovery_credential_predecessor.source
+    AND original.binding->'source'=runtime_discovery_credential_transition.source
     AND original.binding->'target'=jsonb_build_object('participant_id',pid::text,'privacy_domain_id',privacy::text,
      'target_id',target::text,'credential_id',predecessor.credential_id::text,'principal_id',predecessor.principal_id::text,
      'credential_epoch',(recovery.intent#>>'{certificateRecovery,predecessorEpoch}')::numeric,
@@ -286,7 +394,20 @@ BEGIN
  LOOP
   matches:=matches+1; previous:=predecessor_identity;
  END LOOP;
- IF matches=1 THEN RETURN previous; END IF;
+ END IF;
+ IF matches=1 THEN
+  SELECT DISTINCT candidate.consumed_operation_id INTO STRICT renewal_operation
+   FROM control.mutation_candidate candidate
+   WHERE candidate.participant_id=pid AND candidate.privacy_domain_id=privacy
+    AND candidate.resource_id=(previous->>'credential_id')::uuid
+    AND candidate.catalog_operation_id='ID-OP-WORKLOAD-ROTATE'
+    AND candidate.action_intent_id='ACT-PARTICIPANTS_UPDATE_RESOURCE-V1'
+    AND candidate.state='CONSUMED' AND candidate.consumed_operation_id IS NOT NULL
+    AND candidate.candidate_document=jsonb_build_object('replacedCredentialId',previous->>'credential_id',
+      'credentialId',current_credential.credential_id::text,
+      'publicKeySpkiDer',replace(encode(current_credential.public_key_spki_der,'base64'),E'\\n',''));
+  RETURN jsonb_build_object('predecessor',previous,'operationId',renewal_operation::text);
+ END IF;
  IF matches<>0 OR head IS DISTINCT FROM jsonb_build_object('participant_id',pid::text,'privacy_domain_id',privacy::text,
   'target_id',target::text,'credential_id',current_credential.credential_id::text,'principal_id',current_credential.principal_id::text,
   'credential_epoch',authority.credential_epoch,'principal_epoch',authority.principal_epoch,
@@ -294,7 +415,24 @@ BEGIN
  THEN RAISE EXCEPTION 'TARGET-DISPOSITION-CREDENTIAL-SUCCESSOR'; END IF;
  RETURN NULL;
 END $$;
+ALTER FUNCTION openpc.runtime_discovery_credential_transition(uuid,text,jsonb,jsonb) OWNER TO openpc_control_owner;
+REVOKE ALL ON FUNCTION openpc.runtime_discovery_credential_transition(uuid,text,jsonb,jsonb) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION openpc.runtime_discovery_credential_transition(uuid,text,jsonb,jsonb) TO openpc_control_worker;
+
+-- Preserve the established bootstrap API and its exact historical-only meaning.
+CREATE OR REPLACE FUNCTION openpc.runtime_discovery_credential_predecessor(target uuid,certificate text,source jsonb)
+RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog SET row_security=on AS $$
+BEGIN
+ RETURN openpc.runtime_discovery_credential_transition(target,certificate,source,NULL)->'predecessor';
+END $$;
 ALTER FUNCTION openpc.runtime_discovery_credential_predecessor(uuid,text,jsonb) OWNER TO openpc_control_owner;
 REVOKE ALL ON FUNCTION openpc.runtime_discovery_credential_predecessor(uuid,text,jsonb) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION openpc.runtime_discovery_credential_predecessor(uuid,text,jsonb) TO openpc_control_worker;
 `;
+
+// Scoped registration includes only these owner definitions, not discovery setup.
+export const discoveryCredentialTransitionSql = discoveryGuardsSql.slice(
+  discoveryGuardsSql.indexOf(
+    'CREATE OR REPLACE FUNCTION openpc.runtime_discovery_credential_transition(',
+  ),
+);

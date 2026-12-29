@@ -10,6 +10,7 @@ type Result<T> = std::result::Result<T, TransactionError>;
 
 const MAX_BYTES: usize = 262_144;
 
+mod rpc_response;
 mod unsigned;
 pub use unsigned::UnsignedTransaction;
 

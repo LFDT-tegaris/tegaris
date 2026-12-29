@@ -1,8 +1,9 @@
 //! Live, non-granting analysis from the same pinned observation as enforcement.
 //! An administrator cannot supply frame paths, target resolution or readiness.
 use super::{
-    authorization::SignedMethodContext,
+    authorization::{MethodObservation, ReadMethodContext, SignedMethodContext},
     observer::{ObservationScope, ObservedCiglTrace},
+    read_observer::ObservedReadCiglTrace,
 };
 use crate::provider_connection::now_ms;
 use pc_policy_core::{
@@ -17,6 +18,7 @@ use pc_policy_core::{
 };
 use pc_runtime_types::{Digest, RuntimeError, RuntimeResult, canonical_bytes};
 
+pub mod read_receipt;
 pub mod receipt;
 
 /// Only this live producer constructs it. Persist its document through the
@@ -27,6 +29,22 @@ pub struct ObservedMethodAnalysis {
     observed_at_ms: u64,
 }
 impl ObservedMethodAnalysis {
+    pub fn document(&self) -> &MethodAnalysisV1 {
+        &self.document
+    }
+    pub fn digest(&self) -> RuntimeResult<Digest> {
+        self.document.digest()
+    }
+}
+
+/// Produced only from a genuine unsigned observation and current root authority.
+pub struct ObservedReadMethodAnalysis {
+    document: MethodAnalysisV1,
+    call_intent_digest: Digest,
+    execution_context_digest: Digest,
+    observed_at_ms: u64,
+}
+impl ObservedReadMethodAnalysis {
     pub fn document(&self) -> &MethodAnalysisV1 {
         &self.document
     }
@@ -59,6 +77,60 @@ pub fn analyze_signed_method(
     {
         return Err(RuntimeError::Denied);
     }
+    let (document, observed_at_ms) = analyze_method(
+        MethodObservation::Signed(observation, context.transaction),
+        sources,
+        subjects,
+        &context.method_context(),
+        revalidate,
+    )?;
+    Ok(ObservedMethodAnalysis {
+        document,
+        transaction_hash: *context.transaction.hash(),
+        observed_at_ms,
+    })
+}
+
+pub fn analyze_read_method(
+    observation: &ObservedReadCiglTrace,
+    sources: &AnalysisSources<'_>,
+    subjects: &impl CurrentInteractionSubjects,
+    context: &ReadMethodContext<'_>,
+    revalidate: &impl Fn() -> RuntimeResult<()>,
+) -> RuntimeResult<ObservedReadMethodAnalysis> {
+    revalidate()?;
+    if context.request.method != "eth_call"
+        || context.request.class != pc_runtime_types::RequestClass::Read
+        || context.request.deployment.is_some()
+        || context.request.visibility.is_some()
+        || context.request.invocation.is_none()
+        || observation.trace().steps() == 0
+    {
+        return Err(RuntimeError::Denied);
+    }
+    context.request.validate_digest()?;
+    let (document, observed_at_ms) = analyze_method(
+        MethodObservation::Read(observation),
+        sources,
+        subjects,
+        context,
+        revalidate,
+    )?;
+    Ok(ObservedReadMethodAnalysis {
+        document,
+        call_intent_digest: observation.context().intent_digest()?,
+        execution_context_digest: observation.context().digest()?,
+        observed_at_ms,
+    })
+}
+
+fn analyze_method(
+    observation: MethodObservation<'_>,
+    sources: &AnalysisSources<'_>,
+    subjects: &impl CurrentInteractionSubjects,
+    context: &ReadMethodContext<'_>,
+    revalidate: &impl Fn() -> RuntimeResult<()>,
+) -> RuntimeResult<(MethodAnalysisV1, u64)> {
     let authorization = subjects.invocation_authorization()?;
     let facts = authorization.facts();
     let now = now_ms().map_err(|_| RuntimeError::RuntimeUnavailable)?;
@@ -70,15 +142,8 @@ pub fn analyze_signed_method(
         profile_digest: sources.observation_context_digest,
         route_witness_set_digest: context.route_witness_set_digest,
     };
-    observation.validate(
-        context.connection,
-        context.request,
-        context.transaction,
-        context.anchor,
-        &observation_scope,
-        now,
-    )?;
-    let policies = ValidatedInvocationPolicy::load_active(
+    observation.validate(context, &observation_scope, now)?;
+    let policies = ValidatedInvocationPolicy::load_active_for_workload(
         sources.configuration_bytes,
         context.configuration_digest,
         sources.policy_bytes,
@@ -164,17 +229,6 @@ pub fn analyze_signed_method(
             .checked_mul(1_000_000)
             .ok_or(RuntimeError::InvalidInput)?,
     )?;
-    observation.validate(
-        context.connection,
-        context.request,
-        context.transaction,
-        context.anchor,
-        &observation_scope,
-        completed,
-    )?;
-    Ok(ObservedMethodAnalysis {
-        document,
-        transaction_hash: *context.transaction.hash(),
-        observed_at_ms: completed,
-    })
+    observation.validate(context, &observation_scope, completed)?;
+    Ok((document, completed))
 }

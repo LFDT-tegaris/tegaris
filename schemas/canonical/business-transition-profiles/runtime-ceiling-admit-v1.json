@@ -1,0 +1,129 @@
+{
+  "profileId": "pc.identity.runtime-ceiling.admit",
+  "profileVersion": 1,
+  "schemaDefinitionDigest": "sha256:41a877ca7e00e74f32c8becf8daee38f26c12ab9d9dcf6ff80ed8e75608b3c1f",
+  "actionIntentId": "ACT-PARTICIPANTS_UPDATE_RESOURCE-V1",
+  "catalogOperationId": "CFG-OP-ADMIT-RUNTIME-CEILING",
+  "resourceType": "participant",
+  "aggregateType": "runtime-ceiling",
+  "sequenceNamespace": "CONTROL_BUSINESS_TRANSITION_V1",
+  "transitionKind": 1,
+  "state": {
+    "owner": "control.platform_runtime_ceiling; immutable first runtime admission with exact current Platform context and governed candidate/receipt",
+    "identity": [
+      "participant_id",
+      "privacy_domain_id",
+      "ceiling_id"
+    ],
+    "revision": "1 for the immutable admitted ceiling",
+    "absence": {
+      "existence": 0,
+      "revision": 0,
+      "projection": {}
+    },
+    "projection": {
+      "0": {
+        "column": "platform_context_id",
+        "type": "UUID_BYTES"
+      },
+      "1": {
+        "column": "platform_epoch",
+        "type": "U64"
+      },
+      "2": {
+        "column": "platform_digest",
+        "type": "H32"
+      },
+      "3": {
+        "column": "target_participant_id",
+        "type": "UUID_BYTES"
+      },
+      "4": {
+        "column": "target_privacy_domain_id",
+        "type": "UUID_BYTES"
+      },
+      "5": {
+        "column": "scope_digest",
+        "type": "H32"
+      },
+      "6": {
+        "column": "admission_digest",
+        "type": "H32"
+      },
+      "7": {
+        "column": "state",
+        "type": "TEXT",
+        "enum": [
+          "ADMITTED"
+        ]
+      }
+    },
+    "digest": "pc.control.transition-state.v1; SHA-256 over canonical typed CBOR; every map field required"
+  },
+  "transition": {
+    "command": "ADMIT_RUNTIME_CEILING",
+    "before": "ABSENT",
+    "after": "ADMITTED_REVISION_1",
+    "change": "One explicit terminal runtime bound for an exact Platform context/epoch and Participant/privacy scope. Keep the existing administrative root immutable. The admission preimage binds its own purpose, IDs, exact predecessor root digest, full typed scope and operation. This is not an actor grant; envelopes, direct assignments, approved runtime policy and target currentness remain mandatory.",
+    "noOp": "REJECT_WITHOUT_EFFECTS"
+  },
+  "authority": {
+    "actor": "two distinct current Platform super-administrators with the registered management operation; existing Participant-scoped accounts are not automatically Platform actors",
+    "action": "exact action registry, live scoped authority fence",
+    "evidence": [
+      {
+        "kind": 3,
+        "owner": "control.approval_decision_record",
+        "format": "identity credential signed by the authorized checker",
+        "binding": "exact immutable candidate, action, scope, expected revision and distinct checker; consumed by this operation"
+      },
+      {
+        "kind": 4,
+        "owner": "control.mutation_evidence for ID-OP-WEBAUTHN-VERIFY",
+        "format": "identity owner verified WebAuthn step-up",
+        "binding": "actual operator, session, action, candidate digest and one-time challenge consumed by this operation"
+      }
+    ],
+    "snapshot": "retained exact precommit authority path and live epochs/validity; no session or credential secrets",
+    "approval": "distinct authorized checker approves the exact candidate; live decision and authority fenced and consumed in the commit",
+    "stepUp": "fresh actor WebAuthn step-up bound to the exact action and candidate; consumed once in the commit"
+  },
+  "events": [
+    {
+      "eventType": "io.openpc.control.command.committed.v1",
+      "dataSchemaUri": "https://schemas.openpc.local/event-payloads.schema.json#/$defs/CommandCommitted",
+      "payload": "canonical four-key CommandCommitted CBOR; commandId=operationId, aggregateRef=canonical aggregate URN, actionIntentId, intentDigest=actionIntentDigest",
+      "cardinality": 1,
+      "effect": "local atomic admission of an exact terminal runtime bound; no serving permission or administrator handoff"
+    }
+  ],
+  "privacy": {
+    "placement": "same participant and privacy domain as authoritative aggregate",
+    "read": "current read authorization required; receipt is never authorization",
+    "retention": "retain receipt, typed state/authority inputs, authorization evidence, public trust and operation links under control audit retention; no automatic deletion"
+  },
+  "lifecycle": {
+    "idempotency": "exact replay returns original operation, receipt, evidence and event IDs/bytes/sequences",
+    "rollback": "no domain, evidence, head, event or result effects",
+    "restart": "scoped primary operation reconciliation; preserve UNKNOWN for unresolved COMMIT",
+    "delivery": "qualified namespace and profile required; no legacy cursor merge",
+    "consumer": "Require current Platform epoch/digest, current admitted exact scope, original signed governed receipt and valid time. A legacy empty runtime scope is never permission; neither this ceiling nor a management role alone grants a protected RPC."
+  },
+  "definitionDigest": "sha256:3ad7761c23d2716ac56e48c0eb3c5a16c767033c4e1f9194e3adca0c3bdd2910",
+  "requestBinding": {
+    "domain": "pc.control.configuration-request.v1",
+    "encoding": "UTF-8 domain plus NUL; each field prefixed by uint32 big-endian UTF-8 byte length; SHA-256",
+    "fields": [
+      "participantId",
+      "privacyDomainId",
+      "principalId",
+      "actionIntentId",
+      "catalogOperationId",
+      "aggregateType",
+      "aggregateId",
+      "expectedRevision (canonical u64 decimal)",
+      "candidateDigest (sha256: lowercase hex)",
+      "idempotencyKey"
+    ]
+  }
+}

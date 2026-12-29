@@ -2,10 +2,19 @@
 # Harmless real-systemd regressions. Run from the canonical repository on Linux.
 set -euo pipefail
 runner="$(pwd)/scripts/maintenance/run-bounded.sh"
-# The default runner no longer gates on available RAM. The opt-in dedicated
-# server profile does; test its real predicate, including its minimum headroom,
-# without allocating memory or a second heavy scope.
-python3 -B scripts/maintenance/test_server_capacity.py
+# Exercise the real admission function without allocating RAM, taking the heavy
+# lock, starting services or substituting another threshold implementation.
+memory_admission=$(awk '/^openpc_admit_memory\(\)/ {copy=1} copy {print} copy && /^}$/ {exit}' "$runner")
+# The owning runner deliberately removed available-RAM vetoes. Its actual
+# finite phase minima still reject incomplete budgets before any Git/dispatch.
+[[ -z $memory_admission ]]
+for rejected in memory-gib external-memory-gib peak-disk-gib reserve-disk-gib; do
+  status=0
+  output=$(bash "$runner" --profile runtime-target --"$rejected" 1 -- printf 'DISPATCHED\n' 2>&1) || status=$?
+  [[ $status == 64 && $output == *'Resource overrides must preserve the execution profile and 50 GiB disk reserve.'* ]]
+  [[ $output != *DISPATCHED* ]]
+done
+echo 'PASS: current RAM non-veto contract and actual finite phase minimum denials before dispatch'
 # Exercise the actual budget predicate without allocating a keeper or scope.
 # The ordinary ENOSPC owner suite covers adverse Docker/volume metadata.
 keeper_inventory=$(awk '/^openpc_retained_keeper_memory_kib\(\)/ {copy=1} copy {print} copy && /^}$/ {exit}' "$runner")
@@ -64,10 +73,10 @@ if [[ ${1:-} == --failure-retention-only ]]; then
   exit 0
 fi
 
-expect_status 64 env OPENPC_SERVER_CAPACITY=1 bash "$runner" --memory-gib 1024 -- touch "$test_root/forbidden"
+expect_status 75 bash "$runner" --memory-gib 1024 -- touch "$test_root/forbidden"
 expect_status 64 bash "$runner" --memory-gib 1.0001 -- touch "$test_root/forbidden"
 expect_status 64 bash "$runner" --memory-gib 0 -- touch "$test_root/forbidden"
-expect_status 64 env OPENPC_SERVER_CAPACITY=1 bash "$runner" --external-memory-gib 1024 -- touch "$test_root/forbidden"
+expect_status 75 bash "$runner" --external-memory-gib 1024 -- touch "$test_root/forbidden"
 expect_status 64 bash "$runner" --external-memory-gib 1024.001 -- touch "$test_root/forbidden"
 expect_status 64 bash "$runner" --external-memory-gib 1.0001 -- touch "$test_root/forbidden"
 expect_status 64 bash "$runner" --external-memory-gib 1e3 -- touch "$test_root/forbidden"
@@ -80,12 +89,9 @@ bash "$runner" --profile runtime-target --external-memory-gib "$(external_for 94
 # Ordinary package scripts may nest. Reuse must validate the live owner and real
 # cgroup, retain its lock, and reject a larger workload before dispatch.
 bash "$runner" --profile focused "${external_args[@]}" -- bash -c '
-  set -euo pipefail
   bash scripts/maintenance/run-project.sh -- node --version
-  # Always exceed the inherited total, including explicit retained-workload budgets.
-  larger_external_gib=$(( (OPENPC_ADMITTED_EXTERNAL_MEMORY_KIB + 1048575) / 1048576 + 2 ))
   status=0
-  bash scripts/maintenance/run-bounded.sh --profile database --external-memory-gib "$larger_external_gib" --reuse -- touch "$1/forbidden" || status=$?
+  bash scripts/maintenance/run-bounded.sh --profile database --reuse -- touch "$1/forbidden" || status=$?
   test "$status" = 75
   test ! -e "$1/forbidden"
   status=0

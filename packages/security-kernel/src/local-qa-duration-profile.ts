@@ -5,7 +5,6 @@ export interface LocalQaDurationEnvironment {
   readonly OPENPC_LOCAL_RUNTIME?: string;
   readonly OPENPC_LOCAL_RUNTIME_QA_FIXTURE?: string;
   readonly OPENPC_LOCAL_QA_DURATION_PROFILE?: string;
-  readonly OPENPC_LOCAL_QA_EXECUTION_PROFILE?: string;
 }
 export function localQaDurationMultiplier(
   environment: LocalQaDurationEnvironment | NodeJS.ProcessEnv,
@@ -26,14 +25,5 @@ export function localQaExecutionTimeoutMs(
 ): number {
   if (!Number.isSafeInteger(normalMs) || normalMs < 1 || normalMs > 3_600_000)
     throw new Error('Invalid finite execution timeout');
-  const durationMultiplier = localQaDurationMultiplier(environment);
-  const executionProfile = environment.OPENPC_LOCAL_QA_EXECUTION_PROFILE;
-  const multiplier =
-    executionProfile === undefined
-      ? durationMultiplier
-      : localQaDurationMultiplier({
-          ...environment,
-          OPENPC_LOCAL_QA_DURATION_PROFILE: executionProfile,
-        });
-  return normalMs * multiplier;
+  return normalMs * localQaDurationMultiplier(environment);
 }

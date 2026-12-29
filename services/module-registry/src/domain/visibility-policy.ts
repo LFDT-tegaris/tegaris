@@ -28,12 +28,19 @@ export type VisibilitySelector =
 
 export interface VisibilityPolicy {
   readonly policyId: string;
+  readonly ownerPolicyId?: string;
+  readonly eventFilter?: {
+    readonly indexedTopics: Readonly<Record<string, readonly string[]>>;
+    readonly fromBlock?: string;
+    readonly toBlock?: string;
+  };
   readonly selector: VisibilitySelector;
   readonly mode: 'STATIC' | 'DYNAMIC';
   readonly effect: 'ALLOW' | 'DENY';
   readonly subject:
     | { readonly kind: 'PRINCIPAL'; readonly principalId: string }
-    | { readonly kind: 'WORKLOAD'; readonly workloadId: string };
+    | { readonly kind: 'WORKLOAD'; readonly workloadId: string }
+    | { readonly kind: 'ROLE'; readonly roleId: string };
   readonly purpose: string;
   readonly requiredRoles: readonly string[];
   readonly dimensions: readonly ('EXISTENCE' | 'METADATA' | 'PAYLOAD' | 'EVIDENCE' | 'EXPORT')[];

@@ -16,7 +16,7 @@ export const envelopeApprovalCandidateSchema = z.strictObject({
   participantEpoch: uint64,
   authorityEpoch: uint64,
   delegationEpoch: uint64,
-  issuance: z.enum(['PLATFORM_ROOT', 'CHILD', 'ROTATION']),
+  issuance: z.enum(['PLATFORM_ROOT', 'CHILD', 'ROTATION', 'PARTICIPANT_ROOT']),
   usable: envelopeScopeSchema,
   grantable: envelopeScopeSchema,
 });

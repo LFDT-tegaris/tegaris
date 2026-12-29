@@ -1,5 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
+import { boundedReadMap } from './bounded-read-map.js';
 import {
   ParticipantKernelError,
   type AuthenticatedActor,
@@ -16,6 +17,8 @@ export function registerAccessReviewRoutes(
       privacyDomainId: string,
       resourceId: string,
       actionIntentId: string,
+      participantReadScope?: 'OTHER',
+      verificationProbe?: true,
     ): Promise<AuthenticatedActor | undefined>;
     problem(code: string): { code: string; status: number };
   },
@@ -47,6 +50,7 @@ export function registerAccessReviewRoutes(
     if (!query.success)
       return reply.code(400).send({ error: { code: 'PC-DATA-6004', status: 400 } });
     try {
+      const started = performance.now();
       const authenticated = await helpers.authenticate(request.headers.authorization);
       if (
         !params.success ||
@@ -56,29 +60,88 @@ export function registerAccessReviewRoutes(
       )
         throw new ParticipantKernelError('PC-IDENTITY-1008');
       const action = 'ACT-POLICY_READ_EFFECTIVE_ACCESS-V1';
-      const actor = await helpers.read(authenticated, privacy.data, params.data.subjectId, action);
-      if (!actor) throw new ParticipantKernelError('PC-IDENTITY-1008');
-      const resources = await kernel.accessReviewResources(
-        actor,
-        params.data.participantId,
-        privacy.data,
-        params.data.subjectId,
-        query.data,
-      );
-      const admissions = [];
-      for (const id of resources) {
-        const admitted = await helpers.read(authenticated, privacy.data, id, action);
-        if (!admitted) throw new ParticipantKernelError('PC-IDENTITY-1008');
-        admissions.push(admitted);
+      const verificationRequired = async () => {
+        if (authenticated.platform) return false;
+        const probe = (id: string) =>
+          helpers.read(authenticated, privacy.data, id, action, 'OTHER', true);
+        const subject = await probe(params.data.subjectId);
+        if (!subject) return false;
+        const resources = await kernel.accessReviewResources(
+          subject,
+          params.data.participantId,
+          privacy.data,
+          params.data.subjectId,
+          query.data,
+          true,
+        );
+        const admissions = await boundedReadMap(resources, async (id) => {
+          const admitted = await probe(id);
+          if (!admitted) throw new ParticipantKernelError('PC-IDENTITY-1008');
+          return admitted;
+        });
+        return kernel.accessReviewNeedsVerification(
+          subject,
+          params.data.participantId,
+          privacy.data,
+          params.data.subjectId,
+          query.data,
+          admissions,
+        );
+      };
+      try {
+        const actor = await helpers.read(
+          authenticated,
+          privacy.data,
+          params.data.subjectId,
+          action,
+        );
+        if (!actor) throw new ParticipantKernelError('PC-IDENTITY-1008');
+        const subjectEnd = performance.now();
+        const resources = await kernel.accessReviewResources(
+          actor,
+          params.data.participantId,
+          privacy.data,
+          params.data.subjectId,
+          query.data,
+        );
+        const discoveryEnd = performance.now();
+        const admissions = await boundedReadMap(resources, async (id) => {
+          const admitted = await helpers.read(authenticated, privacy.data, id, action);
+          if (!admitted) throw new ParticipantKernelError('PC-IDENTITY-1008');
+          return admitted;
+        });
+        const admissionsEnd = performance.now();
+        const result = await kernel.getAccessReview(
+          actor,
+          params.data.participantId,
+          privacy.data,
+          params.data.subjectId,
+          query.data,
+          admissions,
+        );
+        process.stderr.write(
+          JSON.stringify({
+            event: 'access_review_read_completed',
+            subjectMs: Math.round(subjectEnd - started),
+            discoveryMs: Math.round(discoveryEnd - subjectEnd),
+            admissionsMs: Math.round(admissionsEnd - discoveryEnd),
+            finalReadMs: Math.round(performance.now() - admissionsEnd),
+            resourceCount: resources.length,
+          }) + '\n',
+        );
+        return result;
+      } catch (error) {
+        if (
+          request.headers['openpc-read-verification'] === '1' &&
+          error instanceof ParticipantKernelError &&
+          error.code === 'PC-IDENTITY-1008' &&
+          (await verificationRequired().catch(() => false))
+        )
+          return reply
+            .code(403)
+            .send({ error: helpers.problem('PC-AUTH-0005'), requiresStepUp: true });
+        throw error;
       }
-      return await kernel.getAccessReview(
-        actor,
-        params.data.participantId,
-        privacy.data,
-        params.data.subjectId,
-        query.data,
-        admissions,
-      );
     } catch (error) {
       const problem = helpers.problem(
         error instanceof ParticipantKernelError ? error.code : 'PC-AUTH-0002',

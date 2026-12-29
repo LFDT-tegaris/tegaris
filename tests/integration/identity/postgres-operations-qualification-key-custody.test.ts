@@ -1,4 +1,3 @@
-import { tmpdir } from 'node:os';
 import { generateKeyPairSync, X509Certificate } from 'node:crypto';
 import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -45,9 +44,9 @@ import {
 } from '../../../packages/security-kernel/src/operations-configuration/provider-retry-qualification.js';
 import { signConsumerCose } from '../../../packages/security-kernel/src/fact-consumer/cose-framing.js';
 import { installInitialOperationsEnvironment } from '../../../scripts/operations/installation-generation-store.mjs';
-import { readPublicOperationsSources } from '../../../scripts/operations/read-public-installation-sources.mjs';
-import { createFixtureSigningProvider } from '../local-runtime/signing-provider-fixture.js';
-import type { QualificationFixtureConfiguration } from '../local-runtime/signing-provider-qualification-store.js';
+import { authenticateOperationsSources } from '../../../scripts/operations/installation-source-authentication.mjs';
+import { createFixtureSigningProvider } from '../../../deploy/local/providers/signing-provider-fixture.js';
+import type { QualificationFixtureConfiguration } from '../../../deploy/local/providers/signing-provider-qualification-store.js';
 
 const adminUrl = process.env.OPENPC_I02_ADMIN_DATABASE_URL,
   runtimeUrl = process.env.OPENPC_I02_RUNTIME_DATABASE_URL;
@@ -78,7 +77,9 @@ async function fixture(
   ownerRole:
     'openpc_control_owner' | 'openpc_operations_qualification_owner' = 'openpc_control_owner',
 ) {
-  const parent = process.env.OPENPC_TEST_TMP_ROOT ?? tmpdir();
+  const parent =
+    process.env.OPENPC_TEST_TMP_ROOT ??
+    join(import.meta.dirname, '../../../../Agents/tmp');
   const root = await mkdtemp(join(parent, 'qualification-key-native-'));
   const admin = new Pool({ connectionString: adminUrl, max: 2 }),
     runtime = new Pool({ connectionString: runtimeUrl, max: 2 });
@@ -196,12 +197,21 @@ async function fixture(
     const authorityId = 'qualification-custody';
     const schemaBytes = await readFile('config/schema/effective-configuration.schema.json'),
       profileBytes = await readFile('config/profiles/local.yaml');
-    const sourceAuthentication = (
-      await readPublicOperationsSources({
-        sourceProfile: 'PUBLIC_OPERATIONS_SOURCE_V1',
-        profile: 'local',
-      })
-    ).custody;
+    const packageRoot = process.env.OPENPC_C17_PACKAGE_ROOT;
+    const sourceAuthentication = authenticateOperationsSources({
+      receiptBytes: await readFile(
+        join(
+          packageRoot ? join(packageRoot, '..') : 'config/source-authentication',
+          'OPENPC_C17_DELIVERY_RECEIPT.json',
+        ),
+      ),
+      manifestBytes: await readFile(
+        join(packageRoot ?? 'config/source-authentication', 'PACKAGE_MANIFEST.json'),
+      ),
+      schemaBytes,
+      profileBytes,
+      profile: 'local',
+    }).custody;
     await installInitialOperationsEnvironment(
       admin,
       { participantId, privacyDomainId },

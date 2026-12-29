@@ -13,7 +13,6 @@ import type {
   IdentityRuntimeAssertionVerifier,
 } from '../domain/identity-kernel.js';
 import { readPlatformRecoveryReceipt } from './platform-recovery-readback.js';
-import { readUneffectedPlatformRecoveryPredecessor } from './platform-recovery-continuation.js';
 
 /** The caller retains the common Participant write and enrollment/Root fences.
  * Read the immutable original without requesting UPDATE on the replacement owner aggregate. */
@@ -27,18 +26,6 @@ export async function readExpiredRecoverySupersession(
   const retained = intent?.supersession;
   if (source.pendingReplacementId === null && !retained) return undefined;
   if (!verifier) throw new PlatformRecoveryError();
-  const previous =
-    source.enrollment.schemaVersion === 2 ? source.enrollment.uneffectedPredecessor : undefined;
-  const authenticated =
-    source.enrollment.schemaVersion === 2 && previous
-      ? await readUneffectedPlatformRecoveryPredecessor(
-          client,
-          source.enrollment,
-          verifier,
-          source.rootExpiryPendingBridge,
-        )
-      : undefined;
-  const originalEnrollmentId = previous?.enrollmentId ?? source.enrollment.enrollmentId;
   const selected = await client.query<{
     link: unknown;
     state: string;
@@ -69,20 +56,18 @@ export async function readExpiredRecoverySupersession(
       on c.participant_id=r.participant_id and c.privacy_domain_id=r.privacy_domain_id
        and c.intent->'preparation'=r.candidate and c.enrollment_id=$2
      where r.participant_id=$1 and r.privacy_domain_id=$3 and r.replacement_id=$4
-      and r.platform_context_id=$5 and ((r.predecessor_epoch=$6 and r.expected_root_revision=$7
-      and r.predecessor_digest=$8) or ($9::boolean and openpc.platform_scope_pending_root_bridge_current(r,$6,$7,$8)))
-      and c.state='EXPIRED' and c.activation_operation_id is not null
+      and r.platform_context_id=$5 and r.predecessor_epoch=$6 and r.expected_root_revision=$7
+      and r.predecessor_digest=$8 and c.state='EXPIRED' and c.activation_operation_id is not null
       and c.valid_until<=clock_timestamp()`,
     [
       source.enrollment.participantId,
-      originalEnrollmentId,
+      source.enrollment.enrollmentId,
       source.enrollment.privacyDomainId,
       retained?.replacementId ?? source.pendingReplacementId,
       source.enrollment.platformContextId,
       source.enrollment.rootEpoch,
       source.enrollment.rootRevision,
       Buffer.from(source.enrollment.rootDigest.slice(7), 'hex'),
-      authenticated !== undefined && source.rootExpiryPendingBridge !== undefined,
     ],
   );
   const row = selected.rows[0];
@@ -105,19 +90,12 @@ export async function readExpiredRecoverySupersession(
   )
     throw new PlatformRecoveryError();
   const link = platformRecoverySupersession.parse(row.link);
-  if (
-    authenticated &&
-    (link.recoveryId !== previous!.recoveryId ||
-      canonicalAuthorizationDigest(row.candidate) !==
-        canonicalAuthorizationDigest(authenticated.uneffectedPreparation))
-  )
-    throw new PlatformRecoveryError();
   if (retained && canonicalAuthorizationDigest(retained) !== canonicalAuthorizationDigest(link))
     throw new PlatformRecoveryError();
   const read = await readPlatformRecoveryReceipt(
     client,
     actor,
-    originalEnrollmentId,
+    source.enrollment.enrollmentId,
     link.recoveryId,
     verifier,
   );

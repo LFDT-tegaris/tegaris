@@ -1,10 +1,15 @@
 import {
+  authenticateCommittedConfigurationStepUp,
+  supportsConfigurationCommittedStepUp,
+} from '../../../../identity-service/src/db/configuration-step-up-replay.js';
+import {
   stepUpOnlyConfigurationOperations,
   stepUpRuntimeAssertion,
 } from '../../../../identity-service/src/domain/configuration-step-up-admission.js';
 import {
   currentMutationCandidateSql,
   fenceMutationIntent,
+  mutationIntentKey,
 } from '../../../../identity-service/src/db/mutation-candidate-fence.js';
 import { verifyStoredStepUpEvidence } from '../../../../identity-service/src/db/verified-step-up-evidence.js';
 import { persistAuthorizationEvidence } from '../../../../identity-service/src/db/authorization-evidence-store.js';
@@ -12,6 +17,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { setTimeout as retryDelay } from 'node:timers/promises';
 
 import {
+  administrativeOperation,
   controlMutationForAction,
   businessTransitionProfileForOperation,
   decodeIdentityCredentialPayload,
@@ -19,7 +25,12 @@ import {
   verifyCoseSign1Es256,
 } from '@openpc/security-kernel';
 import type { Pool, PoolClient } from 'pg';
+import { platformContractCatalogueOperation } from '../../../../../packages/security-kernel/src/platform-contract-catalogue-operations.js';
+import { readPlatformCataloguePermission } from '../../../../identity-service/src/db/platform-catalogue-scope.js';
 import { fenceConfigurationMutation } from './authority-fence.js';
+import { participantSuperAdminFenceEligible } from '../../../../identity-service/src/db/participant-super-admin-fence.js';
+import { platformSuperAdminFenceEligible } from '../../../../identity-service/src/db/platform-super-admin-fence.js';
+import { fenceFoundationMutation } from '../../../../identity-service/src/domain/foundation-mutation-fence.js';
 import {
   discoverBusinessSigningKey,
   fenceBusinessSigningKey,
@@ -29,6 +40,7 @@ import { captureAuthoritySnapshot } from '../../../../identity-service/src/db/au
 import {
   revalidateBoundAuthorities,
   type AuthorityFence,
+  type BoundAuthority,
 } from '../../../../identity-service/src/db/authority-fence.js';
 import {
   appendBusinessReceipt,
@@ -41,6 +53,7 @@ import type { IdentityRuntimeVerifier } from '../../../../identity-service/src/d
 import { canonicalJson, sha256 } from '../digest.js';
 import {
   ConfigurationRepositoryError,
+  configurationErrorCodes,
   isRuntimeSourceProducerContention,
   type MutationContext,
   type OperationRecord,
@@ -74,31 +87,19 @@ function isSerializationFailure(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'code' in error && error.code === '40001';
 }
 
-class ModuleReferenceProducerBusy extends Error {}
-class RuntimeArtifactReferenceProducerBusy extends Error {}
-
-const moduleReferenceProducers = new Set([
-  'CFG-OP-CREATE-PROVIDER-PROFILE',
-  'CFG-OP-UPDATE-PROVIDER-PROFILE',
-  'CFG-OP-QUALIFY-PROVIDER-PROFILE',
-  'CFG-OP-QUARANTINE-PROVIDER-PROFILE',
-  'CFG-OP-CREATE-INDEXER-PROFILE',
-  'CFG-OP-UPDATE-INDEXER-PROFILE',
-  'CFG-OP-ADMIT-INDEXER-PROFILE',
-  'CFG-OP-CREATE-PROJECTION-PLAN',
-  'CFG-OP-UPDATE-PROJECTION-PLAN',
-  'CFG-OP-RECOVER-PROJECTION-PLAN',
-  'CFG-OP-CREATE-RUNTIME-TARGET',
-  'CFG-OP-UPDATE-RUNTIME-TARGET',
-]);
-
-const runtimeArtifactReferenceProducers = new Set([
-  ...moduleReferenceProducers,
-  'MOD-OP-REGISTER',
-  'MOD-OP-INSTALL',
-  'MOD-OP-ENABLE',
-  'MOD-OP-DISABLE',
-]);
+/** Current-row discovery is safe only for this registered, insert-only owner. */
+function isRuntimeDiscovery(context: MutationContext): boolean {
+  if (context.catalogOperationId !== 'CFG-OP-CREATE-RUNTIME-TARGET') return false;
+  if (
+    context.actionIntentId !== 'ACT-RUNTIME_TARGETS_CREATE_RESOURCE-V1' ||
+    context.resourceType !== 'runtime-targets' ||
+    context.aggregateType !== 'runtime-targets' ||
+    context.operationClass !== 'CREATE' ||
+    context.expectedRevision !== '0'
+  )
+    throw new ConfigurationRepositoryError('PC-AUTH-0005');
+  return true;
+}
 
 async function beginScopedTransaction(
   client: PoolClient,
@@ -125,7 +126,9 @@ async function beginScopedTransaction(
   )
     throw new ConfigurationRepositoryError('PC-AUTH-0005');
   await client.query(
-    currentRuntime ? 'begin isolation level read committed' : 'begin isolation level serializable',
+    currentRuntime || isRuntimeDiscovery(context)
+      ? 'begin isolation level read committed'
+      : 'begin isolation level serializable',
   );
   await client.query('set local row_security=on');
   await client.query(
@@ -138,33 +141,18 @@ async function beginScopedTransaction(
     ],
   );
   if (currentRuntime) await client.query('select openpc.lock_runtime_artifact_disposition()');
-  if (runtimeArtifactReferenceProducers.has(context.catalogOperationId)) {
-    const operation = controlMutationForAction(context.actionIntentId, context.catalogOperationId);
-    if (
-      operation === undefined ||
-      operation.resourceType !== context.resourceType ||
-      operation.aggregateType !== context.aggregateType ||
-      operation.operationClass !== context.operationClass
-    )
-      throw new ConfigurationRepositoryError('PC-AUTH-0005');
-    // Source custody takes lifecycle before module fences. Acquire the same
-    // order before reservation or signing; the statement guard remains active.
-    const locked = await client.query<{ locked: boolean }>(
-      "select pg_try_advisory_xact_lock(hashtextextended('evidence-lifecycle:'||openpc.current_participant_id()::text,0)) as locked",
+  if (context.catalogOperationId === 'CFG-OP-ACTIVATE-CIGL-PROFILES') {
+    // Discovery takes lifecycle before Participant. Do the same here, before
+    // reserving the intent or locking any authority rows. The statement trigger
+    // still checks the fence when the activation is queued.
+    const previous = await client.query<{ lock_timeout: string }>('show lock_timeout');
+    await client.query("set local lock_timeout='500ms'");
+    await client.query(
+      "select pg_advisory_xact_lock(hashtextextended('evidence-lifecycle:'||openpc.current_participant_id()::text,0))",
     );
-    if (locked.rowCount !== 1 || typeof locked.rows[0]?.locked !== 'boolean')
-      throw new ConfigurationRepositoryError('PC-DATA-6007');
-    if (!locked.rows[0].locked) throw new RuntimeArtifactReferenceProducerBusy();
-  }
-  if (moduleReferenceProducers.has(context.catalogOperationId)) {
-    // Hold the existing reference fence before reserving intent or preparing
-    // evidence. Its statement trigger stays authoritative and reentrant.
-    const locked = await client.query<{ locked: boolean }>(
-      "select pg_try_advisory_xact_lock_shared(hashtextextended('module-admission:'||openpc.current_participant_id()::text||':'||openpc.current_privacy_domain_id()::text,0)) as locked",
-    );
-    if (locked.rowCount !== 1 || typeof locked.rows[0]?.locked !== 'boolean')
-      throw new ConfigurationRepositoryError('PC-DATA-6007');
-    if (!locked.rows[0].locked) throw new ModuleReferenceProducerBusy();
+    await client.query("select set_config('lock_timeout',$1,true)", [
+      previous.rows[0]!.lock_timeout,
+    ]);
   }
 }
 
@@ -283,6 +271,8 @@ async function verifyAuthorization(
   operationId: string,
   candidateDigest: Buffer,
   runtimeVerifier: IdentityRuntimeVerifier | undefined,
+  fencedAuthorities: readonly BoundAuthority[],
+  committedReplay = false,
 ): Promise<void> {
   const proof = context.authorization;
   if (proof.evidenceKind === 'IDENTITY_RUNTIME') {
@@ -345,6 +335,42 @@ async function verifyAuthorization(
   ) {
     throw new ConfigurationRepositoryError('PC-AUTH-0005');
   }
+  const classEligible = async (principalId: string | undefined) => {
+    const authority = fencedAuthorities.find(
+      (candidate) =>
+        candidate.principalId === principalId &&
+        candidate.catalogOperationId === context.catalogOperationId &&
+        candidate.actionIntentId === context.actionIntentId &&
+        candidate.resourceId === context.resourceId,
+    );
+    return (
+      authority !== undefined &&
+      ((await participantSuperAdminFenceEligible(client, proof.participantId, authority)) ||
+        (await platformSuperAdminFenceEligible(client, proof.participantId, authority)))
+    );
+  };
+  const catalogueOperation = platformContractCatalogueOperation(context.catalogOperationId);
+  const cataloguePermission = catalogueOperation
+    ? await readPlatformCataloguePermission(client, {
+        participantId: proof.participantId,
+        privacyDomainId: proof.privacyDomainId,
+        principalId: proof.principalId,
+        authorityEnvelopeId: proof.authorityEnvelopeId,
+        contextAssignmentId: proof.assignmentId,
+        actionIntentId: context.actionIntentId,
+        resourceId: context.resourceId,
+        catalogOperationId: context.catalogOperationId,
+        proposedMutation: {
+          candidate: context.candidate,
+          expectedRevision: context.expectedRevision,
+        },
+      })
+    : undefined;
+  if (catalogueOperation && !cataloguePermission?.valid)
+    throw new ConfigurationRepositoryError('PC-AUTH-0005', undefined, 'catalogue-current-root');
+  const makerClass = await classEligible(proof.principalId);
+  const checkerClass =
+    action.makerCheckerRequired && (await classEligible(proof.checkerPrincipalId));
   // Envelope maker/checker fields record grant issuance. The shared authority
   // fence and signed approval below bind this transaction's actual actors.
   const authority = await client.query<{
@@ -360,16 +386,18 @@ async function verifyAuthorization(
        join control.assignment a on a.participant_id=s.participant_id and a.assignment_id=$6
         and a.principal_id=s.principal_id and a.state='ACTIVE' and a.valid_during @> clock_timestamp()
         and (not $15::boolean or a.maker_checker_required=true)
-        and $4=any(a.action_intent_ids) and $3::uuid::text=any(a.privacy_domain_ids)
-        and ($5::uuid::text=any(a.resource_ids) or '*'=any(a.resource_ids))
+        and ($4=any(a.action_intent_ids) or ${makerClass}) and $3::uuid::text=any(a.privacy_domain_ids)
+        and (openpc.administration_resource_permits(a.resource_ids,$5::uuid::text,$4,
+          s.participant_id,s.principal_id,s.session_id,a.authority_envelope_id) or ${makerClass})
        join control.authority_envelope ae on ae.participant_id=s.participant_id
         and ae.authority_envelope_id=$7 and ae.authority_envelope_id=a.authority_envelope_id
         and (ae.principal_id=s.principal_id or (ae.representation='TYPED_V1' and ae.principal_id is null))
         and (not $15::boolean or ae.maker_checker_required=true)
         and ae.state='ACTIVE' and ae.valid_from<=clock_timestamp()
         and (ae.valid_until is null or ae.valid_until>clock_timestamp())
-        and $4=any(ae.action_intent_ids) and $3::uuid::text=any(ae.privacy_domain_ids)
-        and ($5::uuid::text=any(ae.resource_ids) or '*'=any(ae.resource_ids))
+        and ($4=any(ae.action_intent_ids) or ${makerClass}) and $3::uuid::text=any(ae.privacy_domain_ids)
+        and (openpc.administration_resource_permits(ae.resource_ids,$5::uuid::text,$4,
+          s.participant_id,s.principal_id,s.session_id,ae.authority_envelope_id) or ${makerClass})
        join control.credential c on c.participant_id=s.participant_id and c.credential_id=$12
         and c.kind='WEBAUTHN' and c.state='ACTIVE' and c.valid_from<=clock_timestamp()
         and (c.valid_until is null or c.valid_until>clock_timestamp())
@@ -388,7 +416,7 @@ async function verifyAuthorization(
       proof.sessionId,
       proof.privacyDomainId,
       context.actionIntentId,
-      context.resourceId,
+      cataloguePermission?.resourceId ?? context.resourceId,
       proof.assignmentId,
       proof.authorityEnvelopeId,
       proof.principalId,
@@ -469,19 +497,22 @@ async function verifyAuthorization(
          and ca.maker_checker_required=true
          and ca.row_version=ad.approver_assignment_row_version
          and ca.delegation_epoch=ad.approver_delegation_epoch
-         and $4=any(ca.action_intent_ids) and $2::uuid::text=any(ca.privacy_domain_ids)
-         and ($5::uuid::text=any(ca.resource_ids) or '*'=any(ca.resource_ids))
+         and ($4=any(ca.action_intent_ids) or ${checkerClass}) and $2::uuid::text=any(ca.privacy_domain_ids)
+         and (openpc.administration_resource_permits(ca.resource_ids,$28::uuid::text,$4,
+           ca.participant_id,checker.principal_id,ad.approver_session_id,ca.authority_envelope_id) or ${checkerClass})
         join control.authority_envelope ce on ce.participant_id=ad.participant_id
          and ce.authority_envelope_id=ad.approver_authority_envelope_id
          and ce.authority_envelope_id=ca.authority_envelope_id
          and (ce.principal_id=checker.principal_id
-           or (ce.representation='TYPED_V1' and ce.principal_id is null))
+           or ($29::boolean and ce.representation='TYPED_V1' and ce.principal_id is null))
+         and (not $29::boolean or ce.platform_context_id=$28::uuid)
          and ce.state='ACTIVE'
          and ce.authority_epoch=ad.approver_envelope_epoch
          and ce.delegation_epoch=ad.approver_delegation_epoch
          and ce.valid_from<=clock_timestamp() and (ce.valid_until is null or ce.valid_until>clock_timestamp())
-         and $4=any(ce.action_intent_ids) and $2::uuid::text=any(ce.privacy_domain_ids)
-         and ($5::uuid::text=any(ce.resource_ids) or '*'=any(ce.resource_ids))
+         and ($4=any(ce.action_intent_ids) or ${checkerClass}) and $2::uuid::text=any(ce.privacy_domain_ids)
+         and (openpc.administration_resource_permits(ce.resource_ids,$28::uuid::text,$4,
+           ce.participant_id,checker.principal_id,ad.approver_session_id,ce.authority_envelope_id) or ${checkerClass})
          and ce.maker_checker_required=true
         join control.credential decision_credential
           on decision_credential.participant_id=ad.participant_id
@@ -550,6 +581,8 @@ async function verifyAuthorization(
         proof.authorityEpoch,
         proof.delegationEpoch,
         operationId,
+        cataloguePermission?.resourceId ?? context.resourceId,
+        cataloguePermission !== undefined,
       ],
     );
     if (approval.rowCount !== 1) {
@@ -557,7 +590,16 @@ async function verifyAuthorization(
     }
   }
   if (action.stepUpRequired)
-    await verifyConfigurationStepUp(client, context, operationId, candidateDigest, runtimeVerifier);
+    await verifyConfigurationStepUp(
+      client,
+      context,
+      operationId,
+      candidateDigest,
+      runtimeVerifier,
+      action.makerCheckerRequired &&
+        committedReplay &&
+        supportsConfigurationCommittedStepUp(context.catalogOperationId),
+    );
 }
 
 async function verifyConfigurationStepUp(
@@ -566,6 +608,7 @@ async function verifyConfigurationStepUp(
   operationId: string,
   candidateDigest: Buffer,
   runtimeVerifier: IdentityRuntimeVerifier | undefined,
+  committedReplay = false,
 ): Promise<void> {
   const proof = context.authorization;
 
@@ -583,6 +626,60 @@ async function verifyConfigurationStepUp(
       .equals(proof.webauthnEvidenceDigest)
   ) {
     throw new ConfigurationRepositoryError('PC-AUTH-0005', undefined, 'step-up-structure');
+  }
+  let authenticatedCommittedProof:
+    Awaited<ReturnType<typeof authenticateCommittedConfigurationStepUp>> | undefined;
+  if (committedReplay) {
+    if (
+      proof.approvalRequestId === undefined ||
+      proof.checkerPrincipalId === undefined ||
+      proof.signerCredentialId === undefined
+    )
+      throw new ConfigurationRepositoryError(
+        'PC-AUTH-0005',
+        undefined,
+        'committed-step-up-structure',
+      );
+    const original = await authenticateCommittedConfigurationStepUp(
+      client,
+      {
+        participantId: proof.participantId,
+        privacyDomainId: proof.privacyDomainId,
+        principalId: proof.principalId,
+        sessionId: proof.sessionId,
+        actionIntentId: context.actionIntentId,
+        catalogOperationId: context.catalogOperationId,
+        resourceId: context.resourceId,
+        aggregateType: context.aggregateType,
+        candidateDigest,
+        expectedRevision: context.expectedRevision,
+        idempotencyKey: context.idempotencyKey,
+        operationId,
+        approvalRequestId: proof.approvalRequestId,
+        checkerPrincipalId: proof.checkerPrincipalId,
+        checkerCredentialId: proof.signerCredentialId,
+        assertionBindingDigest: proof.webauthnAssertionBindingDigest,
+        evidenceCbor: proof.evidenceCbor,
+        evidenceDigest: proof.evidenceDigest,
+        coseSign1: proof.coseSign1,
+      },
+      runtimeVerifier,
+    );
+    if (
+      original.mfaChallengeId !== proof.mfaChallengeId ||
+      original.webauthnSessionId !== proof.webauthnSessionId ||
+      original.webauthnSignerCredentialId !== proof.webauthnSignerCredentialId ||
+      !original.webauthnAssertionBindingDigest.equals(proof.webauthnAssertionBindingDigest) ||
+      !original.webauthnEvidenceCbor.equals(proof.webauthnEvidenceCbor) ||
+      !original.webauthnEvidenceDigest.equals(proof.webauthnEvidenceDigest) ||
+      !original.webauthnCoseSign1.equals(proof.webauthnCoseSign1)
+    )
+      throw new ConfigurationRepositoryError(
+        'PC-AUTH-0005',
+        undefined,
+        'committed-step-up-binding',
+      );
+    authenticatedCommittedProof = original;
   }
   const challenge = await client.query<{ publicKeyDigest: Buffer; publicKeySpkiDer: Buffer }>(
     `select step_up_credential.public_key_digest as "publicKeyDigest",
@@ -631,11 +728,15 @@ async function verifyConfigurationStepUp(
        where challenge.participant_id=$1 and challenge.mfa_challenge_id=$2
          and challenge.session_id=$3 and challenge.principal_id=$4
          and challenge.action_intent_id=$5 and challenge.resource_digest=$6
-         and case when proof_session.step_up_mfa_challenge_id is null
+         and (${
+           committedReplay
+             ? 'challenge.used_at is not null and challenge.used_operation_id=$7'
+             : `case when proof_session.step_up_mfa_challenge_id is null
            then challenge.consumed_at>clock_timestamp()-interval '5 minutes'
            else proof_session.step_up_mfa_challenge_id=challenge.mfa_challenge_id
              and openpc.session_step_up_valid_until(challenge.participant_id,challenge.session_id,challenge.principal_id)>clock_timestamp()
-           end
+           end`
+         })
          and (challenge.used_at is null or challenge.used_operation_id=$7)
          and not exists (
            select 1 from control.mutation_evidence consumed
@@ -669,22 +770,23 @@ async function verifyConfigurationStepUp(
       .update(stepUpSigner.publicKeySpkiDer)
       .digest()
       .equals(stepUpSigner.publicKeyDigest) ||
-    !(await verifyStoredStepUpEvidence(
-      client,
-      {
-        participantId: proof.participantId,
-        privacyDomainId: proof.privacyDomainId,
-        principalId: proof.principalId,
-        credentialId: proof.webauthnSignerCredentialId,
-        mfaChallengeId: proof.mfaChallengeId,
-        actionIntentId: context.actionIntentId,
-        candidateDigest,
-        credentialPublicKey: stepUpSigner.publicKeySpkiDer,
-        evidenceCbor: proof.webauthnEvidenceCbor,
-        coseSign1: proof.webauthnCoseSign1,
-      },
-      runtimeVerifier,
-    ))
+    (authenticatedCommittedProof === undefined &&
+      !(await verifyStoredStepUpEvidence(
+        client,
+        {
+          participantId: proof.participantId,
+          privacyDomainId: proof.privacyDomainId,
+          principalId: proof.principalId,
+          credentialId: proof.webauthnSignerCredentialId,
+          mfaChallengeId: proof.mfaChallengeId,
+          actionIntentId: context.actionIntentId,
+          candidateDigest,
+          credentialPublicKey: stepUpSigner.publicKeySpkiDer,
+          evidenceCbor: proof.webauthnEvidenceCbor,
+          coseSign1: proof.webauthnCoseSign1,
+        },
+        runtimeVerifier,
+      )))
   ) {
     throw new ConfigurationRepositoryError('PC-AUTH-0005', undefined, 'step-up-state');
   }
@@ -840,7 +942,25 @@ export class AtomicConfigurationMutation {
       let commitFence: MutationCommitFence | undefined;
       let producerGateComplete = false;
       let discardClient = false;
+      let providerIntentLock: string | undefined;
+      const transactionStarted = performance.now();
       try {
+        if (context.catalogOperationId === 'CFG-OP-UPDATE-PROVIDER-PROFILE') {
+          providerIntentLock = mutationIntentKey({
+            ...context,
+            participantId: context.authorization.participantId,
+            privacyDomainId: context.authorization.privacyDomainId,
+            principalId: context.authorization.principalId,
+          });
+          const lock = await client.query<{ acquired: boolean }>(
+            'select pg_try_advisory_lock(hashtextextended($1,0)) as acquired',
+            [providerIntentLock],
+          );
+          if (!lock.rows[0]?.acquired) {
+            providerIntentLock = undefined;
+            throw new ConfigurationRepositoryError(configurationErrorCodes.conflict);
+          }
+        }
         await beginScopedTransaction(client, context, operationId);
         producerGateComplete = true;
         const reservation = await reserveIdempotency<OperationRecord>(
@@ -853,6 +973,32 @@ export class AtomicConfigurationMutation {
         // Owning scope restrictions deny before discovering a signing key. This
         // check grants no authority; the ordinary fences and SQL guards remain.
         await this.validateScope?.(client, context);
+        const registered = administrativeOperation({
+          catalogOperationId: context.catalogOperationId,
+          actionIntentId: context.actionIntentId,
+          resourceType: context.resourceType,
+          operationClass: context.operationClass,
+        });
+        if (process.env.OPENPC_LOCAL_RUNTIME === '1' && registered?.context === 'PARTICIPANT') {
+          const trustKeyFile = process.env.CONTROL_API_INITIAL_PLATFORM_TRUST_KEY_FILE;
+          if (!trustKeyFile) throw new ConfigurationRepositoryError('PC-AUTH-0005');
+          await fenceFoundationMutation(client, {
+            participantId: context.authorization.participantId,
+            envelopeId: context.authorization.authorityEnvelopeId,
+            trustKeyFile,
+            actionIntentId: context.actionIntentId,
+            catalogOperationId: context.catalogOperationId,
+            ...(action.makerCheckerRequired
+              ? {
+                  candidate: {
+                    privacyDomainId: context.authorization.privacyDomainId,
+                    makerPrincipalId: context.authorization.principalId,
+                    digest: candidateDigest,
+                  },
+                }
+              : {}),
+          });
+        }
         const profile =
           this.businessEvidence === undefined || reservation.replay !== undefined
             ? undefined
@@ -897,6 +1043,8 @@ export class AtomicConfigurationMutation {
           reservation.operationId,
           candidateDigest,
           this.identityRuntimeVerifier,
+          authority.authorities,
+          reservation.replay !== undefined,
         );
         if (reservation.replay !== undefined) {
           await client.query('commit');
@@ -914,13 +1062,15 @@ export class AtomicConfigurationMutation {
               context.authorization.participantId,
               context.authorization.privacyDomainId,
               operationId,
-              authority.authorities,
+              authority.receiptAuthorities,
               authority.fence,
             ),
           };
         }
         commitFence = await acquireCommitFence?.(client);
+        const writeStarted = performance.now();
         const written = await write(client, context.resourceId, operationId, authority);
+        const writeMs = performance.now() - writeStarted;
         if (prepared !== undefined && written.businessState === undefined)
           throw new ConfigurationRepositoryError('PC-DATA-6007');
         if (action.makerCheckerRequired) {
@@ -978,7 +1128,7 @@ export class AtomicConfigurationMutation {
           ],
         );
         await commitFence?.revalidate();
-        if (authorityDependencies !== undefined) {
+        if (authorityDependencies !== undefined || isRuntimeDiscovery(context)) {
           await revalidateBoundAuthorities(
             client,
             context.authorization.participantId,
@@ -988,7 +1138,25 @@ export class AtomicConfigurationMutation {
           if (signingScope !== undefined && discovery !== undefined)
             await fenceBusinessSigningKey(client, signingScope, discovery);
         }
+        const commitStarted = performance.now();
         await client.query('commit');
+        if (context.catalogOperationId === 'MOD-OP-UPGRADE') {
+          // Observability must not change an already committed command outcome.
+          try {
+            console.info(
+              JSON.stringify({
+                event: 'module_successor_committed',
+                operationId,
+                transactionMs: Math.round(performance.now() - transactionStarted),
+                writeMs: Math.round(writeMs),
+                commitMs: Math.round(performance.now() - commitStarted),
+                databaseAttempt: attempt + 1,
+              }),
+            );
+          } catch {
+            /* The durable operation remains authoritative. */
+          }
+        }
         return operation;
       } catch (error) {
         const rolledBack = await client.query('rollback').then(
@@ -999,21 +1167,46 @@ export class AtomicConfigurationMutation {
         const producerContention =
           !producerGateComplete &&
           rolledBack &&
-          ((runtimeArtifactReferenceProducers.has(context.catalogOperationId) &&
-            error instanceof RuntimeArtifactReferenceProducerBusy) ||
-            (moduleReferenceProducers.has(context.catalogOperationId) &&
-              error instanceof ModuleReferenceProducerBusy) ||
+          ((context.catalogOperationId === 'CFG-OP-ACTIVATE-CIGL-PROFILES' &&
+            typeof error === 'object' &&
+            error !== null &&
+            'code' in error &&
+            error.code === '55P03') ||
             ([
               'CFG-OP-DISPOSE-RUNTIME-ARTIFACT-SOURCE',
               'CFG-OP-DELETE-RUNTIME-ARTIFACT-BATCH',
             ].includes(context.catalogOperationId) &&
               isRuntimeSourceProducerContention(error)));
-        if (!producerContention && !isSerializationFailure(error)) throw error;
-        if (attempt === 2) throw new ConfigurationRepositoryError('PC-DATA-6007');
+        if (!rolledBack || (!producerContention && !isSerializationFailure(error))) throw error;
+        if (attempt === 2) {
+          if (rolledBack && isSerializationFailure(error) && isRuntimeDiscovery(context))
+            throw new ConfigurationRepositoryError(
+              'PC-INTEGRATION-5001',
+              undefined,
+              'RUNTIME_DISCOVERY_SERIALIZATION_ABORT',
+            );
+          throw new ConfigurationRepositoryError(
+            configurationErrorCodes.conflict,
+            undefined,
+            producerContention ? 'RUNTIME_SOURCE_CONTENTION' : 'CONFIGURATION_SERIALIZATION_ABORT',
+          );
+        }
       } finally {
         // Cleanup cannot turn a known committed operation into a retry. Source
         // adapters must bound release, and loss before commit is fail-closed.
         await commitFence?.release().catch(() => undefined);
+        if (providerIntentLock !== undefined) {
+          const unlocked = await client
+            .query<{ unlocked: boolean }>(
+              'select pg_advisory_unlock(hashtextextended($1,0)) as unlocked',
+              [providerIntentLock],
+            )
+            .then(
+              (result) => result.rows[0]?.unlocked === true,
+              () => false,
+            );
+          if (!unlocked) discardClient = true;
+        }
         client.release(discardClient);
       }
       // 40001 remains a definite transaction abort. Source-gate contention is

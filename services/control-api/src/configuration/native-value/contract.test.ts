@@ -7,7 +7,7 @@ const input = {
   reason: 'Authorize a bounded test contract endowment.',
   walletBindingId: 'urn:openpc:resource:018f0000-0000-7000-8000-000000000001',
   chainId: '92870',
-  networkId: 'devnet',
+  networkId: 'watr-testnet',
   genesisDigest: `sha256:${'22'.repeat(32)}`,
   amountMode: 'EXACT',
   maxAmountWei: '10',

@@ -1,13 +1,14 @@
 use pc_provider_api::{PROVIDER_SCHEMA_IDENTITIES, SchemaIdentity, validate_schema_catalog};
 
-const EXPECTED: [SchemaIdentity; 16] = [
+const EXPECTED: [SchemaIdentity; 17] = [
     SchemaIdentity::new("ProviderProfileV1", 22001, "openpc:provider-profile:v1"),
     SchemaIdentity::new("RouteRequestV1", 22002, "openpc:route-request:v1"),
     SchemaIdentity::new("ChainReadAnchorV1", 22003, "openpc:chain-read-anchor:v1"),
     SchemaIdentity::new("AttemptEnvelopeV1", 22004, "openpc:provider-attempt:v1"),
-    SchemaIdentity::new(
+    SchemaIdentity::versioned(
         "AttemptResolutionV2",
         22005,
+        "2.0.0",
         "openpc:provider-attempt-resolution:v2",
     ),
     SchemaIdentity::new(
@@ -60,6 +61,12 @@ const EXPECTED: [SchemaIdentity; 16] = [
         "SubQueryCandidateBatchV1",
         22402,
         "openpc:subquery-candidate-batch:v1",
+    ),
+    SchemaIdentity::versioned(
+        "ProviderProfileV2",
+        22001,
+        "2.0.0",
+        "openpc:provider-profile:v2",
     ),
 ];
 

@@ -240,10 +240,8 @@ fn validate_scope(
     if [participant, privacy].iter().any(|value| {
         !Uuid::parse_str(value)
             .is_ok_and(|id| id.get_version_num() == 7 && id.to_string() == *value)
-    }) || !matches!(
-        fact_type,
-        "CONTRACT_STATE_CALL" | "RELATIONSHIP" | "EXTERNAL_DECISION"
-    ) || after_sequence < 0
+    }) || pc_facts_core::FactType::parse(fact_type).is_none()
+        || after_sequence < 0
     {
         return Err(FactStoreError::Feed);
     }

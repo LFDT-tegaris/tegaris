@@ -11,68 +11,18 @@ import { discoveryCertificateRecoveryResumeActions } from '../../domain/discover
  * PostgreSQL expands receiving-history RLS through every unrelated Root query.
  * The policy supplies the actual row; no caller-provided readiness is used. */
 type HistoryOwnerTable =
-  | 'mfa_challenge'
-  | 'idempotency_record'
-  | 'mutation_evidence'
-  | 'outbox_event'
-  | 'authority_envelope'
-  | 'assignment'
-  | 'identity_envelope_proposal'
-  | 'mutation_candidate';
+  'mfa_challenge' | 'idempotency_record' | 'mutation_evidence' | 'outbox_event';
 const historyOwnerDefinition = Symbol('platform-recovery-history-owner-definition');
 type HistoryOwnerDefinition = {
-  tableName: HistoryOwnerTable | 'approval_request';
+  tableName: HistoryOwnerTable;
   functionName: string;
   predicate: SQL;
-  stable?: boolean;
 };
 type HistoryOwnerPolicy = ReturnType<typeof pgPolicy> & {
   [historyOwnerDefinition]?: HistoryOwnerDefinition;
 };
 
-/** Preserve the approval row's statement snapshot while keeping its two
- * recursive provenance reads out of the surrounding query plan. */
-export function approvalHistoryOwnerLeafPolicy(complete: ReturnType<typeof pgPolicy>) {
-  const names = new Map([
-    [
-      'root_expiry_pending_effect_source_read',
-      'platform_history_approval_request_pending_effect_read',
-    ],
-    [
-      'platform_prepare_approval_continuation_history_read',
-      'platform_history_approval_request_case_read',
-    ],
-  ]);
-  const functionName = names.get(complete.name);
-  if (
-    !functionName ||
-    complete.for !== 'select' ||
-    (complete.as !== undefined && complete.as !== 'permissive') ||
-    complete.withCheck ||
-    !complete.using ||
-    !Array.isArray(complete.to) ||
-    complete.to.length !== 1 ||
-    complete.to[0] !== controlOwnerRole
-  )
-    throw new Error('Invalid approval history leaf');
-  const leaf: HistoryOwnerPolicy = pgPolicy(complete.name, {
-    as: complete.as,
-    for: 'select',
-    to: [controlOwnerRole],
-    using: sql`openpc.${sql.raw(functionName)}(to_jsonb("approval_request"))`,
-  });
-  Object.defineProperty(leaf, historyOwnerDefinition, {
-    value: Object.freeze({
-      tableName: 'approval_request',
-      functionName,
-      predicate: complete.using,
-      stable: true,
-    }),
-  });
-  return leaf;
-}
-
-export function historyOwnerLeafPolicy(
+function historyOwnerLeafPolicy(
   complete: ReturnType<typeof pgPolicy>,
   tableName: HistoryOwnerTable,
   rowEligible: SQL,
@@ -87,27 +37,11 @@ export function historyOwnerLeafPolicy(
     ![
       'platform_prepare_approval_resume_history_read',
       'platform_prepare_approval_continuation_history_read',
-      'platform_recovery_uneffected_effect_read',
-      'root_expiry_admin_outbox_source_read',
-      'root_expiry_admin_installation_receipt_read',
-      'root_expiry_pending_preparation_outbox_source_read',
-    ].includes(complete.name) ||
-    (complete.name === 'root_expiry_pending_preparation_outbox_source_read' &&
-      tableName !== 'outbox_event')
+    ].includes(complete.name)
   )
     throw new Error('Invalid private Platform recovery history leaf');
   const suffix =
-    complete.name === 'root_expiry_pending_preparation_outbox_source_read'
-      ? 'pending_preparation'
-      : complete.name === 'root_expiry_admin_outbox_source_read'
-        ? 'root_source'
-        : complete.name === 'root_expiry_admin_installation_receipt_read'
-          ? 'root_installation'
-          : complete.name === 'platform_prepare_approval_resume_history_read'
-            ? 'resume'
-            : complete.name === 'platform_recovery_uneffected_effect_read'
-              ? 'uneffected'
-              : 'case';
+    complete.name === 'platform_prepare_approval_resume_history_read' ? 'resume' : 'case';
   const functionName = 'platform_history_' + tableName + '_' + suffix + '_read';
   const leaf: HistoryOwnerPolicy = pgPolicy(complete.name, {
     for: 'select',
@@ -140,9 +74,7 @@ export function platformRecoveryApprovalOwnerReadDefinitions(table: PgTable) {
     const header =
       'CREATE OR REPLACE FUNCTION openpc.' +
       definition.functionName +
-      '(p_row jsonb)\nRETURNS boolean LANGUAGE plpgsql ' +
-      (definition.stable ? 'STABLE' : 'VOLATILE') +
-      ' SECURITY INVOKER SET search_path=pg_catalog,control SET row_security=on AS $$\n';
+      '(p_row jsonb)\nRETURNS boolean LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog,control SET row_security=on AS $$\n';
     const grants =
       'REVOKE ALL ON FUNCTION openpc.' +
       definition.functionName +
@@ -150,65 +82,13 @@ export function platformRecoveryApprovalOwnerReadDefinitions(table: PgTable) {
       definition.functionName +
       '(jsonb) TO openpc_control_owner;\n';
     const preamble = header + 'BEGIN RETURN false; END $$;\n' + grants;
-    // Reject an unrelated pending-effect row before planning its full history.
-    // A matching binding still has to satisfy the complete owning predicate.
-    const pendingEffect =
-      definition.functionName === 'platform_history_approval_request_pending_effect_read';
-    const pendingDeclarations = pendingEffect
-      ? 'candidate_resource uuid; pending_document jsonb; binding_found boolean:=false;'
-      : '';
-    const pendingPrefilter = pendingEffect
-      ? ` IF (r.subject_type='CONFIGURATION_CANDIDATE'
-  AND openpc.matches_participant(r.participant_id) AND openpc.matches_privacy(r.privacy_domain_id)
-  AND openpc.current_action_intent_id()='ACT-PARTICIPANTS_UPDATE_RESOURCE-V1'
-  AND current_setting('openpc.local_qa_runtime',true) IS NOT DISTINCT FROM '1') IS NOT TRUE THEN RETURN false; END IF;
- <<candidate_binding>>
- FOR candidate_resource IN SELECT c.resource_id FROM control.mutation_candidate c
-  WHERE c.participant_id=r.participant_id AND c.privacy_domain_id=r.privacy_domain_id
-   AND c.mutation_candidate_id=r.subject_id LOOP
-  FOR pending_document IN SELECT pending.candidate FROM control.platform_scope_replacement pending
-   WHERE pending.participant_id=r.participant_id AND pending.privacy_domain_id=r.privacy_domain_id
-    AND pending.state='WITHDRAWING' AND pending.row_version=1 AND pending.superseded_by IS NULL
-    AND num_nonnulls(pending.commit_operation_id,pending.commit_candidate_id,pending.commit_approval_id,pending.readiness_digest,pending.committed_at)=0 LOOP
-   IF EXISTS(SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(pending_document->'administrators')='array'
-       THEN pending_document->'administrators' ELSE '[]'::jsonb END) administrator
-      WHERE candidate_resource::text=administrator->>'envelopeId') THEN
-    binding_found:=true; EXIT candidate_binding;
-   END IF;
-  END LOOP;
- END LOOP;
- IF NOT binding_found THEN RETURN false; END IF;
-`
-      : '';
-    // Avoid planning historical business joins when no eligible source exists.
-    // A present source still passes through the complete owning predicate below.
-    const uneffectedReceiptPrefilter =
-      definition.functionName === 'platform_history_idempotency_record_uneffected_read'
-        ? ` IF NOT EXISTS(SELECT 1 FROM control.platform_recovery_enrollment source
-  WHERE source.participant_id=r.participant_id AND source.privacy_domain_id=r.privacy_domain_id
-   AND source.source_purpose='ROOT_EXPIRY_RECOVERY' AND source.document->>'schemaVersion'='2'
-   AND source.document->>'schema'='pc.identity.platform-recovery-enrollment'
-   AND jsonb_typeof(source.document->'uneffectedPredecessor')='object'
-   AND source.document#>>'{uneffectedPredecessor,schema}'='pc.identity.platform-expired-uneffected-recovery'
-   AND source.document#>>'{uneffectedPredecessor,schemaVersion}'='1'
-   AND source.state='ACTIVE' AND source.row_version=1
-   AND source.document->>'assurance'='LOCAL_QA_VIRTUAL_AUTHENTICATOR'
-   AND source.valid_from<=clock_timestamp() AND source.valid_until>clock_timestamp())
- THEN RETURN false; END IF;
-`
-        : '';
     const body =
       header +
       'DECLARE r control.' +
       config.name +
-      ';' +
-      pendingDeclarations +
-      "\nBEGIN\n IF p_row IS NULL OR jsonb_typeof(p_row)<>'object' THEN RETURN false; END IF;\n r:=jsonb_populate_record(NULL::control." +
+      ";\nBEGIN\n IF p_row IS NULL OR jsonb_typeof(p_row)<>'object' THEN RETURN false; END IF;\n r:=jsonb_populate_record(NULL::control." +
       config.name +
-      ',p_row);\n IF to_jsonb(r) IS DISTINCT FROM p_row THEN RETURN false; END IF;\n' +
-      pendingPrefilter +
-      uneffectedReceiptPrefilter +
-      ' RETURN coalesce((' +
+      ',p_row);\n IF to_jsonb(r) IS DISTINCT FROM p_row THEN RETURN false; END IF;\n RETURN coalesce((' +
       predicate +
       '),false);\nEXCEPTION WHEN invalid_text_representation OR numeric_value_out_of_range OR invalid_datetime_format THEN RETURN false;\nEND $$;\n' +
       grants;
@@ -288,13 +168,6 @@ export function platformRecoveryInstallationSourcePolicies(
           and enrollment.document->>'assurance'='LOCAL_QA_VIRTUAL_AUTHENTICATOR'
           and current_setting('openpc.local_qa_runtime',true) is not distinct from '1'
           and openpc.current_action_intent_id() in (${continuationActions}))
-        or (enrollment.source_purpose='ROOT_EXPIRY_RECOVERY' and enrollment.document->>'schemaVersion'='2'
-          and enrollment.document->>'schema'='pc.identity.platform-recovery-enrollment'
-          and enrollment.document#>>'{uneffectedPredecessor,schema}'='pc.identity.platform-expired-uneffected-recovery'
-          and enrollment.document#>>'{uneffectedPredecessor,schemaVersion}'='1'
-          and enrollment.document->>'assurance'='LOCAL_QA_VIRTUAL_AUTHENTICATOR'
-          and current_setting('openpc.local_qa_runtime',true) is not distinct from '1'
-          and openpc.current_action_intent_id() in (${continuationActions}))
         or (enrollment.source_purpose='PENDING_ADMINISTRATION_EXPIRY_RECOVERY' and enrollment.document->>'schemaVersion'='4'
           and enrollment.document->>'schema'='pc.identity.platform-recovery-enrollment'
           and enrollment.document->>'assurance'='LOCAL_QA_VIRTUAL_AUTHENTICATOR'
@@ -331,11 +204,7 @@ export function platformRecoveryContinuationSourcePolicy(
         where source.participant_id=${participantId} and source.privacy_domain_id=${privacyDomainId}
           and openpc.platform_recovery_continuation_root_matches(source.platform_context_id,source.participant_id,source.root_epoch,source.root_revision)
           and ((source.source_purpose='ROOT_EXPIRY_RECOVERY_CONTINUATION' and source.document->>'schemaVersion'='3')
-            or (source.source_purpose='PENDING_ADMINISTRATION_EXPIRY_RECOVERY' and source.document->>'schemaVersion'='4')
-            or (source.source_purpose='ROOT_EXPIRY_RECOVERY' and source.document->>'schemaVersion'='2'
-              and jsonb_typeof(source.document->'uneffectedPredecessor')='object'
-              and source.document#>>'{uneffectedPredecessor,schema}'='pc.identity.platform-expired-uneffected-recovery'
-              and source.document#>>'{uneffectedPredecessor,schemaVersion}'='1'))
+            or (source.source_purpose='PENDING_ADMINISTRATION_EXPIRY_RECOVERY' and source.document->>'schemaVersion'='4'))
           and source.document->>'schema'='pc.identity.platform-recovery-enrollment' and source.state='ACTIVE' and source.row_version=1
           and source.document->>'assurance'='LOCAL_QA_VIRTUAL_AUTHENTICATOR'
           and current_setting('openpc.local_qa_runtime',true) is not distinct from '1'
@@ -356,7 +225,7 @@ export function platformRecoveryContinuationHistoryPolicy(
   return platformRecoveryContinuationSourcePolicy(
     participantId,
     privacyDomainId,
-    sql`coalesce(source.document#>>'{source,continuation,recoveryId}',source.document#>>'{source,pendingExpiry,preparation,recoveryId}',source.document#>>'{uneffectedPredecessor,recoveryId}')=${recoveryId}::text`,
+    sql`coalesce(source.document#>>'{source,continuation,recoveryId}',source.document#>>'{source,pendingExpiry,preparation,recoveryId}')=${recoveryId}::text`,
   );
 }
 
@@ -374,12 +243,9 @@ export function platformRecoveryPendingExpiryEffectPolicy(
   return platformRecoveryContinuationSourcePolicy(
     participantId,
     privacyDomainId,
-    sql`((source.source_purpose='PENDING_ADMINISTRATION_EXPIRY_RECOVERY' and source.document->>'schemaVersion'='4')
-        or (source.source_purpose='ROOT_EXPIRY_RECOVERY_CONTINUATION' and source.document->>'schemaVersion'='3'
-          and source.document#>>'{source,activatedHandoff,schemaVersion}'='1'))
+    sql`source.source_purpose='PENDING_ADMINISTRATION_EXPIRY_RECOVERY' and source.document->>'schemaVersion'='4'
       and (openpc.current_action_intent_id() in (${actions})
         or (openpc.current_action_intent_id()='ACT-APPROVAL_REQUESTS_UPDATE_RESOURCE-V1'
-          and not (source.document#>'{source}' ? 'activatedHandoff')
           and exists(select 1 from control.platform_recovery_case lease
             where lease.participant_id=source.participant_id and lease.privacy_domain_id=source.privacy_domain_id
               and lease.enrollment_id=source.enrollment_id
@@ -393,55 +259,10 @@ export function platformRecoveryPendingExpiryEffectPolicy(
               and octet_length(lease.activation_cose)>0
               and jsonb_typeof(lease.lease_bindings)='array' and jsonb_array_length(lease.lease_bindings)=2
 )))
-      and exists(select 1 from jsonb_array_elements(coalesce(source.document#>'{source,activatedHandoff,administrators}',source.document#>'{source,pendingExpiry,administrators}')) partial_effect
+      and exists(select 1 from jsonb_array_elements(source.document#>'{source,pendingExpiry,administrators}') partial_effect
         where (${match}))`,
     'platform_recovery_pending_expiry_effect_read',
   );
-}
-
-/** Observe the exact predecessor targets before admitting an unused handoff.
- * This is owner-only metadata access, independent of the consuming absence check. */
-export function platformRecoveryUneffectedEffectPolicy(
-  participantId: SQLWrapper,
-  privacyDomainId: SQLWrapper,
-  match: SQL,
-  rowEligible?: SQL,
-  ownerTable?: HistoryOwnerTable,
-) {
-  const bounded = platformRecoveryContinuationSourcePolicy(
-    participantId,
-    privacyDomainId,
-    sql`source.source_purpose='ROOT_EXPIRY_RECOVERY' and source.document->>'schemaVersion'='2'
-      and exists(select 1 from control.platform_recovery_case historical
-        cross join lateral jsonb_array_elements(historical.intent#>'{preparation,administrators}') uneffected_administrator
-        where historical.participant_id=source.participant_id and historical.privacy_domain_id=source.privacy_domain_id
-          and historical.recovery_id::text=source.document#>>'{uneffectedPredecessor,recoveryId}'
-          and historical.enrollment_id::text=source.document#>>'{uneffectedPredecessor,enrollmentId}'
-          and historical.state='EXPIRED' and historical.valid_until<=source.valid_from
-          and historical.intent_digest=sha256(convert_to(openpc.signing_canonical_json(historical.intent),'UTF8'))
-          and 'sha256:'||encode(historical.intent_digest,'hex')=source.document#>>'{uneffectedPredecessor,intentDigest}'
-          and historical.activation_operation_id::text=source.document#>>'{uneffectedPredecessor,activationOperationId}'
-          and historical.activation_evidence_digest=sha256(historical.activation_evidence_cbor)
-          and 'sha256:'||encode(historical.activation_evidence_digest,'hex')=source.document#>>'{uneffectedPredecessor,activationReceiptDigest}'
-          and octet_length(historical.activation_cose)>0
-          and historical.intent#>>'{preparation,replacementId}'=source.document#>>'{uneffectedPredecessor,replacementId}'
-          and 'sha256:'||encode(sha256(convert_to(openpc.signing_canonical_json(historical.intent->'preparation'),'UTF8')),'hex')=source.document#>>'{uneffectedPredecessor,preparationDigest}'
-          and (${match}))`,
-    'platform_recovery_uneffected_effect_read',
-  );
-  if (
-    ownerTable &&
-    (!rowEligible ||
-      ![
-        'authority_envelope',
-        'assignment',
-        'identity_envelope_proposal',
-        'mutation_candidate',
-        'idempotency_record',
-      ].includes(ownerTable))
-  )
-    throw new Error('Invalid private unused-handoff attempt reader');
-  return ownerTable ? historyOwnerLeafPolicy(bounded, ownerTable, rowEligible!) : bounded;
 }
 
 /** A closed per-hop historical shape; the native owner authenticates every edge. */
@@ -456,32 +277,6 @@ export function platformRecoveryApprovalHistoryIntent(intent: SQLWrapper, recove
     and ${intent}#>>'{approvalContinuation,candidateDigest}'='sha256:'||encode(sha256(convert_to(openpc.signing_canonical_json(${intent}->'preparation'),'UTF8')),'hex')
     and ${intent}#>>'{approvalContinuation,attempt}' ~ '^[1-9][0-9]{0,19}$'
   ))`;
-}
-
-/** Only the new signed source can read a different enrollment's closed case.
- * This exposes exact historical rows to the owner; it does not grant authority. */
-export function platformRecoveryApprovalHistoryLink(fields: {
-  enrollmentId: SQLWrapper;
-  enrollmentRevision: SQLWrapper;
-  enrollmentDigest: SQLWrapper;
-  recoveryId: SQLWrapper;
-  state: SQLWrapper;
-  validUntil: SQLWrapper;
-  intentDigest: SQLWrapper;
-}) {
-  return sql`((not (source.document#>'{source}' ? 'closedApproval')
-    and ${fields.enrollmentId}=source.enrollment_id
-    and ${fields.enrollmentRevision}=source.row_version and ${fields.enrollmentDigest}=source.document_digest
-    and ${fields.state}='EXPIRED' and ${fields.validUntil}<=clock_timestamp())
-   or (source.document#>>'{source,closedApproval,schema}'='pc.identity.closed-platform-approval-source'
-    and source.document#>>'{source,closedApproval,schemaVersion}'='1'
-    and ${fields.enrollmentId}::text=source.document#>>'{source,closedApproval,enrollmentId}'
-    and ${fields.enrollmentId}<>source.enrollment_id
-    and 'sha256:'||encode(${fields.enrollmentDigest},'hex')=source.document#>>'{source,closedApproval,enrollmentDigest}'
-    and ${fields.recoveryId}::text=source.document#>>'{source,closedApproval,approval,recoveryId}'
-    and 'sha256:'||encode(${fields.intentDigest},'hex')=source.document#>>'{source,closedApproval,approval,intentDigest}'
-    and ${fields.state} in ('REVOKED','EXPIRED')
-    and ${fields.state}=source.document#>>'{source,closedApproval,closure,state}'))`;
 }
 
 /** Exact historical preparation and its first prospective child. This is
@@ -502,15 +297,10 @@ export function platformRecoveryApprovalContinuationSourcePolicy(
       and exists(select 1 from control.platform_recovery_case historical
         where historical.participant_id=source.participant_id
           and historical.privacy_domain_id=source.privacy_domain_id
-          and ${platformRecoveryApprovalHistoryLink({
-            enrollmentId: sql`historical.enrollment_id`,
-            enrollmentRevision: sql`historical.enrollment_revision`,
-            enrollmentDigest: sql`historical.enrollment_digest`,
-            recoveryId: sql`historical.recovery_id`,
-            state: sql`historical.state`,
-            validUntil: sql`historical.valid_until`,
-            intentDigest: sql`historical.intent_digest`,
-          })}
+          and historical.enrollment_id=source.enrollment_id
+          and historical.enrollment_revision=source.row_version
+          and historical.enrollment_digest=source.document_digest
+          and historical.state='EXPIRED' and historical.valid_until<=clock_timestamp()
           and historical.intent->'pendingExpiry'=source.document#>'{source,pendingExpiry}'
           and ${platformRecoveryApprovalHistoryIntent(sql`historical.intent`, sql`historical.recovery_id`)}
           and historical.intent_digest=sha256(convert_to(openpc.signing_canonical_json(historical.intent),'UTF8'))

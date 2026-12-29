@@ -14,6 +14,9 @@ export interface DeploymentResultSource {
   preparation_digest: string;
   preparation_bytes: Buffer;
   publication_bytes: Buffer;
+  handoff_bytes: Buffer | null;
+  signed_transaction: string;
+  candidate_digest: string;
   execution_principal_id: string;
   execution_workload_id: string;
   actor_principal_id: string;

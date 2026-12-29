@@ -213,7 +213,7 @@ const acl = z.strictObject({
     .max(2)
     .refine((v) => new Set(v).size === v.length),
 });
-/** Authenticated external policy observation, not an OpenPC eligibility claim.
+/** Authenticated external policy observation, not a Tegaris eligibility claim.
  * Software fixture assurance must never be promoted to hardware assurance. */
 const descriptor = {
   providerId: text,

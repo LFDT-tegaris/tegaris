@@ -62,7 +62,7 @@ function resign(cursor: string, change: (value: Record<string, unknown>) => void
   return `pc1.${payload}.${signature}`;
 }
 
-describe('module collection projection and exact cursor binding', () => {
+describe('C17 module collection projection and exact cursor binding', () => {
   it('paginates a complete inventory deterministically and keeps full-width revisions and microseconds', () => {
     const large = module(11, { revision: '18446744073709551615' });
     const data = [rows[0]!, large, rows[2]!];

@@ -1,8 +1,17 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { z } from 'zod';
-import { accessReviewCursor, accessReviewPage } from '../../../../lib/access-review';
+import {
+  accessReviewCursor,
+  accessReviewPage,
+  accessReviewRolesPage,
+} from '../../../../lib/workbench-shared/lib/access-review';
 import { actorBinding } from './local-recovery-model';
-import { isResponse, ownerJson, publicHeaders } from './local-governance-api';
+import {
+  isResponse,
+  ownerJson,
+  participantReadVerification,
+  publicHeaders,
+} from './local-governance-api';
 import { authenticated, localRuntimeConfig, safeProblem } from './local-runtime';
 
 export async function readAccessReview(request: NextRequest) {
@@ -16,6 +25,7 @@ export async function readAccessReview(request: NextRequest) {
       subjectId: z.uuid(),
       after: accessReviewCursor.optional(),
       limit: z.coerce.number().int().min(1).max(50).default(25),
+      view: z.enum(['full', 'roles']).default('full'),
     })
     .safeParse(Object.fromEntries(request.nextUrl.searchParams));
   if (
@@ -27,20 +37,22 @@ export async function readAccessReview(request: NextRequest) {
     limit: String(query.data.limit),
     ...(query.data.after ? { after: query.data.after } : {}),
   });
-  const page = await ownerJson(
-    await fetch(
-      `${runtime.publicApiUrl}/v1/participants/${session.participantId}/access-review/${query.data.subjectId}?${parameters}`,
-      {
-        cache: 'no-store',
-        headers: {
-          ...publicHeaders(runtime, session),
-          Authorization: `Bearer ${session.sessionToken}`,
-        },
+  const response = await fetch(
+    `${runtime.publicApiUrl}/v1/participants/${session.participantId}/access-review/${query.data.subjectId}?${parameters}`,
+    {
+      cache: 'no-store',
+      headers: {
+        ...publicHeaders(runtime, session),
+        ...(query.data.view === 'roles' ? { 'OpenPC-Read-Verification': '1' } : {}),
+        Authorization: `Bearer ${session.sessionToken}`,
       },
-    ).catch(() => undefined),
-    accessReviewPage,
-    request,
-  );
+    },
+  ).catch(() => undefined);
+  if (query.data.view === 'roles') {
+    const verification = await participantReadVerification(response, session, query.data.subjectId);
+    if (verification) return verification;
+  }
+  const page = await ownerJson(response, accessReviewPage, request);
   if (isResponse(page)) return page;
   if (
     page.participantId !== actor.participantId ||
@@ -67,5 +79,27 @@ export async function readAccessReview(request: NextRequest) {
     })
   )
     return safeProblem('PC-INTEGRATION-5001', request);
+  if (query.data.view === 'roles') {
+    const roles = accessReviewRolesPage.parse({
+      participantId: page.participantId,
+      privacyDomainId: page.privacyDomainId,
+      subjectId: page.subject.id,
+      observedAt: page.observedAt,
+      nextCursor: page.nextCursor,
+      items: page.items.flatMap(({ grant: { effect } }) =>
+        'principalId' in effect && effect.principalId === page.subject.id && effect.roleId
+          ? [
+              {
+                id: effect.id,
+                roleId: effect.roleId,
+                state: effect.state,
+                validUntil: effect.validUntil,
+              },
+            ]
+          : [],
+      ),
+    });
+    return NextResponse.json({ actor, page: roles }, { headers: { 'Cache-Control': 'no-store' } });
+  }
   return NextResponse.json({ actor, page }, { headers: { 'Cache-Control': 'no-store' } });
 }

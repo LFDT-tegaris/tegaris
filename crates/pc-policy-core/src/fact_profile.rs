@@ -1,6 +1,6 @@
-//! Fact admission settings carried by the existing governed configuration.
-//! These bytes define meaning and bounds; they do not prove publication,
-//! current authority, provider observations, or permission to consume a fact.
+//! A governed Fact profile defines the meaning and limits of a fact.
+//! The profile alone proves neither publication nor a provider observation.
+//! Consumers must still establish current authority to use the fact.
 use crate::invocation::{
     ActiveInvocationConfigurationV1, ConfigurationArtifactKind, ConfigurationArtifactV1,
     decode_exact, encode_exact,

@@ -1,4 +1,4 @@
-/** SecretRef syntax from configuration.schema.json, with explicit versions and no aliases. */
+/** C17 configuration.schema.json SecretRef plus the no-alias and exact-version custody law. */
 export const signingSecretReferencePattern =
   '^secret://[a-z][a-z0-9-]{1,31}/[A-Za-z0-9._/-]{1,192}#[A-Za-z0-9._-]{1,96}$';
 export const signingSecretReferenceMaxLength = 331;

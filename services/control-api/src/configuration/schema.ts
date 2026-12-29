@@ -1,3 +1,6 @@
+import { platformContractVersions } from './platform-contract-catalogue/schema.js';
+export * from './platform-contract-catalogue/schema.js';
+import { abiProvenanceSources } from './contract-abi/provenance.js';
 export { installedNotificationCompletionWorkers } from '../notifications/completion-worker-installation-schema.js';
 export {
   notificationAsyncWork,
@@ -27,6 +30,7 @@ export {
   evidenceRuntimeArtifactArchive,
   evidenceRuntimeArtifactArchiveParts,
 } from '../evidence/runtime-artifact-archive-schema.js';
+export { operationsSourceOwners, operationsSourceRecords } from './operations/readiness-schema.js';
 export {
   operationsQualificationRoots,
   operationsQualificationStates,
@@ -132,7 +136,6 @@ export { evidenceProjectionRetirement } from '../evidence/projection-retirement-
 export { protectedProofCheckpoints } from '../evidence/protected-custody-schema.js';
 import { sql } from 'drizzle-orm';
 export { privacyExplorerProfiles } from './privacy-explorer/profile-schema.js';
-export { runtimeTargetProfileBindings } from './runtime-profile/schema.js';
 export { evidenceHolds, evidenceHoldCoverage } from '../evidence/hold-schema.js';
 export { retentionPolicies } from '../evidence/retention-schema.js';
 export {
@@ -154,6 +157,7 @@ export {
 } from '../privacy-explorer/custody-schema.js';
 import { moduleConfigurationGenerations } from '../../../module-registry/src/db/schema/index.js';
 export { deploymentAddressReservations, deploymentAddressClaims } from './deployment/schema.js';
+export { deploymentHandoffEnvelopes } from './deployment/handoff-schema.js';
 export { deploymentIntents } from './deployment/intent-schema.js';
 export { deploymentResults, contractGovernanceAssociations } from './deployment/result-schema.js';
 export { nativeValueAuthorizations } from './native-value/schema.js';
@@ -174,6 +178,7 @@ import {
   check,
   customType,
   foreignKey,
+  index,
   jsonb,
   pgPolicy,
   pgRole,
@@ -246,7 +251,7 @@ export const abiArtifacts = control.table(
     unique('abi_artifact_scope_id_uq').on(t.participantId, t.privacyDomainId, t.abiArtifactId),
     check(
       'abi_artifact_provenance_source_ck',
-      sql`${t.provenanceSource} in ('AUTHENTICATED_REGISTRY','SOURCE_REPOSITORY','LOCAL_FIXTURE')`,
+      sql`${t.provenanceSource} in (${sql.raw(abiProvenanceSources.map((source) => `'${source}'`).join(','))})`,
     ),
     digestCheck('abi_artifact_provenance_digest_ck', t.provenanceSourceDigest),
     digestCheck('abi_artifact_digest_ck', t.abiDigest),
@@ -348,6 +353,7 @@ export const runtimeBindings = control.table(
     abiArtifactId: uuid('abi_artifact_id').notNull(),
     abiVersion: text('abi_version').notNull(),
     transactionPolicy: jsonb('transaction_policy'),
+    catalogueVersionId: uuid('catalogue_version_id'),
     policyGenerationDigest: text('policy_generation_digest'),
     state: text('state').notNull().default('BOUND'),
     revision: bigint('revision', { mode: 'bigint' })
@@ -361,12 +367,17 @@ export const runtimeBindings = control.table(
   (t) => [
     participantPolicy(t.participantId),
     privacyPolicy(t.participantId, t.privacyDomainId),
-    unique('runtime_binding_identity_uq').on(
-      t.participantId,
-      t.chainId,
-      t.networkId,
-      t.contractAddress,
-    ),
+    uniqueIndex('runtime_binding_identity_uq')
+      .on(t.participantId, t.chainId, t.networkId, t.contractAddress)
+      .where(sql`${t.catalogueVersionId} is null`),
+    uniqueIndex('runtime_binding_catalogue_version_uq')
+      .on(t.participantId, t.privacyDomainId, t.catalogueVersionId)
+      .where(sql`${t.catalogueVersionId} is not null`),
+    foreignKey({
+      name: 'runtime_binding_catalogue_version_fk',
+      columns: [t.catalogueVersionId],
+      foreignColumns: [platformContractVersions.platformContractVersionId],
+    }).onDelete('restrict'),
     unique('runtime_binding_scope_id_uq').on(
       t.participantId,
       t.privacyDomainId,
@@ -559,6 +570,9 @@ export const contractMethodPolicies = control.table(
     argumentRuleVersionId: uuid('argument_rule_version_id'),
     rpcMethodPolicyDigest: text('rpc_method_policy_digest').notNull(),
     nestedCallSetDigest: text('nested_call_set_digest').notNull(),
+    ptvReceiverRule: jsonb('ptv_receiver_rule'),
+    ptvRecipientPolicy: jsonb('ptv_recipient_policy'),
+    ptvFactAdmissionProfile: jsonb('ptv_fact_admission_profile'),
     policyGenerationDigest: text('policy_generation_digest'),
     state: text('state').notNull().default('PREPARED'),
     revision: bigint('revision', { mode: 'bigint' })
@@ -571,7 +585,7 @@ export const contractMethodPolicies = control.table(
   (t) => [
     participantPolicy(t.participantId),
     privacyPolicy(t.participantId, t.privacyDomainId),
-    unique('contract_method_policy_selector_uq').on(t.runtimeBindingId, t.selector),
+    index('contract_method_policy_selector_idx').on(t.runtimeBindingId, t.selector),
     unique('contract_method_policy_scope_id_uq').on(
       t.participantId,
       t.privacyDomainId,
@@ -684,6 +698,8 @@ export const providerProbeObservations = control.table(
     state: text('state').notNull().default('RUNNING'),
     leaseToken: uuid('lease_token').notNull(),
     leaseUntil: auditTime('lease_until').notNull(),
+    renewalOperationId: uuid('renewal_operation_id'),
+    predecessorObservationId: uuid('predecessor_observation_id'),
     observation: jsonb('observation'),
     observationDigest: text('observation_digest'),
     validUntil: auditTime('valid_until'),
@@ -696,10 +712,20 @@ export const providerProbeObservations = control.table(
   (t) => [
     participantPolicy(t.participantId),
     privacyPolicy(t.participantId, t.privacyDomainId),
-    unique('provider_probe_revision_configuration_uq').on(
-      t.providerProfileId,
-      t.sourceRevision,
-      t.configurationDigest,
+    uniqueIndex('provider_probe_revision_configuration_uq')
+      .on(t.providerProfileId, t.sourceRevision, t.configurationDigest)
+      .where(sql`${t.renewalOperationId} IS NULL`),
+    uniqueIndex('provider_probe_renewal_in_progress_uq')
+      .on(t.predecessorObservationId)
+      .where(sql`${t.renewalOperationId} IS NOT NULL AND ${t.state} IN ('RUNNING','OBSERVED')`),
+    foreignKey({
+      name: 'provider_probe_observation_predecessor_observation_id_fkey',
+      columns: [t.predecessorObservationId],
+      foreignColumns: [t.observationId],
+    }).onDelete('restrict'),
+    check(
+      'provider_probe_renewal_custody_ck',
+      sql`(${t.renewalOperationId} IS NULL) = (${t.predecessorObservationId} IS NULL)`,
     ),
     foreignKey({
       name: 'provider_probe_scope_fk',
@@ -933,7 +959,7 @@ export const runtimeConfigurationGenerations = control.table(
     privacyDomainId: uuid('privacy_domain_id').notNull(),
     runtimeTargetId: uuid('runtime_target_id').notNull(),
     providerProfileId: uuid('provider_profile_id').notNull(),
-    projectionPlanId: uuid('projection_plan_id').notNull(),
+    projectionPlanId: uuid('projection_plan_id'),
     predecessorDigest: text('predecessor_digest'),
     generationDigest: text('generation_digest').notNull(),
     policyGenerationDigest: text('policy_generation_digest').notNull(),
@@ -1002,7 +1028,20 @@ export const runtimeConfigurationGenerations = control.table(
       (jsonb_typeof(${t.ciglProfileSelection})='object' and octet_length(${t.ciglProfileSelection}::text)<=65536
        and jsonb_typeof(${t.ciglProfileSelection}->'profiles')='array' and jsonb_array_length(${t.ciglProfileSelection}->'profiles') between 1 and 64
        and ${t.ciglProfileSelection}->>'participantEpoch' ~ '^[1-9][0-9]{0,19}$'
-       and (${t.ciglProfileSelection}-array['participantEpoch','profiles','policyRenewal'])='{}'::jsonb
+       and (${t.ciglProfileSelection}-array['participantEpoch','profiles','policyRenewal','configurationTransition'])='{}'::jsonb
+       and (not (${t.ciglProfileSelection} ? 'configurationTransition') or
+        (jsonb_typeof(${t.ciglProfileSelection}->'configurationTransition')='object'
+         and (${t.ciglProfileSelection}->'configurationTransition') ?& array['expectedConfigurationDigest','configurationInputId','configurationDigest']
+         and ((${t.ciglProfileSelection}->'configurationTransition')-array['expectedConfigurationDigest','configurationInputId','configurationDigest','readBlockAuthority','writeBudgetProviderId'])='{}'::jsonb
+         and ${t.ciglProfileSelection}->'configurationTransition'->>'expectedConfigurationDigest' ~ '^sha256:[0-9a-f]{64}$'
+         and ${t.ciglProfileSelection}->'configurationTransition'->>'configurationInputId' ~ '^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+         and ${t.ciglProfileSelection}->'configurationTransition'->>'configurationDigest' ~ '^sha256:[0-9a-f]{64}$'
+         and (not (${t.ciglProfileSelection}->'configurationTransition' ? 'writeBudgetProviderId') or
+          (not (${t.ciglProfileSelection} ? 'policyRenewal') and
+           ${t.ciglProfileSelection}->'configurationTransition'->>'writeBudgetProviderId' = ${t.providerProfileId}::text and
+           ${t.ciglProfileSelection}->'configurationTransition'->>'writeBudgetProviderId' ~ '^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'))
+         and (not (${t.ciglProfileSelection}->'configurationTransition' ? 'readBlockAuthority') or
+          jsonb_typeof(${t.ciglProfileSelection}->'configurationTransition'->'readBlockAuthority')='object')) is true)
        and (not (${t.ciglProfileSelection} ? 'policyRenewal') or
         (jsonb_typeof(${t.ciglProfileSelection}->'policyRenewal')='object'
          and (${t.ciglProfileSelection}->'policyRenewal') ?& array['activationOccurrenceRef','expectedRevision','policyGenerationDigest']
@@ -1072,6 +1111,7 @@ export const configurationWork = control.table(
     resourceId: uuid('resource_id').notNull(),
     inputDigest: text('input_digest').notNull(),
     configurationDigest: text('configuration_digest').notNull(),
+    runtimeConfigurationInputId: uuid('runtime_configuration_input_id'),
     runtimeConfigurationGenerationId: uuid('runtime_configuration_generation_id'),
     runtimeTargetId: uuid('runtime_target_id'),
     generationDigest: text('generation_digest'),
@@ -1084,7 +1124,6 @@ export const configurationWork = control.table(
       .default(sql`0`),
     leaseOwner: text('lease_owner'),
     leaseUntil: auditTime('lease_until'),
-    deniedPredecessorWorkId: uuid('denied_predecessor_work_id'),
     executionAttemptId: uuid('execution_attempt_id'),
     executionStartedAt: auditTime('execution_started_at'),
     reconcileAfter: auditTime('reconcile_after'),
@@ -1425,11 +1464,4 @@ export {
   notificationKeyCiphertexts,
 } from '../evidence/notification-key-schema.js';
 export { platformScopeTargetWithdrawals } from './target-disposition/platform-scope-schema.js';
-
-export { runtimeActivationMaintenance } from './activation-maintenance-schema.js';
-
-export {
-  runtimeExpiredActivationDenials,
-  runtimeExpiredDenialHandovers,
-  runtimeDeniedPredecessors,
-} from './expired-activation-schema.js';
+export { runtimeDataRefreshObservations } from './ptv/data-refresh-schema.js';

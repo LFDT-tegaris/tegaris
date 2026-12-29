@@ -9,7 +9,6 @@ import { registerEvidenceRoutes } from '../evidence/http.js';
 import { RuntimeArtifactDispositionRepository } from '../evidence/runtime-artifact-disposition-repository.js';
 import * as mutationCandidates from './persistence/mutation-candidate.js';
 import { IndexingRepository } from './repositories/indexing.js';
-import { ContractAssetRepository } from './repositories/contract-assets.js';
 import { sha256 } from './digest.js';
 
 const participantId = '018f0000-0000-7000-8000-000000000101';
@@ -18,100 +17,6 @@ const resourceId = '018f0000-0000-7000-8000-000000000301';
 const digest = `sha256:${'1'.repeat(64)}`;
 
 describe('typed configuration HTTP boundary', () => {
-  it.each(['valid', 'unknown-field', 'wrong-action', 'foreign', 'denied', 'anonymous'] as const)(
-    'typed argument proposal preserves review without executing the rule: %s',
-    async (scenario) => {
-      const app = Fastify();
-      const propose = vi.fn(async () => {
-        if (scenario === 'denied') throw new ConfigurationRepositoryError('PC-AUTH-0005');
-        return {
-          participantId:
-            scenario === 'foreign' ? '018f0000-0000-7000-8000-000000000999' : participantId,
-          privacyDomainId,
-        } as never;
-      });
-      // Even a ready execution authorizer must never be reached by proposal-only ingress.
-      const authorize = vi.fn(async () => ({ participantId, privacyDomainId }) as never);
-      const stage = vi
-        .spyOn(mutationCandidates, 'stageMutationCandidate')
-        .mockResolvedValue(resourceId);
-      const execute = vi.spyOn(ContractAssetRepository.prototype, 'createArgumentRuleVersion');
-      const candidate = {
-        actionIntentId:
-          scenario === 'wrong-action'
-            ? 'ACT-CONTRACT_METHOD_POLICIES_CREATE_RESOURCE-V1'
-            : 'ACT-TYPED_ARGUMENT_RULE_VERSIONS_CREATE_RESOURCE-V1',
-        actionIntentDigest: digest,
-        runtimeBindingId: `urn:openpc:resource:${resourceId}`,
-        abiArtifactId: `urn:openpc:resource:${participantId}`,
-        abiDigest: digest,
-        canonicalSignature: 'balanceOf(address)',
-        version: '1.0.0',
-        namedSetVersions: [],
-        rules: [
-          {
-            parameterPath: 'inputs[0]',
-            operandType: 'ADDRESS',
-            operator: 'EQ',
-            values: ['0x' + '11'.repeat(20)],
-          },
-        ],
-        reason: 'Review the exact allowed account.',
-        ...(scenario === 'unknown-field' ? { privateKey: 'must-not-be-disclosed' } : {}),
-      };
-      registerConfigurationRoutes(app, { pool: {} as never, authorizer: { propose, authorize } });
-      try {
-        const response = await app.inject({
-          method: 'POST',
-          url: '/api/v1/typed-argument-rule-versions/proposals',
-          headers: {
-            ...(scenario === 'anonymous' ? {} : { cookie: '__Host-openpc_session=session' }),
-            'x-request-id': resourceId,
-            'x-correlation-id': resourceId,
-            'openpc-api-version': '1',
-            'openpc-participant-id': `urn:openpc:participant:${participantId}`,
-            'openpc-privacy-domain-id': `urn:openpc:privacy-domain:${privacyDomainId}`,
-            'x-openpc-action-intent-digest': digest,
-            'idempotency-key': 'typed-argument-proposal-0001',
-            'x-csrf-token': 'a'.repeat(32),
-            'origin': 'https://openpc.local',
-          },
-          payload: candidate,
-        });
-        expect(response.statusCode).toBe(
-          {
-            'valid': 200,
-            'unknown-field': 400,
-            'wrong-action': 400,
-            'foreign': 403,
-            'denied': 403,
-            'anonymous': 401,
-          }[scenario],
-        );
-        if (scenario === 'valid') {
-          expect(response.json()).toMatchObject({
-            resourceRef: `urn:openpc:resource:${resourceId}`,
-            candidateDigest: sha256(candidate),
-            actionIntentId: candidate.actionIntentId,
-            runtimePermission: 'NONE',
-          });
-          expect(stage).toHaveBeenCalledTimes(1);
-          expect(stage.mock.calls[0]?.[1]).toMatchObject({
-            participantId,
-            privacyDomainId,
-            catalogOperationId: 'CFG-OP-CREATE-ARGUMENT-RULES',
-            candidate,
-          });
-        } else expect(stage).not.toHaveBeenCalled();
-        expect(authorize).not.toHaveBeenCalled();
-        expect(execute).not.toHaveBeenCalled();
-      } finally {
-        await app.close();
-        vi.restoreAllMocks();
-      }
-    },
-  );
-
   it.each(['proposal', 'foreign', 'denied', 'revision', 'target', 'anonymous'] as const)(
     'indexer admission proposal preserves approval and execution separation: %s',
     async (scenario) => {
@@ -475,18 +380,14 @@ describe('typed configuration HTTP boundary', () => {
       ['POST', '/api/v1/work-items/:id/claim'],
       ['POST', '/api/v1/work-items/:id/complete'],
       ['GET', '/api/v1/abi-artifacts/:id'],
-      ['GET', '/api/v1/abi-artifacts'],
       ['POST', '/api/v1/abi-artifacts'],
       ['GET', '/api/v1/logical-contract-assets/:id'],
-      ['GET', '/api/v1/logical-contract-assets'],
       ['POST', '/api/v1/logical-contract-assets'],
       ['GET', '/api/v1/contract-runtime-bindings/:id'],
-      ['GET', '/api/v1/contract-runtime-bindings'],
       ['POST', '/api/v1/contract-runtime-bindings'],
       ['GET', '/api/v1/typed-argument-rule-versions/:id'],
       ['POST', '/api/v1/typed-argument-rule-versions'],
       ['GET', '/api/v1/contract-method-policies/:id'],
-      ['GET', '/api/v1/contract-method-policies'],
       ['POST', '/api/v1/contract-method-policies'],
       ['GET', '/api/v1/provider-profiles'],
       ['POST', '/api/v1/provider-profiles'],

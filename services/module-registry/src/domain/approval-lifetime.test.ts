@@ -63,14 +63,3 @@ describe('new policy approval lifetime configuration', () => {
     );
   });
 });
-
-it('keeps approval expiry unchanged under an execution-only profile', () => {
-  expect(
-    policyApprovalTtlMs({
-      OPENPC_LOCAL_RUNTIME: '1',
-      OPENPC_LOCAL_RUNTIME_QA_FIXTURE: '1',
-      OPENPC_LOCAL_QA_EXECUTION_PROFILE: 'LOCAL_QA_10X',
-      POLICY_APPROVAL_TTL_MS: '1800000',
-    }),
-  ).toBe(1_800_000);
-});

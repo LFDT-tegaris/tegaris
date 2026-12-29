@@ -1,3 +1,4 @@
+import { participantEnvelopeContext } from '../../../../packages/security-kernel/src/identity-envelope/participant-generated.ts';
 import { identityEnvelopeContext } from '../../../../packages/security-kernel/src/identity-envelope/generated.ts';
 
 /** Generated with the owning schema. Typed activation is admitted only when
@@ -5,6 +6,7 @@ import { identityEnvelopeContext } from '../../../../packages/security-kernel/sr
 export const identityEnvelopeProposalGuardsSql = `
 CREATE OR REPLACE FUNCTION openpc.guard_identity_envelope_representation()
 RETURNS trigger LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $$
+DECLARE original_mode text; original_participant uuid; original_privacy uuid;
 BEGIN
  IF TG_OP='UPDATE' AND (NEW.representation,NEW.participant_id,NEW.issuer_participant_id,NEW.issuer_privacy_domain_id,NEW.principal_id)
    IS DISTINCT FROM (OLD.representation,OLD.participant_id,OLD.issuer_participant_id,OLD.issuer_privacy_domain_id,OLD.principal_id) THEN
@@ -19,6 +21,15 @@ BEGIN
   IF NEW.state<>'DRAFT' OR NEW.row_version<>1 OR NEW.checker_principal_id IS NOT NULL THEN
    RAISE EXCEPTION 'PC-AUTH-0005-ENVELOPE-INITIAL-STATE'; END IF;
  ELSE
+  -- The envelope row is Participant-wide. Its activation journal is owned by
+  -- the immutable issuer privacy domain; enter that scope only for this lookup.
+  IF OLD.state='APPROVED' AND NEW.state='ACTIVE' THEN
+   original_mode:=current_setting('openpc.context_mode');
+   original_participant:=openpc.current_participant_id();
+   original_privacy:=nullif(current_setting('openpc.privacy_domain_id',true),'')::uuid;
+   PERFORM openpc.set_request_context('PARTICIPANT',NEW.issuer_participant_id,
+    NEW.issuer_privacy_domain_id,openpc.current_operation_id(),openpc.current_action_intent_id(),true);
+  END IF;
   IF (to_jsonb(NEW)-'creator_participant_id'-'state'-'checker_principal_id'-'last_mutation_operation_id'-'row_version'-'updated_at'-'cose_sign1')
     IS DISTINCT FROM (to_jsonb(OLD)-'creator_participant_id'-'state'-'checker_principal_id'-'last_mutation_operation_id'-'row_version'-'updated_at'-'cose_sign1')
     OR NEW.row_version<>OLD.row_version+1 OR NEW.last_mutation_operation_id IS NULL
@@ -29,7 +40,7 @@ BEGIN
        AND NEW.cose_sign1=OLD.cose_sign1)
       OR (OLD.state='APPROVED' AND NEW.state='ACTIVE' AND NEW.checker_principal_id=OLD.checker_principal_id
        AND EXISTS(SELECT 1 FROM control.identity_envelope_activation activation
-        WHERE activation.participant_id=NEW.participant_id
+        WHERE activation.participant_id=NEW.issuer_participant_id
          AND activation.privacy_domain_id=NEW.issuer_privacy_domain_id
          AND activation.envelope_id=NEW.authority_envelope_id
          AND activation.operation_id=openpc.current_operation_id()
@@ -37,6 +48,10 @@ BEGIN
          AND activation.cose_sign1=NEW.cose_sign1))
     ) THEN
    RAISE EXCEPTION 'PC-AUTH-0005-ENVELOPE-SEALED-ACTIVATION-REQUIRED'; END IF;
+  IF original_mode IS NOT NULL THEN
+   PERFORM openpc.set_request_context(original_mode,original_participant,original_privacy,
+    openpc.current_operation_id(),openpc.current_action_intent_id(),original_privacy IS NOT NULL);
+  END IF;
  END IF;
  RETURN NEW;
 END $$;
@@ -64,7 +79,8 @@ BEGIN
  proposal:=openpc.business_cbor(NEW.proposal_cbor);
  IF jsonb_typeof(proposal) IS DISTINCT FROM 'object'
    OR (SELECT array_agg(key ORDER BY key) FROM jsonb_object_keys(proposal) key) IS DISTINCT FROM ARRAY['0','1','10','2','3','4','5','6','7','8','9']
-   OR proposal->'0' IS DISTINCT FROM jsonb_build_object('bytes','${identityEnvelopeContext.definitionDigest.slice(7)}')
+   OR proposal->'0' IS DISTINCT FROM jsonb_build_object('bytes',CASE WHEN proposal->>'7'='4' THEN '${participantEnvelopeContext.definitionDigest.slice(7)}' ELSE '${identityEnvelopeContext.definitionDigest.slice(7)}' END)
+   OR (proposal->>'7'='4' AND (proposal#>>'{10,1}' IS DISTINCT FROM '2' OR proposal#>'{10,6}' IS DISTINCT FROM '{}'::jsonb OR NEW.participant_id<>NEW.target_participant_id))
    OR proposal->'1' IS DISTINCT FROM jsonb_build_object('bytes',replace(NEW.envelope_id::text,'-',''))
    OR proposal->>'2' IS DISTINCT FROM '1'
    OR proposal->'3' IS DISTINCT FROM jsonb_build_object('bytes',replace(NEW.target_participant_id::text,'-',''))
@@ -74,6 +90,8 @@ BEGIN
    OR NEW.issuer_authority#>>'{binding,principalId}' IS DISTINCT FROM NEW.maker_principal_id::text
    OR NEW.issuer_authority#>>'{durable,grant,privacyDomainId}' IS DISTINCT FROM NEW.privacy_domain_id::text THEN
   RAISE EXCEPTION 'PC-AUTH-0005-ENVELOPE-PROVENANCE'; END IF;
+ IF TG_OP='INSERT' AND NOT openpc.runtime_proposal_ceiling_current(proposal,NEW.target_participant_id)
+ THEN RAISE EXCEPTION 'PC-AUTH-0005-ENVELOPE-RUNTIME-CEILING'; END IF;
  RETURN NEW;
 END $$;
 DROP TRIGGER IF EXISTS identity_envelope_proposal_history ON control.identity_envelope_proposal;
@@ -147,7 +165,7 @@ BEGIN
       AND challenge.resource_id=p.envelope_id::text
       AND challenge.used_operation_id=p.submission_operation_id AND challenge.used_at IS NOT NULL
       AND challenge.used_at>=challenge.consumed_at AND challenge.used_at<challenge.expires_at
-      AND challenge.used_at<challenge.consumed_at+interval '5 minutes'
+      AND challenge.used_at<challenge.consumed_at+make_interval(secs=>challenge.verified_proof_max_age_ms::double precision/1000)
     JOIN control.mutation_evidence verification ON verification.participant_id=challenge.participant_id
       AND verification.privacy_domain_id=p.privacy_domain_id AND verification.principal_id=p.maker_principal_id
       AND verification.mfa_challenge_id=challenge.mfa_challenge_id AND verification.catalog_operation_id='ID-OP-WEBAUTHN-VERIFY'
@@ -177,7 +195,7 @@ BEGIN
       AND challenge.signer_credential_id=decision.signer_credential_id
       AND challenge.signer_credential_epoch=decision.signer_credential_epoch
       AND challenge.used_at>=challenge.consumed_at AND challenge.used_at<challenge.expires_at
-      AND challenge.used_at<challenge.consumed_at+interval '5 minutes'
+      AND challenge.used_at<challenge.consumed_at+make_interval(secs=>challenge.verified_proof_max_age_ms::double precision/1000)
     JOIN control.mutation_evidence verification ON verification.participant_id=decision.participant_id
       AND verification.privacy_domain_id=decision.privacy_domain_id AND verification.principal_id=decision.approver_principal_id
       AND verification.mfa_challenge_id=challenge.mfa_challenge_id AND verification.catalog_operation_id='ID-OP-WEBAUTHN-VERIFY'

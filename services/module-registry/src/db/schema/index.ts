@@ -3,16 +3,11 @@ import {
   bigint,
   boolean,
   check,
-  customType,
   foreignKey,
   index,
   jsonb,
-  pgPolicy,
-  pgRole,
-  pgSchema,
   primaryKey,
   text,
-  timestamp,
   unique,
   uniqueIndex,
   uuid,
@@ -27,37 +22,16 @@ import {
   privacyDomains,
 } from '../../../../identity-service/src/db/schema/index.js';
 
-export const control = pgSchema('control');
-const runtime = pgRole('openpc_control_runtime', { inherit: false });
-const worker = pgRole('openpc_control_worker', { inherit: false });
-const platform = pgRole('openpc_control_platform_runtime', { inherit: false });
-const reader = pgRole('openpc_control_reader', { inherit: false });
-const bytea = customType<{ data: Buffer; driverData: Buffer }>({ dataType: () => 'bytea' });
-const auditTime = (name: string) =>
-  timestamp(name, { withTimezone: true, precision: 6, mode: 'string' });
-const tenant = (participant: unknown) =>
-  pgPolicy('participant_isolation', {
-    as: 'permissive',
-    for: 'all',
-    to: [runtime, worker, platform, reader],
-    using: sql`openpc.matches_participant(${participant})`,
-    withCheck: sql`openpc.matches_participant(${participant})`,
-  });
-const privacy = (participant: unknown, domain: unknown) =>
-  pgPolicy('privacy_domain_isolation', {
-    as: 'restrictive',
-    for: 'all',
-    to: [runtime, worker, platform, reader],
-    using: sql`openpc.matches_participant(${participant}) and openpc.matches_privacy(${domain})`,
-    withCheck: sql`openpc.matches_participant(${participant}) and openpc.matches_privacy(${domain})`,
-  });
+import { ParticipantModuleState } from '../../domain/module-lifecycle.js';
+import { control, bytea, auditTime, tenant, privacy } from './common.js';
+export { control } from './common.js';
 
 export const moduleLifecycleState = control.enum('module_lifecycle_state', [
   'ABSENT',
-  'ADMITTED',
-  'INSTALLED_DISABLED',
+  ParticipantModuleState.Registered,
+  ParticipantModuleState.Installed,
   'ENABLING',
-  'ENABLED',
+  ParticipantModuleState.Enabled,
   'DISABLING',
   'UPGRADING',
   'DOWNGRADING',
@@ -146,7 +120,10 @@ export const moduleVersions = control.table(
     provenanceDigest: bytea('provenance_digest').notNull(),
     buildReceiptDigest: bytea('build_receipt_digest').notNull(),
     releaseManifestJson: bytea('release_manifest_json'),
-    releaseArtifact: bytea('release_artifact'),
+    // Artifact bytes live with the deployment artifact custodian. These values
+    // originate in verified catalog preparation; release rows remain immutable.
+    releaseArtifactDigest: bytea('release_artifact_digest'),
+    releaseArtifactLength: bigint('release_artifact_length', { mode: 'number' }),
     releaseSbom: bytea('release_sbom'),
     releaseProvenance: bytea('release_provenance'),
     releaseBuildReceipt: bytea('release_build_receipt'),
@@ -159,6 +136,14 @@ export const moduleVersions = control.table(
   },
   (t) => [
     unique('module_version_identity_uq').on(t.moduleId, t.semanticVersion, t.manifestDigest),
+    check(
+      'module_version_artifact_metadata_ck',
+      sql`(${t.releaseArtifactDigest} is null and ${t.releaseArtifactLength} is null) or (octet_length(${t.releaseArtifactDigest})=32 and ${t.releaseArtifactLength}>0 and ${t.releaseArtifactDigest} is not null and ${t.releaseArtifactLength} is not null)`,
+    ),
+    check(
+      'module_version_artifact_payload_ck',
+      sql`${t.releasePayloadCbor} is null or (${t.releaseArtifactDigest} is not null and ${t.releaseArtifactLength} is not null)`,
+    ),
     check(
       'module_version_digests_ck',
       sql`octet_length(${t.manifestDigest})=32 and octet_length(${t.sbomDigest})=32 and octet_length(${t.provenanceDigest})=32 and octet_length(${t.buildReceiptDigest})=32`,
@@ -980,3 +965,5 @@ export const policyActivationOccurrenceTargets = control
     ],
   )
   .enableRLS();
+
+export * from './module-successors.js';

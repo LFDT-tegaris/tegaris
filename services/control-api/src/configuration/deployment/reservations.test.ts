@@ -87,7 +87,7 @@ const apiDatabaseUrl = process.env.OPENPC_DEPLOYMENT_API_DATABASE_URL;
 if (process.env.OPENPC_REQUIRE_DEPLOYMENT_RESERVATIONS === '1' && (!databaseUrl || !apiDatabaseUrl))
   throw new Error('deployment reservation database prerequisite missing');
 
-// DEPLOY-PROFILE-CONTRACT-003: deterministic-address coordination.
+// C17 DEPLOY-PROFILE-CONTRACT-003 / Deterministic-address coordination.
 // Real least-privilege PostgreSQL custody component. No public intent/profile,
 // policy, approval, target dispatch or provider state is fabricated as acceptance.
 describe.skipIf(!databaseUrl)('durable deployment address coordination', () => {

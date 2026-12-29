@@ -1,6 +1,6 @@
-//! PDS-capability-bound admission into the existing Multi-RPC write journal.
-//! The target retains live authority; this owner consumes the capability,
-//! operation identity and nonce reservation in one durable record.
+//! The target checks live authority. The Broker consumes the PDS capability
+//! in the same durable Multi-RPC journal entry that records the operation
+//! identity and nonce reservation.
 use crate::BrokerService;
 use openpc_multi_rpc::{
     JournalError,
@@ -22,6 +22,7 @@ pub struct SubmissionBroker {
     broker: Arc<BrokerService>,
     target_id: String,
     journal: Mutex<WriteJournal>,
+    no_start_trust: Option<Vec<u8>>,
 }
 
 /// A non-constructible handle to the exact durable operation and signed bytes.
@@ -44,16 +45,64 @@ pub struct ReplacementObservation {
 }
 
 impl SubmissionBroker {
+    pub fn next_signed_ptv_candidate(
+        &self,
+        after: u64,
+        signer: &pc_policy_core::runtime_wire::Signer,
+        pin: &openpc_multi_rpc::journal::PtvCandidatePin,
+        now_ms: u64,
+    ) -> RuntimeResult<(u64, Option<Vec<u8>>)> {
+        self.lock_journal()?
+            .signed_ptv_candidate_after(after, signer, pin, now_ms)
+    }
+
+    pub fn acknowledge_ptv_admission(
+        &self,
+        candidate: &openpc_multi_rpc::journal::VerifiedPtvJournalCandidate,
+        receipt: &dyn openpc_multi_rpc::journal::PtvAdmissionReceiptEvidence,
+    ) -> RuntimeResult<()> {
+        self.lock_journal()?
+            .acknowledge_ptv_admission(candidate, receipt)
+    }
     pub fn uses_broker(&self, broker: &Arc<BrokerService>) -> bool {
         Arc::ptr_eq(&self.broker, broker)
     }
     pub fn target_id(&self) -> &str {
         &self.target_id
     }
+    /// Internal authenticated delivery owner only. PREPARED is tracking, not
+    /// evidence of mining or permission to disclose a transaction.
+    pub fn next_ptv_projection(
+        &self,
+        after: u64,
+    ) -> RuntimeResult<(
+        u64,
+        Option<openpc_multi_rpc::journal::PtvPreparedProjection>,
+    )> {
+        self.lock_journal()?.ptv_projection_after(after)
+    }
     pub fn open(
         broker: Arc<BrokerService>,
         target_id: &str,
         directory: &Path,
+    ) -> RuntimeResult<Self> {
+        Self::open_inner(broker, target_id, directory, None)
+    }
+
+    pub fn open_with_no_start_trust(
+        broker: Arc<BrokerService>,
+        target_id: &str,
+        directory: &Path,
+        public_key: &[u8],
+    ) -> RuntimeResult<Self> {
+        Self::open_inner(broker, target_id, directory, Some(public_key))
+    }
+
+    fn open_inner(
+        broker: Arc<BrokerService>,
+        target_id: &str,
+        directory: &Path,
+        no_start_trust: Option<&[u8]>,
     ) -> RuntimeResult<Self> {
         if target_id.is_empty() || target_id.len() > 256 {
             return Err(RuntimeError::InvalidInput);
@@ -65,6 +114,13 @@ impl SubmissionBroker {
             WriteJournal::create_new(path)
         }
         .map_err(|_| RuntimeError::RuntimeUnavailable)?;
+        match no_start_trust {
+            Some(key) => journal.validate_no_start_trust(target_id, key)?,
+            None if journal.has_no_start_closures() => {
+                return Err(RuntimeError::InvalidAuthorization);
+            }
+            None => {}
+        }
         journal
             .validate_submission_target(target_id)
             .map_err(|_| RuntimeError::TargetIdentity)?;
@@ -75,7 +131,42 @@ impl SubmissionBroker {
             broker,
             target_id: target_id.into(),
             journal: Mutex::new(journal),
+            no_start_trust: no_start_trust.map(<[u8]>::to_vec),
         })
+    }
+
+    pub fn validate_no_start_signer(
+        &self,
+        signer: &pc_runtime_types::PurposeSigner,
+    ) -> RuntimeResult<()> {
+        if self.no_start_trust.as_deref() != Some(signer.verifier().sec1_bytes().as_slice()) {
+            return Err(RuntimeError::InvalidAuthorization);
+        }
+        Ok(())
+    }
+
+    pub fn close_expired_unseen_deployment(
+        &self,
+        original: &openpc_multi_rpc::deployment::no_start::HistoricalHandoff,
+        signer: &pc_runtime_types::PurposeSigner,
+        current_owner: impl FnOnce() -> RuntimeResult<u64>,
+    ) -> RuntimeResult<Vec<u8>> {
+        if original.binding().target_runtime_id != self.target_id {
+            return Err(RuntimeError::TargetIdentity);
+        }
+        self.validate_no_start_signer(signer)?;
+        let mut journal = self.lock_journal()?;
+        // Revalidate current authentication AFTER acquiring the same lock used
+        // by PREPARED/STARTED. The closure cannot publish past a waiting expiry.
+        let now = current_owner()?;
+        journal.close_expired_unseen_deployment(original, signer, now)
+    }
+
+    pub fn next_no_start_closure(
+        &self,
+        after: u64,
+    ) -> RuntimeResult<Option<(u64, String, Vec<u8>)>> {
+        self.lock_journal()?.next_no_start_closure(after)
     }
 
     #[allow(clippy::too_many_arguments)]

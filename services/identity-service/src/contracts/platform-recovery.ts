@@ -128,6 +128,13 @@ function assertRootReceiptEnrollmentCustody(
   )
     ctx.addIssue({ code: 'custom', message: 'Invalid bounded Root receipt recovery custody' });
 }
+export const rootExpiryPlatformRecoveryEnrollment = z
+  .strictObject({
+    ...platformRecoveryCustodyShape,
+    schemaVersion: z.literal(2),
+    source: platformRecoveryRootExpirySource,
+  })
+  .superRefine(assertRootReceiptEnrollmentCustody);
 /** Fresh authorization for exactly one already-effected pending handoff.
  * These references preserve historical authority; they never renew its signed lease. */
 export const platformRecoveryContinuation = z.strictObject({
@@ -146,29 +153,26 @@ export const platformRecoveryContinuation = z.strictObject({
   expectedRevision: z.literal('1'),
   successorDigest: digest,
 });
-/** Historical evidence for a handoff that created no administrator grant.
- * Its expired enrollment and approval never supply current authority. */
-export const platformRecoveryUneffectedPredecessor = platformRecoveryContinuation.extend({
-  schema: z.literal('pc.identity.platform-expired-uneffected-recovery'),
-});
-export const rootExpiryPlatformRecoveryEnrollment = z
+/** Distinct from schema2 enrollment and uneffected supersession. */
+export const pendingPlatformRecoveryEnrollment = z
   .strictObject({
     ...platformRecoveryCustodyShape,
-    schemaVersion: z.literal(2),
-    source: platformRecoveryRootExpirySource,
-    uneffectedPredecessor: platformRecoveryUneffectedPredecessor.optional(),
+    schemaVersion: z.literal(3),
+    source: platformRecoveryRootExpirySource.extend({ continuation: platformRecoveryContinuation }),
   })
   .superRefine(assertRootReceiptEnrollmentCustody)
   .superRefine((value, ctx) => {
-    const previous = value.uneffectedPredecessor;
     if (
-      previous &&
-      (previous.enrollmentId === value.enrollmentId ||
-        previous.recoveryId === value.source.recoveryId ||
-        previous.activationOperationId === value.source.activationOperationId)
+      value.source.continuation.enrollmentId === value.enrollmentId ||
+      value.source.continuation.recoveryId === value.source.recoveryId ||
+      value.source.continuation.activationOperationId === value.source.activationOperationId
     )
-      ctx.addIssue({ code: 'custom', message: 'Uneffected recovery requires distinct custody' });
+      ctx.addIssue({
+        code: 'custom',
+        message: 'Pending continuation must preserve distinct original custody',
+      });
   });
+
 /** Exact historical effects of a terminally expired partial handoff. These
  * declarations are witnesses, never permission or proof of provider absence. */
 const partialAdministratorEffect = z.discriminatedUnion('state', [
@@ -187,7 +191,7 @@ const partialAdministratorEffect = z.discriminatedUnion('state', [
     activationAttempt: revision,
   }),
 ]);
-const legacyPendingAdministrationExpiry = z.strictObject({
+export const platformPendingAdministrationExpiry = z.strictObject({
   schema: z.literal('pc.identity.platform-pending-administration-expiry'),
   schemaVersion: z.literal(1),
   preparation: platformRecoveryContinuation,
@@ -205,121 +209,6 @@ const legacyPendingAdministrationExpiry = z.strictObject({
       effect: partialAdministratorEffect,
     }),
   ]),
-});
-/** A separately signed witness for one consumed activation with no assignment.
- * Historical dates and signatures are evidence only; successor authority is fresh. */
-export const activatedPendingAdministrationExpiry = z.strictObject({
-  schema: z.literal('pc.identity.platform-pending-administration-expiry'),
-  schemaVersion: z.literal(2),
-  predecessorEnrollmentDigest: digest,
-  predecessorClosedApprovalDigest: digest,
-  preparation: platformRecoveryContinuation,
-  administrators: z.tuple([
-    z.strictObject({
-      principalId: id,
-      envelopeId: id,
-      assignmentId: id,
-      effect: z.strictObject({
-        state: z.literal('ACTIVE_UNASSIGNED'),
-        proposalEnvelopeId: id,
-        proposalRevision: z.literal('3'),
-        envelopeRevision: z.literal('4'),
-        proposalDigest: digest,
-        createCandidateId: id,
-        createApprovalId: id,
-        createOperationId: id,
-        activationCandidateId: id,
-        activationApprovalId: id,
-        activationCandidateDigest: digest,
-        activationAttempt: revision,
-        activationOperationId: id,
-        activationAttemptId: id,
-        activationEvidenceDigest: digest,
-        activationPayloadDigest: digest,
-      }),
-    }),
-    z.strictObject({
-      principalId: id,
-      envelopeId: id,
-      assignmentId: id,
-      effect: z.strictObject({ state: z.literal('ABSENT') }),
-    }),
-  ]),
-});
-/** Distinct from schema2 enrollment and uneffected supersession. */
-export const pendingPlatformRecoveryEnrollment = z
-  .strictObject({
-    ...platformRecoveryCustodyShape,
-    schemaVersion: z.literal(3),
-    source: platformRecoveryRootExpirySource.extend({
-      continuation: platformRecoveryContinuation,
-      activatedHandoff: z
-        .strictObject({
-          schemaVersion: z.literal(1),
-          predecessorEnrollmentDigest: digest,
-          administrators: activatedPendingAdministrationExpiry.shape.administrators,
-        })
-        .optional(),
-    }),
-  })
-  .superRefine(assertRootReceiptEnrollmentCustody)
-  .superRefine((value, ctx) => {
-    if (
-      value.source.continuation.enrollmentId === value.enrollmentId ||
-      value.source.continuation.recoveryId === value.source.recoveryId ||
-      value.source.continuation.activationOperationId === value.source.activationOperationId
-    )
-      ctx.addIssue({
-        code: 'custom',
-        message: 'Pending continuation must preserve distinct original custody',
-      });
-  });
-
-export const platformPendingAdministrationExpiry = z.discriminatedUnion('schemaVersion', [
-  legacyPendingAdministrationExpiry,
-  activatedPendingAdministrationExpiry,
-]);
-
-/** A single closed initial approval may cross an enrollment boundary only with
- * the exact signed closure and original enrollment. This is historical evidence,
- * never a lease extension or an authorization to repeat the original command. */
-export const platformRecoveryApprovalContinuation = z.strictObject({
-  schema: z.literal('pc.identity.platform-prepare-approval-continuation'),
-  schemaVersion: z.literal(1),
-  recoveryId: id,
-  intentDigest: digest,
-  activationOperationId: id,
-  activationReceiptDigest: digest,
-  candidateId: id,
-  approvalId: id,
-  candidateDigest: digest,
-  businessKey: z.string().min(16).max(128),
-  attempt: revision,
-});
-export const platformRecoveryClosedApprovalSource = z.strictObject({
-  schema: z.literal('pc.identity.closed-platform-approval-source'),
-  schemaVersion: z.literal(1),
-  enrollmentId: id,
-  enrollmentDigest: digest,
-  approval: platformRecoveryApprovalContinuation,
-  closure: z.strictObject({
-    eventId: id,
-    evidenceDigest: digest,
-    operationId: id,
-    state: z.enum(['REVOKED', 'EXPIRED']),
-    revision,
-    actorPrincipalId: id,
-    closedAt: instant,
-    session: z.union([
-      z.strictObject({ sessionId: id, sessionEpoch: epoch }),
-      z.strictObject({
-        sessionId: id,
-        sessionEpoch: epoch,
-        durationProfile: z.enum(['C17', 'LOCAL_QA', 'LOCAL_QA_10X']),
-        expiresAt: instant,
-      }),
-    ]),
-  }),
 });
 export const pendingExpiryPlatformRecoveryEnrollment = z
   .strictObject({
@@ -327,28 +216,11 @@ export const pendingExpiryPlatformRecoveryEnrollment = z
     schemaVersion: z.literal(4),
     source: platformRecoveryRootExpirySource.extend({
       pendingExpiry: platformPendingAdministrationExpiry,
-      closedApproval: platformRecoveryClosedApprovalSource.optional(),
     }),
   })
   .superRefine(assertRootReceiptEnrollmentCustody)
   .superRefine((value, ctx) => {
     const witness = value.source.pendingExpiry;
-    const closed = value.source.closedApproval;
-    if (witness.schemaVersion === 2 && closed)
-      ctx.addIssue({ code: 'custom', message: 'Activated handoff cannot resume a prior approval' });
-    if (
-      closed &&
-      (closed.enrollmentId === value.enrollmentId ||
-        closed.approval.recoveryId === value.source.recoveryId ||
-        closed.approval.attempt !== '1' ||
-        BigInt(closed.closure.revision) < 2n ||
-        Date.parse(closed.closure.closedAt) > Date.parse(value.validFrom) ||
-        ![
-          value.recoveryPrincipal.principalId,
-          ...value.custodians.map((v) => v.principalId),
-        ].includes(closed.closure.actorPrincipalId))
-    )
-      ctx.addIssue({ code: 'custom', message: 'Invalid exact closed approval source' });
     if (
       witness.preparation.enrollmentId === value.enrollmentId ||
       witness.preparation.recoveryId === value.source.recoveryId ||
@@ -358,9 +230,8 @@ export const pendingExpiryPlatformRecoveryEnrollment = z
       ) ||
       new Set(witness.administrators.flatMap((admin) => [admin.envelopeId, admin.assignmentId]))
         .size !== 4 ||
-      (witness.schemaVersion === 1 &&
-        witness.administrators.filter((admin) => admin.effect.state === 'APPROVED_PROPOSAL')
-          .length !== 1)
+      witness.administrators.filter((admin) => admin.effect.state === 'APPROVED_PROPOSAL')
+        .length !== 1
     )
       ctx.addIssue({
         code: 'custom',
@@ -392,6 +263,21 @@ export const platformRecoveryApprovalResumePurpose = z.strictObject({
     .regex(
       /^urn:openpc:resource:[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u,
     ),
+});
+
+/** Historical intent only; a new independently proven case supplies authority. */
+export const platformRecoveryApprovalContinuation = z.strictObject({
+  schema: z.literal('pc.identity.platform-prepare-approval-continuation'),
+  schemaVersion: z.literal(1),
+  recoveryId: id,
+  intentDigest: digest,
+  activationOperationId: id,
+  activationReceiptDigest: digest,
+  candidateId: id,
+  approvalId: id,
+  candidateDigest: digest,
+  businessKey: z.string().min(16).max(128),
+  attempt: revision,
 });
 
 export const platformRecoverySupersession = z.strictObject({
@@ -426,35 +312,8 @@ export const platformRecoveryIntent = z
     continuation: platformRecoveryContinuation.optional(),
     pendingExpiry: platformPendingAdministrationExpiry.optional(),
     approvalContinuation: platformRecoveryApprovalContinuation.optional(),
-    closedApprovalSourceDigest: digest.optional(),
-    completionSourceDigest: digest.optional(),
   })
   .superRefine((value, ctx) => {
-    if (
-      value.pendingExpiry?.schemaVersion === 2 &&
-      (value.approvalContinuation || value.closedApprovalSourceDigest)
-    )
-      ctx.addIssue({
-        code: 'custom',
-        message: 'Activated handoff requires new ordinary approvals',
-      });
-    if (
-      value.completionSourceDigest &&
-      (!value.continuation ||
-        value.pendingExpiry ||
-        value.approvalContinuation ||
-        value.closedApprovalSourceDigest ||
-        value.supersession)
-    )
-      ctx.addIssue({
-        code: 'custom',
-        message: 'Completion requires the unchanged pending handoff',
-      });
-    if (value.closedApprovalSourceDigest && !value.approvalContinuation)
-      ctx.addIssue({
-        code: 'custom',
-        message: 'Closed source requires exact approval continuation',
-      });
     if (
       value.approvalContinuation &&
       (!value.pendingExpiry ||
@@ -470,7 +329,7 @@ export const platformRecoveryIntent = z
       value.continuation &&
       (value.supersession ||
         value.pendingExpiry ||
-        (!value.completionSourceDigest && value.preparation.supersedes) ||
+        value.preparation.supersedes ||
         value.continuation.replacementId !== value.preparation.replacementId ||
         value.continuation.recoveryId === value.recoveryId ||
         value.continuation.enrollmentId === value.enrollmentId)

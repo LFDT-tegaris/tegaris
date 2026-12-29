@@ -78,8 +78,11 @@ export interface AuthorizationRequest {
   readonly currentPrincipalEpoch: string;
   readonly currentAuthorityEpoch: string;
   readonly platformPermits: boolean;
+  readonly initialPlatformProvisioning?: boolean;
+  readonly initialParticipantAdministration?: boolean;
   readonly policyAvailable: boolean;
   readonly factsAvailable: boolean;
+  readonly factsNotRequired?: boolean;
   readonly factsTampered: boolean;
   readonly existenceVisible: boolean;
   readonly payloadVisible: boolean;
@@ -199,7 +202,7 @@ export function evaluateAuthority(request: AuthorizationRequest): AuthorizationE
   if (request.factsTampered) {
     return terminal('TAMPERED', 'PC-IDENTITY-1004');
   }
-  if (!request.policyAvailable || !request.factsAvailable) {
+  if (!request.policyAvailable || (!request.factsAvailable && !request.factsNotRequired)) {
     return terminal('UNAVAILABLE', 'PC-IDENTITY-1004');
   }
   if (
@@ -252,7 +255,21 @@ export function evaluateAuthority(request: AuthorizationRequest): AuthorizationE
     (permission) =>
       contains(permission.privacyDomainIds, request.privacyDomainId) &&
       contains(permission.actionIntentIds, request.actionIntentId) &&
-      resourcePermits(permission.resourceIds, request.resourceId) &&
+      (resourcePermits(permission.resourceIds, request.resourceId) ||
+        (request.initialPlatformProvisioning === true &&
+          request.delegations.length === 0 &&
+          permission.resourceIds.includes('urn:openpc:platform:participant-provisioning') &&
+          /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(
+            request.resourceId,
+          )) ||
+        (request.initialParticipantAdministration === true &&
+          request.delegations.length === 0 &&
+          permission.resourceIds.includes(
+            `urn:openpc:participant:${request.participantId}:administration`,
+          ) &&
+          /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(
+            request.resourceId,
+          ))) &&
       contains(permission.riskClasses, request.riskClass),
   );
   if (!allowed) {

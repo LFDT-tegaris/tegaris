@@ -1,0 +1,30 @@
+{
+  "typeName": "ParticipantRoleAssignmentAuthorityV2",
+  "ownerLane": "LANE-IDENTITY",
+  "purpose": "openpc:participant-role-assignment-authority:v2",
+  "purposeCode": 1014,
+  "schemaId": 22512,
+  "schemaVersion": "2.0.0",
+  "version": 2,
+  "encoding": "PC-CBOR-1 deterministic map with all listed keys required and no other keys",
+  "fields": [
+    [1, "purpose", "purpose text"],
+    [2, "schemaId", "unsigned integer"],
+    [3, "schemaVersion", "semantic version text"],
+    [4, "schemaDigest", "32-byte SHA-256 of this canonical definition"],
+    [5, "participantId", "lowercase UUIDv7 text"],
+    [6, "privacyDomainId", "lowercase UUIDv7 text"],
+    [7, "principalId", "lowercase UUIDv7 text"],
+    [8, "rootId", "lowercase UUIDv7 text"],
+    [9, "rootDigest", "32-byte SHA-256"],
+    [10, "roleId", "lowercase UUIDv7 text"],
+    [11, "roleRevision", "positive unsigned 64-bit integer"],
+    [12, "envelopeId", "lowercase UUIDv7 text"],
+    [13, "assignmentId", "lowercase UUIDv7 text"],
+    [14, "participantEpoch", "positive unsigned 64-bit integer"],
+    [15, "principalEpoch", "positive unsigned 64-bit integer"],
+    [16, "scope", "byte string containing the canonical Identity authority-envelope scope"],
+    [17, "permissionOperationIds", "unique sorted exact Participant administrative operation identifiers"]
+  ],
+  "scope": "One Participant and privacy domain; exact role operations and action scope; no runtime capabilities or onward delegation; maker-checker and step-up required; finite root-bounded validity."
+}

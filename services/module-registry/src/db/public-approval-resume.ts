@@ -1,5 +1,16 @@
+import { onboardingErrors } from '../../../../packages/security-kernel/src/onboarding-identifiers.js';
+import { readCommittedFoundationRenewal } from '../../../identity-service/src/db/foundation-review-renewal.js';
+import {
+  fenceFoundationApprovalRenewal,
+  lockFoundationApprovalRenewalProof,
+} from './foundation-approval-resume.js';
+import { stepUpCredentialDependencies } from '../../../identity-service/src/db/approval-authority-fence.js';
+import type { FoundationReviewContext } from '@openpc/security-kernel';
+import { isSetupRenewalOperation } from './setup-approval-renewal.js';
+import { initialMutationCandidateLifetimeMs } from '../../../identity-service/src/db/mutation-candidate-store.js';
+import { policyApprovalTtlMs } from '../domain/approval-lifetime.js';
+import { runtimeTestTtlPolicy } from '../../../../packages/security-kernel/src/test-ttl-policy.js';
 import { isEnvelopeCreateResumeCandidate } from '../envelope-create-resume-contract.js';
-import { runtimeProfileResumeSqlTuple } from '../runtime-profile-resume-contract.js';
 import { z } from 'zod';
 import { projectApprovalCandidate } from '../approval-candidate-contract.js';
 import type { Pool, PoolClient } from 'pg';
@@ -37,6 +48,7 @@ import {
 } from './public-approval-store.js';
 
 export interface ResumeApprovalInput {
+  readonly foundationReview?: FoundationReviewContext;
   readonly command: 'RESUME';
   readonly actionIntentId: 'ACT-APPROVAL_REQUESTS_UPDATE_RESOURCE-V1';
   readonly actionIntentDigest: string;
@@ -73,7 +85,7 @@ async function candidate(
     approval.subjectType !== 'CONFIGURATION_CANDIDATE' ||
     approval.makerPrincipalId !== scope.principalId ||
     approval.subjectId !== input.predecessorCandidateId ||
-    approval.checkerPrincipalId === null ||
+    (approval.checkerPrincipalId === null && !input.foundationReview) ||
     approval.checkerPrincipalId === scope.principalId ||
     !['OPEN', 'APPROVED', 'EXPIRED'].includes(approval.state)
   )
@@ -93,13 +105,13 @@ async function candidate(
         'CFG-OP-DELETE-RUNTIME-ARTIFACT-BATCH','CFG-OP-QUALIFY-PROVIDER-PROFILE','CFG-OP-ADMIT-INDEXER-PROFILE')
         or (c.catalog_operation_id,c.action_intent_id,c.resource_type,c.operation_class) in (
           ${moduleInstallResumeSqlTuple},
-          ${runtimeProfileResumeSqlTuple},
           ('ID-OP-WORKLOAD-ROTATE','ACT-PARTICIPANTS_UPDATE_RESOURCE-V1','participant','UPDATE'),
           ('ID-OP-ENVELOPE-ACTIVATE','ACT-PARTICIPANT_ACTIVATE_CONTEXT-V1','participant','ACTIVATE'),
           ('ID-OP-ENVELOPE-CREATE','ACT-PARTICIPANTS_UPDATE_RESOURCE-V1','participant','UPDATE'),
           ('ID-OP-PLATFORM-SCOPE-PREPARE','ACT-PARTICIPANTS_UPDATE_RESOURCE-V1','participant','UPDATE'),
           ('ID-OP-PLATFORM-SCOPE-COMMIT','ACT-PARTICIPANTS_UPDATE_RESOURCE-V1','participant','UPDATE'),
           ('CFG-OP-CREATE-PROVIDER-PROFILE','ACT-PROVIDER_PROFILES_CREATE_RESOURCE-V1','provider-profiles','CREATE'),
+          ('CFG-OP-UPDATE-PROVIDER-PROFILE','ACT-PROVIDER_PROFILES_UPDATE_RESOURCE-V1','provider-profiles','UPDATE'),
           ('CFG-OP-CREATE-ABI-ARTIFACT','ACT-ABI_ARTIFACTS_CREATE_RESOURCE-V1','abi-artifact','CREATE'),
           ('CFG-OP-CREATE-LOGICAL-CONTRACT','ACT-LOGICAL_CONTRACT_ASSETS_CREATE_RESOURCE-V1','logical-contract-asset','CREATE'),
           ('CFG-OP-CREATE-RUNTIME-BINDING','ACT-CONTRACT_RUNTIME_BINDINGS_CREATE_RESOURCE-V1','contract-runtime-binding','CREATE'),
@@ -315,7 +327,7 @@ export async function resumePublicPolicyApproval(
           ? 'PLATFORM_CONTINUATION'
           : undefined;
       if (
-        receivingPurpose &&
+        (receivingPurpose || input.foundationReview) &&
         canonicalJson({
           ...underlying,
           actionIntentId: undefined,
@@ -347,6 +359,11 @@ export async function resumePublicPolicyApproval(
           );
         return replay;
       }
+      if (
+        input.foundationReview &&
+        (await readCommittedFoundationRenewal(client, scope, approvalId, request))
+      )
+        throw new ContractError(onboardingErrors.approvalNotAuthorized);
       const context: MutationCandidateContext = {
         ...old,
         participantId: scope.participantId,
@@ -354,8 +371,9 @@ export async function resumePublicPolicyApproval(
         serverGeneratedResourceId: false,
         authorization: { ...underlying, participantId: scope.participantId },
       };
+      const designatedChecker = (await approvalRow(client, scope, approvalId)).checkerPrincipalId;
       await assertMutationCandidateAuthority(client, context, {
-        principal: [{ id: (await approvalRow(client, scope, approvalId)).checkerPrincipalId! }],
+        principal: designatedChecker === null ? [] : [{ id: designatedChecker }],
       });
       await fenceMutationIntent(client, { ...context, principalId: scope.principalId });
       const current = await client.query(
@@ -364,6 +382,15 @@ export async function resumePublicPolicyApproval(
         [old.candidateId],
       );
       if (current.rowCount !== 1) throw new ContractError('PC-POLICY-2002');
+      const foundationProof = input.foundationReview
+        ? await lockFoundationApprovalRenewalProof(
+            client,
+            scope,
+            approvalId,
+            requestDigest,
+            receiving?.verifier,
+          )
+        : undefined;
       const selectedProof =
         receivingPurpose && receiving
           ? await (
@@ -387,6 +414,15 @@ export async function resumePublicPolicyApproval(
               : 'platformReceivingProof']: selectedProof.proof,
           }
         : request;
+      const ordinarySetup = isSetupRenewalOperation(old);
+      const lifetimeMs = ordinarySetup
+        ? Math.min(
+            initialMutationCandidateLifetimeMs(),
+            policyApprovalTtlMs(process.env),
+            runtimeTestTtlPolicy() ? Number.MAX_SAFE_INTEGER : 1_800_000,
+          )
+        : 1_800_000;
+      const durationDigest = ordinarySetup ? (runtimeTestTtlPolicy()?.digest ?? null) : null;
       // The trigger independently validates history, expiry, exact intent, reservation and no-effect.
       const inserted = await client.query<{ id: string; expiresAt: string }>(
         `insert into control.mutation_candidate
@@ -394,12 +430,19 @@ export async function resumePublicPolicyApproval(
        resource_id,candidate_digest,candidate_document,expected_revision,idempotency_key,maker_principal_id,
        maker_session_id,maker_session_epoch,maker_participant_epoch,maker_principal_epoch,maker_assignment_id,
        maker_assignment_row_version,maker_authority_envelope_id,maker_authority_epoch,maker_delegation_epoch,
-       state,expires_at,predecessor_candidate_id,predecessor_approval_id,resume_operation_id,resume_request,attempt)
+       state,expires_at,predecessor_candidate_id,predecessor_approval_id,resume_operation_id,resume_request,attempt,duration_policy_digest)
       select participant_id,privacy_domain_id,action_intent_id,catalog_operation_id,resource_type,operation_class,
        resource_id,candidate_digest,candidate_document,expected_revision,idempotency_key,maker_principal_id,
-       $2,$3,$4,$5,$6,$7,$8,$9,$10,'PROPOSED',least(clock_timestamp()+interval '30 minutes',$14::timestamptz,
+       $2,$3,$4,$5,$6,$7,$8,$9,$10,'PROPOSED',least(clock_timestamp()+$15::bigint*interval '1 millisecond',$14::timestamptz,
        case when catalog_operation_id='ID-OP-ENVELOPE-CREATE' then to_timestamp((candidate_document#>>'{usable,validUntilNs}')::numeric/1000000000) end,
-       case when catalog_operation_id='ID-OP-ENVELOPE-CREATE' then to_timestamp((candidate_document#>>'{grantable,validUntilNs}')::numeric/1000000000) end),mutation_candidate_id,$11,$12,$13,attempt+1
+       case when catalog_operation_id='ID-OP-ENVELOPE-CREATE' then to_timestamp((candidate_document#>>'{grantable,validUntilNs}')::numeric/1000000000) end,
+       case when $17::boolean then (candidate_document->>'validUntil')::timestamptz end,
+       case when $17::boolean then (select least(upper(a.valid_during),e.valid_until,
+          to_timestamp((f.document->>'validUntilMs')::numeric/1000))
+         from control.assignment a join control.authority_envelope e
+          on e.participant_id=a.participant_id and e.authority_envelope_id=a.authority_envelope_id
+         join control.foundation_policy f on f.policy_id=$18::uuid
+         where a.participant_id=$19::uuid and a.assignment_id=$6::uuid) end),mutation_candidate_id,$11,$12,$13,attempt+1,$16
       from control.mutation_candidate where mutation_candidate_id=$1
       returning mutation_candidate_id::text as id,expires_at::text as "expiresAt"`,
         [
@@ -417,6 +460,11 @@ export async function resumePublicPolicyApproval(
           scope.operationId,
           storedRequest,
           selectedProof?.validUntil ?? null,
+          lifetimeMs,
+          durationDigest,
+          !!input.foundationReview,
+          input.foundationReview?.foundationPolicyId ?? null,
+          scope.participantId,
         ],
       );
       const next = inserted.rows[0];
@@ -435,11 +483,11 @@ export async function resumePublicPolicyApproval(
       const approved = await client.query<{ id: string }>(
         `insert into control.approval_request
       (participant_id,privacy_domain_id,action_intent_id,subject_type,subject_id,subject_digest,subject_version,
-       maker_principal_id,checker_principal_id,required_approvals,state,expires_at,maker_authority,reason)
+       maker_principal_id,checker_principal_id,required_approvals,state,expires_at,maker_authority,reason,duration_policy_digest)
       select participant_id,privacy_domain_id,action_intent_id,subject_type,$2,subject_digest,subject_version,
-       maker_principal_id,checker_principal_id,required_approvals,'OPEN',$3,$4,$5 from control.approval_request
+       maker_principal_id,checker_principal_id,required_approvals,'OPEN',$3,$4,$5,$6 from control.approval_request
       where approval_request_id=$1 returning approval_request_id::text as id`,
-        [approvalId, next.id, next.expiresAt, scope.authority, input.reason],
+        [approvalId, next.id, next.expiresAt, scope.authority, input.reason, durationDigest],
       );
       if (approved.rowCount !== 1) throw new ContractError('PC-POLICY-2005');
       await client.query(
@@ -447,6 +495,8 @@ export async function resumePublicPolicyApproval(
       where mutation_candidate_id=$1`,
         [next.id],
       );
+      if (foundationProof)
+        await consumeLiveStepUpRecord(client, foundationProof.binding, foundationProof.record);
       if (selectedProof)
         await consumeLiveStepUpRecord(
           client,
@@ -467,6 +517,14 @@ export async function resumePublicPolicyApproval(
       return completeOperation(client, scope, intentDigest, approved.rows[0]!.id, '1');
     },
     async (client) => {
+      // Foundation updates take the policy fence before actor locks. Preserve
+      // that order; never authorize renewal through the stale review itself.
+      const foundationRequest = {
+        ...input,
+        approvalRequestId: `urn:openpc:resource:${approvalId}`,
+      };
+      if (input.foundationReview)
+        await fenceFoundationApprovalRenewal(client, scope, approvalId, foundationRequest);
       if (underlying.actionIntentId === 'ACT-EVIDENCE_DELETIONS_CREATE_RUNTIME_BATCH-V1') {
         // Physical execution takes the producer fence before authority/intent
         // rows. Preserve that order and fail closed without a late retry.
@@ -498,7 +556,23 @@ export async function resumePublicPolicyApproval(
               },
             )
           : undefined;
-      return { authorities: [underlying], ...(rows ? { rows } : {}) };
+      const completedFoundationRenewal = input.foundationReview
+        ? await readCommittedFoundationRenewal(client, scope, approvalId, foundationRequest)
+        : undefined;
+      const foundationRows =
+        input.foundationReview && !completedFoundationRenewal
+          ? await stepUpCredentialDependencies(
+              client,
+              scope,
+              scope.authority.sessionId,
+              createHash('sha256').update(canonicalJson(foundationRequest)).digest(),
+            )
+          : undefined;
+      return {
+        authorities: [underlying],
+        ...(rows ? { rows } : {}),
+        ...(foundationRows ? { rows: foundationRows } : {}),
+      };
     },
   );
 }

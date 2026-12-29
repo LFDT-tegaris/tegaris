@@ -5,10 +5,7 @@ import {
   identityEnvelopeSigningTrustDigest,
   type IdentityEnvelopeSigningTrust,
 } from '@openpc/security-kernel';
-import type {
-  IdentityRuntimeAssertionVerifier,
-  IdentityRuntimeEvidenceSigner,
-} from '../../identity-service/src/domain/identity-kernel.js';
+import type { IdentityRuntimeEvidenceSigner } from '../../identity-service/src/domain/identity-kernel.js';
 import { readInitialEnvelopeActivation } from '../../identity-service/src/db/identity-envelope-activation-store.js';
 import {
   readEnvelopeCreation,
@@ -36,7 +33,14 @@ export async function readIdentityEnvelopeRotationConsumer(
 ) {
   const trust = input.trust;
   const scope = { participantId: trust.participantId, privacyDomainId: trust.privacyDomainId };
-  const found = await client.query<ConsumerActivationSelection>(
+  const found = await client.query<{
+    operationId: string;
+    envelopeId: string;
+    principalId: string;
+    idempotencyKey: string;
+    reservedAtNs: string;
+    committedAtNs: string;
+  }>(
     `select a.operation_id::text as "operationId",a.envelope_id::text as "envelopeId",a.principal_id::text as "principalId",a.idempotency_key as "idempotencyKey",
  a.reserved_at_ns::text as "reservedAtNs",(floor(extract(epoch from a.committed_at)*1000000)*1000)::text as "committedAtNs"
  from control.identity_envelope_activation a join control.identity_envelope_proposal p using(participant_id,privacy_domain_id,envelope_id)
@@ -58,80 +62,6 @@ export async function readIdentityEnvelopeRotationConsumer(
   if (found.rowCount === 0) return undefined;
   const selected = found.rows[0];
   if (found.rowCount !== 1 || !selected) throw new IdentityEnvelopeRotationConsumerUnavailable();
-  return authenticateConsumerActivation(client, input, selected, signer, true);
-}
-
-interface ConsumerActivationSelection {
-  operationId: string;
-  envelopeId: string;
-  principalId: string;
-  idempotencyKey: string;
-  reservedAtNs: string;
-  committedAtNs: string;
-}
-interface ConsumerHistoryInput {
-  trust: IdentityEnvelopeSigningTrust;
-  cutoverAtNs: bigint;
-  observedAtNs: bigint;
-  operationId: string;
-  envelopeId: string;
-}
-
-/** Authenticate this exact original typed activation, even if its envelope was
- * later revoked or expired. This is immutable use history, never today's access
- * or key eligibility. The caller must authenticate the signed completion and
- * compare these computed digests, then separately fence current key/selection.
- * No latest-consumer discovery, provider call, signing or database write. */
-export async function readHistoricalIdentityEnvelopeRotationConsumer(
-  client: PoolClient,
-  input: ConsumerHistoryInput,
-  verifier: IdentityRuntimeAssertionVerifier,
-) {
-  const trust = input.trust;
-  const found = await client.query<ConsumerActivationSelection>(
-    `select a.operation_id::text as "operationId",a.envelope_id::text as "envelopeId",a.principal_id::text as "principalId",a.idempotency_key as "idempotencyKey",
-      a.reserved_at_ns::text as "reservedAtNs",(floor(extract(epoch from a.committed_at)*1000000)*1000)::text as "committedAtNs"
-    from control.identity_envelope_activation a join control.identity_envelope_proposal p using(participant_id,privacy_domain_id,envelope_id)
-    where a.participant_id=$1 and a.privacy_domain_id=$2 and a.operation_id=$3 and a.envelope_id=$4
-      and a.state='COMMITTED' and a.row_version=4 and a.request->>'expectedFingerprint'=$5
-      and a.request->>'trustContextDigest'=$6 and a.reserved_at_ns>=$7
-      and openpc.matches_participant($1::uuid) and openpc.matches_privacy($2::uuid)
-    limit 2 for share of a`,
-    [
-      trust.participantId,
-      trust.privacyDomainId,
-      input.operationId,
-      input.envelopeId,
-      trust.signerId,
-      identityEnvelopeSigningTrustDigest(trust),
-      input.cutoverAtNs.toString(),
-    ],
-  );
-  const selected = found.rows[0];
-  if (
-    found.rowCount !== 1 ||
-    !selected ||
-    selected.operationId !== input.operationId ||
-    selected.envelopeId !== input.envelopeId
-  )
-    throw new IdentityEnvelopeRotationConsumerUnavailable();
-  return authenticateConsumerActivation(client, input, selected, verifier, false);
-}
-
-async function authenticateConsumerActivation(
-  client: PoolClient,
-  input: {
-    trust: IdentityEnvelopeSigningTrust;
-    cutoverAtNs: bigint;
-    observedAtNs: bigint;
-    operationId?: string;
-  },
-  selected: ConsumerActivationSelection,
-  signer: IdentityRuntimeAssertionVerifier,
-  lockActivation: boolean,
-) {
-  const trust = input.trust;
-  const scope = { participantId: trust.participantId, privacyDomainId: trust.privacyDomainId };
   if (
     (input.operationId !== undefined && selected.operationId !== input.operationId) ||
     BigInt(selected.reservedAtNs) < input.cutoverAtNs ||
@@ -139,7 +69,7 @@ async function authenticateConsumerActivation(
     BigInt(selected.committedAtNs) > input.observedAtNs
   )
     throw new IdentityEnvelopeRotationConsumerUnavailable();
-  const activation = await readInitialEnvelopeActivation(client, scope, selected, lockActivation);
+  const activation = await readInitialEnvelopeActivation(client, scope, selected, true);
   if (
     !activation ||
     activation.state !== 'COMMITTED' ||

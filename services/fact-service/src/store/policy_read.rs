@@ -13,6 +13,8 @@ use crate::{FactSignatureVerifier, VerifiedShard};
 #[path = "policy_read/target_custody.rs"]
 pub(crate) mod target_custody;
 pub use target_custody::PreparedTargetFacts;
+mod ptv_publication;
+pub use ptv_publication::PtvPublicationLease;
 
 /// A read of the durable admission, finality, checkpoint and shard owners in one
 /// database snapshot. No request-supplied clock or readiness flag participates.

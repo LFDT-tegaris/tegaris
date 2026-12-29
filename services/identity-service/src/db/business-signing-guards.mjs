@@ -1,3 +1,4 @@
+import { participantEnvelopeContext, participantEnvelopeSigningProfileDigest } from '../../../../packages/security-kernel/src/identity-envelope/participant-generated.ts';
 import { businessTransitionCoseContext } from '../../../../packages/security-kernel/src/business-transition/generated.ts';
 import { businessTransitionCoseContextV2 } from '../../../../packages/security-kernel/src/business-transition/generated-v2.ts';
 import { workloadRenewalSigningTrustBranchSql } from './workload-renewal-signing-guards.mjs';
@@ -23,13 +24,14 @@ BEGIN
     NOT pg_has_role(current_user,'openpc_control_owner','MEMBER') AND key_row.admission_kind<>'GOVERNED' THEN
    RAISE EXCEPTION 'DATA-6021-SIGNING-BOOTSTRAP-AUTHORITY';
  END IF;
- IF key_row.signing_purpose_code=371 THEN
+ IF key_row.signing_purpose_code IN (371,377) THEN
   SELECT jsonb_build_array(p.profile_id,p.profile_version,openpc.business_bytes(p.profile_digest),
     'ACT-PARTICIPANT_ACTIVATE_CONTEXT-V1','ID-OP-ENVELOPE-ACTIVATE') INTO STRICT grants
    FROM control.identity_envelope_signing_grant g JOIN control.identity_envelope_signing_profile p USING(profile_digest)
    WHERE g.participant_id=key_row.participant_id AND g.privacy_domain_id=key_row.privacy_domain_id
-     AND g.signer_id=key_row.signer_id AND g.signing_purpose_code=371
-     AND p.profile_digest=decode('${identityEnvelopeSigningProfileDigest.slice(7)}','hex');
+     AND g.signer_id=key_row.signer_id AND g.signing_purpose_code=key_row.signing_purpose_code
+     AND p.signing_purpose_code=key_row.signing_purpose_code
+     AND p.profile_digest=decode(CASE key_row.signing_purpose_code WHEN 371 THEN '${identityEnvelopeSigningProfileDigest.slice(7)}' WHEN 377 THEN '${participantEnvelopeSigningProfileDigest.slice(7)}' END,'hex');
   IF EXISTS(SELECT 1 FROM control.business_signing_grant g WHERE g.participant_id=key_row.participant_id
     AND g.privacy_domain_id=key_row.privacy_domain_id AND g.signer_id=key_row.signer_id) THEN
    RAISE EXCEPTION 'DATA-6021-MIXED-SIGNING-PURPOSE-GRANTS';
@@ -41,8 +43,9 @@ BEGIN
    key_row.workload_credential_epoch,key_row.envelope_workload_participant_epoch,key_row.envelope_workload_principal_epoch,
    key_row.key_epoch,key_row.valid_from_ns,key_row.valid_until_ns,
    key_row.admission_kind,key_row.admission_reference,openpc.business_bytes(key_row.admission_digest),
-   key_row.secret_class,key_row.secret_reference,key_row.secret_version,24034,1,371,
-   openpc.business_bytes(decode('${identityEnvelopeContext.definitionDigest.slice(7)}','hex')),grants);
+   key_row.secret_class,key_row.secret_reference,key_row.secret_version,
+   CASE key_row.signing_purpose_code WHEN 371 THEN 24034 WHEN 377 THEN 24040 END,1,key_row.signing_purpose_code,
+   openpc.business_bytes(decode(CASE key_row.signing_purpose_code WHEN 371 THEN '${identityEnvelopeContext.definitionDigest.slice(7)}' WHEN 377 THEN '${participantEnvelopeContext.definitionDigest.slice(7)}' END,'hex')),grants);
  ELSIF key_row.signing_purpose_code=338 THEN
  SELECT jsonb_agg(jsonb_build_array(p.profile_id,p.profile_version,openpc.business_bytes(p.profile_digest),
    p.action_intent_id,p.catalog_operation_id) ORDER BY convert_to(p.profile_id,'UTF8'),p.profile_version)

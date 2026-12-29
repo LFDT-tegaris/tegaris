@@ -2,7 +2,7 @@
 
 This guide covers source releases and official binaries or container images. Release maintainers are responsible for selecting the candidate, recording its validation, obtaining independent review and verifying the published result.
 
-The source and documentation are published in this repository. The v0.9.0 tag has not yet been published, and no official binaries or container images are available. Use the documented source setup and record the exact revision used.
+Tegaris v0.10.0 targets fresh Linux x86-64 installations. Complete the [licensing review](LICENSING.md#preparing-a-release) and [compatibility review](docs/releases/compatibility.md) before publication. This release covers source only.
 
 ## Prepare the source
 
@@ -40,11 +40,13 @@ Review identity and participant isolation, operation and disclosure permissions,
 
 ## Publish a source release
 
-The first versioned source release will be **v0.9.0**, published with GitHub's prerelease flag. Its supported scope and known issues are defined in the [v0.9.0 notes](docs/releases/v0.9.0.md). An authorized maintainer creates the tag only after the source, contribution and review checks above are complete, then publishes the corresponding source archive and release notes. Keep the preparation status in the documentation until the tag and release are verified.
+The proposed first tagged release is v0.10.0. Use GitHub’s prerelease flag for this source evaluation. The [earlier v0.9.0 plan](docs/releases/v0.9.0.md) did not produce a tag. Keep release preparation visible until the public tag, archive, checksum and release notes have been verified.
+
+Use a distinct release candidate tag for each review. Reserve the final version tag for the approved source revision. Update the [release index](docs/releases/README.md), change log, version references and required document list together. Only an authorized maintainer may publish after review.
 
 The repository release tag identifies the complete source snapshot. Component package versions, API versions and database revisions retain their own compatibility identities. Do not rewrite dependency locks or applied migrations merely to align their numbers with the repository tag.
 
-Keep the first public import separate from private development history. Where that history lacks DCO sign-offs, follow the [LFDT Labs import instructions](https://github.com/LF-Decentralized-Trust/lab-proposals#if-you-have-an-existing-repository). Confirm contribution rights before import; creating a new import commit does not establish those rights.
+For imported contributions, preserve attribution and existing sign-offs. Follow the [LFDT Labs import instructions](https://github.com/LF-Decentralized-Trust/lab-proposals#if-you-have-an-existing-repository) for material without sign-offs.
 
 ## Publish binaries or images
 
@@ -60,13 +62,17 @@ Test the download and verification instructions from a separate consumer environ
 
 Add distribution URLs, signing identities and commands only after the actual publishing path has been exercised successfully.
 
-## CI and publication separation
+## Protect release credentials
 
-Contribution checks run without release credentials or production access. Publishing uses a separately authorized workflow with restricted refs, minimal permissions and appropriate environment protections.
+Pin external workflow dependencies to reviewed immutable revisions. Verify the required checks and branch protections with a failing test and a missing sign-off before recording them as enforced. Use separate, protected publishing credentials and never run untrusted contributions on persistent internal runners.
 
-Pin external workflow dependencies to reviewed immutable revisions and review their updates. Untrusted pull-request code must not execute in a privileged publishing context, receive publishing credentials or execute on persistent internal runners.
+Run contribution checks without release credentials or production access.
+Restrict publishing permissions to authorized maintainers and approved
+revisions. Keep untrusted changes isolated from signing keys and publishing
+environments.
 
-Verify branch protections and required-check names in the repository settings. Exercise a failing test and a missing sign-off before recording those controls as enforced.
+Verify branch protections and required checks in the repository settings
+before relying on them for release approval.
 
 ## Release-note structure
 

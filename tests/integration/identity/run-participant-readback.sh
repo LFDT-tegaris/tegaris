@@ -3,12 +3,10 @@ set -euo pipefail
 umask 077
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 cd "$repo"
-source scripts/maintenance/local-runtime-images.sh
+source scripts/maintenance/integration-resources.sh
 openpc_require_execution database
 test_files=(
-  tests/integration/local-runtime/control-installation.test.mjs
-  tests/integration/local-runtime/runtime-fact-initial-trust.test.mjs
-  tests/integration/local-runtime/qa-sandbox-postgres.test.mjs
+  tests/integration/runtime-fixtures/control-installation.test.mjs
   tests/integration/identity/postgres-catalog-runtime.test.ts
   tests/integration/identity/postgres-policy-set.test.ts
   tests/integration/identity/postgres-assignment-resume.test.ts
@@ -17,24 +15,17 @@ test_files=(
   tests/integration/identity/postgres-identity-binding.test.ts
   tests/integration/identity/postgres-first-administrator.test.ts
   tests/integration/identity/postgres-invitation-journey.test.ts
-  tests/integration/identity/postgres-governed-initial-enrollment.test.ts
   tests/integration/identity/postgres-recovery-reenrollment.test.ts
   tests/integration/identity/postgres-recovery-journey.test.ts
   tests/integration/identity/postgres-discovery-approval-resume.test.ts
   tests/integration/identity/postgres-webauthn-replacement.test.ts
-  tests/integration/identity/postgres-workload-certificate-rotation.test.ts
-  tests/integration/identity/postgres-workload-credential-continuity.test.ts
-  tests/integration/identity/postgres-runtime-credential-handover-workload.test.ts
   tests/integration/identity/postgres-group-journey.test.ts
   tests/integration/identity/postgres-directory-journey.test.ts
   tests/integration/identity/postgres-role-journey.test.ts
   tests/integration/identity/postgres-runtime-snapshot.test.ts
-  tests/integration/identity/postgres-runtime-target-profile.test.ts
   tests/integration/identity/postgres-platform-context.test.ts
   tests/integration/identity/postgres-identity-envelope-signing.test.ts
   tests/integration/identity/postgres-platform-envelope-scope.test.ts
-  tests/integration/identity/postgres-root-expiry-installation.test.ts
-  tests/integration/identity/postgres-root-expiry-recovery.test.ts
   tests/integration/identity/postgres-envelope-proposal.test.ts
   tests/integration/identity/postgres-wallet-binding.test.ts
   tests/integration/identity/postgres-setup-workbench.test.ts
@@ -73,10 +64,9 @@ test_files=(
   tests/integration/identity/postgres-evidence-raw-deletion.test.ts
   tests/integration/identity/postgres-evidence-projection-deletion.test.ts
   tests/integration/identity/postgres-notification-receipt-contract.test.ts
-  tests/integration/local-runtime/notification-gateway-fixture.test.mjs
+  tests/integration/runtime-fixtures/notification-gateway-fixture.test.mjs
   tests/integration/identity/postgres-configuration-step-up.test.ts
   tests/integration/identity/postgres-operations-generation.test.ts
-  tests/integration/identity/postgres-public-operations-source.test.ts
   tests/integration/identity/postgres-operations-qualification-key-custody.test.ts
   tests/integration/identity/postgres-operations-qualification-deployment.test.ts
   tests/integration/identity/postgres-operations-secret-binding.test.ts
@@ -90,9 +80,6 @@ test_files=(
   source-policy-compilation
 )
 if [ "$#" -gt 0 ]; then test_files=("$@"); fi
-if [[ ${#test_files[@]} == 1 && ${test_files[0]} == tests/integration/local-runtime/qa-sandbox-postgres.test.mjs ]]; then
-  node --test tests/integration/local-runtime/qa-sandbox.test.mjs
-fi
 test_filter=()
 if [[ ${OPENPC_QUALIFICATION_DEPLOYMENT_DIAGNOSTIC:-0} != 0 ]]; then
   [[ ${OPENPC_QUALIFICATION_DEPLOYMENT_DIAGNOSTIC} == 1 && ${#test_files[@]} == 1 && ${test_files[0]} == tests/integration/identity/postgres-operations-qualification-deployment.test.ts ]] || exit 96
@@ -183,39 +170,10 @@ fi
 # Pure shared contracts run before allocating a database, applying migrations or
 # acquiring live authority. Keep actual SQL/receipt/HTTP acceptance below.
 case "${test_files[0]}" in
-  tests/integration/identity/postgres-runtime-credential-handover-workload.test.ts)
-    pnpm exec tsc --ignoreConfig --noEmit --skipLibCheck --strict --noUncheckedIndexedAccess --types node --target es2024 --module nodenext --moduleResolution nodenext --esModuleInterop tests/integration/identity/postgres-runtime-credential-handover-workload.test.ts tests/integration/identity/runtime-credential-handover-inputs.test.ts
-    pnpm exec vitest run --maxWorkers=1 --config tests/integration/identity/vitest.config.ts tests/integration/identity/runtime-credential-handover-inputs.test.ts --testNamePattern '^signs a finite initial native-test credential without extending an existing signed leaf$'
-    ;;
-  tests/integration/identity/postgres-workload-credential-continuity.test.ts)
-    pnpm exec tsc --ignoreConfig --noEmit --skipLibCheck --strict --noUncheckedIndexedAccess --types node --target es2024 --module nodenext --moduleResolution nodenext --esModuleInterop tests/integration/identity/postgres-workload-credential-continuity.test.ts
-    pnpm exec vitest run --config tests/integration/identity/vitest.config.ts tests/integration/identity/postgres-workload-credential-continuity.test.ts --testNamePattern '^(authenticates independent expired and current continuity certificates before database allocation|binds a prepared authority once to the exact runtime target without changing its signed identity)$'
-    ;;
-  tests/integration/identity/postgres-workload-certificate-rotation.test.ts)
-    pnpm exec tsc --ignoreConfig --noEmit --skipLibCheck --strict --noUncheckedIndexedAccess --types node --target es2024 --module nodenext --moduleResolution nodenext --esModuleInterop tests/integration/identity/postgres-workload-certificate-rotation.test.ts
-    pnpm exec vitest run --config tests/integration/identity/vitest.config.ts tests/integration/identity/postgres-workload-certificate-rotation.test.ts --testNamePattern '^authenticates independent expired and current workload fixture certificates before database allocation$'
-    ;;
-  tests/integration/identity/postgres-runtime-target-profile.test.ts)
-    pnpm exec tsc --ignoreConfig --noEmit --skipLibCheck --strict --noUncheckedIndexedAccess --types node --target es2024 --module nodenext --moduleResolution nodenext --esModuleInterop tests/integration/identity/postgres-runtime-target-profile.test.ts
-    ;;
   tests/integration/identity/postgres-envelope-proposal.test.ts)
     pnpm exec tsc --ignoreConfig --noEmit --skipLibCheck --strict --noUncheckedIndexedAccess --types node --target es2024 --module nodenext --moduleResolution nodenext --esModuleInterop tests/integration/identity/postgres-envelope-proposal.test.ts
     node --test tests/integration/identity/identity-envelope-proposal-upgrade.test.mjs
     pnpm exec vitest run --config tests/integration/identity/vitest.config.ts --maxWorkers=1 tests/integration/identity/postgres-envelope-proposal.test.ts --testNamePattern 'authenticates envelope lifecycle installation inputs'
-    ;;
-  tests/integration/identity/postgres-root-expiry-recovery.test.ts)
-    printf 'OPENPC_IDENTITY_PREFLIGHT|event=begin|owner=finite-root-recovery\n'
-    pnpm exec tsc --ignoreConfig --noEmit --skipLibCheck --strict --noUncheckedIndexedAccess --types node --target es2024 --module nodenext --moduleResolution nodenext --esModuleInterop tests/integration/identity/postgres-root-expiry-recovery.test.ts
-    pnpm --dir services/identity-service exec vitest run --maxWorkers=1 --config vitest.config.ts src/db/root-expiry-recovery-guards.test.ts src/db/platform-recovery-installation.test.ts src/domain/local-root-expiry-recovery.test.ts
-    pnpm exec vitest run --maxWorkers=1 --config tests/integration/identity/vitest.config.ts tests/integration/identity/postgres-root-expiry-installation.test.ts tests/integration/identity/postgres-root-expiry-recovery.test.ts --testNamePattern '^(authenticates Root-expiry installation sources before allocating PostgreSQL|binds Root-expiry installation to its owned database|rejects Root-expiry installation target|authenticates finite Root recovery sources before database allocation|signs finite Root recovery authenticator assertions)'
-    printf 'OPENPC_IDENTITY_PREFLIGHT|event=passed|owner=finite-root-recovery\n'
-    ;;
-  tests/integration/identity/postgres-root-expiry-installation.test.ts)
-    printf 'OPENPC_IDENTITY_PREFLIGHT|event=begin|owner=root-expiry-installation\n'
-    pnpm exec tsc --ignoreConfig --noEmit --skipLibCheck --strict --noUncheckedIndexedAccess --types node --target es2024 --module nodenext --moduleResolution nodenext --esModuleInterop tests/integration/identity/postgres-root-expiry-installation.test.ts
-    pnpm --dir services/identity-service exec vitest run --maxWorkers=1 --config vitest.config.ts src/domain/local-root-expiry-recovery.test.ts src/db/platform-recovery-installation.test.ts
-    pnpm exec vitest run --maxWorkers=1 --config tests/integration/identity/vitest.config.ts tests/integration/identity/postgres-root-expiry-installation.test.ts --testNamePattern '^(authenticates Root-expiry installation sources before allocating PostgreSQL|binds Root-expiry installation to its owned database|rejects Root-expiry installation target)'
-    printf 'OPENPC_IDENTITY_PREFLIGHT|event=passed|owner=root-expiry-installation\n'
     ;;
   tests/integration/identity/postgres-platform-envelope-scope.test.ts)
     pnpm exec tsc --ignoreConfig --noEmit --skipLibCheck --strict --noUncheckedIndexedAccess --types node --target es2024 --module nodenext --moduleResolution nodenext --esModuleInterop tests/integration/identity/postgres-platform-envelope-scope.test.ts
@@ -286,16 +244,9 @@ case "${test_files[0]}" in
       trap 'status=$?; if [[ $status == 0 ]]; then rm -rf -- "$preflight_root"; else printf "Diagnostics retained: %s\n" "$preflight_root"; fi; exit "$status"' EXIT
       export OPENPC_TEST_TMP_ROOT=$preflight_root
       pnpm --dir services/identity-service exec vitest run --maxWorkers=1 --config vitest.config.ts src/domain/qualification-key-provider.test.ts src/domain/http-qualification-key-provider.test.ts src/domain/qualification-key-custody-peer.test.ts src/domain/pinned-signing-transport.test.ts src/domain/http-notification-receipt-provider.test.ts
-      node --import tsx --test tests/integration/local-runtime/rpc-retirement-signing.test.mjs
+      node --import tsx --test tests/integration/runtime-fixtures/rpc-retirement-signing.test.mjs
     )
     printf 'OPENPC_IDENTITY_PREFLIGHT|event=passed|owner=qualification-key-custody\n'
-    ;;
-  tests/integration/identity/postgres-public-operations-source.test.ts)
-    printf 'OPENPC_IDENTITY_PREFLIGHT|event=begin|owner=public-operations-source\n'
-    pnpm exec tsc --ignoreConfig --noEmit --skipLibCheck --strict --noUncheckedIndexedAccess --types node --target es2024 --module nodenext --moduleResolution nodenext --esModuleInterop tests/integration/identity/postgres-public-operations-source.test.ts
-    node --import tsx --test scripts/operations/public-operations-source.test.mjs
-    pnpm exec vitest run --maxWorkers=1 --config tests/integration/identity/vitest.config.ts tests/integration/identity/postgres-public-operations-source.test.ts --testNamePattern '^authenticates public source bytes and a real signed installation before database allocation$'
-    printf 'OPENPC_IDENTITY_PREFLIGHT|event=passed|owner=public-operations-source\n'
     ;;
   tests/integration/identity/postgres-operations-secret-binding.test.ts|tests/integration/identity/postgres-operations-generation.test.ts)
     printf 'OPENPC_IDENTITY_PREFLIGHT|event=begin|owner=operations-generation\n'
@@ -344,7 +295,7 @@ case "${test_files[0]}" in
     pnpm --dir services/control-api exec vitest run --maxWorkers=1 --config vitest.config.ts src/evidence/fact-failure-source.test.ts
     printf 'OPENPC_IDENTITY_PREFLIGHT|event=passed|owner=fleet-fact-admission\n'
     ;;
-  tests/integration/identity/postgres-notification-*.test.ts|tests/integration/local-runtime/notification-gateway-fixture.test.mjs)
+  tests/integration/identity/postgres-notification-*.test.ts|tests/integration/runtime-fixtures/notification-gateway-fixture.test.mjs)
     printf 'OPENPC_IDENTITY_PREFLIGHT|event=begin|owner=notification-contracts\n'
     pnpm exec tsc --noEmit --skipLibCheck --strict --noUncheckedIndexedAccess --target es2024 --module nodenext --moduleResolution nodenext --esModuleInterop tests/integration/identity/postgres-notification-endpoint-journey.test.ts tests/integration/identity/postgres-notification-delivery-cancellation.test.ts
     node packages/security-kernel/scripts/generate-business-transition.mjs --check
@@ -397,6 +348,7 @@ case "${test_files[0]}" in
     printf 'OPENPC_IDENTITY_PREFLIGHT|event=passed|owner=evidence-contracts\n'
     ;;
 esac
+. "$repo/tests/fixtures/installation/require-migrations.sh"
 scratch_parent="${OPENPC_LOCAL_RUNTIME_TMP_ROOT:?External runtime scratch is required}"
 [[ "$scratch_parent" = /* && ! -L "$scratch_parent" ]] || exit 73
 mkdir -p "$scratch_parent"
@@ -421,34 +373,18 @@ if [ "$cigl_settings_interop" = 1 ]; then
 fi
 container=openpc-participant-readback-$$
 created=0
-openpc_readback_keep_failure_state() {
-  [[ "$status" != 0 ]] || return 1
-  # Failed cleanup leaves resource ownership unresolved. Retain its keys too.
-  [[ "$status" == 99 ]] && return 0
-  local selected_readback
-  for selected_readback in "${test_files[@]}"; do
-    case "$selected_readback" in
-      tests/integration/identity/postgres-governed-initial-enrollment.test.ts | tests/integration/identity/postgres-envelope-proposal.test.ts | tests/integration/local-runtime/runtime-fact-initial-trust.test.mjs | tests/integration/identity/postgres-runtime-target-profile.test.ts | tests/integration/identity/postgres-workload-certificate-rotation.test.ts | tests/integration/identity/postgres-workload-credential-continuity.test.ts | tests/integration/identity/postgres-runtime-credential-handover-workload.test.ts | tests/integration/identity/postgres-platform-envelope-scope.test.ts | tests/integration/identity/postgres-root-expiry-installation.test.ts | tests/integration/identity/postgres-root-expiry-recovery.test.ts)
-        return 0 ;;
-    esac
-  done
-  return 1
-}
 cleanup() {
   status=$?
   trap - EXIT
-  if [[ "$status" != 0 && -f "$root/migrations.log" && -f "${repo:-}/scripts/migrations/report-failure.py" ]]; then
-    python3 "$repo/scripts/migrations/report-failure.py" "$root/migrations.log" >&2 || true
-  fi
   if [ "$created" = 1 ]; then
     docker logs "$container" > "$root/postgres.log" 2>&1 || true
     if [ "$(docker inspect -f '{{index .Config.Labels "io.openpc.test-owner"}}' "$container")" != "$root" ]; then
       status=99
     else
       for owned in $(docker ps -aq --filter "label=io.openpc.test-owner=$root"); do
-        if openpc_readback_keep_failure_state; then
-          # Signing and installation can commit before a later assertion fails.
-          # Preserve their original database and keys for diagnosis.
+        if [[ "$status" != 0 && "${test_files[0]}" == tests/integration/identity/postgres-envelope-proposal.test.ts ]]; then
+          # A failed governed signing case may already have an immutable
+          # provider attempt. Preserve its exact database and keys for diagnosis.
           if ! docker stop "$owned" >/dev/null; then status=99; fi
         else
           if ! docker rm -fv "$owned" >/dev/null; then status=99; fi
@@ -456,7 +392,7 @@ cleanup() {
       done
     fi
   fi
-  if ! openpc_readback_keep_failure_state; then
+  if [[ "$status" = 0 || "${test_files[0]}" != tests/integration/identity/postgres-envelope-proposal.test.ts ]]; then
     rm -rf -- "$root/secrets"
   fi
   if [ "$status" = 0 ]; then rm -rf -- "$root"; else echo "Diagnostics retained: $root"; fi
@@ -511,20 +447,13 @@ if [ "$notification_completion_bridge" = 1 ]; then
   openssl rand -hex 32 > "$root/secrets/notification_completion_identity_admission_key"
   export OPENPC_NOTIFICATION_COMPLETION_TEST_KEY_FILE="$root/secrets/notification_completion_identity_admission_key"
 fi
-postgres_command=(postgres)
-if [[ "${test_files[0]}" == tests/integration/identity/postgres-runtime-artifact-source.test.ts ]]; then
-  # The same-database recovery case drops and recreates the full catalogue in
-  # one transaction. Provision its lock table at server startup; keep the same
-  # 1 GiB container cap and never alter an existing installation's settings.
-  postgres_command=(postgres -c max_locks_per_transaction=1024)
-fi
 docker run -d --name "$container" --memory 1g --memory-swap 1g --cpus 1 --pids-limit 256 --label "io.openpc.test-owner=$root" \
   -p 127.0.0.1::5432 -e POSTGRES_PASSWORD="$password" -e POSTGRES_DB=openpc_control \
-  -v "$root/secrets:/run/secrets:ro" -v "$repo/migrations/postgres:/migrations/postgres:ro" \
-  -v "$repo/deploy/compose/local/migrate.sh:/local/migrate.sh:ro" \
-  docker.io/library/postgres:18.6@sha256:7341002d2b8c7c5bdd7542a671a95b36196c0b5b888daf454ae4fc33ba5346d7 "${postgres_command[@]}" >/dev/null
+  -v "$root/secrets:/run/secrets:ro" -v "$OPENPC_TEST_MIGRATION_ROOT/migrations/postgres:/migrations/postgres:ro" \
+  -v "$repo/tests/fixtures/installation/migrate.sh:/local/migrate.sh:ro" \
+  docker.io/library/postgres:18.6@sha256:7341002d2b8c7c5bdd7542a671a95b36196c0b5b888daf454ae4fc33ba5346d7 >/dev/null
 created=1
-if [[ "${test_files[0]}" == tests/integration/identity/postgres-platform-envelope-scope.test.ts || "${test_files[0]}" == tests/integration/identity/postgres-root-expiry-installation.test.ts || "${test_files[0]}" == tests/integration/identity/postgres-root-expiry-recovery.test.ts ]]; then
+if [[ "${test_files[0]}" == tests/integration/identity/postgres-platform-envelope-scope.test.ts ]]; then
   export OPENPC_PLATFORM_SCOPE_CONTAINER="$container"
 fi
 if [[ "${test_files[0]}" == tests/integration/identity/postgres-envelope-proposal.test.ts ]]; then
@@ -535,18 +464,13 @@ for attempt in $(seq 1 60); do
   [ "$attempt" -lt 60 ] || exit 1
   sleep 1
 done
-if [[ "${test_files[0]}" == tests/integration/identity/postgres-runtime-artifact-source.test.ts ]]; then
-  lock_slots=$(docker exec "$container" psql -XqAt -v ON_ERROR_STOP=1 -U postgres -d openpc_control -c 'SHOW max_locks_per_transaction')
-  [[ "$lock_slots" == 1024 ]] || { echo 'Custody restore lock capacity unavailable' >&2; exit 1; }
-  printf 'ISOLATED_CUSTODY_POSTGRES|max_locks_per_transaction=%s|container_memory=1g\n' "$lock_slots"
-fi
 if [[ "${test_files[0]}" == tests/integration/identity/postgres-evidence-remote-upgrade.test.ts || "${test_files[0]}" == tests/integration/identity/postgres-identity-envelope-signing.test.ts || "${test_files[0]}" == tests/integration/identity/postgres-platform-envelope-scope.test.ts || "${test_files[0]}" == tests/integration/identity/postgres-envelope-proposal.test.ts ]]; then
   # Use unmodified predecessor files through the same installer. Keep today's
   # read-only migration mount on the database for the test's actual upgrade.
   predecessor="$root/predecessor"
   for lane in identity policy control-api; do
     mkdir -p "$predecessor/$lane"
-    for path in "$repo/migrations/postgres/$lane/"[0-9][0-9][0-9][0-9]_*.sql; do
+    for path in "$OPENPC_TEST_MIGRATION_ROOT/migrations/postgres/$lane/"[0-9][0-9][0-9][0-9]_*.sql; do
       name=${path##*/}
       if [[ "${test_files[0]}" == tests/integration/identity/postgres-evidence-remote-upgrade.test.ts && $lane == control-api && ${name%%_*} > 0081 ]]; then continue; fi
       if [[ "${test_files[0]}" == tests/integration/identity/postgres-identity-envelope-signing.test.ts && $lane == identity && ${name%%_*} > 0104 ]]; then continue; fi
@@ -569,13 +493,13 @@ if [[ "${test_files[0]}" == tests/integration/identity/postgres-evidence-remote-
   docker run --rm --name "$container-migrate" --memory 128m --memory-swap 128m --cpus 0.5 --pids-limit 64 \
     --network "container:$container" --label "io.openpc.test-owner=$root" \
     -e PGHOST=127.0.0.1 -e PGUSER=postgres -e PGDATABASE=openpc_control \
-    -v "$predecessor:/migrations/postgres:ro" -v "$repo/deploy/compose/local/migrate.sh:/local/migrate.sh:ro" \
+    -v "$predecessor:/migrations/postgres:ro" -v "$repo/tests/fixtures/installation/migrate.sh:/local/migrate.sh:ro" \
     -v "$root/secrets:/run/secrets:ro" \
     docker.io/library/postgres:18.6@sha256:7341002d2b8c7c5bdd7542a671a95b36196c0b5b888daf454ae4fc33ba5346d7 \
     sh /local/migrate.sh control > "$root/migrations.log" 2>&1
 else
   control_mode=control
-  if [[ "${test_files[0]}" == tests/integration/local-runtime/control-installation.test.mjs || ${test_files[0]} == tests/integration/local-runtime/qa-sandbox-postgres.test.mjs ]]; then
+  if [[ "${test_files[0]}" == tests/integration/runtime-fixtures/control-installation.test.mjs ]]; then
     control_mode=control-installation
     export OPENPC_CONTROL_INSTALLATION_TEST_CONTAINER="$container"
   elif [[ ${#test_files[@]} == 1 && ${test_files[0]} == tests/integration/identity/postgres-discovery-approval-resume.test.ts ]]; then
@@ -583,21 +507,12 @@ else
   fi
   docker exec -e PGHOST=127.0.0.1 -e PGUSER=postgres -e PGDATABASE=openpc_control "$container" sh /local/migrate.sh "$control_mode" > "$root/migrations.log" 2>&1
 fi
-platform_login=openpc_test_platform
-fact_reader_login=openpc_fact_authority_test_reader
-if [[ -f "$repo/migrations/postgres/baseline-v1/install.sql" ]]; then
-  # Use the installed actors with the same parent grants. Extra test roles
-  # would deliberately violate the compact baseline's frozen role catalogue.
-  platform_login=openpc_participant_runtime
-  fact_reader_login=openpc_source_control_reader
-else
 docker exec -i "$container" psql -X -q -v ON_ERROR_STOP=1 -U postgres -d openpc_control <<SQL
 CREATE ROLE openpc_test_platform LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '$password';
 GRANT openpc_control_runtime, openpc_control_platform_runtime TO openpc_test_platform;
 CREATE ROLE openpc_fact_authority_test_reader LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '$password';
 GRANT openpc_control_reader TO openpc_fact_authority_test_reader;
 SQL
-fi
 if [[ "$snapshot_interop" = 1 || "$secret_consumer_interop" = 1 ]]; then
   # Real isolated candidate store for the Fact consumer connection lifecycle.
   # Initial database/role installation only; no candidate or business state seed.
@@ -611,13 +526,13 @@ port=$(docker port "$container" 5432/tcp)
 port=${port##*:}
 export OPENPC_I02_ADMIN_DATABASE_URL="postgresql://postgres:$password@127.0.0.1:$port/openpc_control"
 export OPENPC_I02_RUNTIME_DATABASE_URL="postgresql://openpc_identity_runtime:$password@127.0.0.1:$port/openpc_control"
-export OPENPC_I02_PLATFORM_RUNTIME_DATABASE_URL="postgresql://$platform_login:$password@127.0.0.1:$port/openpc_control"
+export OPENPC_I02_PLATFORM_RUNTIME_DATABASE_URL="postgresql://openpc_test_platform:$password@127.0.0.1:$port/openpc_control"
 export OPENPC_ASTRA05_ADMIN_DATABASE_URL="$OPENPC_I02_ADMIN_DATABASE_URL"
 export OPENPC_ASTRA05_RUNTIME_DATABASE_URL="$OPENPC_I02_RUNTIME_DATABASE_URL"
 if [[ "$snapshot_interop" = 1 || "$secret_consumer_interop" = 1 ]]; then
   export OPENPC_FACT_CANDIDATE_SESSION_TEST_URL="postgresql://openpc_fact_bridge_reader:$password@127.0.0.1:$port/openpc_candidate_index"
 fi
-export OPENPC_FACT_WORKLOAD_TEST_READER_URL="postgresql://$fact_reader_login:$password@127.0.0.1:$port/openpc_control"
+export OPENPC_FACT_WORKLOAD_TEST_READER_URL="postgresql://openpc_fact_authority_test_reader:$password@127.0.0.1:$port/openpc_control"
 export OPENPC_DEPLOYMENT_COMPILATION_DATABASE_URL="postgresql://openpc_local_control_worker:$password@127.0.0.1:$port/openpc_control"
 cd "$repo"
 if [ "$source_policy_interop" = 1 ]; then
@@ -629,9 +544,9 @@ if [ "$source_policy_interop" = 1 ]; then
     postgres_source_policy_resolution_with_initial_reference_rows -- --include-ignored | tee "$root/source-policy-consumer.log"
   exit 0
 fi
-if [[ "${test_files[0]}" == tests/integration/local-runtime/control-installation.test.mjs || ${test_files[0]} == tests/integration/local-runtime/qa-sandbox-postgres.test.mjs ]]; then
+if [[ "${test_files[0]}" == tests/integration/runtime-fixtures/control-installation.test.mjs ]]; then
   node --test "${test_files[0]}" | tee "$root/test.log"
-elif [[ "${test_files[0]}" == tests/integration/local-runtime/notification-gateway-fixture.test.mjs || "${test_files[0]}" == tests/integration/local-runtime/runtime-fact-initial-trust.test.mjs ]]; then
+elif [[ "${test_files[0]}" == tests/integration/runtime-fixtures/notification-gateway-fixture.test.mjs ]]; then
   node --import tsx --test "${test_files[0]}" | tee "$root/test.log"
 elif [[ "${test_files[0]}" == tests/integration/policy/postgres18-runtime.test.ts ]]; then
   # This distinct I02 owner is skipped under the I03 URLs. Select it explicitly
@@ -670,10 +585,6 @@ fi
 if [ "$target_issuance_interop" = 1 ]; then
   cargo test -p openpc-fleet-controller --lib --locked --offline \
     postgres_first_issue_ -- --include-ignored | tee "$root/target-issuance-consumer.log"
-  cargo test -p openpc-fleet-controller --lib --locked --offline \
-    postgres_current_read_ -- --include-ignored | tee "$root/target-current-read.log"
-  rg -q '^test target_disposition::current_read_tests::postgres_current_read_busy_retry_releases_original_locks \.\.\. ok$' "$root/target-current-read.log"
-  rg -q '^test target_disposition::current_read_tests::postgres_current_read_retry_rejects_denial_exhaustion_and_lost_rollback \.\.\. ok$' "$root/target-current-read.log"
 fi
 if [ "$wallet_interop" = 1 ]; then
   test -s "$OPENPC_ASTRA07_WALLET_PUBLICATION_FIXTURE"

@@ -62,6 +62,18 @@ export function grantsOverlap(a: PermissionSet, b: PermissionSet, now: Date): bo
   );
 }
 
+/** Distinct roles may overlap, but each must remain a complete independent path. */
+export function grantPathsConflict(
+  a: PermissionSet,
+  b: PermissionSet,
+  now: Date,
+  aRole?: string,
+  bRole?: string,
+): boolean {
+  if (!grantsOverlap(a, b, now)) return false;
+  return !aRole || !bRole || aRole === bRole;
+}
+
 /** Called inside the governed mutation, after its Participant UPDATE fence.
  * That common root serializes assignment and delegation admission, including
  * missing rows; locking only existing grants cannot prevent insertion races.
@@ -173,10 +185,37 @@ export async function assertGrantAdmission(
     )
       throw new ParticipantKernelError('PC-IDENTITY-1003');
   }
+  const rootRole = (grant: Assignment | Delegation): string | undefined => {
+    const seen = new Set<string>();
+    let current: Assignment | Delegation | undefined = grant;
+    while (current && !seen.has(current.id) && seen.size <= 32) {
+      seen.add(current.id);
+      if (!('parentId' in current))
+        return current.roleId && roleById.has(current.roleId) ? current.roleId : undefined;
+      current = byId.get(current.parentId);
+    }
+    return undefined;
+  };
+  const incomingRole = rootRole(incoming);
   for (const grant of grants) {
     if (('principalId' in grant ? grant.principalId : grant.granteeId) !== subject) continue;
     const scope = path(grant);
-    if (scope !== undefined && grantsOverlap(incoming, scope, now))
+    if (
+      scope !== undefined &&
+      grantPathsConflict(incoming, scope, now, incomingRole, rootRole(grant))
+    ) {
+      process.stderr.write(
+        JSON.stringify({
+          event: 'participant_grant_admission_rejected',
+          stage: 'current_grant_paths',
+          gate: 'overlapping_authority_path',
+          authority: intersectGrantPermissions(incoming, scope).actionIntentIds.length
+            ? 'ADMINISTRATION'
+            : 'RUNTIME_DUPLICATE_OR_UNRESOLVED_ROLE',
+          disposition: 'NO_GRANT_EFFECT',
+        }) + '\n',
+      );
       throw new ParticipantKernelError('PC-IDENTITY-1002');
+    }
   }
 }

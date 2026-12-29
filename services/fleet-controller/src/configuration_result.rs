@@ -45,47 +45,20 @@ pub async fn append_result_event(
     .fetch_one(&mut **transaction)
     .await
     .map_err(|_| "result event sequence rejected".to_owned())?;
-    // Cohort renewal owns a parent command distinct from the generated child
-    // operation. Reuse only that immutable authorization and its exact staging
-    // event; a scalar subquery rejects ambiguous provenance. This producer's
-    // USER_WEBAUTHN input retains its existing legacy classification. The COSE
-    // is original authorization provenance; receipt qualification is unchanged.
     let evidence_signature: Vec<u8> = sqlx::query_scalar(
-        "select coalesce((select cose_sign1 from control.mutation_evidence where participant_id=$1::text::uuid and operation_id=$2::text::uuid),(select event.cose_sign1 from control.policy_activation_occurrence_target target join control.outbox_event event on event.participant_id=target.participant_id and event.privacy_domain_id=target.privacy_domain_id and event.aggregate_type='policy-activation-occurrence' and event.aggregate_id=target.activation_occurrence_id and event.webauthn_assertion_binding_digest is not null where target.participant_id=$1::text::uuid and target.configuration_work_id=$3::text::uuid order by event.aggregate_sequence desc limit 1),
-         (select event.cose_sign1
-          from control.policy_activation_occurrence_target target
-          join control.configuration_work original on original.configuration_work_id=target.configuration_work_id
-           and original.participant_id=target.participant_id and original.privacy_domain_id=target.privacy_domain_id
-           and original.runtime_target_id=target.runtime_target_id
-          join control.mutation_evidence authorization_row on authorization_row.participant_id=target.participant_id
-           and authorization_row.privacy_domain_id=target.privacy_domain_id
-           and authorization_row.operation_id=target.command_operation_id
-           and authorization_row.catalog_operation_id='CFG-OP-RENEW-POLICY-ACTIVATION'
-           and authorization_row.aggregate_type='policy-activation-renewal'
-           and authorization_row.aggregate_id=target.activation_occurrence_id
-           and authorization_row.evidence_role='LEGACY_UNQUALIFIED_BUSINESS_EVIDENCE'
-           and authorization_row.evidence_format='LEGACY'
-          join control.outbox_event event on event.participant_id=authorization_row.participant_id
-           and event.privacy_domain_id=authorization_row.privacy_domain_id
-           and event.aggregate_type=authorization_row.aggregate_type and event.aggregate_id=authorization_row.aggregate_id
-           and event.event_type='openpc.policy.activation-renewal.staging.v1'
-           and event.cose_sign1=authorization_row.cose_sign1
-           and event.webauthn_assertion_binding_digest=authorization_row.webauthn_assertion_binding_digest
-           and event.occurred_at>=original.created_at and event.occurred_at<=original.execution_started_at
-          where target.participant_id=$1::text::uuid and target.privacy_domain_id=$4::text::uuid
-           and target.configuration_work_id=$3::text::uuid and target.phase='FORWARD'
-           and original.operation_id=$2::text::uuid and original.resource_id=$5::text::uuid
-           and original.work_kind='RUNTIME_ACTIVATION' and original.execution_started_at is not null
-           and authorization_row.webauthn_assertion_binding_digest is not null))",
+        "select coalesce((select cose_sign1 from control.mutation_evidence where participant_id=$1::text::uuid and operation_id=$2::text::uuid),(select event.cose_sign1 from control.policy_activation_occurrence_target target join control.outbox_event event on event.participant_id=target.participant_id and event.privacy_domain_id=target.privacy_domain_id and (event.aggregate_type='policy-activation-occurrence' or (event.aggregate_type='policy-activation-renewal' and event.event_type='openpc.policy.activation-renewal.staging.v1')) and event.aggregate_id=target.activation_occurrence_id and event.webauthn_assertion_binding_digest is not null where target.participant_id=$1::text::uuid and target.configuration_work_id=$3::text::uuid order by event.aggregate_sequence desc limit 1))",
     )
     .bind(work.participant_id)
     .bind(work.operation_id)
     .bind(work.work_id)
-    .bind(work.privacy_domain_id)
-    .bind(work.resource_id)
     .fetch_one(&mut **transaction)
     .await
-    .map_err(|_| "result authorization evidence unavailable".to_owned())?;
+    .map_err(|error| {
+        let sqlstate=error.as_database_error().and_then(|db|db.code()).map(|v|v.into_owned());
+        let class=match &error {sqlx::Error::ColumnDecode{..}=>"column_decode",sqlx::Error::RowNotFound=>"row_missing",sqlx::Error::Database(_)=>"database",_=>"transport_or_driver"};
+        eprintln!("{}",serde_json::json!({"event":"configuration_result_evidence_unavailable","stage":"original_authorization_read","class":class,"sqlstate":sqlstate}));
+        "result authorization evidence unavailable".to_owned()
+    })?;
     sqlx::query(
         "insert into control.outbox_event(participant_id,privacy_domain_id,event_id,event_type,aggregate_type,aggregate_id,aggregate_sequence,payload_cbor,payload_digest,cose_sign1,occurred_at) values ($1::text::uuid,$2::text::uuid,$3::text::uuid,$4,$5,$6::text::uuid,$7,$8,$9,$10,clock_timestamp())",
     )

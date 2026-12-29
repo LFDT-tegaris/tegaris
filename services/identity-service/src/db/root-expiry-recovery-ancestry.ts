@@ -259,3 +259,69 @@ export async function readCurrentRootExpiryPendingAncestry(
     deny();
   return authenticated.witness;
 }
+
+/** Core consumes this history only after exact native pending/current-head fencing.
+ * The returned metadata is not a renewed Root or administration grant. */
+export async function readCurrentPlatformRecoveryRootAncestry(
+  client: PoolClient,
+  binding: Binding,
+  pending: LocalRootExpiryPendingWitness,
+  verifier: Pick<IdentityRuntimeEvidenceSigner, 'verifyCanonicalAssertion'>,
+) {
+  if (!verifier || typeof verifier.verifyCanonicalAssertion !== 'function') deny();
+  const selected = await client.query<{ ancestry: unknown }>(
+    `select openpc.platform_scope_pending_root_ancestry(r.platform_context_id,to_jsonb(r)) ancestry
+     from control.platform_scope_replacement r where r.replacement_id=$1
+      and r.participant_id=$2 and r.privacy_domain_id=$3 and r.platform_context_id=$4`,
+    [
+      pending.replacementId,
+      binding.participantId,
+      binding.privacyDomainId,
+      binding.platformContextId,
+    ],
+  );
+  if (selected.rowCount !== 1 || !selected.rows[0]?.ancestry) deny();
+  const authenticated = await authenticateRootExpiryPendingAncestry(
+    client,
+    binding,
+    { pending, rootAncestry: selected.rows[0]!.ancestry },
+    verifier,
+  );
+  const root = await readCurrentPlatformScope(client, binding.platformContextId);
+  const head = authenticated.witness.rootAncestry;
+  const current = await client.query(
+    `select p.row_version::text revision,openpc.platform_scope_pending_root_bridge_current(r,
+      p.authority_epoch,p.row_version,decode(substring($5 from 8),'hex')) bridge
+     from control.platform_context p join control.platform_scope_replacement r
+      on r.platform_context_id=p.platform_context_id and r.participant_id=p.owner_participant_id
+     where r.replacement_id=$1 and r.participant_id=$2 and r.privacy_domain_id=$3
+      and p.platform_context_id=$4 and p.state='ACTIVE'`,
+    [
+      pending.replacementId,
+      binding.participantId,
+      binding.privacyDomainId,
+      binding.platformContextId,
+      head.rootDigest,
+    ],
+  );
+  if (
+    current.rowCount !== 1 ||
+    current.rows[0]?.bridge !== true ||
+    current.rows[0]?.revision !== head.rootRevision ||
+    root.ownerParticipantId !== binding.participantId ||
+    root.installationPrivacyDomainId !== binding.privacyDomainId ||
+    root.environmentId !== binding.installationEnvironmentId ||
+    root.installationDigest !== binding.installationDigest ||
+    root.platformAuthorityEpoch !== head.rootEpoch ||
+    root.platformAuthorityDigest !== head.rootDigest ||
+    !same(root.grantable, authenticated.headScope)
+  )
+    deny();
+  return {
+    pending: authenticated.witness.pending,
+    rootEpoch: head.rootEpoch,
+    rootRevision: head.rootRevision,
+    rootDigest: head.rootDigest,
+    rootAncestry: head,
+  };
+}

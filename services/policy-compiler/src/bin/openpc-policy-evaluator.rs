@@ -1,7 +1,12 @@
+use pc_policy_core::errors::INVALID_POLICY_SEMANTICS;
 use pc_policy_core::{EvaluationInput, evaluate, normalize, pc_cbor_1, pc_cbor_1_digest};
 use serde::Serialize;
 use serde_json::Value;
 use std::io::{self, Read};
+#[path = "openpc-policy-evaluator/human_contract_write.rs"]
+mod human_contract_write;
+#[path = "openpc-policy-evaluator/wallet_authentication_command.rs"]
+mod wallet_authentication_command;
 
 #[path = "openpc-policy-evaluator/cigl_analysis_command.rs"]
 mod cigl_analysis_command;
@@ -9,8 +14,12 @@ mod cigl_analysis_command;
 mod cigl_command;
 #[path = "openpc-policy-evaluator/cigl_profile_command.rs"]
 mod cigl_profile_command;
+#[path = "openpc-policy-evaluator/deployment_context_command.rs"]
+mod deployment_context_command;
 #[path = "openpc-policy-evaluator/deployment_intent_command.rs"]
 mod deployment_intent_command;
+#[path = "openpc-policy-evaluator/deployment_no_start_command.rs"]
+mod deployment_no_start_command;
 #[path = "openpc-policy-evaluator/deployment_projection_command.rs"]
 mod deployment_projection_command;
 #[path = "openpc-policy-evaluator/deployment_rejection_command.rs"]
@@ -43,6 +52,84 @@ fn main() {
         .read_to_string(&mut source)
         .expect("read evaluator input");
     let document: Value = serde_json::from_str(&source).expect("valid policy core input");
+    if document.get("command").and_then(Value::as_str) == Some("WALLET_RPC_UPGRADE_DIGEST") {
+        let result = serde_json::from_value::<
+            pc_policy_core::wallet_rpc::websocket_upgrade::WalletRpcUpgradeIntent,
+        >(document.get("value").cloned().unwrap_or(Value::Null))
+        .map_err(|_| pc_runtime_types::RuntimeError::InvalidInput)
+        .and_then(|input| input.digest());
+        println!(
+            "{}",
+            match result {
+                Ok(digest) =>
+                    serde_json::json!({"identity":"PC-WALLET-WS-UPGRADE-1/PC-CBOR-1", "digest":hex(&digest)}),
+                Err(error) => serde_json::json!({"code":error.public_error().pc_code}),
+            }
+        );
+        return;
+    }
+    if document.get("command").and_then(Value::as_str) == Some("ENCODE_EVENT_PREDICATES") {
+        let result =
+            serde_json::from_value::<pc_policy_core::contract_policy::EventPredicateInput>(
+                document.get("value").cloned().unwrap_or(Value::Null),
+            )
+            .map_err(|_| "event predicate input rejected".to_owned())
+            .and_then(|input| pc_policy_core::contract_policy::encode_event_predicates(&input));
+        println!(
+            "{}",
+            match result {
+                Ok(filter) =>
+                    serde_json::json!({"identity":"PC-EVENT-PREDICATES-1", "filter":filter}),
+                Err(_) => serde_json::json!({"code": INVALID_POLICY_SEMANTICS}),
+            }
+        );
+        return;
+    }
+    if document.get("command").and_then(Value::as_str) == Some("VERIFY_HUMAN_WALLET_AUTHENTICATION")
+    {
+        println!(
+            "{}",
+            wallet_authentication_command::execute(
+                document.get("value").cloned().unwrap_or(Value::Null)
+            )
+            .unwrap_or_else(|_| serde_json::json!({"code":pc_runtime_types::RuntimeError::InvalidAuthorization.pc_code()}))
+        );
+        return;
+    }
+    if document.get("command").and_then(Value::as_str)
+        == Some(wallet_authentication_command::EXPLORER_WALLET_SIGNATURE_COMMAND)
+    {
+        println!(
+            "{}",
+            wallet_authentication_command::verify_explorer_signature(
+                document.get("value").cloned().unwrap_or(Value::Null)
+            )
+            .unwrap_or_else(|_| serde_json::json!({"verified":false}))
+        );
+        return;
+    }
+    if document.get("command").and_then(Value::as_str) == Some("READ_DEPLOYMENT_CONTEXT") {
+        println!(
+            "{}",
+            deployment_context_command::execute(
+                document.get("value").cloned().unwrap_or(Value::Null)
+            )
+            .unwrap_or_else(|_| serde_json::json!({"code":INVALID_POLICY_SEMANTICS}))
+        );
+        return;
+    }
+    if document.get("command").and_then(Value::as_str) == Some("MODULE_SUCCESSOR_SIMULATION") {
+        let result = serde_json::from_value::<pc_policy_core::module_successor::Input>(
+            document.get("value").cloned().unwrap_or(Value::Null),
+        )
+        .map_err(|_| "successor input rejected".to_owned())
+        .and_then(|input| pc_policy_core::module_successor::simulate(&input));
+        println!(
+            "{}",
+            result.unwrap_or_else(|_| serde_json::json!({"code":"PC-MODULE-7003"}))
+        );
+        return;
+    }
     if document.get("command").and_then(Value::as_str) == Some("MODULE_LIFECYCLE_SIMULATION") {
         let result = serde_json::from_value::<pc_policy_core::module_lifecycle::Input>(
             document.get("value").cloned().unwrap_or(Value::Null),
@@ -59,7 +146,7 @@ fn main() {
         println!(
             "{}",
             cigl_profile_command::execute(document.get("value").cloned().unwrap_or(Value::Null))
-                .unwrap_or_else(|_| serde_json::json!({"code":"PC-POLICY-2003"}))
+                .unwrap_or_else(|_| serde_json::json!({"code":INVALID_POLICY_SEMANTICS}))
         );
         return;
     }
@@ -73,7 +160,7 @@ fn main() {
             } else {
                 cigl_analysis_command::review
             })(document.get("value").cloned().unwrap_or(Value::Null))
-            .unwrap_or_else(|_| serde_json::json!({"code":"PC-POLICY-2003"}))
+            .unwrap_or_else(|_| serde_json::json!({"code":INVALID_POLICY_SEMANTICS}))
         );
         return;
     }
@@ -81,7 +168,9 @@ fn main() {
         command @ ("VALIDATE_CIGL_SETTINGS"
         | "ENCODE_CIGL_SETTINGS_SOURCE"
         | "VALIDATE_CIGL_GRANT"
-        | "VALIDATE_CIGL_DEPENDENCIES"),
+        | "VALIDATE_CIGL_DEPENDENCIES"
+        | "VALIDATE_CIGL_POLICY_RENEWAL"
+        | "VALIDATE_CIGL_CONFIGURATION_TRANSITION"),
     ) = document.get("command").and_then(Value::as_str)
     {
         let result = cigl_command::execute(
@@ -90,7 +179,7 @@ fn main() {
         );
         println!(
             "{}",
-            result.unwrap_or_else(|_| serde_json::json!({"code":"PC-POLICY-2003"}))
+            result.unwrap_or_else(|_| serde_json::json!({"code":INVALID_POLICY_SEMANTICS}))
         );
         return;
     }
@@ -104,21 +193,26 @@ fn main() {
                 command,
                 document.get("value").cloned().unwrap_or(Value::Null)
             )
-            .unwrap_or_else(|_| serde_json::json!({"code":"PC-POLICY-2003"}))
+            .unwrap_or_else(|_| serde_json::json!({"code":INVALID_POLICY_SEMANTICS}))
         );
         return;
     }
-    if let Some(command @ ("READ_DEPLOYMENT_PROJECTION" | "READ_DEPLOYMENT_REJECTION")) =
-        document.get("command").and_then(Value::as_str)
+    if let Some(
+        command @ ("READ_DEPLOYMENT_PROJECTION"
+        | "READ_DEPLOYMENT_REJECTION"
+        | "READ_DEPLOYMENT_NO_START"),
+    ) = document.get("command").and_then(Value::as_str)
     {
         println!(
             "{}",
-            (if command == "READ_DEPLOYMENT_REJECTION" {
+            (if command == "READ_DEPLOYMENT_NO_START" {
+                deployment_no_start_command::execute
+            } else if command == "READ_DEPLOYMENT_REJECTION" {
                 deployment_rejection_command::execute
             } else {
                 deployment_projection_command::execute
             })(document.get("value").cloned().unwrap_or(Value::Null))
-            .unwrap_or_else(|_| serde_json::json!({"code":"PC-POLICY-2003"}))
+            .unwrap_or_else(|_| serde_json::json!({"code":INVALID_POLICY_SEMANTICS}))
         );
         return;
     }
@@ -134,11 +228,14 @@ fn main() {
                 command,
                 document.get("value").cloned().unwrap_or(Value::Null)
             )
-            .unwrap_or_else(|_| serde_json::json!({"code":"PC-POLICY-2003"}))
+            .unwrap_or_else(|_| serde_json::json!({"code":INVALID_POLICY_SEMANTICS}))
         );
         return;
     }
-    if document.get("command").and_then(Value::as_str) == Some("DEPLOYMENT_SIMULATION") {
+    if matches!(
+        document.get("command").and_then(Value::as_str),
+        Some("DEPLOYMENT_SIMULATION" | "PREDICT_DEPLOYMENT_ELIGIBILITY")
+    ) {
         let result = document
             .get("value")
             .cloned()
@@ -150,6 +247,14 @@ fn main() {
                 .map_err(|_| "simulation input rejected".to_owned())
             })
             .and_then(|value| {
+                if document.get("command").and_then(Value::as_str) == Some("PREDICT_DEPLOYMENT_ELIGIBILITY") {
+                    use pc_policy_core::deployment_policy::DeploymentEligibility;
+                    let outcome = openpc_multi_rpc::deployment::simulation::predict_eligibility(&value)?;
+                    return Ok(serde_json::json!({"identity":"PC-DEPLOYMENT-ELIGIBILITY-1","authority":"NONE",
+                        "outcome":match outcome { DeploymentEligibility::Eligible => "ELIGIBLE",
+                            DeploymentEligibility::ExplicitRpcDeny => "EXPLICIT_RPC_DENY",
+                            DeploymentEligibility::Ineligible => "INELIGIBLE" }}));
+                }
                 let evaluation = openpc_multi_rpc::deployment::simulation::evaluate(&value)?;
                 Ok(serde_json::json!({
                     "identity": "PC-DEPLOYMENT-SIMULATION-1/PC-CBOR-1",
@@ -158,7 +263,7 @@ fn main() {
             });
         println!(
             "{}",
-            result.unwrap_or_else(|_| serde_json::json!({"code":"PC-POLICY-2003"}))
+            result.unwrap_or_else(|_| serde_json::json!({"code":INVALID_POLICY_SEMANTICS}))
         );
         return;
     }
@@ -175,7 +280,7 @@ fn main() {
             match result {
                 Ok(evaluation) =>
                     serde_json::json!({"identity":"PC-VISIBILITY-SIMULATION-1/PC-CBOR-1", "authority":"SIMULATION_ONLY", "evaluation":evaluation}),
-                Err(_) => serde_json::json!({"code":"PC-POLICY-2003"}),
+                Err(_) => serde_json::json!({"code":INVALID_POLICY_SEMANTICS}),
             }
         );
         return;
@@ -192,6 +297,7 @@ fn main() {
                     .map_err(|_| "simulation input rejected".to_owned())
             })
             .and_then(|value| {
+                human_contract_write::validate(&value)?;
                 let evaluation =
                     pc_policy_core::contract_simulation::evaluate_contract_simulation(&value)?;
                 Ok(serde_json::json!({
@@ -202,7 +308,7 @@ fn main() {
             });
         println!(
             "{}",
-            result.unwrap_or_else(|_| serde_json::json!({"code":"PC-POLICY-2003"}))
+            result.unwrap_or_else(|_| serde_json::json!({"code":INVALID_POLICY_SEMANTICS}))
         );
         return;
     }
@@ -220,7 +326,7 @@ fn main() {
                     "identity": "PC-INDEXER-SIMULATION-1/PC-CBOR-1",
                     "authority": "SIMULATION_ONLY", "evaluation": evaluation,
                 }),
-                Err(_) => serde_json::json!({"code":"PC-POLICY-2003"}),
+                Err(_) => serde_json::json!({"code":INVALID_POLICY_SEMANTICS}),
             }
         );
         return;
@@ -238,6 +344,7 @@ fn main() {
             #[serde(default)]
             visibility_inputs: Vec<pc_policy_core::visibility_policy::AdmittedVisibilityResource>,
             workload_id: String,
+            actor_scope: Option<pc_policy_core::invocation::InvocationActorScope>,
         }
         let result = document
             .get("value")
@@ -248,7 +355,7 @@ fn main() {
                     .map_err(|_| "compile input rejected".to_owned())
             })
             .and_then(|value| {
-                pc_policy_core::contract_simulation::compile_document_with_visibility(
+                pc_policy_core::contract_simulation::compile_document_with_actor_scope(
                     &value.document,
                     &value.admitted,
                     &value.deployments,
@@ -256,6 +363,7 @@ fn main() {
                     &value.visibility_inputs,
                     &value.workload_id,
                     &value.document.digest()?,
+                    value.actor_scope.as_ref(),
                 )
             });
         let output = match result {
@@ -266,7 +374,7 @@ fn main() {
                 "policyBytes": hex(&compiled.policy_cbor),
                 "policyDigest": compiled.policy_digest.as_str(),
             }),
-            Err(_) => serde_json::json!({"code":"PC-POLICY-2003"}),
+            Err(_) => serde_json::json!({"code":INVALID_POLICY_SEMANTICS}),
         };
         println!("{output}");
         return;
@@ -302,7 +410,7 @@ fn main() {
                 "bytes": hex(&pc_cbor_1(&value)),
                 "digest": hex(&pc_cbor_1_digest(&value)),
             }),
-            Err(_) => serde_json::json!({"code": "PC-POLICY-2003"}),
+            Err(_) => serde_json::json!({"code": INVALID_POLICY_SEMANTICS}),
         };
         println!("{output}");
         return;

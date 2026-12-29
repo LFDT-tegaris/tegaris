@@ -22,7 +22,6 @@ it('permits only a bound Platform actor to obtain the pre-staging envelope chall
     const query = vi
       .fn()
       .mockResolvedValueOnce({ rowCount: 0, rows: [] })
-      .mockResolvedValueOnce({ rowCount: 0, rows: [] })
       .mockResolvedValueOnce({ rowCount: bound ? 1 : 0, rows: bound ? [{}] : [] });
     const result = await platformEnvelopePolicyScope(
       { query } as unknown as PoolClient,
@@ -39,7 +38,7 @@ it('permits only a bound Platform actor to obtain the pre-staging envelope chall
     );
     expect(result).toBe(bound);
     expect(query).toHaveBeenNthCalledWith(
-      3,
+      2,
       expect.stringContaining('from control.platform_envelope_scope'),
       [participantId, principalId, privacyDomainId, resourceId],
     );
@@ -108,7 +107,6 @@ it('selects only the current creation attempt for post-resume WebAuthn instead o
   const query = vi
     .fn()
     .mockResolvedValueOnce({ rowCount: 0, rows: [] })
-    .mockResolvedValueOnce({ rowCount: 0, rows: [] })
     .mockResolvedValueOnce({ rowCount: 0, rows: [] });
   await platformEnvelopePolicyScope(
     { query } as unknown as PoolClient,
@@ -126,57 +124,4 @@ it('selects only the current creation attempt for post-resume WebAuthn instead o
   expect(query.mock.calls[0]![0]).toContain(
     'successor.predecessor_candidate_id=c.mutation_candidate_id',
   );
-});
-
-it.each([1, 2])(
-  'delegates only an unambiguous original custody-change challenge to its owning handler (matches=%s)',
-  async (matches) => {
-    const query = vi
-      .fn()
-      .mockResolvedValueOnce({ rowCount: 0, rows: [] })
-      .mockResolvedValueOnce({
-        rowCount: matches,
-        rows: Array.from({ length: matches }, () => ({})),
-      });
-    await expect(
-      platformEnvelopePolicyScope({ query } as unknown as PoolClient, participantId, principalId, {
-        sessionToken: 'session',
-        privacyDomainId,
-        actionIntentId: 'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1',
-        resourceId,
-        stepUpCandidateDigest: digest,
-        stepUpRequired: false,
-      }),
-    ).resolves.toBe(matches === 1 ? undefined : false);
-    expect(query).toHaveBeenCalledTimes(2);
-    const [sql, values] = query.mock.calls[1]!;
-    expect(values).toEqual([
-      participantId,
-      privacyDomainId,
-      resourceId,
-      principalId,
-      Buffer.from('a'.repeat(64), 'hex'),
-    ]);
-    expect(sql).toContain('maker_principal_id=$4 and candidate_digest=$5');
-    expect(sql).toContain('consumed_operation_id is null and expires_at>clock_timestamp()');
-    expect(sql).toContain('successor.predecessor_candidate_id=c.mutation_candidate_id');
-  },
-);
-
-it('keeps an envelope subject denial with its original owner instead of delegating', async () => {
-  const query = vi.fn().mockResolvedValueOnce({
-    rowCount: 1,
-    rows: [{ document: {}, digest, live: false }],
-  });
-  await expect(
-    platformEnvelopePolicyScope({ query } as unknown as PoolClient, participantId, principalId, {
-      sessionToken: 'session',
-      privacyDomainId,
-      actionIntentId: 'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1',
-      resourceId,
-      stepUpCandidateDigest: digest,
-      stepUpRequired: false,
-    }),
-  ).resolves.toBe(false);
-  expect(query).toHaveBeenCalledTimes(1);
 });

@@ -7,12 +7,36 @@ import {
 } from 'node:crypto';
 
 import {
-  signIdentityAuthContextAssertionCoseSign1Ed25519,
-  signIdentityRuntimeSnapshotManifestCoseSign1Ed25519,
-  signIdentityRuntimeAuthorityProfileCoseSign1Ed25519,
+  signIdentityAuthContextAssertionCoseSign1Es256,
+  signIdentityRuntimeSnapshotManifestCoseSign1Es256,
+  signIdentityRuntimeAuthorityProfileCoseSign1Es256,
   type IdentityRuntimeAuthorityProfile,
-  verifyIdentityAuthContextAssertionCoseSign1Ed25519,
+  verifyIdentityAuthContextAssertionCoseSign1Es256,
 } from '@openpc/security-kernel';
+import {
+  signInitialParticipantAuthority,
+  verifyInitialParticipantAuthority,
+} from './initial-participant-authority.js';
+import {
+  encodeParticipantAdministrationRoot,
+  signParticipantAdministrationRoot,
+  verifyParticipantAdministrationRoot,
+  type ParticipantAdministrationRoot,
+} from './participant-administration-root.js';
+import {
+  encodeParticipantRoleGrant,
+  signParticipantRoleGrant,
+  verifyParticipantRoleGrant,
+  type ParticipantRoleGrant,
+} from './participant-role-grant.js';
+import type { ParticipantRoleAssignmentAuthority } from './participant-role-assignment-authority.js';
+import type { ParticipantRoleAssignmentAuthorityV2 } from './participant-role-assignment-authority-v2.js';
+import {
+  encodeParticipantInvitationRoleGrantV2,
+  signParticipantInvitationRoleGrantV2,
+  verifyParticipantInvitationRoleGrantV2,
+  type ParticipantInvitationRoleGrantV2,
+} from './participant-invitation-role-grant-v2.js';
 
 export interface SignedIdentityRuntimeAssertion {
   readonly coseSign1: Buffer;
@@ -35,12 +59,38 @@ export interface IdentityRuntimeVerifier {
     evidenceCbor: Buffer,
     coseSign1: Buffer,
   ): Promise<VerifiedIdentityRuntimeAssertion | undefined>;
+  verifyInitialParticipantAuthority?(payload: Buffer, signature: Buffer): Promise<boolean>;
+  verifyParticipantAdministrationRoot?(
+    value: ParticipantAdministrationRoot,
+    signature: Buffer,
+  ): Promise<boolean>;
+  verifyParticipantRoleGrant?(value: ParticipantRoleGrant, signature: Buffer): Promise<boolean>;
+  verifyParticipantInvitationRoleGrantV2?(
+    value: ParticipantInvitationRoleGrantV2,
+    signature: Buffer,
+  ): Promise<boolean>;
+  verifyParticipantRoleAssignmentAuthority?(
+    value: ParticipantRoleAssignmentAuthority,
+    signature: Buffer,
+  ): Promise<boolean>;
+  verifyParticipantRoleAssignmentAuthorityV2?(
+    value: ParticipantRoleAssignmentAuthorityV2,
+    signature: Buffer,
+  ): Promise<boolean>;
 }
 
 export interface IdentityRuntimeCryptoAdapter extends IdentityRuntimeVerifier {
   activeKeyDigest(): Buffer;
   signCanonicalAssertion(evidenceCbor: Buffer): Promise<SignedIdentityRuntimeAssertion>;
   signCanonicalSnapshotManifest(evidenceCbor: Buffer): Promise<SignedIdentityRuntimeAssertion>;
+  signInitialParticipantAuthority?(payload: Buffer): Promise<SignedIdentityRuntimeAssertion>;
+  signParticipantAdministrationRoot?(
+    value: ParticipantAdministrationRoot,
+  ): Promise<SignedIdentityRuntimeAssertion>;
+  signParticipantRoleGrant?(value: ParticipantRoleGrant): Promise<SignedIdentityRuntimeAssertion>;
+  signParticipantInvitationRoleGrantV2?(
+    value: ParticipantInvitationRoleGrantV2,
+  ): Promise<SignedIdentityRuntimeAssertion>;
   signAuthorityProfile(profile: IdentityRuntimeAuthorityProfile): Promise<{
     readonly payload: Buffer;
     readonly coseSign1: Buffer;
@@ -48,14 +98,15 @@ export interface IdentityRuntimeCryptoAdapter extends IdentityRuntimeVerifier {
   }>;
 }
 
-function ed25519PublicKey(value: Buffer): { readonly der: Buffer; readonly key: KeyObject } {
+function p256PublicKey(value: Buffer): { readonly der: Buffer; readonly key: KeyObject } {
   const der = Buffer.from(value);
   const key = createPublicKey({ key: der, format: 'der', type: 'spki' });
   if (
-    key.asymmetricKeyType !== 'ed25519' ||
+    key.asymmetricKeyType !== 'ec' ||
+    key.asymmetricKeyDetails?.namedCurve !== 'prime256v1' ||
     !key.export({ format: 'der', type: 'spki' }).equals(der)
   ) {
-    throw new Error('identity runtime trust key must be Ed25519 SPKI');
+    throw new Error('identity runtime trust key must be P-256 SPKI');
   }
   return { der, key };
 }
@@ -68,7 +119,7 @@ function keyDigest(publicKeySpkiDer: Buffer): Buffer {
 export function createLocalIdentityRuntimeVerifier(
   trustedPublicKeysSpkiDer: readonly Buffer[],
 ): IdentityRuntimeVerifier {
-  const trusted = trustedPublicKeysSpkiDer.map(ed25519PublicKey);
+  const trusted = trustedPublicKeysSpkiDer.map(p256PublicKey);
   if (trusted.length === 0) throw new Error('empty identity runtime trust ring');
   const distinct = new Set(trusted.map((candidate) => keyDigest(candidate.der).toString('hex')));
   if (distinct.size !== trusted.length) throw new Error('duplicate identity runtime trust key');
@@ -77,11 +128,37 @@ export function createLocalIdentityRuntimeVerifier(
       const payload = Buffer.from(evidenceCbor);
       const envelope = Buffer.from(coseSign1);
       for (const candidate of trusted) {
-        if (verifyIdentityAuthContextAssertionCoseSign1Ed25519(candidate.der, payload, envelope)) {
+        if (verifyIdentityAuthContextAssertionCoseSign1Es256(candidate.der, payload, envelope)) {
           return Object.freeze({ signerKeyDigest: keyDigest(candidate.der) });
         }
       }
       return undefined;
+    },
+    async verifyInitialParticipantAuthority(payload: Buffer, signature: Buffer) {
+      return trusted.some((candidate) =>
+        verifyInitialParticipantAuthority(candidate.der, payload, signature),
+      );
+    },
+    async verifyParticipantAdministrationRoot(
+      value: ParticipantAdministrationRoot,
+      signature: Buffer,
+    ) {
+      return trusted.some((candidate) =>
+        verifyParticipantAdministrationRoot(value, candidate.der, signature),
+      );
+    },
+    async verifyParticipantRoleGrant(value: ParticipantRoleGrant, signature: Buffer) {
+      return trusted.some((candidate) =>
+        verifyParticipantRoleGrant(value, candidate.der, signature),
+      );
+    },
+    async verifyParticipantInvitationRoleGrantV2(
+      value: ParticipantInvitationRoleGrantV2,
+      signature: Buffer,
+    ) {
+      return trusted.some((candidate) =>
+        verifyParticipantInvitationRoleGrantV2(value, candidate.der, signature),
+      );
     },
   });
 }
@@ -96,15 +173,18 @@ export function createLocalIdentityRuntimeCryptoAdapter(input: {
     format: 'der',
     type: 'pkcs8',
   });
-  if (privateKey.asymmetricKeyType !== 'ed25519') {
-    throw new Error('identity runtime signing key must be Ed25519 PKCS8');
+  if (
+    privateKey.asymmetricKeyType !== 'ec' ||
+    privateKey.asymmetricKeyDetails?.namedCurve !== 'prime256v1'
+  ) {
+    throw new Error('identity runtime signing key must be P-256 PKCS8');
   }
-  const active = ed25519PublicKey(input.activePublicKeySpkiDer);
+  const active = p256PublicKey(input.activePublicKeySpkiDer);
   const derivedActive = createPublicKey(privateKey).export({ format: 'der', type: 'spki' });
   if (derivedActive.length !== active.der.length || !timingSafeEqual(derivedActive, active.der)) {
     throw new Error('identity runtime signing key pair does not match');
   }
-  const trusted = input.trustedPublicKeysSpkiDer.map(ed25519PublicKey);
+  const trusted = input.trustedPublicKeysSpkiDer.map(p256PublicKey);
   const activeDigest = keyDigest(active.der);
   if (
     trusted.length === 0 ||
@@ -135,19 +215,41 @@ export function createLocalIdentityRuntimeCryptoAdapter(input: {
   return Object.freeze({
     activeKeyDigest: () => Buffer.from(activeDigest),
     async signCanonicalAssertion(evidenceCbor: Buffer) {
-      return signCanonical(evidenceCbor, signIdentityAuthContextAssertionCoseSign1Ed25519);
+      return signCanonical(evidenceCbor, signIdentityAuthContextAssertionCoseSign1Es256);
     },
     async signCanonicalSnapshotManifest(evidenceCbor: Buffer) {
-      return signCanonical(evidenceCbor, signIdentityRuntimeSnapshotManifestCoseSign1Ed25519);
+      return signCanonical(evidenceCbor, signIdentityRuntimeSnapshotManifestCoseSign1Es256);
+    },
+    async signInitialParticipantAuthority(payload: Buffer) {
+      return signCanonical(payload, signInitialParticipantAuthority);
+    },
+    async signParticipantAdministrationRoot(value: ParticipantAdministrationRoot) {
+      return signCanonical(encodeParticipantAdministrationRoot(value), (privateDer, publicDer) =>
+        signParticipantAdministrationRoot(value, privateDer, publicDer),
+      );
+    },
+    async signParticipantRoleGrant(value: ParticipantRoleGrant) {
+      return signCanonical(encodeParticipantRoleGrant(value), (privateDer, publicDer) =>
+        signParticipantRoleGrant(value, privateDer, publicDer),
+      );
+    },
+    async signParticipantInvitationRoleGrantV2(value: ParticipantInvitationRoleGrantV2) {
+      return signCanonical(encodeParticipantInvitationRoleGrantV2(value), (privateDer, publicDer) =>
+        signParticipantInvitationRoleGrantV2(value, privateDer, publicDer),
+      );
     },
     async signAuthorityProfile(profile: IdentityRuntimeAuthorityProfile) {
       const privateDer = privateKey.export({ format: 'der', type: 'pkcs8' });
       try {
-        return signIdentityRuntimeAuthorityProfileCoseSign1Ed25519(privateDer, active.der, profile);
+        return signIdentityRuntimeAuthorityProfileCoseSign1Es256(privateDer, active.der, profile);
       } finally {
         privateDer.fill(0);
       }
     },
     verifyCanonicalAssertion: verifier.verifyCanonicalAssertion,
+    verifyInitialParticipantAuthority: verifier.verifyInitialParticipantAuthority,
+    verifyParticipantAdministrationRoot: verifier.verifyParticipantAdministrationRoot,
+    verifyParticipantRoleGrant: verifier.verifyParticipantRoleGrant,
+    verifyParticipantInvitationRoleGrantV2: verifier.verifyParticipantInvitationRoleGrantV2,
   });
 }

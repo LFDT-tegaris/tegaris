@@ -445,14 +445,9 @@ DROP TRIGGER IF EXISTS identity_envelope_rotation_step_effect ON control.identit
 CREATE CONSTRAINT TRIGGER identity_envelope_rotation_step_effect AFTER INSERT OR UPDATE ON control.identity_envelope_rotation_step
  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION openpc.check_identity_envelope_rotation_step_effect();
 
-${identityEnvelopeRotationRetirementGuardsSql}
-`;
-
-/** Restore only the original constrained writes after the shared ACL reset.
- * All function/trigger definitions stay in the ownership-normalized section. */
-export const identityEnvelopeRotationGrantsSql = `
 REVOKE INSERT,UPDATE,DELETE ON control.identity_envelope_rotation_step,control.identity_envelope_rotation_attempt FROM openpc_control_runtime,openpc_control_platform_runtime,openpc_control_worker;
 GRANT INSERT ON control.identity_envelope_rotation_step,control.identity_envelope_rotation_attempt TO openpc_control_runtime,openpc_control_platform_runtime;
 GRANT UPDATE(state,started_at,completed_at,result,evidence_cbor,evidence_digest,cose_sign1) ON control.identity_envelope_rotation_step TO openpc_control_runtime,openpc_control_platform_runtime;
 GRANT UPDATE(state,started_at,observed_at,observation,observation_digest,first_observation,first_observation_digest,ambiguity_kind) ON control.identity_envelope_rotation_attempt TO openpc_control_runtime,openpc_control_platform_runtime;
+${identityEnvelopeRotationRetirementGuardsSql}
 `;

@@ -1,3 +1,4 @@
+import { migrationSourceUrl } from '../../fixtures/installation/migration-sources.js';
 import { generateKeyPairSync } from 'node:crypto';
 import { readWorkloadRenewalParticipantSecurityEpoch } from '../../../services/identity-service/src/db/workload-renewal-participant-security.js';
 import { renewalSigningTrustFixture } from '../../../packages/security-kernel/src/workload-renewal/fixture.js';
@@ -173,10 +174,7 @@ integration(
         ),
       ).rejects.toThrow('row-level security');
       const upgradeUnique = await claim('upgrade-unique');
-      const migration = await readFile(
-        new URL('../../../migrations/postgres/identity/0047_grey_venom.sql', import.meta.url),
-        'utf8',
-      );
+      const migration = await readFile(migrationSourceUrl('identity/0047_grey_venom.sql'), 'utf8');
       expect(migration.split(identityOidcBindingUpgradeSql.trim())).toHaveLength(2);
       const populated = await admin.connect();
       try {

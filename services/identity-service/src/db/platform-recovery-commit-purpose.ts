@@ -307,21 +307,31 @@ async function assertRecoveryVerificationPurpose(
   const plan = intent.preparation;
   const value = assertRecoveryVerificationBinding(input, plan.administrators);
   if (
-    intent.continuation &&
     value.actionIntentId === 'ACT-PARTICIPANTS_READ_RESOURCE-V1' &&
-    value.resourceId === plan.replacementId &&
-    plan.administrators.some(
-      (administrator) =>
-        value.resourceDigest ===
-        canonicalAuthorizationDigest({
-          purpose: 'platform-administrator-handoff-read',
-          preparationApprovalId: intent.continuation!.preparationApprovalId,
-          principalId: administrator.principalId,
-          preparation: plan,
-        }),
+    value.resourceId === plan.replacementId
+  ) {
+    // A continuation has its independently enrolled original approval pin.
+    // An initial handoff instead derives that pin from its own consumed native
+    // preparation. A request digest or an unconsumed preview is never authority.
+    const preparationApprovalId =
+      intent.continuation?.preparationApprovalId ??
+      (await readConsumedAdministrationPreparationApproval(client, intent, input));
+    if (
+      preparationApprovalId &&
+      plan.administrators.some(
+        (administrator) =>
+          value.resourceDigest ===
+          canonicalAuthorizationDigest({
+            purpose: 'platform-administrator-handoff-read',
+            preparationApprovalId,
+            principalId: administrator.principalId,
+            preparation: plan,
+          }),
+      )
     )
-  )
-    return;
+      return;
+    throw new Error('Recovery handoff read purpose unavailable');
+  }
   if (
     (intent.continuation || intent.approvalContinuation) &&
     input.principalId !== undefined &&
@@ -629,6 +639,51 @@ function recoveryAssignmentCandidate(
     scopeDigest: canonicalAuthorizationDigest({ participantId, ...permission }),
   };
   return candidate;
+}
+
+/** Read-only original provenance. This returns no permission or signing grant;
+ * its caller separately requires a live enrolled lease and verified assertion.
+ * Consumed approval expiry does not erase history or authorize fresh serving. */
+export async function readConsumedAdministrationPreparationApproval(
+  client: PoolClient,
+  intent: z.infer<typeof platformRecoveryIntent>,
+  scope: { readonly participantId: string; readonly privacyDomainId: string },
+): Promise<string | undefined> {
+  const plan = intent.preparation;
+  const selected = await client.query<{ preparationApprovalId: string }>(
+    `select r.prepare_approval_id::text as "preparationApprovalId"
+     from control.platform_scope_replacement r
+     join control.mutation_candidate c on c.participant_id=r.participant_id and c.privacy_domain_id=r.privacy_domain_id
+       and c.mutation_candidate_id=r.prepare_candidate_id and c.resource_id=r.replacement_id
+       and c.catalog_operation_id='ID-OP-PLATFORM-SCOPE-PREPARE' and c.action_intent_id='ACT-PARTICIPANTS_UPDATE_RESOURCE-V1'
+       and c.expected_revision=0 and c.state='CONSUMED' and c.consumed_operation_id=r.prepare_operation_id
+       and c.candidate_document=r.candidate
+       and c.candidate_digest=sha256(convert_to(openpc.signing_canonical_json(c.candidate_document),'UTF8'))
+     join control.authority_envelope maker on maker.participant_id=c.participant_id
+       and maker.authority_envelope_id=c.maker_authority_envelope_id and maker.principal_id=c.maker_principal_id
+       and maker.representation='RECOVERY_V1' and maker.recovery_case_id=$5::uuid
+     join control.approval_request a on a.participant_id=c.participant_id and a.privacy_domain_id=c.privacy_domain_id
+       and a.approval_request_id=r.prepare_approval_id and a.subject_type='CONFIGURATION_CANDIDATE'
+       and a.subject_id=c.mutation_candidate_id and a.subject_digest=c.candidate_digest
+       and a.subject_version=c.expected_revision and a.action_intent_id=c.action_intent_id and a.state='APPROVED'
+       and a.maker_principal_id=c.maker_principal_id and a.maker_principal_id=$6::uuid
+       and a.checker_principal_id=$7::uuid and a.maker_principal_id<>a.checker_principal_id
+     where r.participant_id=$1::uuid and r.privacy_domain_id=$2::uuid and r.replacement_id=$3::uuid
+       and r.state='WITHDRAWING' and r.row_version=1 and r.candidate=$4::jsonb
+       and r.platform_context_id=$8::uuid`,
+    [
+      scope.participantId,
+      scope.privacyDomainId,
+      plan.replacementId,
+      plan,
+      intent.recoveryId,
+      plan.administrators[0]!.principalId,
+      plan.administrators[1]!.principalId,
+      plan.platformContextId,
+    ],
+  );
+  const value = selected.rows[0]?.preparationApprovalId;
+  return selected.rowCount === 1 && z.uuidv7().safeParse(value).success ? value : undefined;
 }
 
 /** Resolve the real typed proposal and the same-case consumed creation. This

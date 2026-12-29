@@ -6,32 +6,6 @@ import {
 import { canonicalJson } from '../domain/digest.js';
 import { ContractError } from '../domain/errors.js';
 
-/** A reconnect may advance an untouched initial target. Fresh approval still
- * binds its current revision; the original occurrence snapshot stays intact. */
-export function policyRenewalTargetRevisionMatches(
-  initialPrepared: boolean,
-  originalRevision: string,
-  current: Readonly<{
-    revision: string;
-    state: string;
-    requiresAuthenticatedDiscovery?: boolean;
-    activeGenerationDigest: string | null;
-    desiredGenerationDigest: string | null;
-    policyGenerationDigest: string | null;
-  }>,
-): boolean {
-  if (originalRevision === current.revision) return true;
-  return (
-    initialPrepared &&
-    BigInt(current.revision) > BigInt(originalRevision) &&
-    current.requiresAuthenticatedDiscovery === true &&
-    current.state === 'DISCOVERED' &&
-    current.activeGenerationDigest === null &&
-    current.desiredGenerationDigest === null &&
-    current.policyGenerationDigest === null
-  );
-}
-
 export function assertPolicyRenewalSource(
   input: RenewPolicyActivation,
   current: PolicyActivationRenewalSource,

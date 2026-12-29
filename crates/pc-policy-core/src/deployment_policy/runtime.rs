@@ -87,7 +87,6 @@ impl ValidatedDeploymentPolicy {
     ) -> RuntimeResult<Vec<Self>> {
         if scope.tenant_id.is_empty()
             || scope.privacy_domain_id.is_empty()
-            || scope.workload_id.is_empty()
             || *scope.policy_generation_digest == Digest::of([])
         {
             return Err(RuntimeError::InvalidInput);
@@ -96,10 +95,15 @@ impl ValidatedDeploymentPolicy {
             decode_active_invocation_configuration(configuration_bytes, configuration_digest)?;
         let generation =
             decode_active_invocation_policy_generation(policy_bytes, policy_artifact_digest)?;
-        if generation.schema_version != "1.0" {
+        // The canonical decoder validates the exact generation version and
+        // rejects successor fields under a legacy identity. Event-only bundles
+        // legitimately use the successor identity even with no deployments.
+        validate_selection(&configuration, &generation)?;
+        // Human invocation/visibility generations have no deployment rules.
+        // A service workload is mandatory only when this loader selects one.
+        if !configuration.deployment_policies.is_empty() && scope.workload_id.is_empty() {
             return Err(RuntimeError::InvalidInput);
         }
-        validate_selection(&configuration, &generation)?;
         configuration
             .deployment_policies
             .into_iter()
@@ -154,37 +158,9 @@ impl ValidatedDeploymentPolicy {
             || definition.webauthn_required
             || actor.approval.is_some()
             || actor.webauthn.is_some()
-            || definition
-                .required_roles
-                .iter()
-                .any(|role| !actor.roles.contains(role))
+            || super::deployment_eligibility(&self.publication, &self.rpc_policies, &actor.roles)
+                != super::DeploymentEligibility::Eligible
         {
-            return Err(RuntimeError::Denied);
-        }
-        let mut matched = false;
-        for policy in &self.rpc_policies {
-            if policy.participant_id != actor.participant_id
-                || policy.privacy_domain_id != actor.privacy_domain_id
-            {
-                return Err(RuntimeError::Denied);
-            }
-            for rule in policy
-                .rules
-                .iter()
-                .filter(|rule| rule.method == request.method)
-            {
-                matched = true;
-                if rule.effect != crate::rpc_policy::RpcEffect::Allow
-                    || rule
-                        .required_roles
-                        .iter()
-                        .any(|role| !actor.roles.contains(role))
-                {
-                    return Err(RuntimeError::Denied);
-                }
-            }
-        }
-        if !matched {
             return Err(RuntimeError::Denied);
         }
         Ok(())

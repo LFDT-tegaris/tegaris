@@ -1,0 +1,91 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:openpc:jsonrpc:ptv-signed-submission:v1",
+  "title": "PTV signed submission request V1",
+  "description": "External proxy request only. Authentication binds the complete request; eligibility is resolved from current scoped Identity and active policy. The provider receives only the signed transaction. Omitted/empty privateFor means sender only. Destinations do not grant visibility.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["jsonrpc", "id", "method", "params"],
+  "properties": {
+    "jsonrpc": {
+      "const": "2.0"
+    },
+    "id": {
+      "oneOf": [
+        {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      ]
+    },
+    "method": {
+      "const": "eth_sendRawTransaction"
+    },
+    "params": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 2,
+      "items": false,
+      "prefixItems": [
+        {
+          "type": "string",
+          "pattern": "^0x(?:[0-9a-f]{2})+$"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["privateFor"],
+          "properties": {
+            "privateFor": {
+              "type": "array",
+              "maxItems": 256,
+              "items": {
+                "$ref": "#/$defs/Subject"
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "$defs": {
+    "Subject": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "identitySubjectId"],
+          "properties": {
+            "kind": {
+              "const": "HUMAN"
+            },
+            "identitySubjectId": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "workloadId"],
+          "properties": {
+            "kind": {
+              "const": "WORKLOAD"
+            },
+            "workloadId": {
+              "type": "string",
+              "pattern": "^urn:openpc:workload:[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

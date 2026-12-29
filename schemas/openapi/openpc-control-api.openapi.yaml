@@ -24569,6 +24569,64 @@ paths:
         OpenPC-API-Version: '1'
         requestPathPrefix: /api/v1
       x-openpc-versioning: OpenPC-API-Version must equal 1; additive v1 evolution cannot change truth, authority, requiredness, or enum closure.
+  /api/v1/release-bundles/{releaseBundleId}/lifecycle:
+    get:
+      operationId: getReleaseLifecycleReferences
+      summary: Read authorized lifecycle links for one release
+      description: >-
+        Uses the stored approval relationship and the latest activation attempt
+        ordered by createdAt then ID. Each linked reference requires its own
+        current resource read authority. Null means no readable reference, not
+        proof that a stage has not started. An older readable or successful
+        activation never substitutes for an inaccessible or failed latest attempt.
+        Read each linked owner record for its actual current status.
+      tags:
+      - Policies
+      security:
+      - bffSession: []
+      x-openpc-action-intent: ACT-RELEASE_BUNDLES_READ_RESOURCE-V1
+      parameters:
+      - $ref: '#/components/parameters/RequestId'
+      - $ref: '#/components/parameters/CorrelationId'
+      - $ref: '#/components/parameters/ApiVersion'
+      - $ref: '#/components/parameters/ParticipantContext'
+      - in: path
+        name: releaseBundleId
+        required: true
+        schema:
+          $ref: ../json/shared-primitives.schema.json#/$defs/OpenPcUrn
+      responses:
+        '200':
+          description: Exact authorized references; response is not cacheable.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [releaseBundleId, approvalRequestId, latestActivationOccurrenceId]
+                properties:
+                  releaseBundleId:
+                    $ref: ../json/shared-primitives.schema.json#/$defs/OpenPcUrn
+                  approvalRequestId:
+                    oneOf:
+                    - $ref: ../json/shared-primitives.schema.json#/$defs/OpenPcUrn
+                    - type: 'null'
+                  latestActivationOccurrenceId:
+                    oneOf:
+                    - $ref: ../json/shared-primitives.schema.json#/$defs/OpenPcUrn
+                    - type: 'null'
+        '400':
+          $ref: '#/components/responses/Problem400'
+        '401':
+          $ref: '#/components/responses/Problem401'
+        '403':
+          $ref: '#/components/responses/Problem403'
+        '404':
+          $ref: '#/components/responses/Problem404'
+        '500':
+          $ref: '#/components/responses/Problem500'
+        '503':
+          $ref: '#/components/responses/Problem503'
   /api/v1/release-bundles/{releaseBundleId}:
     get:
       operationId: getReleaseBundle
@@ -118958,6 +119016,933 @@ paths:
           - SU-REQ-7b24a471c21752f35de07e43
           - SU-REQ-e937614f82bcbc95ad364569
           - SU-REQ-618a8a5ce6867a0cf8964fd9
+  /api/v1/contract-runtime-bindings:
+    {
+      "get": {
+        "operationId": "listContractRuntimeBindings",
+        "description": "Authorized bound-contract catalogue. Address search uses filter=contractAddress:prefix:<address>; chainId/state, logicalContractId and abiArtifactId are registered filters. Counts/cursors are scoped, never RPC authority.",
+        "tags": [
+          "Policies"
+        ],
+        "security": [
+          {
+            "bffSession": []
+          }
+        ],
+        "x-openpc-action-intent": "ACT-CONTRACT_RUNTIME_BINDINGS_READ_COLLECTION-V1",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RequestId"
+          },
+          {
+            "$ref": "#/components/parameters/CorrelationId"
+          },
+          {
+            "$ref": "#/components/parameters/ApiVersion"
+          },
+          {
+            "$ref": "#/components/parameters/ParticipantContext"
+          },
+          {
+            "$ref": "#/components/parameters/PrivacyDomainContext"
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 2048,
+              "pattern": "^pc2\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$"
+            }
+          },
+          {
+            "in": "query",
+            "name": "filter",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,63}:(?:eq|ne|prefix):[^\\r\\n]{1,256}$"
+            }
+          },
+          {
+            "in": "query",
+            "name": "sort",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^-?[A-Za-z][A-Za-z0-9_.-]{0,63}$"
+            }
+          },
+          {
+            "in": "query",
+            "name": "chainId",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]{0,19}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Authorized owner result. Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../json/control-api.schema.json#/$defs/RuntimeBindingCataloguePage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem409"
+          },
+          "500": {
+            "description": "Unexpected owner failure.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "../json/problem.schema.json"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem503"
+          }
+        }
+      }
+    }
+  /api/v1/contract-runtime-bindings/{runtimeBindingId}:
+    {
+      "get": {
+        "operationId": "getContractRuntimeBinding",
+        "description": "Read the exact authorized contract binding; existence grants no chain access.",
+        "tags": [
+          "Policies"
+        ],
+        "security": [
+          {
+            "bffSession": []
+          }
+        ],
+        "x-openpc-action-intent": "ACT-CONTRACT_RUNTIME_BINDINGS_READ_RESOURCE-V1",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RequestId"
+          },
+          {
+            "$ref": "#/components/parameters/CorrelationId"
+          },
+          {
+            "$ref": "#/components/parameters/ApiVersion"
+          },
+          {
+            "$ref": "#/components/parameters/ParticipantContext"
+          },
+          {
+            "$ref": "#/components/parameters/PrivacyDomainContext"
+          },
+          {
+            "in": "path",
+            "name": "runtimeBindingId",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^urn:openpc:resource:[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Authorized owner result. Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../json/control-api.schema.json#/$defs/RuntimeBindingRead"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem409"
+          },
+          "500": {
+            "description": "Unexpected owner failure.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "../json/problem.schema.json"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem503"
+          }
+        }
+      }
+    }
+  /api/v1/contract-runtime-bindings/{runtimeBindingId}/events:
+    {
+      "get": {
+        "operationId": "getContractBindingEvents",
+        "description": "Bounded events derived from the exact admitted ABI/revision; unsupported layouts are explicit.",
+        "tags": [
+          "Policies"
+        ],
+        "security": [
+          {
+            "bffSession": []
+          }
+        ],
+        "x-openpc-action-intent": "ACT-CONTRACT_RUNTIME_BINDINGS_READ_RESOURCE-V1",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RequestId"
+          },
+          {
+            "$ref": "#/components/parameters/CorrelationId"
+          },
+          {
+            "$ref": "#/components/parameters/ApiVersion"
+          },
+          {
+            "$ref": "#/components/parameters/ParticipantContext"
+          },
+          {
+            "$ref": "#/components/parameters/PrivacyDomainContext"
+          },
+          {
+            "in": "path",
+            "name": "runtimeBindingId",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^urn:openpc:resource:[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Authorized owner result. Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../json/control-api.schema.json#/$defs/BindingEventCatalogue"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem409"
+          },
+          "500": {
+            "description": "Unexpected owner failure.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "../json/problem.schema.json"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem503"
+          }
+        }
+      }
+    }
+  /api/v1/policy-versions/event-authoring-bases:
+    {
+      "get": {
+        "operationId": "listEventAuthoringBases",
+        "description": "Authorized stored active composition sources. ACTIVE does not establish current native serving.",
+        "tags": [
+          "Policies"
+        ],
+        "security": [
+          {
+            "bffSession": []
+          }
+        ],
+        "x-openpc-action-intent": "ACT-POLICY_VERSIONS_READ_COLLECTION-V1",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RequestId"
+          },
+          {
+            "$ref": "#/components/parameters/CorrelationId"
+          },
+          {
+            "$ref": "#/components/parameters/ApiVersion"
+          },
+          {
+            "$ref": "#/components/parameters/ParticipantContext"
+          },
+          {
+            "$ref": "#/components/parameters/PrivacyDomainContext"
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 25,
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2048
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Authorized owner result. Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../json/control-api.schema.json#/$defs/EventAuthoringBasePage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem409"
+          },
+          "500": {
+            "description": "Unexpected owner failure.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "../json/problem.schema.json"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem503"
+          }
+        }
+      }
+    }
+  /api/v1/policy-versions/{policyVersionId}/event-authoring:
+    {
+      "get": {
+        "operationId": "getEventPolicyAuthoring",
+        "description": "Omit representation for the historical read shape. EVENT_LIFECYCLE_V1 explicitly represents withdrawal, zero events, pinned selectors and separate metadata availability; independently requires binding read authority.",
+        "tags": [
+          "Policies"
+        ],
+        "security": [
+          {
+            "bffSession": []
+          }
+        ],
+        "x-openpc-action-intent": "ACT-POLICY_VERSIONS_READ_RESOURCE-V1",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RequestId"
+          },
+          {
+            "$ref": "#/components/parameters/CorrelationId"
+          },
+          {
+            "$ref": "#/components/parameters/ApiVersion"
+          },
+          {
+            "$ref": "#/components/parameters/ParticipantContext"
+          },
+          {
+            "$ref": "#/components/parameters/PrivacyDomainContext"
+          },
+          {
+            "in": "path",
+            "name": "policyVersionId",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^urn:openpc:policy-version:[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          },
+          {
+            "in": "query",
+            "name": "representation",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "const": "EVENT_LIFECYCLE_V1"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Authorized owner result. Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../json/control-api.schema.json#/$defs/EventPolicyReadResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem409"
+          },
+          "500": {
+            "description": "Unexpected owner failure.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "../json/problem.schema.json"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem503"
+          }
+        }
+      }
+    }
+  /api/v1/policy-human-simulation-authorities:
+    {
+      "get": {
+        "operationId": "listHumanSimulationAuthorities",
+        "description": "Prospective independent human/assignment choices. Event discovery requires Participant collection and per-identity/role/assignment read authority; it requires no wallet or RPC lease. Legacy call/write discovery retains its module-read gate. Results never grant runtime authority.",
+        "tags": [
+          "Policies"
+        ],
+        "security": [
+          {
+            "bffSession": []
+          }
+        ],
+        "x-openpc-action-intents-by-query-method": {
+          "eth_getLogs": "ACT-PARTICIPANTS_READ_COLLECTION-V1",
+          "eth_call": "ACT-MODULES_READ_COLLECTION-V1",
+          "eth_sendRawTransaction": "ACT-MODULES_READ_COLLECTION-V1"
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RequestId"
+          },
+          {
+            "$ref": "#/components/parameters/CorrelationId"
+          },
+          {
+            "$ref": "#/components/parameters/ApiVersion"
+          },
+          {
+            "$ref": "#/components/parameters/ParticipantContext"
+          },
+          {
+            "$ref": "#/components/parameters/PrivacyDomainContext"
+          },
+          {
+            "in": "query",
+            "name": "method",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "eth_call",
+                "eth_sendRawTransaction",
+                "eth_getLogs"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "search",
+            "required": false,
+            "schema": {
+              "default": "",
+              "type": "string",
+              "maxLength": 160
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2048
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 25,
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Authorized owner result. Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../json/control-api.schema.json#/$defs/HumanSimulationPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem409"
+          },
+          "500": {
+            "description": "Unexpected owner failure.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "../json/problem.schema.json"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem503"
+          }
+        }
+      }
+    }
+  /api/v1/abi-artifacts:
+    {
+      "get": {
+        "operationId": "findReusableAbiArtifact",
+        "description": "Bounded ABI inventory with optional exact canonical digest lookup: filter=abiDigest:eq:sha256:<digest>. Only independently authorized artifacts are returned; registration and runtime access remain separate.",
+        "tags": [
+          "Policies"
+        ],
+        "security": [
+          {
+            "bffSession": []
+          }
+        ],
+        "x-openpc-action-intent": "ACT-ABI_ARTIFACTS_READ_COLLECTION-V1",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RequestId"
+          },
+          {
+            "$ref": "#/components/parameters/CorrelationId"
+          },
+          {
+            "$ref": "#/components/parameters/ApiVersion"
+          },
+          {
+            "$ref": "#/components/parameters/ParticipantContext"
+          },
+          {
+            "$ref": "#/components/parameters/PrivacyDomainContext"
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 2048,
+              "pattern": "^pc2\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$"
+            }
+          },
+          {
+            "in": "query",
+            "name": "filter",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,63}:(?:eq|ne|prefix):[^\\r\\n]{1,256}$"
+            }
+          },
+          {
+            "in": "query",
+            "name": "sort",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^-?[A-Za-z][A-Za-z0-9_.-]{0,63}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Authorized owner result. Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../json/control-api.schema.json#/$defs/AbiArtifactCataloguePage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem409"
+          },
+          "500": {
+            "description": "Unexpected owner failure.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "../json/problem.schema.json"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem503"
+          }
+        }
+      }
+    }
+  /api/v1/logical-contract-assets:
+    {
+      "get": {
+        "operationId": "listLogicalContractAssets",
+        "description": "Bounded authorized logical-contract inventory, including unbound assets. Filters: displayName and logicalName. Collection admission and per-resource disclosure remain required.",
+        "tags": [
+          "Policies"
+        ],
+        "security": [
+          {
+            "bffSession": []
+          }
+        ],
+        "x-openpc-action-intent": "ACT-LOGICAL_CONTRACT_ASSETS_READ_COLLECTION-V1",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RequestId"
+          },
+          {
+            "$ref": "#/components/parameters/CorrelationId"
+          },
+          {
+            "$ref": "#/components/parameters/ApiVersion"
+          },
+          {
+            "$ref": "#/components/parameters/ParticipantContext"
+          },
+          {
+            "$ref": "#/components/parameters/PrivacyDomainContext"
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 2048,
+              "pattern": "^pc2\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$"
+            }
+          },
+          {
+            "in": "query",
+            "name": "filter",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,63}:(?:eq|ne|prefix):[^\\r\\n]{1,256}$"
+            }
+          },
+          {
+            "in": "query",
+            "name": "sort",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^-?[A-Za-z][A-Za-z0-9_.-]{0,63}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Authorized owner result. Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../json/control-api.schema.json#/$defs/LogicalContractCataloguePage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem409"
+          },
+          "500": {
+            "description": "Unexpected owner failure.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "../json/problem.schema.json"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem503"
+          }
+        }
+      }
+    }
+  /api/v1/contract-method-policies:
+    {
+      "get": {
+        "operationId": "listContractMethodPolicies",
+        "description": "Bounded authorized method permission inventory. Filters: runtimeBindingId, canonicalSignature and state. Registration does not establish live serving.",
+        "tags": [
+          "Policies"
+        ],
+        "security": [
+          {
+            "bffSession": []
+          }
+        ],
+        "x-openpc-action-intent": "ACT-CONTRACT_METHOD_POLICIES_READ_COLLECTION-V1",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RequestId"
+          },
+          {
+            "$ref": "#/components/parameters/CorrelationId"
+          },
+          {
+            "$ref": "#/components/parameters/ApiVersion"
+          },
+          {
+            "$ref": "#/components/parameters/ParticipantContext"
+          },
+          {
+            "$ref": "#/components/parameters/PrivacyDomainContext"
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 2048,
+              "pattern": "^pc2\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$"
+            }
+          },
+          {
+            "in": "query",
+            "name": "filter",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,63}:(?:eq|ne|prefix):[^\\r\\n]{1,256}$"
+            }
+          },
+          {
+            "in": "query",
+            "name": "sort",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^-?[A-Za-z][A-Za-z0-9_.-]{0,63}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Authorized owner result. Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "../json/control-api.schema.json#/$defs/ContractMethodCataloguePage"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Problem400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Problem401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Problem403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Problem404"
+          },
+          "409": {
+            "$ref": "#/components/responses/Problem409"
+          },
+          "500": {
+            "description": "Unexpected owner failure.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "../json/problem.schema.json"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Problem503"
+          }
+        }
+      }
+    }
 servers:
 - description: Same-origin BFF endpoint
   url: /

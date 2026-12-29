@@ -3,7 +3,7 @@ import { evidenceProvenanceView } from '../../../../../../services/control-api/s
 import {
   evidenceOperationQuery,
   projectEvidenceOperation,
-} from '../../../../lib/evidence-operation-correlation';
+} from '../../../../lib/workbench-shared/lib/evidence-operation-correlation';
 import {
   authenticated,
   hasJsonContentType,
@@ -17,8 +17,8 @@ const timeoutMs = 15000;
 const provenanceBytes = 256 * 1024;
 const operationBytes = 16 * 1024;
 function actorKey(session: IdentitySession) {
-  // Identical to the existing Evidence Workbench binding, so its current view
-  // can supply the selector without another bootstrap or private authority.
+  // Match the Evidence Workbench binding so the view can reuse its selector.
+  // The selector conveys no authority.
   return digest({
     participantId: session.participantId,
     privacyDomainId: session.privacyDomainId,

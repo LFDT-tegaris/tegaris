@@ -1,0 +1,25 @@
+{
+  "name": "pc.identity.participant-administration-root",
+  "typeName": "ParticipantAdministrationRootV2",
+  "ownerLane": "LANE-IDENTITY",
+  "version": 2,
+  "schemaVersion": "2.0.0",
+  "schemaId": 22508,
+  "purpose": "pc.identity.participant-administration-root.v2",
+  "purposeCode": 1010,
+  "fields": [
+    "rootId",
+    "participantId",
+    "privacyDomainId",
+    "mandateId",
+    "candidateDigest",
+    "foundationPolicyDigest",
+    "provisioningPolicyDigest",
+    "platformContextId",
+    "platformAuthorityEpoch",
+    "confirmationDigests",
+    "scope",
+    "administratorClass",
+    "administrationModel"
+  ]
+}

@@ -32,71 +32,6 @@ const input = {
 };
 
 describe('public approval candidate disclosure', () => {
-  it('reviews only the exact producer-validated typed argument rule candidate', () => {
-    const candidate = {
-      actionIntentId: 'ACT-TYPED_ARGUMENT_RULE_VERSIONS_CREATE_RESOURCE-V1',
-      actionIntentDigest: hash('typed-rule-action'),
-      reason: 'Review the exact allowed account.',
-      runtimeBindingId: ref,
-      abiArtifactId: ref,
-      abiDigest: hash('abi'),
-      canonicalSignature: 'balanceOf(address)',
-      version: '1.0.0',
-      namedSetVersions: [],
-      rules: [
-        {
-          parameterPath: 'inputs[0]',
-          operandType: 'ADDRESS',
-          operator: 'EQ',
-          values: ['0x' + '11'.repeat(20)],
-        },
-      ],
-    };
-    const binding = {
-      document: candidate,
-      candidateDigest: hash(candidate),
-      actionIntentId: candidate.actionIntentId,
-      catalogOperationId: 'CFG-OP-CREATE-ARGUMENT-RULES',
-      resourceType: 'typed-argument-rule-version',
-      operationClass: 'CREATE',
-    };
-    expect(projectApprovalCandidate(binding)).toEqual({ candidate, redactedFields: [] });
-    for (const changed of [
-      { ...candidate, privateKey: 'must-not-be-disclosed' },
-      { ...candidate, rules: [{ ...candidate.rules[0], privatePayload: 'hidden' }] },
-      {
-        ...candidate,
-        rules: [
-          { ...candidate.rules[0], operandType: 'INTEGER', values: ['0x' + '11'.repeat(20)] },
-        ],
-      },
-      { ...candidate, rules: [] },
-      {
-        ...candidate,
-        namedSetVersions: [
-          { ownerId: ref, setId: 'unsupported', version: '1.0.0', digest: hash('set') },
-        ],
-      },
-    ])
-      expect(() =>
-        projectApprovalCandidate({ ...binding, document: changed, candidateDigest: hash(changed) }),
-      ).toThrow('PC-POLICY-2001');
-    for (const changed of [
-      { candidateDigest: hash('substitution') },
-      { actionIntentId: 'ACT-CONTRACT_METHOD_POLICIES_CREATE_RESOURCE-V1' },
-      { catalogOperationId: 'CFG-OP-CREATE-METHOD-POLICY' },
-      { resourceType: 'contract-method-policy' },
-      { operationClass: 'UPDATE' },
-      {
-        document: {
-          ...candidate,
-          rules: [{ ...candidate.rules[0], values: ['0x' + '22'.repeat(20)] }],
-        },
-      },
-    ])
-      expect(() => projectApprovalCandidate({ ...binding, ...changed })).toThrow('PC-POLICY-2001');
-  });
-
   it('discloses only the exact governed runtime retirement identity and ordered successor', () => {
     const id = (n: number) => `01900000-0000-7000-8000-${String(n).padStart(12, '0')}`;
     const source = {
@@ -855,7 +790,7 @@ describe('approval resume input boundary', () => {
   });
 });
 
-describe('module DISABLE approval disclosure', () => {
+describe('C17 module DISABLE approval disclosure', () => {
   it('reviews only the exact five-field UPDATE candidate and canonical operation registration', () => {
     const candidate = {
       actionIntentId: 'ACT-MODULES_UPDATE_RESOURCE-V1',

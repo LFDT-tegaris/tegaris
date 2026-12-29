@@ -9,6 +9,17 @@ export const moduleRegistrationOperation = Object.freeze({
   aggregateType: 'module-registration',
 } as const);
 
+/** Exact cohort replacement; registered by the owning route only once supported. */
+export const moduleSuccessorOperation = Object.freeze({
+  catalogOperationId: 'MOD-OP-UPGRADE',
+  actionIntentId: 'ACT-MODULES_UPDATE_RESOURCE-V1',
+  resourceType: 'modules',
+  operationClass: 'UPDATE',
+  makerCheckerRequired: true,
+  stepUpRequired: true,
+  aggregateType: 'module-registration',
+} as const);
+
 /** Frozen install/activate actions use singular module; PATCH uses plural modules. */
 export const moduleLifecycleOperations = (
   [
@@ -30,6 +41,7 @@ export const moduleLifecycleOperations = (
       resourceType: 'modules',
       operationClass: 'UPDATE',
     },
+    moduleSuccessorOperation,
   ] as const
 ).map((operation) =>
   Object.freeze({

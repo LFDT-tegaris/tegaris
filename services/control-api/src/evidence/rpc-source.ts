@@ -3,6 +3,7 @@ import {
   rpcTransitionProjection,
   type RpcProvenance,
 } from './rpc-provenance-contract.js';
+import { readRpcActivationCustody, rpcActivationProjection } from './rpc-activation.js';
 import { spawnSync } from 'node:child_process';
 import { isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -23,6 +24,7 @@ export const rpcEvidenceSource = z.strictObject({
   keyFile: absolute,
   activationPublicKeyFile: absolute,
   activationSignerId: reference,
+  fleetPublicKeyFile: absolute.optional(),
 });
 export type RpcEvidenceSource = z.infer<typeof rpcEvidenceSource>;
 export const RPC_EVIDENCE_FORMAT = 'OPENPC_RPC_DECISION_TRANSITION_V1';
@@ -133,9 +135,12 @@ function core<T>(command: string, value: unknown, schema: z.ZodType<T>): T {
     fileURLToPath(new URL('../../../../target/debug/runtime_evidence_reader', import.meta.url));
   let result;
   try {
+    const input = JSON.stringify({ command, value });
+    const maximumInputBytes = command === 'VerifyRefresh' ? 5 * 1024 * 1024 : 2 * 1024 * 1024;
+    if (Buffer.byteLength(input) > maximumInputBytes) throw new EvidenceCustodyError('INVALID');
     result = spawnSync(executable, [], {
       encoding: 'utf8',
-      input: JSON.stringify({ command, value }),
+      input,
       timeout: 10000,
       maxBuffer: maximumReaderOutput,
       windowsHide: true,
@@ -203,56 +208,89 @@ export async function readRpcEvidenceBatch(
   );
   if (records.length === 0) return [];
   const capsules = [...new Set(records.map((record) => `sha256:${record.capsule_digest}`))];
-  const activated = await client.query<{
-    capsule_digest: string;
-    signed_bytes: string;
-    operationId: string;
-    attemptId: string;
-    configurationWorkId: string;
-    generationId: string;
-    generationDigest: string;
-  }>(
-    `select observation.capsule_digest,observation.activation_receipt->>'activationReceiptCoseHex' signed_bytes,
-      observation.operation_id::text as "operationId",observation.execution_attempt_id::text as "attemptId",
-      observation.configuration_work_id::text as "configurationWorkId",
-      observation.runtime_configuration_generation_id::text as "generationId",observation.generation_digest as "generationDigest"
-     from control.runtime_activation_observation observation
-     join control.configuration_work work on work.configuration_work_id=observation.configuration_work_id
-      and work.participant_id=observation.participant_id and work.privacy_domain_id=observation.privacy_domain_id
-      and work.runtime_target_id=observation.runtime_target_id
-      and work.runtime_configuration_generation_id=observation.runtime_configuration_generation_id
-      and work.operation_id=observation.operation_id and work.execution_attempt_id=observation.execution_attempt_id
-      and work.generation_digest=observation.generation_digest and work.state='COMPLETED'
-     where observation.participant_id=$1 and observation.privacy_domain_id=$2
-      and observation.runtime_target_id=$3 and observation.capsule_digest=any($4::text[])
-     order by observation.capsule_digest`,
-    [scope.participantId, scope.privacyDomainId, source.targetRuntimeId, capsules],
-  );
-  if (
-    activated.rows.length !== capsules.length ||
-    new Set(activated.rows.map((row) => row.capsule_digest)).size !== capsules.length
-  )
-    throw new EvidenceCustodyError('INTEGRITY');
-  const verification = core(
-    'VerifyActivations',
-    {
-      target_runtime_id: source.targetRuntimeId,
-      signer_id: source.activationSignerId,
-      public_key_file: source.activationPublicKeyFile,
-      receipts: Object.fromEntries(
-        activated.rows.map((row) => [row.capsule_digest.slice(7), row.signed_bytes]),
-      ),
-      records: records.map((record) => ({
-        capsule_digest: record.capsule_digest,
-        reserved_at_ns: record.reserved_at_ns,
-      })),
-    },
-    z.strictObject({
-      verified: z.literal(true),
-      authority: z.literal('NONE'),
-      verificationKeyDigest: digest,
-    }),
-  );
+  const activated = await readRpcActivationCustody(client, scope, source.targetRuntimeId, capsules);
+  const verified = new Map<
+    string,
+    { verificationKeyDigest: string; fleetVerificationKeyDigest?: string }
+  >();
+  const nativeVerification = z.strictObject({
+    verified: z.literal(true),
+    authority: z.literal('NONE'),
+    verificationKeyDigest: digest,
+  });
+  const originals = activated;
+  if (originals.length) {
+    const verification = core(
+      'VerifyActivations',
+      {
+        target_runtime_id: source.targetRuntimeId,
+        signer_id: source.activationSignerId,
+        public_key_file: source.activationPublicKeyFile,
+        receipts: Object.fromEntries(
+          originals.map((row) => [
+            (row.base_capsule_digest ?? row.capsule_digest).slice(7),
+            row.signed_bytes,
+          ]),
+        ),
+        records: records
+          .filter((record) =>
+            originals.some((row) => row.capsule_digest === `sha256:${record.capsule_digest}`),
+          )
+          .map((record) => {
+            const owner = activated.find(
+              (row) => row.capsule_digest === `sha256:${record.capsule_digest}`,
+            )!;
+            return {
+              capsule_digest: (owner.base_capsule_digest ?? owner.capsule_digest).slice(7),
+              reserved_at_ns: record.reserved_at_ns,
+            };
+          }),
+      },
+      nativeVerification,
+    );
+    for (const row of originals) verified.set(row.capsule_digest, verification);
+  }
+  for (const row of activated.filter((row) => row.refresh_id !== null)) {
+    if (
+      !source.fleetPublicKeyFile ||
+      !row.signed_capsule ||
+      !row.activation_token ||
+      !row.lineage_cbor ||
+      !row.refresh_receipt ||
+      !row.base_capsule_digest ||
+      !row.generation ||
+      !row.predecessor_digest ||
+      !row.xds_version_digest
+    )
+      throw new EvidenceCustodyError('INTEGRITY');
+    const verification = core(
+      'VerifyRefresh',
+      {
+        target_runtime_id: source.targetRuntimeId,
+        signer_id: source.activationSignerId,
+        public_key_file: source.activationPublicKeyFile,
+        fleet_public_key_file: source.fleetPublicKeyFile,
+        capsule_digest: row.capsule_digest.slice(7),
+        base_capsule_digest: row.base_capsule_digest.slice(7),
+        refresh_id: row.refresh_id,
+        generation: row.generation,
+        predecessor_digest: row.predecessor_digest.slice(7),
+        xds_version_digest: row.xds_version_digest.slice(7),
+        signed_capsule: row.signed_capsule.toString('hex'),
+        activation_token: row.activation_token.toString('hex'),
+        activation_receipt: row.refresh_receipt.toString('hex'),
+        lineage_cbor: row.lineage_cbor.toString('hex'),
+        records: records
+          .filter((record) => `sha256:${record.capsule_digest}` === row.capsule_digest)
+          .map((record) => ({
+            capsule_digest: record.capsule_digest,
+            reserved_at_ns: record.reserved_at_ns,
+          })),
+      },
+      nativeVerification.extend({ fleetVerificationKeyDigest: digest }),
+    );
+    verified.set(row.capsule_digest, verification);
+  }
   return records.map((record, index) => {
     const bytes = Buffer.from(record.source_bytes);
     if (
@@ -262,20 +300,15 @@ export async function readRpcEvidenceBatch(
       throw new EvidenceCustodyError('INTEGRITY');
     const occurred = BigInt(record.occurred_at_ns);
     const occurredAt = `${new Date(Number(occurred / 1000000n)).toISOString().slice(0, 19)}.${String((occurred % 1000000000n) / 1000n).padStart(6, '0')}Z`;
-    const activation = activated.rows.find(
+    const activation = activated.find(
       (row) => row.capsule_digest === `sha256:${record.capsule_digest}`,
     )!;
-    const {
-      signed_bytes,
-      operationId,
-      attemptId,
-      configurationWorkId,
-      generationId,
-      generationDigest,
-    } = activation;
-    const binding = { operationId, attemptId, configurationWorkId, generationId, generationDigest };
-    if (!/^[0-9a-f]+$/u.test(signed_bytes) || signed_bytes.length % 2 !== 0)
-      throw new EvidenceCustodyError('INTEGRITY');
+    const verification = verified.get(activation.capsule_digest)!;
+    const binding = {
+      ...rpcActivationProjection(activation),
+      signerId: source.activationSignerId,
+      verificationKeyDigest: `sha256:${verification.verificationKeyDigest}`,
+    };
     const provenance = rpcProvenance.parse({
       integrity: 'AEAD_CHAIN_VERIFIED_AT_CUSTODY',
       activationIntegrity: 'ACTIVATION_COSE_VERIFIED_AT_CUSTODY',
@@ -292,12 +325,7 @@ export async function readRpcEvidenceBatch(
       reservedAtNs: record.reserved_at_ns,
       occurredAtNs: record.occurred_at_ns,
       transition: record.provenance,
-      activation: {
-        ...binding,
-        receiptDigest: sha256(Buffer.from(signed_bytes, 'hex')),
-        signerId: source.activationSignerId,
-        verificationKeyDigest: `sha256:${verification.verificationKeyDigest}`,
-      },
+      activation: binding,
     });
     return {
       provenance,

@@ -33,6 +33,18 @@ fn hex(d: [u8; 32]) -> RuntimeResult<Digest> {
     Digest::parse(d.iter().map(|v| format!("{v:02x}")).collect::<String>())
 }
 impl IdentityArtifactAdmission {
+    pub(crate) fn wallet_peer(
+        &self,
+        headers: &[(String, Vec<u8>)],
+        now_ms: u64,
+    ) -> RuntimeResult<crate::request_peer::HumanRequestPeer> {
+        crate::request_peer::HumanRequestPeer::verify(
+            headers,
+            &self.verifier,
+            &self.context,
+            now_ms,
+        )
+    }
     pub fn new(
         verifier: IdentityAssertionVerifier,
         context: RuntimeIdentityContext,
@@ -75,10 +87,10 @@ impl IdentityArtifactAdmission {
             return Err(RuntimeError::BudgetExhausted);
         }
         let component = |schema| -> RuntimeResult<&ArtifactComponent> {
-            let mut matches = capsule
-                .artifact_components
-                .iter()
-                .filter(|c| c.schema_id == schema);
+            let mut matches = capsule.artifact_components.iter().filter(|c| {
+                c.schema_id == schema
+                    && (schema != 3010 || c.component_id == "openpc.identity.runtime-profile")
+            });
             let c = matches.next().ok_or_else(|| {
                 eprintln!("{{\"boundary\":\"runtime_identity_admission\",\"stage\":\"component_missing\",\"schema\":{schema}}}");
                 RuntimeError::InvalidInput
@@ -112,13 +124,38 @@ impl IdentityArtifactAdmission {
                 eprintln!("{{\"boundary\":\"runtime_identity_admission\",\"stage\":\"component_cose\",\"schema\":{},\"reason\":\"{:?}\"}}", c.schema_id, error);
             })
         };
-        let profile = self.verifier.verify_runtime_authority_profile(
-            &evidence(profile_component)?,
-            &array(&self.profile_digest)?,
+        let profile_components = capsule
+            .artifact_components
+            .iter()
+            .filter(|component| component.schema_id == 3010)
+            .collect::<Vec<_>>();
+        if profile_components.is_empty()
+            || profile_components.len() > 2
+            || profile_components.iter().any(|component| {
+                !component.required
+                    || component.schema_version != 2
+                    || !matches!(
+                        component.component_id.as_str(),
+                        "openpc.identity.runtime-profile" | "openpc.identity.human-runtime-profile"
+                    )
+            })
+        {
+            return Err(RuntimeError::InvalidInput);
+        }
+        let profile_evidence = profile_components
+            .iter()
+            .map(|component| evidence(component))
+            .collect::<RuntimeResult<Vec<_>>>()?;
+        let workload_profile_digest = array(&self.profile_digest)?;
+        let (profiles, registry_digest) = self.verifier.verify_r1_runtime_profiles(
+            &profile_evidence,
+            &workload_profile_digest,
             &self.signer_id,
-        ).inspect_err(|error| {
-            eprintln!("{{\"boundary\":\"runtime_identity_admission\",\"stage\":\"profile_verification\",\"reason\":\"{:?}\"}}", error);
-        })?;
+        )?;
+        let profile = profiles
+            .iter()
+            .find(|profile| profile.profile_semantic_digest() == &workload_profile_digest)
+            .ok_or(RuntimeError::InvalidAuthorization)?;
         let manifest = evidence(manifest_component)?;
         let value = crate::cose::decode(&manifest.payload_cbor, 262_144).inspect_err(|error| {
             eprintln!("{{\"boundary\":\"runtime_identity_admission\",\"stage\":\"manifest_cbor\",\"reason\":\"{:?}\"}}", error);
@@ -156,6 +193,11 @@ impl IdentityArtifactAdmission {
             manifest_component.content_digest.clone(),
             profile_component.content_digest.clone(),
         ]);
+        closure.extend(
+            profile_components
+                .iter()
+                .map(|component| component.content_digest.clone()),
+        );
         let mut shards = Vec::new();
         for expected in ordered {
             let (key, bytes) = shards_by_semantic
@@ -176,9 +218,9 @@ impl IdentityArtifactAdmission {
             &IdentitySnapshotTrust {
                 manifest_digest: array(&capsule.identity_snapshot_manifest_digest)?,
                 target_scope_digest: self.context.target_scope_digest(),
-                release_profile_registry_digest: array(&self.profile_digest)?,
+                release_profile_registry_digest: registry_digest,
                 signer_id: self.signer_id.clone(),
-                profiles: vec![profile.clone()],
+                profiles: profiles.clone(),
                 maximum_total_bytes: self.maximum_bytes,
             },
             capsule.issued_at_ns,
@@ -192,11 +234,12 @@ impl IdentityArtifactAdmission {
             closure.insert(hex(*actor.role_assignment_set_digest())?);
             closure.insert(hex(*actor.participant_envelope_digest())?);
         }
-        let identities = InstalledWorkloadIdentities::admit(
+        let identities = InstalledWorkloadIdentities::admit_with_profiles(
             snapshot,
             artifacts,
             self.context.clone(),
-            &profile,
+            profile,
+            &profiles,
         ).inspect_err(|error| {
             eprintln!("{{\"boundary\":\"runtime_identity_admission\",\"stage\":\"installed_identities\",\"reason\":\"{:?}\"}}", error);
         })?;

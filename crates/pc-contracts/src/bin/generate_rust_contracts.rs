@@ -68,7 +68,7 @@ fn pointer_key(stem: &str, pointer: &str) -> String {
 
 fn rewrite_references(
     value: &mut Value,
-    source_stem: &str,
+    source_file: &str,
     documents: &BTreeMap<String, Value>,
     extracted: &mut Map<String, Value>,
     active_pointers: &mut BTreeSet<String>,
@@ -76,7 +76,7 @@ fn rewrite_references(
     match value {
         Value::Array(values) => {
             for value in values {
-                rewrite_references(value, source_stem, documents, extracted, active_pointers)?;
+                rewrite_references(value, source_file, documents, extracted, active_pointers)?;
             }
         }
         Value::Object(values) => {
@@ -92,25 +92,32 @@ fn rewrite_references(
             }
             if let Some(Value::String(reference)) = values.get_mut("$ref") {
                 let original = reference.clone();
-                if let Some(definition) = original.strip_prefix("#/$defs/") {
-                    *reference = format!("#/definitions/{source_stem}__{definition}");
-                } else if let Some((file_name, fragment)) = original.split_once('#') {
+                if let Some((file_name, fragment)) = original.split_once('#') {
+                    let file_name = if file_name.is_empty() {
+                        source_file
+                    } else {
+                        file_name
+                    };
                     let target_stem = schema_stem(file_name)?;
-                    if let Some(definition) = fragment.strip_prefix("/$defs/") {
+                    // Only top-level definitions are copied directly into the combined schema.
+                    if let Some(definition) = fragment
+                        .strip_prefix("/$defs/")
+                        .filter(|name| !name.contains('/'))
+                    {
                         *reference = format!("#/definitions/{target_stem}__{definition}");
                     } else if fragment.starts_with('/') {
-                        let document = documents.get(file_name).ok_or_else(|| {
-                            format!("unknown external schema reference: {original}")
-                        })?;
+                        let document = documents
+                            .get(file_name)
+                            .ok_or_else(|| format!("unknown schema reference: {original}"))?;
                         let key = pointer_key(&target_stem, fragment);
                         if !extracted.contains_key(&key) && active_pointers.insert(key.clone()) {
                             let mut target =
                                 document.pointer(fragment).cloned().ok_or_else(|| {
-                                    format!("unresolvable external schema reference: {original}")
+                                    format!("unresolvable schema reference: {original}")
                                 })?;
                             rewrite_references(
                                 &mut target,
-                                &target_stem,
+                                file_name,
                                 documents,
                                 extracted,
                                 active_pointers,
@@ -123,7 +130,7 @@ fn rewrite_references(
                 }
             }
             for value in values.values_mut() {
-                rewrite_references(value, source_stem, documents, extracted, active_pointers)?;
+                rewrite_references(value, source_file, documents, extracted, active_pointers)?;
             }
         }
         _ => {}
@@ -147,7 +154,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let output_root =
         canonical_output_root(&workspace, &approved_temporary_root, &output_root_argument)?;
     if std::env::var_os("PROTOC").is_none() {
-        return Err("PROTOC must point to the pinned protoc 35.1 binary".into());
+        return Err("PROTOC must point to the C17 protoc 35.1 binary".into());
     }
     let proto_root = workspace.join("proto");
     let generated_root = output_root.join("generated");
@@ -215,7 +222,7 @@ pub mod runtime { pub mod v1 { include!(\"openpc.runtime.v1.rs\"); } }\n",
                 let mut definition = source_definition.clone();
                 rewrite_references(
                     &mut definition,
-                    &stem,
+                    file_name,
                     &documents,
                     &mut extracted,
                     &mut active_pointers,

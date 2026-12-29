@@ -28,154 +28,6 @@ import { createVerifiedWebAuthnAssertion } from './trust-adapter.js';
 import { createLocalIdentityRuntimeCryptoAdapter } from './identity-runtime-crypto.js';
 import { createIdentityRuntimeAuthorizationAssertion } from './identity-runtime-authorization.js';
 
-describe('authenticated session heartbeat coalescing', () => {
-  const participantId = '018f0000-0000-7000-8000-000000000101';
-  const sessionId = '018f0000-0000-7000-8000-000000000117';
-  const principalId = '018f0000-0000-7000-8000-000000000111';
-  const token = `${participantId}.${sessionId}`;
-  const now = new Date('2026-10-16T10:00:00Z');
-
-  function fixture(ageMs: number, invalid?: string, idleTimeoutMs = 30 * 60 * 1_000) {
-    const current = {
-      session_id: sessionId,
-      participant_id: participantId,
-      principal_id: principalId,
-      context_mode: 'PARTICIPANT',
-      privacy_domain_id: '018f0000-0000-7000-8000-000000000201',
-      context_epoch: '1',
-      state: 'ACTIVE',
-      opaque_token_digest: createHash('sha256').update(token).digest(),
-      authority_epoch: '2',
-      participant_epoch: '3',
-      delegation_epoch: '4',
-      session_epoch: '5',
-      refresh_family_id: '018f0000-0000-7000-8000-000000000118',
-      issued_at: new Date(now.getTime() - 60_000),
-      last_seen_at: new Date(now.getTime() - ageMs),
-      idle_expires_at: new Date(now.getTime() - ageMs + idleTimeoutMs),
-      absolute_expires_at: new Date(now.getTime() + 60 * 60 * 1_000),
-      idle_timeout_ms: idleTimeoutMs,
-      step_up_verified_at: null,
-    };
-    const authority = {
-      participant_epoch: '3',
-      participant_state: 'ACTIVE',
-      principal_epoch: '2',
-      principal_state: 'ACTIVE',
-      privacy_state: 'ACTIVE',
-      delegation_epoch: '4',
-    };
-    if (invalid === 'revoked') current.state = 'REVOKED';
-    if (invalid === 'wrong token') current.opaque_token_digest = Buffer.alloc(32);
-    if (invalid === 'idle expired') current.idle_expires_at = now;
-    if (invalid === 'absolute expired') current.absolute_expires_at = now;
-    if (invalid === 'near absolute expiry') {
-      current.absolute_expires_at = new Date(now.getTime() + 100);
-      current.idle_expires_at = current.absolute_expires_at;
-    }
-    if (invalid === 'participant epoch') authority.participant_epoch = '9';
-    if (invalid === 'principal epoch') authority.principal_epoch = '9';
-    if (invalid === 'delegation epoch') authority.delegation_epoch = '9';
-    if (invalid === 'participant inactive') authority.participant_state = 'SUSPENDED';
-    if (invalid === 'principal inactive') authority.principal_state = 'SUSPENDED';
-    if (invalid === 'privacy inactive') authority.privacy_state = 'SUSPENDED';
-    if (invalid === 'platform with privacy') current.context_mode = 'PLATFORM';
-    const query = vi.fn(async (sql: string, values: unknown[] = []) => {
-      if (sql.includes('select participant_id from control.participant')) {
-        return { rowCount: 1, rows: [{ participant_id: participantId }] };
-      }
-      if (sql.includes('from control.session')) return { rowCount: 1, rows: [current] };
-      if (sql.includes('from control.participant participant')) {
-        return { rowCount: 1, rows: [authority] };
-      }
-      if (sql.includes('update control.session')) {
-        return {
-          rowCount: 1,
-          rows: [{ ...current, last_seen_at: values[2], idle_expires_at: values[3] }],
-        };
-      }
-      throw new Error('unexpected session query');
-    });
-    const client = { query } as unknown as PoolClient;
-    const repository = new PostgresIdentityRepository({} as Pool, { now: () => now });
-    const scoped = repository as unknown as {
-      scopedTx: (
-        participant: string,
-        action: string,
-        run: (client: PoolClient) => Promise<unknown>,
-      ) => Promise<unknown>;
-    };
-    vi.spyOn(scoped, 'scopedTx').mockImplementation((_participant, _action, run) => run(client));
-    return { repository, query, current };
-  }
-
-  it.each([0, 1, 999])(
-    'returns the stored snapshot without a timestamp write at age %ims',
-    async (age) => {
-      const { repository, query, current } = fixture(age);
-      const snapshot = await repository.sessionSnapshot(token);
-      expect(snapshot).toMatchObject({
-        lastSeenAt: current.last_seen_at,
-        idleExpiresAt: current.idle_expires_at,
-        absoluteExpiresAt: current.absolute_expires_at,
-      });
-      expect(query.mock.calls.map(([sql]) => sql)).toEqual([
-        expect.stringContaining('select participant_id from control.participant'),
-        expect.stringContaining('from control.session'),
-        expect.stringContaining('from control.participant participant'),
-      ]);
-      expect(query.mock.calls[1]?.[0]).toContain('for update');
-    },
-  );
-
-  it.each([-1, 1_000, 1_001])(
-    'uses the ordinary refresh outside the window at age %ims',
-    async (age) => {
-      const { repository, query } = fixture(age);
-      const snapshot = await repository.sessionSnapshot(token);
-      expect(snapshot.lastSeenAt).toEqual(now);
-      expect(snapshot.idleExpiresAt).toEqual(new Date(now.getTime() + 30 * 60 * 1_000));
-      expect(
-        query.mock.calls.filter(([sql]) => sql.includes('update control.session')),
-      ).toHaveLength(1);
-    },
-  );
-
-  it.each([499, 500])('bounds coalescing by the stored idle timeout at age %ims', async (age) => {
-    const { repository, current } = fixture(age, undefined, 5_000);
-    const snapshot = await repository.sessionSnapshot(token);
-    expect(snapshot.lastSeenAt).toEqual(age < 500 ? current.last_seen_at : now);
-    expect(snapshot.idleExpiresAt).toEqual(
-      age < 500 ? current.idle_expires_at : new Date(now.getTime() + 5_000),
-    );
-  });
-
-  it.each([0, 1_000])('preserves the absolute expiry at age %ims', async (age) => {
-    const { repository, current } = fixture(age, 'near absolute expiry');
-    const snapshot = await repository.sessionSnapshot(token);
-    expect(snapshot.idleExpiresAt).toEqual(current.absolute_expires_at);
-    expect(snapshot.absoluteExpiresAt).toEqual(current.absolute_expires_at);
-  });
-
-  it.each([
-    'revoked',
-    'wrong token',
-    'idle expired',
-    'absolute expired',
-    'participant epoch',
-    'principal epoch',
-    'delegation epoch',
-    'participant inactive',
-    'principal inactive',
-    'privacy inactive',
-    'platform with privacy',
-  ])('rejects a recently touched but invalid session: %s', async (invalid) => {
-    const { repository, query } = fixture(1, invalid);
-    await expect(repository.sessionSnapshot(token)).rejects.toMatchObject({ code: 'PC-AUTH-0003' });
-    expect(query.mock.calls.every(([sql]) => !sql.includes('update control.session'))).toBe(true);
-  });
-});
-
 describe('committed Identity step-up reconciliation composition', () => {
   afterEach(() => vi.restoreAllMocks());
   const id = (n: number) => `018f0000-0000-7000-8000-${String(n).padStart(12, '0')}`;
@@ -983,5 +835,117 @@ describe('authoritative identity boundary', () => {
     expect(kernel.verifyFrozenEs256Vector(publicKey, message, `${signature.slice(0, -2)}00`)).toBe(
       false,
     );
+  });
+});
+
+describe('exact presented workload credential selection', () => {
+  afterEach(() => vi.restoreAllMocks());
+  const participantId = '018f0000-0000-7000-8000-000000000101';
+  const principalId = '018f0000-0000-7000-8000-000000000121';
+  const credentialId = '018f0000-0000-7000-8000-000000000122';
+  const workloadId = 'urn:openpc:workload:018f0000-0000-7000-8000-000000000123';
+  function fixture(exactMatches = 1, changedAfterLock = false) {
+    const now = new Date('2026-10-16T02:00:00Z');
+    const fingerprint = Buffer.alloc(32, 0x11),
+      key = Buffer.alloc(32, 0x22);
+    const input = {
+      participantId,
+      workloadId,
+      uriSan: `urn:openpc:participant:${participantId}:workload:${workloadId.split(':').at(-1)}`,
+      certificateFingerprint: fingerprint,
+      keyId: `sha256:${key.toString('hex')}`,
+      participantEpoch: '7',
+      workloadEpoch: '3',
+      notBefore: new Date(now.getTime() - 1000),
+      notAfter: new Date(now.getTime() + 3600000),
+      tlsVersion: 'TLS1.3' as const,
+      issuerTrusted: true,
+      keyTrusted: true,
+      revoked: false,
+    };
+    const query = vi.fn(async (sql: string, values: readonly unknown[] = []) => {
+      if (sql.includes('select credential_id,principal_id from control.credential')) {
+        // Without both exact leaf/key predicates, retained older leaves would
+        // still be returned alongside the new leaf, reproducing the live fault.
+        const bound =
+          sql.includes('secret_fingerprint=$4') &&
+          sql.includes('public_key_digest=$5') &&
+          Buffer.isBuffer(values[3]) &&
+          fingerprint.equals(values[3]) &&
+          Buffer.isBuffer(values[4]) &&
+          key.equals(values[4]);
+        return {
+          rows: Array.from({ length: bound ? exactMatches : 4 }, () => ({
+            credential_id: credentialId,
+            principal_id: principalId,
+          })),
+        };
+      }
+      if (sql.includes('update control.credential credential'))
+        return {
+          rows: changedAfterLock
+            ? []
+            : [
+                {
+                  credential_id: credentialId,
+                  principal_id: principalId,
+                  participant_id: participantId,
+                  workload_id: workloadId,
+                  participant_epoch: '7',
+                  principal_epoch: '1',
+                  workload_epoch: '3',
+                  key_id: key,
+                  uri_san: input.uriSan,
+                  not_before: input.notBefore,
+                  not_after: input.notAfter,
+                },
+              ],
+        };
+      throw Error('unexpected workload authentication query');
+    });
+    const client = { query } as unknown as PoolClient;
+    const repository = new PostgresIdentityRepository({} as Pool, { now: () => now });
+    const transactionOwner = repository as unknown as {
+      transaction: (
+        p: string,
+        a: string,
+        run: (c: PoolClient, id: string) => Promise<unknown>,
+      ) => Promise<unknown>;
+    };
+    vi.spyOn(transactionOwner, 'transaction').mockImplementation((_p, _a, run) =>
+      run(client, credentialId),
+    );
+    const fence = vi.spyOn(authorityFence, 'lockAuthorityFence').mockResolvedValue(undefined);
+    return { repository, input, query, fence };
+  }
+  it('authenticates the exact new leaf while retained leaves share its SAN and key', async () => {
+    const f = fixture();
+    const result = await f.repository.authenticateWorkload(f.input);
+    expect(result.credentialId).toBe(credentialId);
+    expect(result.workloadEpoch).toBe('3');
+    expect(f.fence).toHaveBeenCalledWith(
+      expect.anything(),
+      participantId,
+      expect.objectContaining({ credential: [{ id: credentialId, write: true }] }),
+    );
+    const update = f.query.mock.calls.find(([sql]) =>
+      sql.includes('update control.credential credential'),
+    )?.[0];
+    expect(update).toContain('credential.secret_fingerprint=$9');
+    expect(update).toContain('credential.valid_until>clock_timestamp()');
+    expect(update).toContain('participant.authority_epoch=$8');
+  });
+  it.each([0, 2])('rejects %i exact matches without a credential write', async (count) => {
+    const f = fixture(count);
+    await expect(f.repository.authenticateWorkload(f.input)).rejects.toThrow('PC-IDENTITY-1006');
+    expect(f.fence).not.toHaveBeenCalled();
+    expect(
+      f.query.mock.calls.some(([sql]) => sql.includes('update control.credential credential')),
+    ).toBe(false);
+  });
+  it('still rejects a credential changed between lookup and the locked check', async () => {
+    const f = fixture(1, true);
+    await expect(f.repository.authenticateWorkload(f.input)).rejects.toThrow('PC-IDENTITY-1006');
+    expect(f.fence).toHaveBeenCalledTimes(1);
   });
 });

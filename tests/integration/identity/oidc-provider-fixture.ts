@@ -7,11 +7,8 @@ export async function oidcProviderFixture(
   participantId: string,
   principalId: string,
   subject = principalId,
-  options: { readonly membershipHints?: boolean; readonly listenPort?: number } = {},
+  options: { readonly membershipHints?: boolean } = {},
 ) {
-  const listenPort = options.listenPort ?? 0;
-  if (!Number.isInteger(listenPort) || listenPort < 0 || listenPort > 65535)
-    throw new Error('Invalid external fixture port');
   const keys = generateKeyPairSync('rsa', { modulusLength: 2048 });
   const jwk = { ...(await exportJWK(keys.publicKey)), kid: 'recovery-external-test', alg: 'RS256' };
   const codes = new Map<string, Record<string, string>>();
@@ -85,13 +82,7 @@ export async function oidcProviderFixture(
     }
     send(404, {});
   });
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(listenPort, '127.0.0.1', () => {
-      server.off('error', reject);
-      resolve();
-    });
-  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('OIDC fixture listen failed');
   issuer = `http://127.0.0.1:${address.port}`;

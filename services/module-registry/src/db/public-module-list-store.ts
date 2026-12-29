@@ -1,3 +1,4 @@
+import { moduleInventoryLimit } from '../domain/module-release-limits.js';
 import { createHash } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import type { Pool, PoolClient } from 'pg';
@@ -16,11 +17,13 @@ import {
 } from '../../../identity-service/src/db/authority-fence.js';
 import { canonicalJson } from '../domain/digest.js';
 import { ContractError } from '../domain/errors.js';
+import { verifyModuleSuccessorMemberReceipt } from './module-successor-state.js';
+import { readModuleListProvenance, type ModuleListProvenance } from './module-provenance-reads.js';
 import { publicModuleSchema, type PublicModule } from '../public-module-list-pagination.js';
 import { assertActionIntent, type PublicApprovalScope } from './public-approval-store.js';
 // The committed export remains stable when M2 moves its implementation to a leaf.
 import { readVerifiedModuleLifecycleSnapshot } from './module-lifecycle-store.js';
-import { dependencyClosure, type ModuleReleaseVerifier } from './module-release-store.js';
+import { dependencyClosure, type RetainedModuleReleaseVerifier } from './module-release-store.js';
 // @ts-expect-error The existing migration declaration is JavaScript-only.
 import { moduleLifecycleGuardSql } from './module-lifecycle-guards.mjs';
 
@@ -52,7 +55,7 @@ const inventorySchema = z.strictObject({
   dependency: digest,
   activeManifest: digest.nullable(),
   configurationId: uuid,
-  generation: z.literal('1'),
+  generation: revision,
   active: z.boolean(),
   configuration: digest,
   configurationBytes: digest,
@@ -63,17 +66,16 @@ const inventorySchema = z.strictObject({
   updatedAt: publicModuleSchema.shape.updatedAt,
 });
 type Inventory = z.infer<typeof inventorySchema>;
-const maxModules = 33;
 
-/** R1 supports one exact configuration per admitted module. The inventory is
- * deliberately unfiltered: unsupported state, absent payload or broken joins
- * cannot disappear behind the verified snapshot's serving-state predicate. */
+/** Inventory includes every installation and its current serving or latest
+ * inactive configuration. Retained predecessor configurations are history. */
+/** Signed release manifests commit to release_manifest_json; manifest_cbor is a distinct representation. */
 async function inventory(client: PoolClient, scope: PublicApprovalScope): Promise<Inventory[]> {
   const result = await client.query<{ value: unknown }>(
     `select jsonb_build_object(
     'id',i.module_installation_id,'versionId',i.module_version_id,'state',i.state,'revision',i.aggregate_version::text,
     'moduleId',v.module_id,'semanticVersion',v.semantic_version,
-    'manifest','sha256:'||encode(v.manifest_digest,'hex'),'manifestBytes','sha256:'||encode(sha256(v.manifest_cbor),'hex'),
+    'manifest','sha256:'||encode(v.manifest_digest,'hex'),'manifestBytes','sha256:'||encode(sha256(v.release_manifest_json),'hex'),
     'signer','sha256:'||encode(v.release_signer_key_digest,'hex'),
     'releasePayload','sha256:'||encode(sha256(v.release_payload_cbor),'hex'),
     'releaseSignature','sha256:'||encode(sha256(v.cose_sign1),'hex'),
@@ -88,15 +90,17 @@ async function inventory(client: PoolClient, scope: PublicApprovalScope): Promis
     'createdAt',to_char(i.created_at at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
     'updatedAt',to_char(i.updated_at at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')) value
     from control.module_installation i left join control.module_version v using(module_version_id)
-    left join control.module_configuration_generation c on c.module_installation_id=i.module_installation_id
-      and c.participant_id=i.participant_id and c.privacy_domain_id=i.privacy_domain_id
+    left join lateral (select generation.* from control.module_configuration_generation generation
+      where generation.module_installation_id=i.module_installation_id
+       and generation.participant_id=i.participant_id and generation.privacy_domain_id=i.privacy_domain_id
+      order by generation.active desc,generation.generation desc limit 1) c on true
     where i.participant_id=$1 and i.privacy_domain_id=$2
     order by i.module_installation_id,c.generation_id limit $3`,
-    [scope.participantId, scope.privacyDomainId, maxModules + 1],
+    [scope.participantId, scope.privacyDomainId, moduleInventoryLimit + 1],
   );
   const parsed = z
     .array(inventorySchema)
-    .max(maxModules)
+    .max(moduleInventoryLimit)
     .safeParse(result.rows.map((row) => row.value));
   if (
     !parsed.success ||
@@ -110,7 +114,7 @@ async function inventory(client: PoolClient, scope: PublicApprovalScope): Promis
 /** Compare actual scope inventory with the existing verified owner, before
  * filtering/pagination. Exported for malformed-input regressions, not admission. */
 export function assertModuleListCoverage(raw: unknown, snapshot: Snapshot): readonly Inventory[] {
-  const parsed = z.array(inventorySchema).max(maxModules).safeParse(raw);
+  const parsed = z.array(inventorySchema).max(moduleInventoryLimit).safeParse(raw);
   if (
     !parsed.success ||
     parsed.data.length !== snapshot.length ||
@@ -261,76 +265,16 @@ async function catalogueProjection(client: PoolClient, snapshot: Snapshot) {
   }));
 }
 
-type Provenance = {
-  id: string;
-  operation: string;
-  operationId: string;
-  profileDigest: Buffer;
-  afterPreimage: Buffer;
-  receiptDigest: Buffer;
-};
-async function provenance(
-  client: PoolClient,
-  scope: PublicApprovalScope,
-  rows: readonly Inventory[],
-) {
-  const result = await client.query<Provenance>(
-    `select a.aggregate_id::text id,a.catalog_operation_id operation,
-    a.operation_id::text as "operationId",a.profile_digest as "profileDigest",
-    a.after_state_preimage as "afterPreimage",a.receipt_digest as "receiptDigest"
-    from control.module_installation i join control.audit_occurrence a
-      on a.participant_id=i.participant_id and a.privacy_domain_id=i.privacy_domain_id
-      and a.aggregate_type='module-registration' and a.aggregate_id=i.module_installation_id and a.after_revision=i.aggregate_version
-    join control.evidence_record e on e.participant_id=a.participant_id
-      and e.privacy_domain_id=a.privacy_domain_id and e.receipt_id=a.receipt_id
-    where i.participant_id=$1 and i.privacy_domain_id=$2 and a.after_existence=1
-      and a.receipt_digest=sha256(a.receipt_cbor) and e.receipt_digest=a.receipt_digest
-      and e.recorded_at_ns=a.recorded_at_ns
-      and a.after_state_digest=sha256(a.after_state_preimage)
-      and openpc.business_cbor(a.receipt_cbor)->'4'=openpc.business_bytes(a.profile_digest)
-      and openpc.business_cbor(a.receipt_cbor)->'6'=openpc.business_uuid(a.participant_id)
-      and openpc.business_cbor(a.receipt_cbor)->'7'=openpc.business_uuid(a.privacy_domain_id)
-      and openpc.business_cbor(a.receipt_cbor)->'8'=openpc.business_uuid(a.operation_id)
-      and openpc.business_cbor(a.receipt_cbor)->>'10'=a.catalog_operation_id
-      and openpc.business_cbor(a.receipt_cbor)->>'11'=a.aggregate_type
-      and openpc.business_cbor(a.receipt_cbor)->'12'=openpc.business_uuid(a.aggregate_id)
-      and openpc.business_cbor(a.receipt_cbor)->'19'=jsonb_build_object('0',1,'1',a.after_revision,'2',openpc.business_bytes(a.after_state_digest))
-      and exists(select 1 from control.outbox_event event where event.participant_id=a.participant_id
-        and event.privacy_domain_id=a.privacy_domain_id and event.receipt_id=a.receipt_id
-        and event.aggregate_type=a.aggregate_type and event.aggregate_id=a.aggregate_id
-        and event.proof_kind='BUSINESS_RECEIPT_REFERENCE' and event.event_type='io.openpc.control.command.committed.v1'
-        and event.payload_digest=sha256(event.payload_cbor))
-      and (i.state='ADMITTED' and a.catalog_operation_id='MOD-OP-REGISTER' or
-        i.lifecycle_operation_id=a.operation_id and a.catalog_operation_id in ('MOD-OP-INSTALL','MOD-OP-ENABLE','MOD-OP-DISABLE'))
-      and (i.state='ADMITTED' or exists(select 1 from control.module_lifecycle_evaluation evaluation
-        where evaluation.participant_id=i.participant_id and evaluation.privacy_domain_id=i.privacy_domain_id
-          and evaluation.module_installation_id=i.module_installation_id and evaluation.operation_id=i.lifecycle_operation_id
-          and evaluation.revision=i.aggregate_version and evaluation.result_digest=i.lifecycle_evaluation_digest
-          and evaluation.result_digest=sha256(evaluation.result_cbor)))
-      and exists(select 1 from control.idempotency_record idempotency where idempotency.participant_id=a.participant_id
-        and idempotency.privacy_domain_id=a.privacy_domain_id and idempotency.operation_id=a.operation_id
-        and idempotency.terminal_state='COMMITTED' and idempotency.result_digest is not null and idempotency.result_payload is not null)
-    order by a.aggregate_id,a.receipt_id limit $3`,
-    [scope.participantId, scope.privacyDomainId, maxModules + 1],
-  );
-  if (
-    result.rows.length !== rows.length ||
-    new Set(result.rows.map((row) => row.id)).size !== rows.length
-  )
-    return unavailable();
-  return result.rows;
-}
-
 function stateProjection(
   row: Inventory,
-  proof: Provenance,
+  proof: ModuleListProvenance,
   scope: PublicApprovalScope,
 ): PublicModule['state'] {
   const expected =
     row.state === 'ADMITTED'
       ? ['MOD-OP-REGISTER']
       : row.state === 'ENABLED'
-        ? ['MOD-OP-ENABLE']
+        ? ['MOD-OP-ENABLE', 'MOD-OP-UPGRADE']
         : ['MOD-OP-INSTALL', 'MOD-OP-DISABLE'];
   const profile = businessTransitionProfileForOperation(proof.operation);
   if (
@@ -345,6 +289,65 @@ function stateProjection(
     (row.state !== 'ADMITTED' && proof.operationId !== row.operation)
   )
     return unavailable();
+  if (proof.operation === 'MOD-OP-UPGRADE') {
+    const {
+      membersCbor,
+      membersDigest,
+      preservationDigest,
+      comparisonDigest,
+      sourceDigest,
+      successorDigest,
+    } = proof;
+    if (
+      row.state !== 'ENABLED' ||
+      !membersCbor ||
+      !membersDigest ||
+      !preservationDigest ||
+      !comparisonDigest ||
+      !sourceDigest ||
+      !successorDigest
+    )
+      return unavailable();
+    try {
+      verifyModuleSuccessorMemberReceipt({
+        participantId: scope.participantId,
+        privacyDomainId: scope.privacyDomainId,
+        installationId: row.id,
+        versionId: row.versionId,
+        configurationId: row.configurationId,
+        state: {
+          moduleId: row.moduleId,
+          semanticVersion: row.semanticVersion,
+          manifestDigest: Buffer.from(row.manifest.slice(7), 'hex'),
+          dependencyDigest: Buffer.from(row.dependency.slice(7), 'hex'),
+          configurationDigest: Buffer.from(row.configuration.slice(7), 'hex'),
+          state: row.state,
+          activeManifestDigest: row.activeManifest
+            ? Buffer.from(row.activeManifest.slice(7), 'hex')
+            : null,
+          generation: row.generation,
+          active: row.active,
+          revision: row.revision,
+          evaluationDigest: row.evaluation ? Buffer.from(row.evaluation.slice(7), 'hex') : null,
+        },
+        membersCbor,
+        metadata: {
+          membersDigest,
+          preservationDigest,
+          comparisonDigest,
+          sourceDigest,
+          successorDigest,
+        },
+        profileDigest: proof.profileDigest,
+        anchorId: proof.anchorId,
+        anchorRevision: proof.anchorRevision,
+        afterPreimage: proof.afterPreimage,
+      });
+      return 'ACTIVE';
+    } catch {
+      return unavailable();
+    }
+  }
   const projection = new Map<number, CborValue>([
     [0, row.moduleId],
     [1, row.semanticVersion],
@@ -399,7 +402,7 @@ export function moduleListAuthorityDigest(scope: PublicApprovalScope): string {
 export async function readCurrentPublicModules(
   pool: Pool,
   inputScope: PublicApprovalScope,
-  verify: ModuleReleaseVerifier,
+  verify: RetainedModuleReleaseVerifier,
 ): Promise<CurrentPublicModules> {
   const scope = { ...inputScope, authority: { ...inputScope.authority } };
   if (
@@ -439,6 +442,7 @@ export async function readCurrentPublicModules(
     if (timer) clearTimeout(timer);
   });
   let open = false;
+  let phase = 'database-context';
   try {
     await client.query('begin isolation level read committed');
     open = true;
@@ -470,17 +474,23 @@ export async function readCurrentPublicModules(
       if (locked.rows[0]?.acquired !== true) return unavailable();
     }
     assertTime();
+    phase = 'database-fences';
     await requireFences(client);
+    phase = 'inventory';
     const before = await inventory(client, scope);
+    phase = 'verified-snapshot';
     const snapshot = await readVerifiedModuleLifecycleSnapshot(
       client,
       scope.participantId,
       scope.privacyDomainId,
       verify,
     );
+    phase = 'coverage';
     const rows = assertModuleListCoverage(before, snapshot);
+    phase = 'catalogue';
     const catalogue = await catalogueProjection(client, snapshot);
-    const proofs = await provenance(client, scope, rows);
+    phase = 'provenance';
+    const proofs = await readModuleListProvenance(client, scope, rows);
     const retained = new Map(
       snapshot.map(({ release }) => [
         `${release.manifest.metadata.id}@${release.manifest.metadata.version}:${hex(release.manifestDigest)}`,
@@ -488,6 +498,7 @@ export async function readCurrentPublicModules(
       ]),
     );
     const items: PublicModule[] = [];
+    phase = 'public-projection';
     for (const row of rows) {
       assertTime();
       const item = snapshot.find((value) => value.stored.moduleInstallationId === row.id)!;
@@ -545,6 +556,14 @@ export async function readCurrentPublicModules(
     open = false;
     return result;
   } catch (error) {
+    process.stderr.write(
+      JSON.stringify({
+        boundary: 'module_catalogue',
+        phase,
+        errorName: error instanceof Error ? error.name : 'UnknownError',
+        code: error && typeof error === 'object' && 'code' in error ? error.code : undefined,
+      }) + '\n',
+    );
     if (error instanceof AuthorityFenceError || error instanceof ConfigurationRepositoryError)
       throw error;
     if (error instanceof ContractError && ['PC-POLICY-2004', 'PC-POLICY-2005'].includes(error.code))

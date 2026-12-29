@@ -5,7 +5,24 @@ CREATE OR REPLACE FUNCTION openpc.guard_mfa_challenge_resource()
 RETURNS trigger LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $$
 BEGIN
  IF TG_OP='INSERT' THEN
-  IF NEW.verified_proof_max_age_ms=3000000 AND (
+  IF NEW.duration_policy_digest IS NOT NULL AND (
+    NEW.consumed_at IS NOT NULL OR NEW.used_at IS NOT NULL
+    OR current_setting('openpc.test_ttl_profile',true) IS DISTINCT FROM 'LOCAL_TEST'
+    OR NEW.duration_policy_digest IS DISTINCT FROM current_setting('openpc.test_ttl_digest',true)
+    OR NEW.verified_proof_max_age_ms::text IS DISTINCT FROM current_setting('openpc.test_step_up_freshness_ms',true)
+    OR NEW.answer_expires_at IS NULL
+    OR NEW.answer_expires_at>NEW.created_at+
+      current_setting('openpc.test_webauthn_challenge_ttl_ms',true)::bigint*interval '1 millisecond'
+    OR NEW.expires_at>NEW.answer_expires_at+NEW.verified_proof_max_age_ms*interval '1 millisecond'
+    OR NEW.action_intent_id IS DISTINCT FROM openpc.current_action_intent_id()
+    OR NOT EXISTS (SELECT 1 FROM control.session session
+      WHERE session.participant_id=NEW.participant_id AND session.session_id=NEW.session_id
+        AND session.principal_id=NEW.principal_id AND session.duration_profile='LOCAL_TEST'
+        AND session.state='ACTIVE' AND session.idle_expires_at>clock_timestamp()
+        AND session.absolute_expires_at>clock_timestamp()
+        AND NEW.expires_at<=session.idle_expires_at AND NEW.expires_at<=session.absolute_expires_at)
+  ) THEN RAISE EXCEPTION 'PC-AUTH-0005-STEP-UP-DURATION-PROVENANCE'; END IF;
+  IF NEW.duration_policy_digest IS NULL AND NEW.verified_proof_max_age_ms=3000000 AND (
     NEW.consumed_at IS NOT NULL OR NEW.used_at IS NOT NULL
     OR current_setting('openpc.local_qa_runtime',true) IS DISTINCT FROM '1'
     OR current_setting('openpc.local_qa_duration_profile',true) IS DISTINCT FROM 'LOCAL_QA_10X'
@@ -20,14 +37,20 @@ BEGIN
   RETURN NEW;
  END IF;
  IF (NEW.participant_id,NEW.session_id,NEW.principal_id,NEW.action_intent_id,NEW.resource_id,
-     NEW.resource_digest,NEW.challenge_digest,NEW.rp_id_hash,NEW.created_at,NEW.verified_proof_max_age_ms)
+     NEW.resource_digest,NEW.challenge_digest,NEW.rp_id_hash,NEW.created_at,NEW.verified_proof_max_age_ms,
+     NEW.answer_expires_at,NEW.duration_policy_digest)
  IS DISTINCT FROM
     (OLD.participant_id,OLD.session_id,OLD.principal_id,OLD.action_intent_id,OLD.resource_id,
-     OLD.resource_digest,OLD.challenge_digest,OLD.rp_id_hash,OLD.created_at,OLD.verified_proof_max_age_ms) THEN
+     OLD.resource_digest,OLD.challenge_digest,OLD.rp_id_hash,OLD.created_at,OLD.verified_proof_max_age_ms,
+     OLD.answer_expires_at,OLD.duration_policy_digest) THEN
   RAISE EXCEPTION 'PC-AUTH-0005-STEP-UP-BINDING-IMMUTABLE';
  END IF;
  IF NEW.expires_at>OLD.expires_at THEN
   RAISE EXCEPTION 'PC-AUTH-0005-STEP-UP-EXPIRY-EXTENSION';
+ END IF;
+ IF OLD.consumed_at IS NULL AND NEW.consumed_at IS NOT NULL
+   AND coalesce(OLD.answer_expires_at,OLD.expires_at)<=clock_timestamp() THEN
+  RAISE EXCEPTION 'PC-AUTH-0005-STEP-UP-ANSWER-EXPIRED';
  END IF;
  IF OLD.consumed_at IS NOT NULL AND
    (NEW.consumed_at,NEW.signer_credential_id,NEW.signer_credential_epoch)
@@ -103,7 +126,8 @@ BEGIN
    AND challenge.consumed_at<=clock_timestamp() AND challenge.expires_at>clock_timestamp()
    AND NEW.idle_expires_at>clock_timestamp() AND NEW.absolute_expires_at>clock_timestamp()
    AND (challenge.verified_proof_max_age_ms=300000 OR
-     (challenge.verified_proof_max_age_ms=3000000 AND NEW.duration_profile='LOCAL_QA_10X'));
+     (challenge.verified_proof_max_age_ms=3000000 AND NEW.duration_profile='LOCAL_QA_10X') OR
+     (challenge.duration_policy_digest IS NOT NULL AND NEW.duration_profile='LOCAL_TEST'));
  IF matches<>1 THEN RAISE EXCEPTION 'PC-AUTH-0005-STEP-UP-SOURCE'; END IF;
  RETURN NEW;
 END $$;
@@ -128,7 +152,8 @@ RETURNS timestamptz LANGUAGE sql VOLATILE SECURITY INVOKER SET search_path=pg_ca
     AND challenge.consumed_at=session.step_up_verified_at AND challenge.created_at<=challenge.consumed_at
     AND challenge.consumed_at<=clock_timestamp()
     AND (challenge.verified_proof_max_age_ms=300000 OR
-      (challenge.verified_proof_max_age_ms=3000000 AND session.duration_profile='LOCAL_QA_10X'))) END
+      (challenge.verified_proof_max_age_ms=3000000 AND session.duration_profile='LOCAL_QA_10X') OR
+      (challenge.duration_policy_digest IS NOT NULL AND session.duration_profile='LOCAL_TEST'))) END
  FROM control.session session
  JOIN control.participant participant ON participant.participant_id=session.participant_id
   AND participant.state='ACTIVE' AND participant.authority_epoch=session.participant_epoch

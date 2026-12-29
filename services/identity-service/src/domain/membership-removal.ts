@@ -1,9 +1,11 @@
 import { createHash } from 'node:crypto';
 import type { PoolClient } from 'pg';
+import { onboardingErrors } from '../../../../packages/security-kernel/src/onboarding-identifiers.js';
 import { lockAuthorityFence, type AuthorityFence } from '../db/authority-fence.js';
 import { principalInvalidationFence } from '../db/principal-invalidation-fence.js';
 import { IdentityKernelError } from './identity-errors.js';
 import { readPrincipal } from './principal-lifecycle.js';
+import { isProtectedAdministrator } from './protected-administrators.js';
 
 interface RemovalDependencies {
   envelopes: string[];
@@ -31,7 +33,8 @@ async function dependencies(client: PoolClient, participantId: string, principal
      union all select 'delegations',delegation_id::text from descendants limit 16385`,
     [participantId, principalId],
   );
-  if (rows.rows.length > 16_384) throw new IdentityKernelError('PC-IDENTITY-1004');
+  if (rows.rows.length > 16_384)
+    throw new IdentityKernelError(onboardingErrors.unavailableAuthority);
   const result: RemovalDependencies = { envelopes: [], assignments: [], delegations: [] };
   for (const row of rows.rows) result[row.kind].push(row.id);
   return result;
@@ -64,7 +67,35 @@ export async function removeMembership(
   makerId: string,
   operationId: string,
 ) {
-  if (principalId === makerId) throw new IdentityKernelError('PC-IDENTITY-1005');
+  if (principalId === makerId)
+    throw new IdentityKernelError(onboardingErrors.makerCheckerSeparationFailed);
+  if (await isProtectedAdministrator(client, participantId, principalId))
+    throw new IdentityKernelError(onboardingErrors.unavailableAuthority);
+  // Runtime, delegation and group removal require their own freshness boundary.
+  // Do not advance the Participant epoch to hide those unresolved effects.
+  const unsupported = await client.query<{ found: boolean }>(
+    `select exists (
+       select 1 from control.principal p where p.participant_id=$1 and p.principal_id=$2 and p.kind<>'USER'
+     ) or exists (
+       select 1 from control.assignment a
+       join control.authority_envelope e on e.participant_id=a.participant_id and e.authority_envelope_id=a.authority_envelope_id
+       where a.participant_id=$1 and a.principal_id=$2 and a.state in ('ACTIVE','SUSPENDED')
+         and (a.role_id is null or a.authority_group_id is not null
+           or a.onward_delegation_depth<>0 or e.onward_delegation_depth<>0
+           or cardinality(a.runtime_capability_ids)<>0 or cardinality(e.runtime_capability_ids)<>0)
+     ) or exists (
+       select 1 from control.delegation d where d.participant_id=$1 and d.state in ('ACTIVE','SUSPENDED')
+         and (d.grantor_principal_id=$2 or d.delegate_principal_id=$2
+           or d.parent_assignment_id in (select a.assignment_id from control.assignment a
+             where a.participant_id=$1 and a.principal_id=$2))
+     ) or exists (
+       select 1 from control.authority_group_member m where m.participant_id=$1 and m.principal_id=$2
+         and m.state in ('ACTIVE','SUSPENDED')
+     ) as found`,
+    [participantId, principalId],
+  );
+  if (unsupported.rows[0]?.found !== false)
+    throw new IdentityKernelError(onboardingErrors.unavailableAuthority);
   const changed = await client.query(
     `update control.principal principal set state='OFFBOARDED',authority_epoch=authority_epoch+1,
        row_version=row_version+1,updated_at=clock_timestamp()
@@ -74,7 +105,7 @@ export async function removeMembership(
      returning principal_id`,
     [participantId, principalId],
   );
-  if (changed.rowCount !== 1) throw new IdentityKernelError('PC-IDENTITY-1002');
+  if (changed.rowCount !== 1) throw new IdentityKernelError(onboardingErrors.invalidAssignment);
   const grants = await dependencies(client, participantId, principalId);
   await client.query(
     `update control.session set state='REVOKED',session_epoch=session_epoch+1,
@@ -116,8 +147,7 @@ export async function removeMembership(
     revoked.push(...result.rows.map(({ id }) => ({ kind: table, id })));
   }
   const epoch = await client.query<{ authority_epoch: string }>(
-    `update control.participant set authority_epoch=authority_epoch+1,row_version=row_version+1,
-       updated_at=clock_timestamp() where participant_id=$1 returning authority_epoch::text`,
+    `select authority_epoch::text from control.participant where participant_id=$1`,
     [participantId],
   );
   for (const target of revoked) {

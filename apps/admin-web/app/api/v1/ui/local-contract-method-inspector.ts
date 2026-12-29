@@ -11,7 +11,7 @@ import {
   inspectionActorKey,
   inspectionReferencesMatch,
   methodPolicyReference,
-} from '../../../../lib/contract-method-inspection';
+} from '../../../../lib/workbench-shared/lib/contract-method-inspection';
 import {
   authenticated,
   localRuntimeConfig,

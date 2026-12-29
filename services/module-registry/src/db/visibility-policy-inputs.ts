@@ -1,5 +1,9 @@
 import type { PoolClient } from 'pg';
 import {
+  assertActiveAllocation,
+  assertAllocatedSignature,
+} from '../../../control-api/src/configuration/platform-contract-catalogue/allocation-ceiling.js';
+import {
   canonicalAbiBytes,
   eventSignature,
 } from '../../../control-api/src/configuration/contract-assets.js';
@@ -71,6 +75,25 @@ export async function loadPolicyVisibilityInputs(
       sha256(canonicalAbiBytes(row.canonicalAbi)) !== row.abiDigest
     )
       throw new ContractError('PC-POLICY-2003', 'visibility binding unavailable');
+    const allocationScope = {
+      participantId: document.participantId,
+      privacyDomainId: document.privacyDomainId,
+      runtimeBindingId: selector.runtimeBindingId,
+    };
+    try {
+      if (selector.kind === 'EVENT') {
+        await assertAllocatedSignature(client, allocationScope, 'EVENT', selector.eventSignature);
+      } else {
+        // New transaction and receipt policies require a current binding allocation.
+        // Historical protected reads continue to use their existing signed custody.
+        await assertActiveAllocation(client, allocationScope);
+      }
+    } catch {
+      throw new ContractError(
+        'PC-POLICY-2003',
+        'visibility source is outside the current contract allocation',
+      );
+    }
     let availableFields: string[] = [];
     if (selector.kind === 'EVENT') {
       const events = row.canonicalAbi.filter(

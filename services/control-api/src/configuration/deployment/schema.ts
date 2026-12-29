@@ -23,8 +23,8 @@ const instant = (name: string) =>
   timestamp(name, { withTimezone: true, precision: 3, mode: 'string' });
 
 /** Coordination only: neither a grant nor an assertion that public chain state is reserved.
- * HANDOFF is deliberately irreversible here. Reconciliation/governed release must be
- * connected to their actual evidence owners before a post-handoff release is supported.
+ * HANDOFF is irreversible except for a verified native no-start proof, imported
+ * atomically with the terminal result. Old signed bytes remain immutable.
  */
 export const deploymentAddressReservations = control.table(
   'deployment_address_reservation',
@@ -83,14 +83,18 @@ export const deploymentAddressReservations = control.table(
     // salt namespace and mechanism. Configured network aliases cannot split custody.
     uniqueIndex('deployment_address_held_uq')
       .on(t.chainId, t.genesisDigest, t.contractAddress)
-      .where(sql`${t.state}<>'EXPIRED' and ${t.predecessorCommandId} is null`),
+      .where(
+        sql`${t.state} not in ('EXPIRED','CLOSED_NO_START') and ${t.predecessorCommandId} is null`,
+      ),
     uniqueIndex('deployment_sender_nonce_held_uq')
       .on(t.chainId, t.genesisDigest, t.senderAddress, t.senderNonce)
-      .where(sql`${t.state}<>'EXPIRED' and ${t.predecessorCommandId} is null`),
+      .where(
+        sql`${t.state} not in ('EXPIRED','CLOSED_NO_START') and ${t.predecessorCommandId} is null`,
+      ),
     uniqueIndex('deployment_native_value_held_uq')
       .on(t.nativeValueAuthorizationId)
       .where(
-        sql`${t.state}<>'EXPIRED' and ${t.nativeValueAuthorizationId} is not null and ${t.predecessorCommandId} is null`,
+        sql`${t.state} not in ('EXPIRED','CLOSED_NO_START') and ${t.nativeValueAuthorizationId} is not null and ${t.predecessorCommandId} is null`,
       ),
     // A successor shares the predecessor's retained physical custody. Neither
     // failure nor expiry permits a second successor or releases the root.
@@ -161,7 +165,7 @@ export const deploymentAddressReservations = control.table(
       'deployment_address_state_ck',
       sql`(
     ${t.state}='RESERVED' and ${t.handoffAt} is null and ${t.expiredAt} is null
-  ) or (${t.state}='HANDOFF' and ${t.handoffAt} is not null and ${t.handoffAt}>=${t.createdAt} and ${t.handoffAt}<${t.expiresAt} and ${t.expiredAt} is null
+  ) or (${t.state} in ('HANDOFF','CLOSED_NO_START') and ${t.handoffAt} is not null and ${t.handoffAt}>=${t.createdAt} and ${t.handoffAt}<${t.expiresAt} and ${t.expiredAt} is null
   ) or (${t.state}='EXPIRED' and ${t.handoffAt} is null and ${t.expiredAt} is not null and ${t.expiredAt}>=${t.expiresAt})`,
     ),
     check(

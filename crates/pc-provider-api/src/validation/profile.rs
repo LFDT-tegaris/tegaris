@@ -1,4 +1,4 @@
-//! Stable public facade for the owner-oriented Gate2 aggregate validators.
+//! Public validators for provider and indexer profiles and responses.
 
 mod explorer;
 mod indexer;

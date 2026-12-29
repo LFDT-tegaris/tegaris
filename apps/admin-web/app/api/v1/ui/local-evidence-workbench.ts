@@ -106,12 +106,9 @@ const inputSchema = z.strictObject({
   reason: z.string().min(1).max(1024),
 });
 
-function consistentCataloguePage(
-  value: z.infer<typeof recordsPage | typeof exportsPage>,
-  pageSize = 50,
-) {
+function consistentCataloguePage(value: z.infer<typeof recordsPage | typeof exportsPage>) {
   return (
-    value.items.length <= pageSize &&
+    value.items.length <= 50 &&
     (!value.authorizedEmpty ||
       (value.items.length === 0 && value.total === '0' && value.completeness === 'COMPLETE'))
   );
@@ -357,10 +354,9 @@ export async function readEvidenceWorkbench(request: NextRequest) {
       return safeProblem('PC-AUTH-0005', request);
     return NextResponse.json({ ...binding, selected, selection }, { headers: noStore });
   }
-  const recordPageSize = 10;
-  const parameters = (cursor?: string, pageSize = 50) =>
-    new URLSearchParams({ limit: String(pageSize), ...(cursor ? { cursor } : {}) });
-  const recordParameters = parameters(query.data.recordsCursor, recordPageSize);
+  const parameters = (cursor?: string) =>
+    new URLSearchParams({ limit: '50', ...(cursor ? { cursor } : {}) });
+  const recordParameters = parameters(query.data.recordsCursor);
   if (query.data.recordDigest)
     recordParameters.set('filter', `recordDigest:eq:${query.data.recordDigest}`);
   const records = await read(
@@ -415,7 +411,7 @@ export async function readEvidenceWorkbench(request: NextRequest) {
     return safeProblem('PC-INTEGRATION-5001', request);
   if (!(await stillCurrent(request, runtime, session))) return safeProblem('PC-AUTH-0005', request);
   if (
-    (!isResponse(records) && !consistentCataloguePage(records, recordPageSize)) ||
+    (!isResponse(records) && !consistentCataloguePage(records)) ||
     (!isResponse(exports) && !consistentCataloguePage(exports))
   )
     return safeProblem('PC-INTEGRATION-5001', request);
@@ -423,7 +419,6 @@ export async function readEvidenceWorkbench(request: NextRequest) {
     {
       ...binding,
       recordDigest: query.data.recordDigest ?? null,
-      recordsCursor: query.data.recordsCursor ?? null,
       records: isResponse(records) ? null : records,
       exports: isResponse(exports) ? null : exports,
       holds: isResponse(holds) ? null : holds,

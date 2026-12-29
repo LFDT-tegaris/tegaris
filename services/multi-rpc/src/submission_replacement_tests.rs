@@ -53,6 +53,7 @@ fn pending(
             route_witness_digest: Digest::of("verified recovery witness"),
             state: Some(ObservationState {
                 cigl_post_mine: None,
+                constructor_cigl: None,
                 observation: ChainObservation::MempoolObserved,
                 execution: ExecutionOutcome::Unknown,
                 block: None,
@@ -117,6 +118,7 @@ fn prepared_fee_bump_denies_start_after_predecessor_inclusion() {
     let mut included = pending(&target, &connection, now);
     included.evidence.state = Some(ObservationState {
         cigl_post_mine: None,
+        constructor_cigl: None,
         observation: ChainObservation::Included,
         execution: ExecutionOutcome::Success,
         block: Some(ObservedBlock {
@@ -422,6 +424,7 @@ fn fee_bump_custody(deployment: bool) {
     };
     finality.evidence.state = Some(ObservationState {
         cigl_post_mine: None,
+        constructor_cigl: None,
         observation: ChainObservation::Finalized,
         execution: ExecutionOutcome::Success,
         block: Some(block.clone()),
@@ -463,6 +466,7 @@ fn fee_bump_custody(deployment: bool) {
     let mut reorg = pending(&successor, &connection, at);
     reorg.evidence.state = Some(ObservationState {
         cigl_post_mine: None,
+        constructor_cigl: None,
         observation: ChainObservation::Reorged,
         execution: ExecutionOutcome::Unknown,
         block: Some(block),

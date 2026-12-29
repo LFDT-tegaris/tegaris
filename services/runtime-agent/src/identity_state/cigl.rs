@@ -3,6 +3,33 @@
 use super::*;
 use pc_policy_core::cigl::grants::{CurrentInteractionSubjects, GrantSubject};
 
+impl RuntimeAuthorization {
+    pub(crate) fn scoped_human_read(
+        &self,
+        selected: pc_policy_core::identity_permissions::SelectedPermissions,
+        now_ns: u64,
+    ) -> RuntimeResult<Self> {
+        self.require_current(now_ns)?;
+        if !matches!(
+            &self.identity,
+            openpc_pds::ActorIdentityBindings::HumanWallet(_)
+        ) {
+            return Err(RuntimeError::InvalidAuthorization);
+        }
+        let mut facts = self.authorization.facts().clone();
+        facts.roles = selected.roles.into_iter().collect();
+        Ok(Self {
+            participant_epoch: self.participant_epoch,
+            authorization: ValidatedInvocationAuthorization::try_new(facts)?,
+            identity: self.identity.clone(),
+            valid_until_ns: self.valid_until_ns.min(selected.valid_until_ns),
+            wallet: None,
+            authorized_at_ns: now_ns,
+            groups: selected.groups,
+        })
+    }
+}
+
 impl CurrentInteractionSubjects for WorkloadAuthorization {
     fn invocation_authorization(&self) -> RuntimeResult<&ValidatedInvocationAuthorization> {
         Ok(&self.authorization)

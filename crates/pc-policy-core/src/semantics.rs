@@ -8,6 +8,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{pc_cbor_1, rpc_policy::RpcSurfacePolicy};
 
+pub const LEGACY_SEMANTIC_SCHEMA_VERSION: &str = "1.0.0";
+pub const ROLE_EVENT_SEMANTIC_SCHEMA_VERSION: &str = "1.1.0";
+pub const EVENT_LIFECYCLE_SEMANTIC_SCHEMA_VERSION: &str = "1.2.0";
+
+mod event_composition;
+pub use event_composition::{EventCompositionIdentity, EventCompositionKind};
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModuleBinding {
@@ -19,7 +26,16 @@ pub struct ModuleBinding {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PtvSourceReference {
+    pub contract_method_policy_id: String,
+    pub revision: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ContractPolicyReference {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ptv_source: Option<PtvSourceReference>,
     pub contract_method_policy_id: String,
     pub revision: String,
 }
@@ -66,6 +82,8 @@ pub fn validate_fact_references(required: &[FactReference]) -> Result<(), String
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PolicySemanticDocument {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_composition: Option<EventComposition>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub visibility_policies: Vec<crate::visibility_policy::VisibilityPolicy>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -81,6 +99,29 @@ pub struct PolicySemanticDocument {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deployment_policies: Vec<crate::deployment_policy::DeploymentPolicyReference>,
     pub required_facts: Vec<FactReference>,
+}
+
+/// Signed source provenance for this event edit. Owners fence it against live
+/// generations and the target cohort; it is not runtime caller authority.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EventComposition {
+    pub owner_policy_id: String,
+    pub predecessor: Option<EventCompositionPredecessor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<EventCompositionKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<EventCompositionIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_policy_version_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EventCompositionPredecessor {
+    pub generation_id: String,
+    pub generation_digest: String,
+    pub policy_version_id: String,
 }
 
 pub(crate) fn digest(value: &str) -> bool {
@@ -113,8 +154,21 @@ impl PolicySemanticDocument {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.schema_version != "1.0.0"
-            || !uuid_v7(&self.participant_id)
+        if self.event_composition.is_none()
+            && self.visibility_policies.iter().any(|policy| {
+                matches!(
+                    policy.subject,
+                    crate::visibility_policy::VisibilitySubject::Role { .. }
+                )
+            })
+        {
+            return Err("role event composition provenance required".into());
+        }
+        event_composition::validate(self)?;
+        if !matches!(
+            self.schema_version.as_str(),
+            LEGACY_SEMANTIC_SCHEMA_VERSION | ROLE_EVENT_SEMANTIC_SCHEMA_VERSION | EVENT_LIFECYCLE_SEMANTIC_SCHEMA_VERSION
+        ) || !uuid_v7(&self.participant_id)
             || !uuid_v7(&self.privacy_domain_id)
             || self.module_bindings.len() > 64
             || (self.rpc_policies.is_empty()
@@ -125,7 +179,8 @@ impl PolicySemanticDocument {
             || (self.contract_policies.is_empty()
                 && self.deployment_policies.is_empty()
                 && self.indexer_policies.is_empty()
-                && self.visibility_policies.is_empty())
+                && self.visibility_policies.is_empty()
+                && !event_composition::is_withdrawal(self))
             || self.contract_policies.len() > 256
             || self.deployment_policies.len() > 256
             || self.indexer_policies.len() > 256
@@ -146,11 +201,26 @@ impl PolicySemanticDocument {
                 return Err("policy module binding rejected".into());
             }
         }
+        if self.schema_version == EVENT_LIFECYCLE_SEMANTIC_SCHEMA_VERSION
+            && !modules.contains(crate::event_stream::MODULE_ID) {
+            return Err("event lifecycle module binding required".into());
+        }
         crate::visibility_policy::validate_policies(
             &self.visibility_policies,
             &self.required_facts,
             &modules,
         )?;
+        if self.schema_version == LEGACY_SEMANTIC_SCHEMA_VERSION
+            && self.visibility_policies.iter().any(|policy| {
+                matches!(
+                    policy.subject,
+                    crate::visibility_policy::VisibilitySubject::Role { .. }
+                ) || policy.event_filter.is_some()
+                    || policy.owner_policy_id.is_some()
+            })
+        {
+            return Err("role event visibility requires semantic schema 1.1.0".into());
+        }
         let mut all_conditions = self.fact_conditions.clone();
         for condition in self
             .visibility_policies
@@ -186,7 +256,10 @@ impl PolicySemanticDocument {
         }
         let mut rpc_digests = BTreeSet::new();
         for policy in &self.rpc_policies {
-            if policy.participant_id != self.participant_id
+            if (self.schema_version == LEGACY_SEMANTIC_SCHEMA_VERSION
+                && (policy.event_scope.is_some()
+                    || policy.schema_version != crate::rpc_policy::LEGACY_RPC_SCHEMA_VERSION))
+                || policy.participant_id != self.participant_id
                 || policy.privacy_domain_id != self.privacy_domain_id
                 || !rpc_digests.insert(policy.digest()?)
             {
@@ -195,6 +268,19 @@ impl PolicySemanticDocument {
         }
         let mut contracts = BTreeSet::new();
         for policy in &self.contract_policies {
+            if let Some(source) = &policy.ptv_source {
+                if !modules.contains("pc.policy.ptv")
+                    || !uuid_v7(&source.contract_method_policy_id)
+                    || !contracts.insert(&source.contract_method_policy_id)
+                    || source
+                        .revision
+                        .parse::<u64>()
+                        .ok()
+                        .is_none_or(|v| v == 0 || v.to_string() != source.revision)
+                {
+                    return Err("PTV source reference rejected".into());
+                }
+            }
             if !uuid_v7(&policy.contract_method_policy_id)
                 || policy
                     .revision
@@ -267,12 +353,14 @@ pub(crate) mod tests {
         let privacy_domain_id = "018f0000-0000-7000-8000-000000000201".to_owned();
         let digest = format!("sha256:{}", "ab".repeat(32));
         PolicySemanticDocument {
+            event_composition: None,
             visibility_policies: Vec::new(),
             fact_conditions: Vec::new(),
             indexer_policies: Vec::new(),
             deployment_policies: Vec::new(),
             schema_version: "1.0.0".into(),
             rpc_policies: vec![RpcSurfacePolicy {
+                event_scope: None,
                 schema_version: "1.0.0".into(),
                 participant_id: participant_id.clone(),
                 privacy_domain_id: privacy_domain_id.clone(),

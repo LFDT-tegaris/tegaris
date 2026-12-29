@@ -1,17 +1,19 @@
+import { platformContractCatalogueOperations } from './platform-contract-catalogue-operations.js';
 import { notificationMutationOperations } from './notification-operations.js';
+import { runtimeCeilingOperation } from './runtime-ceiling-operation.js';
+import { policyActivationRecoveryOperation } from './policy-activation-recovery-operation.js';
+
+/** Canonical identifiers for the existing Participant policy-set draft operation. */
+export const policySetDraftOperation = {
+  catalogOperationId: 'CFG-OP-CREATE-POLICY-SET',
+  actionIntentId: 'ACT-POLICY_SETS_CREATE_RESOURCE-V1',
+} as const;
 
 /** Exact configuration mutation bindings shared by route and identity owners. */
 export const configurationMutationOperations = [
+  policyActivationRecoveryOperation,
+  runtimeCeilingOperation,
   ...notificationMutationOperations,
-  {
-    catalogOperationId: 'CFG-OP-CREATE-RUNTIME-TARGET-PROFILE',
-    actionIntentId: 'ACT-RUNTIME_TARGET_PROFILES_CREATE_RESOURCE-V1',
-    resourceType: 'runtime-target-profile-binding',
-    operationClass: 'CREATE',
-    makerCheckerRequired: true,
-    stepUpRequired: true,
-    aggregateType: 'runtime-target-profile-binding',
-  },
   {
     catalogOperationId: 'CFG-OP-RENEW-POLICY-ACTIVATION',
     actionIntentId: 'ACT-POLICY_ACTIVATE_RELEASE-V1',
@@ -94,8 +96,7 @@ export const configurationMutationOperations = [
     aggregateType: 'protected-proof-access',
   },
   {
-    catalogOperationId: 'CFG-OP-CREATE-POLICY-SET',
-    actionIntentId: 'ACT-POLICY_SETS_CREATE_RESOURCE-V1',
+    ...policySetDraftOperation,
     resourceType: 'policy-sets',
     operationClass: 'CREATE',
     makerCheckerRequired: false,
@@ -507,6 +508,14 @@ export const configurationMutationOperations = [
     stepUpRequired: true,
     aggregateType: 'runtime-targets',
   },
+  // Keep existing action-only callers on their original operation. New aliases
+  // select their exact catalogue ID through the same permission contract.
+  ...platformContractCatalogueOperations.map((operation) => ({
+    ...operation,
+    operationClass: 'CREATE' as const,
+    makerCheckerRequired: true as const,
+    stepUpRequired: true as const,
+  })),
 ] as const;
 for (const operation of configurationMutationOperations) Object.freeze(operation);
 Object.freeze(configurationMutationOperations);
@@ -526,6 +535,11 @@ export function configurationMutationOperation(
 
 export function configurationMutationForAction(
   actionIntentId: string,
+  catalogOperationId?: string,
 ): ConfigurationMutationOperation | undefined {
-  return configurationMutationOperations.find((entry) => entry.actionIntentId === actionIntentId);
+  return configurationMutationOperations.find(
+    (entry) =>
+      entry.actionIntentId === actionIntentId &&
+      (catalogOperationId === undefined || entry.catalogOperationId === catalogOperationId),
+  );
 }

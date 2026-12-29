@@ -41,7 +41,7 @@ export function validateSchema(schema, input, expectedId) {
   if (!validate(input)) invalid('INPUT_SCHEMA');
 }
 
-/** Exact positive Kubernetes Quantity arithmetic for the installation's closed syntax.
+/** Exact positive Kubernetes Quantity arithmetic for C17's closed syntax.
  * Values finer than a nanounit round upwards, as Quantity does; no float parsing.
  */
 export function quantity(value, resource = 'storage') {
@@ -512,7 +512,7 @@ export function assertCohortPlacement(value, allowedPath, path = '') {
 }
 
 /** These are explicit mechanical corrections, not changes to packaged source
- * bytes or a claim of historical-source or release qualification. Values remain input-bound. */
+ * bytes or a claim of C17/release qualification. Values remain input-bound. */
 export function mechanicalCorrectionRecords(input) {
   return [
     {

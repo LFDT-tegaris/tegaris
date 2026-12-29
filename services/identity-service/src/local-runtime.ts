@@ -1,10 +1,49 @@
+import { loadApprovedExplorerIdentity } from './explorer/approved-deployment.js';
+import {
+  createExplorerInstallationObserver,
+  createExplorerTargetObserver,
+} from './explorer/target-observation.js';
+import {
+  runtimeSnapshotLifetimeMs,
+  workloadAssertionLifetimeMs,
+} from './domain/runtime-snapshot-lifetime.js';
+import { registerRuntimePublicationRoutes } from './runtime-publication-http.js';
+import { registerWalletRpcRoutes } from './wallet-rpc-http.js';
+import { WalletRpcService } from './domain/wallet-rpc-service.js';
+import { createWalletRpcLeaseSigner } from './domain/wallet-rpc-crypto.js';
+import {
+  runtimeTestTtlPolicy,
+  testTtlPostgresOptions,
+} from '../../../packages/security-kernel/src/test-ttl-policy.js';
 import { localQaDurationMultiplier } from '../../../packages/security-kernel/src/local-qa-duration-profile.js';
+import { onboardingErrors } from '../../../packages/security-kernel/src/onboarding-identifiers.js';
+import { registerParticipantRoleAssignmentPreview } from './participant-role-assignment-app.js';
+import {
+  createParticipantRoleAssignmentCrypto,
+  createParticipantRoleAssignmentVerifier,
+  createParticipantRoleAssignmentV2Verifier,
+} from './domain/participant-role-assignment-crypto.js';
+import { startParticipantRoleAssignmentGrpc } from './domain/participant-role-assignment-grpc.js';
+import { signApprovedParticipantRoleAssignment } from './domain/participant-role-assignment-issuer.js';
 import { defaultDiscoveryCertificateIssuancePolicy } from './domain/discovery-certificate-issuance-policy.js';
+import { proveInitialPlatformOperator } from './domain/platform-initial-oidc.js';
+import { fenceFoundationMutation } from './domain/foundation-mutation-fence.js';
+import {
+  foundationPolicyCommand,
+  runFoundationPolicyCeremony,
+} from './domain/foundation-policy-ceremony.js';
+import { foundationConfirmationAction } from '../../../packages/security-kernel/src/foundation-policy-contract.js';
+import {
+  initialPlatformCommand,
+  runInitialPlatformEnrollment,
+} from './domain/platform-initial-enrollment.js';
+import type { InitialPlatformConfig } from './domain/platform-initial-store.js';
 import { createQualificationObserverClient } from './domain/qualification-observer-client.js';
 import { SigningContinuationIssuer } from './db/signing-continuation-store.js';
+import { sessionPresentation } from './domain/session-presentation.js';
 import {
-  availableSessionPrivacyContexts,
-  sessionPrivacyContext,
+  availableSessionPrivacyContextsForSession,
+  sessionPrivacyContextForSession,
 } from './domain/session-privacy-context.js';
 import {
   createSigningContinuationSigner,
@@ -39,8 +78,6 @@ import { createLocalIdentityAuthorizationAdapter } from './domain/local-identity
 import { buildLocalWorkloadMtlsService } from './domain/local-workload-mtls.js';
 import { createLocalWebAuthnTrustAdapter } from './domain/local-webauthn-trust-adapter.js';
 import { createWebAuthnRegistrationAdapter } from './domain/webauthn-registration.js';
-import { readGovernedInitialEnrollmentProfile } from './domain/governed-initial-enrollment-profile.js';
-import type { GovernedInitialEnrollmentProfile } from './domain/governed-initial-enrollment.js';
 import {
   hardwareAttestationProfileSchema,
   type HardwareAttestationProfile,
@@ -50,17 +87,39 @@ import {
   authenticateHistoricalLocalWorkloadIssuerProfile,
 } from './domain/workload-credential-issuer.js';
 import { loadWorkloadRenewalPolicyRuntime } from './domain/workload-renewal-policy-runtime.js';
-import { stageMutationCandidateInTransaction } from './db/mutation-candidate-store.js';
+import {
+  MutationCandidateRecoveryIsolationRequired,
+  stageMutationCandidateInTransaction,
+} from './db/mutation-candidate-store.js';
+import {
+  foundationPolicyProposalSchema,
+  stageFoundationPolicyUpdate,
+} from './domain/foundation-policy-update-proposal.js';
+import {
+  activateFoundationPolicy,
+  foundationPolicyActivationSchema,
+} from './domain/foundation-policy-update-activation.js';
 import { runScopedTransaction } from './db/scoped-transaction.js';
 import { localOperationId } from './domain/local-operation-id.js';
 import {
   authorizeLocalPolicyAction,
+  authorizeLocalPolicyActionForSession,
   type PolicyAuthorizationContext,
 } from './domain/policy-authorization.js';
 import { createHttpOidcTrustAdapter } from './domain/http-oidc-trust-adapter.js';
 
 import { readRecoveryLifetimes } from './domain/platform-recovery-lifetimes.js';
 import { discoveryApprovalResumePurpose } from './contracts/discovery-certificate-recovery.js';
+
+import {
+  buildExplorerIdentityListener,
+  type ExplorerIdentityListenerOwners,
+} from './explorer/identity-listener.js';
+import type { ApprovedExplorerPublication } from './explorer/wallet-publication.js';
+import {
+  readExplorerRegistration,
+  type ExplorerRegistrationState,
+} from './explorer/registration.js';
 
 const runtimeSchema = z.object({
   OPENPC_LOCAL_RUNTIME: z.literal('1'),
@@ -80,16 +139,30 @@ const runtimeSchema = z.object({
     .string()
     .min(1)
     .refine((value) => value.split(',').every((path) => path.length > 0)),
+  IDENTITY_ROLE_ASSIGNMENT_LISTEN: z.string().min(1).optional(),
+  IDENTITY_ROLE_ASSIGNMENT_PROTO_FILE: z.string().min(1).optional(),
+  IDENTITY_ROLE_ASSIGNMENT_PRIVATE_KEY_FILE: z.string().min(1).optional(),
+  IDENTITY_ROLE_ASSIGNMENT_TRUSTED_PUBLIC_KEY_FILES: z.string().min(1).optional(),
+  IDENTITY_ROLE_ASSIGNMENT_CLIENT_CERT_FILE: z.string().min(1).optional(),
   IDENTITY_LOCAL_OPERATOR_CREDENTIAL_FILE: z.string().min(1),
   IDENTITY_LOCAL_VIEWER_CREDENTIAL_FILE: z.string().min(1),
   IDENTITY_LOCAL_OPERATOR_PRINCIPAL_ID: z.uuid(),
   IDENTITY_LOCAL_VIEWER_PRINCIPAL_ID: z.uuid(),
   IDENTITY_LOCAL_PARTICIPANT_ID: z.uuid(),
   IDENTITY_LOCAL_PRIVACY_DOMAIN_ID: z.uuid(),
+  IDENTITY_RUNTIME_REFRESH_PARTICIPANT_ID: z.uuid().optional(),
+  IDENTITY_RUNTIME_REFRESH_PRIVACY_DOMAIN_ID: z.uuid().optional(),
   IDENTITY_OIDC_ISSUER: z.url(),
   IDENTITY_OIDC_CLIENT_ID: z.string().min(1),
+  IDENTITY_OIDC_CLIENT_SECRET_FILE: z.string().min(1).optional(),
+  IDENTITY_PLATFORM_INITIAL_TRUST_KEY_FILE: z.string().min(1).optional(),
   IDENTITY_OIDC_REDIRECT_URI: z.url(),
+  IDENTITY_EXPLORER_REGISTRATION_FILE: z.string().optional(),
+  IDENTITY_EXPLORER_DEPLOYMENT_FILE: z.string().optional(),
   OPENPC_LOCAL_QA_DURATION_PROFILE: z.literal('LOCAL_QA_10X').optional(),
+  OPENPC_TEST_IDENTITY_SNAPSHOT_TTL_MS: z.string().optional(),
+  OPENPC_TEST_WORKLOAD_ASSERTION_TTL_MS: z.string().optional(),
+  OPENPC_TEST_TTL_OVERRIDES: z.enum(['0', '1']).optional(),
   IDENTITY_LOCAL_QA_SESSION_TIMEOUT_MS: z.coerce.number().int().optional(),
   IDENTITY_LOCAL_QA_RUNTIME_SNAPSHOT_TTL_MS: z.coerce
     .number()
@@ -112,9 +185,16 @@ const runtimeSchema = z.object({
     .max(86_400_000)
     .optional(),
   IDENTITY_RECOVERY_ATTESTATION_PROFILE_FILE: z.string().min(1).optional(),
-  IDENTITY_GOVERNED_INITIAL_ENROLLMENT_PROFILE_FILE: z.string().min(1).optional(),
   IDENTITY_DIRECTORY_PROFILES_FILE: z.string().min(1).optional(),
   IDENTITY_SIGNING_CONTINUATION_CLIENT_CA_FILE: z.string().min(1).optional(),
+  IDENTITY_FOUNDATION_POLICY_SIGNER_URL: z.url().optional(),
+  IDENTITY_FOUNDATION_POLICY_SIGNING_TTL_MS: z.string().optional(),
+  IDENTITY_FOUNDATION_POLICY_IDEMPOTENCY_TTL_MS: z.coerce
+    .number()
+    .int()
+    .positive()
+    .max(31_536_000_000)
+    .default(86_400_000),
   IDENTITY_SIGNING_CONTINUATION_PRIVATE_KEY_FILE: z.string().min(1).optional(),
   IDENTITY_SIGNING_CONTINUATION_PUBLIC_KEY_FILE: z.string().min(1).optional(),
   IDENTITY_SIGNING_CONTINUATION_TRUSTED_PUBLIC_KEY_FILES: z.string().min(1).optional(),
@@ -145,6 +225,7 @@ const runtimeSchema = z.object({
 });
 
 export interface LocalIdentityRuntimeConfig extends z.infer<typeof runtimeSchema> {
+  readonly explorerRegistration: ExplorerRegistrationState;
   readonly internalToken: string;
   readonly operatorCredential: string;
   readonly viewerCredential: string;
@@ -153,8 +234,8 @@ export interface LocalIdentityRuntimeConfig extends z.infer<typeof runtimeSchema
   readonly identityRuntimePublicKey: Buffer;
   readonly identityRuntimeTrustedPublicKeys: readonly Buffer[];
   readonly workloadIssuerToken: string;
+  readonly oidcClientSecret?: string;
   readonly recoveryAttestationProfile?: HardwareAttestationProfile;
-  readonly governedInitialEnrollmentProfile?: GovernedInitialEnrollmentProfile;
   readonly directoryProfileDefinitions?: DirectoryProfileDefinitions;
 }
 
@@ -175,7 +256,14 @@ export async function readLocalIdentityRuntimeConfig(
     }
   }
   const parsed = runtimeSchema.parse(environment);
+  if (
+    Boolean(parsed.IDENTITY_RUNTIME_REFRESH_PARTICIPANT_ID) !==
+    Boolean(parsed.IDENTITY_RUNTIME_REFRESH_PRIVACY_DOMAIN_ID)
+  )
+    throw new Error('Incomplete runtime snapshot refresh scope');
   readRecoveryLifetimes(parsed);
+  runtimeSnapshotLifetimeMs({ ...environment, ...parsed });
+  workloadAssertionLifetimeMs({ ...environment, ...parsed });
   if (
     Boolean(parsed.IDENTITY_WORKLOAD_ISSUER_LOCAL_PROFILE_FILE) !==
       Boolean(parsed.IDENTITY_WORKLOAD_ISSUER_LOCAL_PROFILE_SHA256) ||
@@ -183,16 +271,6 @@ export async function readLocalIdentityRuntimeConfig(
       (parsed.OPENPC_LOCAL_RUNTIME_QA_FIXTURE !== '1' || !parsed.IDENTITY_WORKLOAD_ISSUER_CA_FILE))
   )
     throw new Error('Incomplete or non-QA local issuer profile configuration');
-  if (
-    parsed.IDENTITY_GOVERNED_INITIAL_ENROLLMENT_PROFILE_FILE &&
-    !parsed.IDENTITY_RECOVERY_ATTESTATION_PROFILE_FILE
-  )
-    throw new Error('Governed executor enrollment requires configured hardware-attestation trust');
-  if (
-    parsed.IDENTITY_GOVERNED_INITIAL_ENROLLMENT_PROFILE_FILE &&
-    !parsed.IDENTITY_RECOVERY_ATTESTATION_PROFILE_FILE
-  )
-    throw new Error('Governed executor enrollment requires configured hardware-attestation trust');
   const durationMultiplier = localQaDurationMultiplier(parsed);
   if (
     durationMultiplier === 1 &&
@@ -219,6 +297,15 @@ export async function readLocalIdentityRuntimeConfig(
   ];
   if (continuation.some(Boolean) && !continuation.every(Boolean))
     throw new Error('Incomplete signing continuation listener configuration');
+  const roleAssignment = [
+    parsed.IDENTITY_ROLE_ASSIGNMENT_LISTEN,
+    parsed.IDENTITY_ROLE_ASSIGNMENT_PROTO_FILE,
+    parsed.IDENTITY_ROLE_ASSIGNMENT_PRIVATE_KEY_FILE,
+    parsed.IDENTITY_ROLE_ASSIGNMENT_TRUSTED_PUBLIC_KEY_FILES,
+    parsed.IDENTITY_ROLE_ASSIGNMENT_CLIENT_CERT_FILE,
+  ];
+  if (roleAssignment.some(Boolean) && !roleAssignment.every(Boolean))
+    throw new Error('Incomplete Participant role-assignment issuer configuration');
   const trustedPublicKeyPaths = parsed.IDENTITY_RUNTIME_TRUSTED_PUBLIC_KEY_FILES.split(',');
   return {
     ...parsed,
@@ -236,16 +323,17 @@ export async function readLocalIdentityRuntimeConfig(
             JSON.parse(await readFile(parsed.IDENTITY_RECOVERY_ATTESTATION_PROFILE_FILE, 'utf8')),
           ),
         }),
-    governedInitialEnrollmentProfile: await readGovernedInitialEnrollmentProfile({
-      path: parsed.IDENTITY_GOVERNED_INITIAL_ENROLLMENT_PROFILE_FILE,
-      localQaEnabled: parsed.OPENPC_LOCAL_RUNTIME_QA_FIXTURE === '1',
-      origin: new URL(parsed.IDENTITY_OIDC_REDIRECT_URI).origin,
-      issuer: parsed.IDENTITY_OIDC_ISSUER,
-      audience: parsed.IDENTITY_OIDC_CLIENT_ID,
-      participantId: parsed.IDENTITY_LOCAL_PARTICIPANT_ID,
-      privacyDomainId: parsed.IDENTITY_LOCAL_PRIVACY_DOMAIN_ID,
-    }),
+    explorerRegistration: await readExplorerRegistration(
+      environment.OPENPC_PRIVACY_EXPLORER_INTEGRATION,
+      parsed.IDENTITY_EXPLORER_REGISTRATION_FILE,
+      { issuer: parsed.IDENTITY_OIDC_ISSUER, clientId: parsed.IDENTITY_OIDC_CLIENT_ID },
+    ),
     internalToken: await secret(parsed.IDENTITY_INTERNAL_TOKEN_FILE),
+    ...(parsed.IDENTITY_OIDC_CLIENT_SECRET_FILE === undefined
+      ? {}
+      : {
+          oidcClientSecret: await secret(parsed.IDENTITY_OIDC_CLIENT_SECRET_FILE),
+        }),
     operatorCredential: await secret(parsed.IDENTITY_LOCAL_OPERATOR_CREDENTIAL_FILE),
     viewerCredential: await secret(parsed.IDENTITY_LOCAL_VIEWER_CREDENTIAL_FILE),
     databasePassword: await secret(parsed.IDENTITY_DATABASE_PASSWORD_FILE),
@@ -344,26 +432,27 @@ export function localPolicyAuthorizationResponse(context: PolicyAuthorizationCon
     authorityEnvelopeId: context.authorityEnvelopeId,
     authorityEpoch: context.authorityEpoch,
     delegationEpoch: context.delegationEpoch,
+    ...(context.foundationPolicyDigest === undefined
+      ? {}
+      : { foundationPolicyDigest: context.foundationPolicyDigest }),
+    ...(context.foundationFacts === undefined ? {} : { foundationFacts: context.foundationFacts }),
   };
 }
 
-function localSessionDenial(error: unknown): boolean {
-  return (
-    error instanceof IdentityKernelError &&
-    [
-      'PC-AUTH-0002',
-      'PC-AUTH-0003',
-      'PC-AUTH-0005',
-      'PC-IDENTITY-1001',
-      'PC-IDENTITY-1002',
-      'PC-IDENTITY-1005',
-    ].includes(error.code)
-  );
+/** Supplied by the deployment owner after approved configuration admission.
+ * The environment candidate parser alone cannot produce this input. */
+export interface ApprovedLocalExplorerIdentity {
+  readonly listen: { host: string; port: number };
+  readonly listener: Omit<ExplorerIdentityListenerOwners, 'pool'>;
+  readonly readPublication: () => ApprovedExplorerPublication | undefined;
+  readonly refreshPublication?: () => Promise<void>;
+  readonly close?: () => Promise<void>;
 }
 
 export async function buildLocalIdentityRuntime(
   config: LocalIdentityRuntimeConfig,
   directoryProfiles?: DirectoryProfileRegistry,
+  explorer?: ApprovedLocalExplorerIdentity,
 ) {
   const registeredDirectoryProfiles =
     directoryProfiles ??
@@ -378,21 +467,72 @@ export async function buildLocalIdentityRuntime(
       },
       { localOidcIssuer: config.IDENTITY_OIDC_ISSUER },
     ));
-  const pool = new Pool({
+  const testTtlPolicy = runtimeTestTtlPolicy();
+  if (testTtlPolicy)
+    process.stdout.write(
+      `${JSON.stringify({ boundary: 'test_ttl_configuration', ...testTtlPolicy })}\n`,
+    );
+  const database = {
     host: config.IDENTITY_DATABASE_HOST,
     port: config.IDENTITY_DATABASE_PORT,
     database: config.IDENTITY_DATABASE_NAME,
     user: config.IDENTITY_DATABASE_USER,
     password: config.databasePassword,
-    options: `-c openpc.local_qa_runtime=${config.OPENPC_LOCAL_RUNTIME_QA_FIXTURE} -c openpc.local_qa_duration_profile=${config.OPENPC_LOCAL_QA_DURATION_PROFILE ?? 'NORMAL'}`,
-    max: 4,
-  });
+    options: `-c openpc.local_qa_runtime=${config.OPENPC_LOCAL_RUNTIME_QA_FIXTURE} -c openpc.local_qa_duration_profile=${config.OPENPC_LOCAL_QA_DURATION_PROFILE ?? 'NORMAL'} ${testTtlPostgresOptions(testTtlPolicy)}`,
+  };
+  const pool = new Pool({ ...database, max: 4 });
   handleDatabaseIdleErrors(pool);
-  const identityRuntimeCrypto = createLocalIdentityRuntimeCryptoAdapter({
+  const approvedExplorer =
+    explorer ??
+    (await loadApprovedExplorerIdentity(
+      database,
+      config.IDENTITY_EXPLORER_DEPLOYMENT_FILE,
+      {
+        issuer: config.IDENTITY_OIDC_ISSUER,
+        clientId: config.IDENTITY_OIDC_CLIENT_ID,
+        redirectUri: config.IDENTITY_OIDC_REDIRECT_URI,
+      },
+      config.oidcClientSecret,
+    ));
+  const baseIdentityRuntimeCrypto = createLocalIdentityRuntimeCryptoAdapter({
     activePrivateKeyPkcs8Der: config.identityRuntimePrivateKey,
     activePublicKeySpkiDer: config.identityRuntimePublicKey,
     trustedPublicKeysSpkiDer: config.identityRuntimeTrustedPublicKeys,
   });
+  const roleAssignmentKeys = config.IDENTITY_ROLE_ASSIGNMENT_TRUSTED_PUBLIC_KEY_FILES
+    ? await Promise.all(
+        config.IDENTITY_ROLE_ASSIGNMENT_TRUSTED_PUBLIC_KEY_FILES.split(',').map((path) =>
+          readFile(path),
+        ),
+      )
+    : undefined;
+  if (
+    roleAssignmentKeys?.some((key) =>
+      config.identityRuntimeTrustedPublicKeys.some((runtimeKey) => runtimeKey.equals(key)),
+    )
+  )
+    throw new Error('Participant role-assignment key must be purpose-separated');
+  const roleAssignmentVerifier = roleAssignmentKeys
+    ? createParticipantRoleAssignmentVerifier(roleAssignmentKeys)
+    : undefined;
+  const roleAssignmentV2Verifier = roleAssignmentKeys
+    ? createParticipantRoleAssignmentV2Verifier(roleAssignmentKeys)
+    : undefined;
+  const identityRuntimeCrypto = {
+    ...baseIdentityRuntimeCrypto,
+    ...(roleAssignmentVerifier
+      ? {
+          verifyParticipantRoleAssignmentAuthority: async (
+            value: Parameters<typeof roleAssignmentVerifier>[0],
+            signature: Buffer,
+          ) => roleAssignmentVerifier(value, signature),
+          verifyParticipantRoleAssignmentAuthorityV2: async (
+            value: Parameters<NonNullable<typeof roleAssignmentV2Verifier>>[0],
+            signature: Buffer,
+          ) => roleAssignmentV2Verifier?.(value, signature) === true,
+        }
+      : {}),
+  };
   const workloadMtlsCa = await readFile(config.IDENTITY_MTLS_CA_FILE);
   const workloadIssuerCa = await readLocalWorkloadIssuerCa(config);
   const immutableIssuerManifest = await readLocalWorkloadIssuerProfile(config, workloadIssuerCa);
@@ -414,7 +554,12 @@ export async function buildLocalIdentityRuntime(
         maximumTlsVersion: 'TLS1.3',
       },
     },
-    config.IDENTITY_LOCAL_QA_RUNTIME_SNAPSHOT_TTL_MS ?? 60_000,
+    config.OPENPC_TEST_TTL_OVERRIDES === '1'
+      ? runtimeSnapshotLifetimeMs(config)
+      : (config.IDENTITY_LOCAL_QA_RUNTIME_SNAPSHOT_TTL_MS ?? 60_000),
+    config,
+    undefined, // Keep the configured workload assertion lifetime.
+    approvedExplorer?.readPublication,
   );
   const recoveryLifetimes = readRecoveryLifetimes(config);
   process.stdout.write(
@@ -426,15 +571,26 @@ export async function buildLocalIdentityRuntime(
       systemClock,
       identityRuntimeCrypto,
       runtimeSnapshotPublisher,
-      localQaDurationMultiplier(config) === 10
-        ? { durationProfile: 'LOCAL_QA_10X', idleMs: 18_000_000, absoluteMs: 432_000_000 }
-        : config.IDENTITY_LOCAL_QA_SESSION_TIMEOUT_MS === undefined
-          ? undefined
-          : {
-              durationProfile: 'LOCAL_QA',
-              idleMs: config.IDENTITY_LOCAL_QA_SESSION_TIMEOUT_MS,
-              absoluteMs: config.IDENTITY_LOCAL_QA_SESSION_TIMEOUT_MS,
-            },
+      testTtlPolicy
+        ? {
+            durationProfile: testTtlPolicy.profile,
+            idleMs: testTtlPolicy.durations.sessionIdleMs,
+            absoluteMs: testTtlPolicy.durations.sessionAbsoluteMs,
+            durationPolicyDigest: testTtlPolicy.digest,
+          }
+        : localQaDurationMultiplier(config) === 10
+          ? {
+              durationProfile: 'LOCAL_QA_10X',
+              idleMs: 18_000_000,
+              absoluteMs: 432_000_000,
+            }
+          : config.IDENTITY_LOCAL_QA_SESSION_TIMEOUT_MS === undefined
+            ? undefined
+            : {
+                durationProfile: 'LOCAL_QA',
+                idleMs: config.IDENTITY_LOCAL_QA_SESSION_TIMEOUT_MS,
+                absoluteMs: config.IDENTITY_LOCAL_QA_SESSION_TIMEOUT_MS,
+              },
       config.OPENPC_LOCAL_RUNTIME_QA_FIXTURE === '1',
       recoveryLifetimes,
       {
@@ -445,7 +601,6 @@ export async function buildLocalIdentityRuntime(
           config.IDENTITY_DISCOVERY_ISSUANCE_MAX_ATTEMPTS ??
           defaultDiscoveryCertificateIssuancePolicy.maximumAttempts,
       },
-      config.governedInitialEnrollmentProfile,
     ),
   );
   const webAuthnTrust = createLocalWebAuthnTrustAdapter(pool, config.IDENTITY_LOCAL_PARTICIPANT_ID);
@@ -458,9 +613,24 @@ export async function buildLocalIdentityRuntime(
       defaultPrivacyDomainId: config.IDENTITY_LOCAL_PRIVACY_DOMAIN_ID,
     },
   );
+  const initialPlatformConfig: InitialPlatformConfig | undefined =
+    config.OPENPC_LOCAL_RUNTIME === '1' && config.IDENTITY_PLATFORM_INITIAL_TRUST_KEY_FILE
+      ? {
+          participantId: config.IDENTITY_LOCAL_PARTICIPANT_ID,
+          privacyDomainId: config.IDENTITY_LOCAL_PRIVACY_DOMAIN_ID,
+          issuer: config.IDENTITY_OIDC_ISSUER,
+          audience: config.IDENTITY_OIDC_CLIENT_ID,
+          origin: new URL(config.IDENTITY_OIDC_REDIRECT_URI).origin,
+          trustKeyFile: config.IDENTITY_PLATFORM_INITIAL_TRUST_KEY_FILE,
+        }
+      : undefined;
+  const webAuthnRegistration = createWebAuthnRegistrationAdapter(config.recoveryAttestationProfile);
   const app = buildIdentityService(
     kernel,
-    createHttpOidcTrustAdapter(webAuthnTrust, { allowInsecureHttp: true }),
+    createHttpOidcTrustAdapter(webAuthnTrust, {
+      allowInsecureHttp: true,
+      ...(config.oidcClientSecret === undefined ? {} : { clientSecret: config.oidcClientSecret }),
+    }),
     {
       issuer: config.IDENTITY_OIDC_ISSUER,
       clientId: config.IDENTITY_OIDC_CLIENT_ID,
@@ -473,7 +643,7 @@ export async function buildLocalIdentityRuntime(
       identityRuntimeCrypto,
     ),
     localWebAuthnAllowedOrigin(config.internalToken, config.IDENTITY_OIDC_REDIRECT_URI),
-    createWebAuthnRegistrationAdapter(config.recoveryAttestationProfile),
+    webAuthnRegistration,
     createHttpWorkloadCredentialIssuer({
       endpoint: config.IDENTITY_WORKLOAD_ISSUER_URL,
       authorizationToken: config.workloadIssuerToken,
@@ -482,33 +652,232 @@ export async function buildLocalIdentityRuntime(
       allowInsecureHttp: true,
     }),
     {
-      stage: (context, receiving) =>
-        runScopedTransaction(
-          pool,
-          {
-            participantId: context.participantId,
-            privacyDomainId: context.privacyDomainId,
-            actionIntentId: context.actionIntentId,
-            ...(context.catalogOperationId === 'ID-OP-WORKLOAD-ROTATE'
-              ? { isolation: 'SERIALIZABLE' as const }
-              : {}),
-          },
-          localOperationId,
-          (client) =>
-            stageMutationCandidateInTransaction(
-              client,
-              context,
-              {},
-              receiving ? { ...receiving, verifier: identityRuntimeCrypto } : undefined,
-            ),
-        ),
+      stage: async (context, receiving) => {
+        const operationId = localOperationId();
+        // Ordinary preparation uses current rows under the ranked authority
+        // locks. Session activity must not invalidate an earlier snapshot.
+        const prepare = (recovery: boolean) =>
+          runScopedTransaction(
+            pool,
+            {
+              participantId: context.participantId,
+              privacyDomainId: context.privacyDomainId,
+              actionIntentId: context.actionIntentId,
+              ...(recovery
+                ? { isolation: 'SERIALIZABLE' as const, retryAbortedSerialization: true as const }
+                : {}),
+            },
+            () => operationId,
+            async (client) => {
+              if (!config.IDENTITY_PLATFORM_INITIAL_TRUST_KEY_FILE)
+                throw new IdentityKernelError('PC-AUTH-0002');
+              await fenceFoundationMutation(client, {
+                participantId: context.participantId,
+                envelopeId: context.authorization.authorityEnvelopeId,
+                trustKeyFile: config.IDENTITY_PLATFORM_INITIAL_TRUST_KEY_FILE,
+                actionIntentId: context.actionIntentId,
+                catalogOperationId: context.catalogOperationId,
+              });
+              return stageMutationCandidateInTransaction(
+                client,
+                context,
+                {},
+                receiving ? { ...receiving, verifier: identityRuntimeCrypto } : undefined,
+              );
+            },
+          );
+        try {
+          return await prepare(false);
+        } catch (error) {
+          if (!(error instanceof MutationCandidateRecoveryIsolationRequired)) throw error;
+          // The owner requests this before writing or consuming a proof. The
+          // first transaction has rolled back; retain the exact original intent.
+          return prepare(true);
+        }
+      },
     },
     registeredDirectoryProfiles,
     renewalPolicyRuntime?.api,
+    initialPlatformConfig
+      ? {
+          prove: (input) => proveInitialPlatformOperator(pool, initialPlatformConfig, input),
+        }
+      : undefined,
+    approvedExplorer
+      ? async () => {
+          const current = await approvedExplorer.listener.readApprovedSettings();
+          return current
+            ? {
+                registration: current.registration,
+                browserOrigin: current.browserOrigin,
+                verifyRelease: approvedExplorer.listener.verifyRelease,
+                observeTarget: createExplorerTargetObserver(
+                  approvedExplorer.listener.resolveTargetTransport,
+                ),
+                observeInstallation: createExplorerInstallationObserver(
+                  approvedExplorer.listener.resolveTargetTransport,
+                ),
+              }
+            : undefined;
+        }
+      : undefined,
+  );
+  registerParticipantRoleAssignmentPreview(app, pool, kernel, (header) =>
+    authorized(header, config.internalToken),
   );
   if (renewalPolicyRuntime) app.addHook('onClose', async () => renewalPolicyRuntime.close());
   if (directoryProfiles === undefined)
     app.addHook('onClose', async () => registeredDirectoryProfiles.close());
+
+  app.post('/internal/v1/local/initial-platform', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    if (!authorized(request.headers.authorization, config.internalToken) || !initialPlatformConfig)
+      return reply.code(403).send({ code: 'PC-AUTH-0005' });
+    const input = z
+      .strictObject({
+        sessionToken: z.string().min(1).max(256),
+        request: initialPlatformCommand,
+      })
+      .safeParse(request.body);
+    if (!input.success) return reply.code(401).send({ code: 'PC-AUTH-0002' });
+    try {
+      return await runInitialPlatformEnrollment(
+        pool,
+        initialPlatformConfig,
+        input.data.sessionToken,
+        input.data.request,
+        webAuthnRegistration,
+      );
+    } catch (error) {
+      const code = error instanceof Error && 'code' in error ? String(error.code) : 'unavailable';
+      process.stderr.write(
+        `OPENPC_INITIAL_PLATFORM|command=${input.data.request.command}|code=${/^[A-Z0-9-]{1,32}$/u.test(code) ? code : 'unavailable'}\n`,
+      );
+      return reply.code(401).send({ code: 'PC-AUTH-0002' });
+    }
+  });
+
+  app.post('/internal/v1/local/foundation-policy', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    if (!authorized(request.headers.authorization, config.internalToken) || !initialPlatformConfig)
+      return reply.code(403).send({ code: 'PC-AUTH-0005' });
+    const input = z
+      .strictObject({
+        sessionToken: z.string().min(1).max(256),
+        csrfToken: z.string().min(32).max(256),
+        origin: z.url(),
+        host: z.string().min(1).max(255),
+        request: foundationPolicyCommand,
+      })
+      .safeParse(request.body);
+    if (!input.success) return reply.code(422).send({ code: 'PC-AUTH-0002' });
+    try {
+      await kernel.verifyCsrf(
+        input.data.sessionToken,
+        foundationConfirmationAction,
+        input.data.origin,
+        input.data.host,
+        input.data.csrfToken,
+      );
+      return await runFoundationPolicyCeremony(
+        pool,
+        kernel,
+        initialPlatformConfig,
+        input.data.sessionToken,
+        input.data.request,
+      );
+    } catch (error) {
+      const code = error instanceof IdentityKernelError ? error.code : 'UNAVAILABLE';
+      process.stderr.write(
+        `${JSON.stringify({ boundary: 'foundation_policy_ceremony', command: input.data.request.command, code })}\n`,
+      );
+      return reply.code(403).send({ code: 'PC-AUTH-0002' });
+    }
+  });
+
+  app.post('/internal/v1/local/foundation-policy/proposal', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    if (!authorized(request.headers.authorization, config.internalToken) || !initialPlatformConfig)
+      return reply.code(403).send({ code: 'PC-AUTH-0005' });
+    const input = z
+      .strictObject({
+        sessionToken: z.string().min(1).max(256),
+        csrfToken: z.string().min(32).max(256),
+        origin: z.url(),
+        host: z.string().min(1).max(255),
+        proposal: foundationPolicyProposalSchema,
+      })
+      .safeParse(request.body);
+    if (!input.success) return reply.code(422).send({ code: 'PC-AUTH-0002' });
+    try {
+      await kernel.verifyCsrf(
+        input.data.sessionToken,
+        foundationConfirmationAction,
+        input.data.origin,
+        input.data.host,
+        input.data.csrfToken,
+      );
+      return await stageFoundationPolicyUpdate(
+        pool,
+        kernel,
+        initialPlatformConfig,
+        input.data.sessionToken,
+        input.data.proposal,
+      );
+    } catch (error) {
+      const code = error instanceof IdentityKernelError ? error.code : 'UNAVAILABLE';
+      process.stderr.write(`${JSON.stringify({ boundary: 'foundation_policy_proposal', code })}\n`);
+      return reply.code(403).send({ code: 'PC-AUTH-0002' });
+    }
+  });
+
+  app.post('/internal/v1/local/foundation-policy/activate', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    if (
+      !authorized(request.headers.authorization, config.internalToken) ||
+      !initialPlatformConfig ||
+      !config.IDENTITY_FOUNDATION_POLICY_SIGNER_URL
+    )
+      return reply.code(403).send({ code: 'PC-AUTH-0005' });
+    const input = z
+      .strictObject({
+        sessionToken: z.string().min(1).max(256),
+        csrfToken: z.string().min(32).max(256),
+        origin: z.url(),
+        host: z.string().min(1).max(255),
+        activation: foundationPolicyActivationSchema,
+      })
+      .safeParse(request.body);
+    if (!input.success) return reply.code(422).send({ code: 'PC-AUTH-0002' });
+    try {
+      await kernel.verifyCsrf(
+        input.data.sessionToken,
+        foundationConfirmationAction,
+        input.data.origin,
+        input.data.host,
+        input.data.csrfToken,
+      );
+      return await activateFoundationPolicy(
+        pool,
+        kernel,
+        identityRuntimeCrypto,
+        initialPlatformConfig,
+        {
+          origin: config.IDENTITY_FOUNDATION_POLICY_SIGNER_URL,
+          signingLifetime: config.IDENTITY_FOUNDATION_POLICY_SIGNING_TTL_MS,
+          idempotencyLifetimeMs: config.IDENTITY_FOUNDATION_POLICY_IDEMPOTENCY_TTL_MS,
+        },
+        input.data.sessionToken,
+        input.data.activation,
+      );
+    } catch (error) {
+      const code = error instanceof IdentityKernelError ? error.code : 'UNAVAILABLE';
+      process.stderr.write(
+        `${JSON.stringify({ boundary: 'foundation_policy_update_activation', code })}\n`,
+      );
+      return reply.code(403).send({ code: 'PC-AUTH-0002' });
+    }
+  });
 
   app.get('/readyz', async (_request, reply) => {
     try {
@@ -523,12 +892,24 @@ export async function buildLocalIdentityRuntime(
     }
   });
 
+  app.get('/internal/v1/local/oidc/provider', async (request, reply) => {
+    if (!authorized(request.headers.authorization, config.internalToken))
+      return reply.code(403).send({ code: 'PC-AUTH-0005' });
+    return {
+      issuer: config.IDENTITY_OIDC_ISSUER,
+      clientId: config.IDENTITY_OIDC_CLIENT_ID,
+    };
+  });
+
   app.post('/internal/v1/local/session/login', async (request, reply) => {
     if (!authorized(request.headers.authorization, config.internalToken)) {
       return reply.code(403).send({ code: 'PC-AUTH-0005' });
     }
     const body = z
-      .strictObject({ role: z.enum(['operator', 'viewer']), credential: z.string().min(1) })
+      .strictObject({
+        role: z.enum(['operator', 'viewer']),
+        credential: z.string().min(1),
+      })
       .safeParse(request.body);
     if (!body.success) return reply.code(401).send({ code: 'PC-AUTH-0005' });
     const expected =
@@ -544,7 +925,7 @@ export async function buildLocalIdentityRuntime(
       const session = await kernel.issueLocalDevelopmentSession(
         config.IDENTITY_LOCAL_PARTICIPANT_ID,
         principalId,
-        body.data.role === 'operator',
+        false,
       );
       return reply.code(201).send({
         sessionToken: session.sessionToken,
@@ -556,6 +937,8 @@ export async function buildLocalIdentityRuntime(
         privacyDomainId: session.privacyDomainId,
         contextEpoch: session.contextEpoch,
         stepUpVerifiedAt: session.stepUpVerifiedAt?.toISOString() ?? null,
+        absoluteExpiresAt: session.absoluteExpiresAt.toISOString(),
+        stepUpValidUntil: session.stepUpValidUntil?.toISOString() ?? null,
       });
     } catch {
       return reply.code(401).send({ code: 'PC-AUTH-0005' });
@@ -566,40 +949,62 @@ export async function buildLocalIdentityRuntime(
     if (!authorized(request.headers.authorization, config.internalToken)) {
       return reply.code(403).send({ code: 'PC-AUTH-0005' });
     }
-    const body = z.strictObject({ sessionToken: z.string().min(1) }).safeParse(request.body);
+    const body = z
+      .strictObject({
+        sessionToken: z.string().min(1),
+        view: z.enum(['full', 'actor']).default('full'),
+        recordActivity: z.boolean().default(true),
+      })
+      .safeParse(request.body);
     if (!body.success) return reply.code(401).send({ code: 'PC-AUTH-0005' });
     try {
-      const session = await kernel.sessionSnapshot(body.data.sessionToken);
+      const session = await kernel.sessionSnapshot(body.data.sessionToken, {
+        recordActivity: body.data.recordActivity,
+      });
       const role =
         session.principalId === config.IDENTITY_LOCAL_OPERATOR_PRINCIPAL_ID ? 'operator' : 'viewer'; // Presentation only; every owner still checks actual scoped authority.
-      const privacyDomainId = await sessionPrivacyContext(pool, kernel, body.data.sessionToken);
+      const privacyDomainId = await sessionPrivacyContextForSession(pool, session);
       const authority =
         session.contextMode === 'PARTICIPANT'
-          ? await authorizeLocalPolicyAction(pool, kernel, {
-              sessionToken: body.data.sessionToken,
-              privacyDomainId,
-              actionIntentId: 'ACT-POLICY_READ_EFFECTIVE_ACCESS-V1',
-              resourceId: session.principalId,
-              stepUpRequired: false,
-            })
-          : await authorizeLocalPolicyAction(pool, kernel, {
-              sessionToken: body.data.sessionToken,
-              privacyDomainId,
-              actionIntentId: 'ACT-POLICY_READ_EFFECTIVE_ACCESS-V1',
-              resourceId: session.principalId,
-              stepUpRequired: false,
-            }).catch((error: unknown) => {
-              if (localSessionDenial(error)) return undefined;
-              throw error;
-            });
+          ? await authorizeLocalPolicyActionForSession(
+              pool,
+              kernel,
+              {
+                sessionToken: body.data.sessionToken,
+                privacyDomainId,
+                actionIntentId: 'ACT-IDENTITY_CREATE_SESSION-V1',
+                resourceId: session.participantId,
+                stepUpRequired: false,
+              },
+              session,
+            )
+          : await authorizeLocalPolicyActionForSession(
+              pool,
+              kernel,
+              {
+                sessionToken: body.data.sessionToken,
+                privacyDomainId,
+                actionIntentId: 'ACT-POLICY_READ_EFFECTIVE_ACCESS-V1',
+                resourceId: session.principalId,
+                stepUpRequired: false,
+              },
+              session,
+            ).catch(() => undefined);
       return {
         role,
+        ...(body.data.view === 'full'
+          ? { presentation: await sessionPresentation(pool, session).catch(() => undefined) }
+          : {}),
         platformBootstrapEligible: session.contextMode === 'PLATFORM' && authority !== undefined,
-        availableContexts: await availableSessionPrivacyContexts(
-          pool,
-          kernel,
-          body.data.sessionToken,
-        ),
+        ...(body.data.view === 'full'
+          ? {
+              availableContexts: await availableSessionPrivacyContextsForSession(
+                pool,
+                kernel,
+                session,
+              ),
+            }
+          : {}),
         sessionId: session.sessionId,
         sessionEpoch: session.sessionEpoch,
         participantId: session.participantId,
@@ -613,11 +1018,23 @@ export async function buildLocalIdentityRuntime(
         contextEpoch: session.contextEpoch,
         ...(authority === undefined ? {} : localPolicyAuthorizationResponse(authority)),
         stepUpVerifiedAt: session.stepUpVerifiedAt?.toISOString() ?? null,
+        absoluteExpiresAt: session.absoluteExpiresAt.toISOString(),
+        stepUpValidUntil: session.stepUpValidUntil?.toISOString() ?? null,
       };
     } catch (error) {
-      return localSessionDenial(error)
-        ? reply.code(401).send({ code: 'PC-AUTH-0005' })
-        : reply.code(503).send({ code: 'PC-INTEGRATION-5001' });
+      process.stderr.write(
+        `OPENPC_SESSION_VALIDATION_FAILURE|code=${error instanceof IdentityKernelError ? error.code : 'UNCLASSIFIED'}|name=${error instanceof Error ? error.name : 'UnknownError'}\n`,
+      );
+      const denied =
+        error instanceof IdentityKernelError &&
+        [
+          onboardingErrors.invalidAuthentication,
+          onboardingErrors.invalidSession,
+          onboardingErrors.invalidAssignment,
+        ].some((code) => code === error.code);
+      return reply
+        .code(denied ? 401 : 503)
+        .send({ code: denied ? 'PC-AUTH-0005' : onboardingErrors.unavailableAuthority });
     }
   });
 
@@ -645,7 +1062,7 @@ export async function buildLocalIdentityRuntime(
     const body = z
       .strictObject({
         sessionToken: z.string().min(1),
-        privacyDomainId: z.uuid().optional(),
+        privacyDomainId: z.uuid(),
         actionIntentId: z.enum([
           'ACT-IDENTITY_CREATE_SESSION-V1',
           'ACT-IDENTITY_DELETE_SESSION-V1',
@@ -681,6 +1098,24 @@ export async function buildLocalIdentityRuntime(
     }
   });
 
+  registerWalletRpcRoutes(
+    app,
+    new WalletRpcService(
+      pool,
+      createWalletRpcLeaseSigner(config.identityRuntimePrivateKey, config.identityRuntimePublicKey),
+      runtimeSnapshotPublisher,
+    ),
+  );
+
+  if (config.IDENTITY_PLATFORM_INITIAL_TRUST_KEY_FILE)
+    registerRuntimePublicationRoutes(
+      app,
+      pool,
+      kernel,
+      runtimeSnapshotPublisher,
+      config.IDENTITY_PLATFORM_INITIAL_TRUST_KEY_FILE,
+    );
+
   app.post('/internal/v1/local/policy/authorize', async (request, reply) => {
     if (!authorized(request.headers.authorization, config.internalToken)) {
       return reply.code(403).send({ code: 'PC-AUTH-0005' });
@@ -688,6 +1123,7 @@ export async function buildLocalIdentityRuntime(
     const body = z
       .strictObject({
         sessionToken: z.string().min(1),
+        recordActivity: z.boolean().default(true),
         privacyDomainId: z.uuid(),
         actionIntentId: z.string().regex(/^ACT-[A-Z0-9_]+-V[1-9][0-9]*$/u),
         catalogOperationId: z
@@ -696,6 +1132,7 @@ export async function buildLocalIdentityRuntime(
           .optional(),
         resourceId: z.string().min(1).max(512),
         stepUpRequired: z.boolean(),
+        participantReadScope: z.enum(['ROLES', 'MEMBERS', 'ASSIGNMENTS', 'OTHER']).optional(),
         approvalCandidateDigest: z
           .string()
           .regex(/^sha256:[0-9a-f]{64}$/u)
@@ -812,13 +1249,19 @@ export async function buildLocalIdentityRuntime(
           : { webauthnSignerCredentialId: proof.webauthnSignerCredentialId }),
         ...(!('webauthnCoseSign1' in proof) || proof.webauthnEvidenceCbor === undefined
           ? {}
-          : { webauthnEvidenceCbor: proof.webauthnEvidenceCbor.toString('base64') }),
+          : {
+              webauthnEvidenceCbor: proof.webauthnEvidenceCbor.toString('base64'),
+            }),
         ...(!('webauthnCoseSign1' in proof) || proof.webauthnEvidenceDigest === undefined
           ? {}
-          : { webauthnEvidenceDigest: proof.webauthnEvidenceDigest.toString('base64') }),
+          : {
+              webauthnEvidenceDigest: proof.webauthnEvidenceDigest.toString('base64'),
+            }),
         ...(!('webauthnCoseSign1' in proof) || proof.webauthnCoseSign1 === undefined
           ? {}
-          : { webauthnCoseSign1: proof.webauthnCoseSign1.toString('base64') }),
+          : {
+              webauthnCoseSign1: proof.webauthnCoseSign1.toString('base64'),
+            }),
       };
     } catch (error) {
       const code =
@@ -827,24 +1270,51 @@ export async function buildLocalIdentityRuntime(
     }
   });
 
-  return { app, kernel, pool, workloadMtlsCa, runtimeSnapshotPublisher };
+  return {
+    app,
+    kernel,
+    pool,
+    workloadMtlsCa,
+    runtimeSnapshotPublisher,
+    identityRuntimeCrypto,
+    explorer: approvedExplorer,
+  };
 }
 
-async function main() {
+export async function startLocalIdentityRuntime(explorerOverride?: ApprovedLocalExplorerIdentity) {
   const config = await readLocalIdentityRuntimeConfig(process.env);
   if ((config.IDENTITY_LOCAL_QA_RUNTIME_SNAPSHOT_TTL_MS ?? 60_000) > 60_000)
     process.stderr.write(
       `${JSON.stringify({ boundary: 'runtime_identity_snapshot', stage: 'local_qa_lifetime_enabled', lifetimeMs: config.IDENTITY_LOCAL_QA_RUNTIME_SNAPSHOT_TTL_MS })}\n`,
     );
-  const { app, kernel, pool, workloadMtlsCa, runtimeSnapshotPublisher } =
-    await buildLocalIdentityRuntime(config);
+  if (config.OPENPC_TEST_TTL_OVERRIDES === '1')
+    process.stdout.write(
+      JSON.stringify({
+        boundary: 'runtime_identity_snapshot',
+        profile: 'LOCAL_TEST',
+        lifetimeMs: runtimeSnapshotLifetimeMs(config),
+      }) + '\n',
+    );
+  const {
+    app,
+    kernel,
+    pool,
+    workloadMtlsCa,
+    runtimeSnapshotPublisher,
+    identityRuntimeCrypto,
+    explorer,
+  } = await buildLocalIdentityRuntime(config, undefined, explorerOverride);
   const observer = await createQualificationObserverClient(
     config.IDENTITY_QUALIFICATION_OBSERVER_FILE,
   );
   app.decorate('qualificationObserverStatus', observer.status);
   let mtlsApp: ReturnType<typeof buildLocalWorkloadMtlsService> | undefined;
   let continuationApp: ReturnType<typeof buildSigningContinuationMtlsService> | undefined;
+  let explorerApp: Awaited<ReturnType<typeof buildExplorerIdentityListener>> | undefined;
+  let roleAssignmentServer:
+    Awaited<ReturnType<typeof startParticipantRoleAssignmentGrpc>> | undefined;
   let refreshPending: Promise<void> | undefined;
+  let explorerApprovalTimer: ReturnType<typeof setTimeout> | undefined;
   let refreshTimer: ReturnType<typeof setInterval> | undefined;
   let closing: Promise<void> | undefined;
   let finishStartup!: () => void;
@@ -864,12 +1334,19 @@ async function main() {
       try {
         await startupFinished;
         clearInterval(refreshTimer);
+        clearTimeout(explorerApprovalTimer);
         const results = await Promise.allSettled([
           observer.close(),
           refreshPending,
           app.close(),
           mtlsApp?.close(),
           continuationApp?.close(),
+          explorerApp?.close(),
+          explorer?.close?.(),
+          roleAssignmentServer &&
+            new Promise<void>((resolve, reject) =>
+              roleAssignmentServer!.tryShutdown((error) => (error ? reject(error) : resolve())),
+            ),
         ]);
         await pool.end();
         if (results.some((v) => v.status === 'rejected'))
@@ -889,6 +1366,32 @@ async function main() {
   process.on('SIGTERM', stop);
   process.on('SIGINT', stop);
   try {
+    if (config.IDENTITY_ROLE_ASSIGNMENT_LISTEN) {
+      const roleCrypto = createParticipantRoleAssignmentCrypto({
+        activePrivateKeyPkcs8Der: await readFile(config.IDENTITY_ROLE_ASSIGNMENT_PRIVATE_KEY_FILE!),
+        trustedPublicKeysSpkiDer: await Promise.all(
+          config
+            .IDENTITY_ROLE_ASSIGNMENT_TRUSTED_PUBLIC_KEY_FILES!.split(',')
+            .map((path) => readFile(path)),
+        ),
+      });
+      roleAssignmentServer = await startParticipantRoleAssignmentGrpc({
+        protoPath: config.IDENTITY_ROLE_ASSIGNMENT_PROTO_FILE!,
+        listen: config.IDENTITY_ROLE_ASSIGNMENT_LISTEN,
+        clientCa: workloadMtlsCa,
+        serverCertificate: await readFile(config.IDENTITY_MTLS_SERVER_CERT_FILE),
+        serverPrivateKey: await readFile(config.IDENTITY_MTLS_SERVER_KEY_FILE),
+        participantCertificate: await readFile(config.IDENTITY_ROLE_ASSIGNMENT_CLIENT_CERT_FILE!),
+        signApproved: (request) =>
+          signApprovedParticipantRoleAssignment(
+            pool,
+            kernel,
+            identityRuntimeCrypto,
+            roleCrypto,
+            request,
+          ),
+      });
+    }
     mtlsApp = buildLocalWorkloadMtlsService(pool, kernel, {
       ca: workloadMtlsCa,
       certificate: await readFile(config.IDENTITY_MTLS_SERVER_CERT_FILE),
@@ -918,14 +1421,40 @@ async function main() {
     if (closing) throw new Error('IDENTITY_DRAINING');
     await app.listen({ host, port: Number(portText) });
     if (closing) throw new Error('IDENTITY_DRAINING');
+    if (explorer) {
+      try {
+        explorerApp = await buildExplorerIdentityListener({ ...explorer.listener, pool });
+        if (closing) throw new Error('IDENTITY_DRAINING');
+        await explorerApp.listen(explorer.listen);
+      } catch {
+        await explorerApp?.close().catch(() => undefined);
+        explorerApp = undefined;
+        app.log.warn(
+          { code: 'IDENTITY_EXPLORER_UNAVAILABLE' },
+          'Privacy Explorer listener unavailable',
+        );
+      }
+    }
+    if (explorerApp && explorer?.refreshPublication) {
+      const refresh = explorer.refreshPublication;
+      const refreshApproval = async () => {
+        await refresh().catch(() => undefined);
+        if (!closing) {
+          explorerApprovalTimer = setTimeout(() => void refreshApproval(), 2_000);
+          explorerApprovalTimer.unref();
+        }
+      };
+      void refreshApproval();
+    }
+    // A locally onboarded target can belong to a different scope from Platform bootstrap.
+    const refreshParticipantId =
+      config.IDENTITY_RUNTIME_REFRESH_PARTICIPANT_ID ?? config.IDENTITY_LOCAL_PARTICIPANT_ID;
+    const refreshPrivacyDomainId =
+      config.IDENTITY_RUNTIME_REFRESH_PRIVACY_DOMAIN_ID ?? config.IDENTITY_LOCAL_PRIVACY_DOMAIN_ID;
     const refresh = () => {
       if (refreshPending !== undefined || closing) return;
       refreshPending = runtimeSnapshotPublisher
-        .refreshPublishedTargets(
-          pool,
-          config.IDENTITY_LOCAL_PARTICIPANT_ID,
-          config.IDENTITY_LOCAL_PRIVACY_DOMAIN_ID,
-        )
+        .refreshPublishedTargets(pool, refreshParticipantId, refreshPrivacyDomainId)
         .then((result) => {
           if (result.failed > 0)
             app.log.warn(
@@ -959,7 +1488,7 @@ async function main() {
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
-  void main().catch((error: unknown) => {
+  void startLocalIdentityRuntime().catch((error: unknown) => {
     const errorCode =
       error instanceof Error &&
       'code' in error &&

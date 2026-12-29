@@ -7,6 +7,8 @@ license.workspace = true
 publish = false
 
 [dependencies]
+base64ct = { workspace = true, features = ["alloc"] }
+pc-module-sdk = { path = "../../crates/pc-module-sdk" }
 pc-policy-core = { path = "../../crates/pc-policy-core" }
 pc-runtime-types = { path = "../../crates/pc-runtime-types" }
 pc-provider-api = { path = "../../crates/pc-provider-api" }
@@ -28,6 +30,7 @@ hyper = { workspace = true, features = ["server", "http1"] }
 hyper-util = { version = "=0.1.20", features = ["tokio"] }
 futures.workspace = true
 tokio-stream = "=0.1.19"
+tokio-tungstenite.workspace = true
 x509-parser = { version = "=0.18.1", default-features = false }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true

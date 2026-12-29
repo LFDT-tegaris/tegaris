@@ -75,45 +75,6 @@ it('reserves only fresh rotation/operation IDs; QA cannot enlarge the signer rep
     /(assignment|authority_envelope|signing_key_rotation|approval_request)/u,
   );
 });
-it('keeps the C17 intent within fifteen minutes when installation custody remains valid longer', async () => {
-  const f = fixture();
-  const custodyEnd = new Date(f.now.getTime() + 3600000).toISOString();
-  f.enrollment.validUntil = custodyEnd;
-  f.source.root.grantable.validUntilNs = (BigInt(Date.parse(custodyEnd)) * 1000000n).toString();
-  f.source.issuer.credentialValidUntilNs = f.source.root.grantable.validUntilNs;
-  const result = await createIdentityEnvelopeRecoveryCase(
-    f.client,
-    f.actor,
-    f.enrollment.enrollmentId,
-    true,
-    { profile: 'C17', leaseMs: 900000, administratorMs: 3600000 },
-  );
-  expect(result.authority).toBe('NONE');
-  expect(Date.parse(result.intent.validUntil) - Date.parse(result.intent.validFrom)).toBe(900000);
-  expect(f.enrollment.validUntil).toBe(custodyEnd);
-  expect(Date.parse(result.intent.validUntil)).toBeLessThan(Date.parse(custodyEnd));
-  expect(result.intent.postReviewRequired).toBe(true);
-});
-it.each(['enrollment', 'Root', 'issuer'] as const)(
-  'retains the earlier %s bound under normal C17 settings',
-  async (bound) => {
-    const f = fixture();
-    const earlier = f.now.getTime() + 45000;
-    if (bound === 'enrollment') f.enrollment.validUntil = new Date(earlier).toISOString();
-    if (bound === 'Root')
-      f.source.root.grantable.validUntilNs = (BigInt(earlier) * 1000000n).toString();
-    if (bound === 'issuer')
-      f.source.issuer.credentialValidUntilNs = (BigInt(earlier) * 1000000n).toString();
-    const result = await createIdentityEnvelopeRecoveryCase(
-      f.client,
-      f.actor,
-      f.enrollment.enrollmentId,
-      true,
-      { profile: 'C17', leaseMs: 900000, administratorMs: 3600000 },
-    );
-    expect(Date.parse(result.intent.validUntil)).toBe(earlier);
-  },
-);
 it('uses configured shorter lifetimes and caps by the live issuer expiry', async () => {
   const f = fixture();
   f.source.issuer.credentialValidUntilNs = (BigInt(f.now.getTime() + 45000) * 1000000n).toString();

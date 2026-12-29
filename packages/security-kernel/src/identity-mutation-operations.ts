@@ -1,10 +1,34 @@
+import { onboardingActions, onboardingOperations } from './onboarding-identifiers.js';
+import { foundationPolicyAdministration } from './foundation-policy-contract.js';
+
 /** Governed identity mutations admitted by the shared authorization owner. */
 export const identityMutationOperations = Object.freeze(
   (
     [
-      ['ID-OP-INVITATION-CREATE', 'ACT-PARTICIPANT_CREATE_MEMBER-V1', 'principal', 'CREATE'],
-      ['ID-OP-INVITATION-RESEND', 'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1', 'participant', 'UPDATE'],
-      ['ID-OP-INVITATION-REVOKE', 'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1', 'participant', 'UPDATE'],
+      [
+        foundationPolicyAdministration.updateOperation,
+        foundationPolicyAdministration.updateAction,
+        foundationPolicyAdministration.resourceType,
+        'UPDATE',
+      ],
+      [
+        onboardingOperations.createInvitation,
+        onboardingActions.createMember,
+        'principal',
+        'CREATE',
+      ],
+      [
+        onboardingOperations.resendInvitation,
+        onboardingActions.updateParticipant,
+        'participant',
+        'UPDATE',
+      ],
+      [
+        onboardingOperations.revokeInvitation,
+        onboardingActions.updateParticipant,
+        'participant',
+        'UPDATE',
+      ],
       ['ID-OP-DIRECTORY-PROVISION', 'ACT-PARTICIPANT_CREATE_MEMBER-V1', 'principal', 'CREATE'],
       ['ID-OP-DIRECTORY-MASS-PROVISION', 'ACT-PARTICIPANT_CREATE_MEMBER-V1', 'principal', 'CREATE'],
       ['ID-OP-DIRECTORY-RECONCILE', 'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1', 'participant', 'UPDATE'],
@@ -47,10 +71,20 @@ export const identityMutationOperations = Object.freeze(
       ['ID-OP-PRINCIPAL-PROVISION', 'ACT-PARTICIPANT_CREATE_MEMBER-V1', 'principal', 'CREATE'],
       ['ID-OP-PRINCIPAL-ACTIVATE', 'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1', 'participant', 'UPDATE'],
       ['ID-OP-PRINCIPAL-SUSPEND', 'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1', 'participant', 'UPDATE'],
-      ['ID-OP-MEMBERSHIP-REMOVE', 'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1', 'participant', 'UPDATE'],
+      [
+        onboardingOperations.removeMembership,
+        onboardingActions.updateParticipant,
+        'participant',
+        'UPDATE',
+      ],
       ['ID-OP-WEBAUTHN-REGISTER', 'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1', 'participant', 'UPDATE'],
       ['ID-OP-WORKLOAD-ISSUE', 'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1', 'participant', 'UPDATE'],
-      ['ID-OP-WORKLOAD-ROTATE', 'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1', 'participant', 'UPDATE'],
+      [
+        onboardingOperations.rotateWorkload,
+        'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1',
+        'participant',
+        'UPDATE',
+      ],
       ['ID-OP-WORKLOAD-REVOKE', 'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1', 'participant', 'UPDATE'],
       [
         'ID-OP-WALLET-BINDING-CREATE',

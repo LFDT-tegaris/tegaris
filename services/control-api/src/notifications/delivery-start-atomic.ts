@@ -257,7 +257,6 @@ export async function publishNotificationDeliveryStart(
   }
 }
 
-/** Leased production entry; original API remains available to existing owners. */
 export function publishNotificationDeliveryStartLeased(
   lease: unknown,
   pool: Pool,

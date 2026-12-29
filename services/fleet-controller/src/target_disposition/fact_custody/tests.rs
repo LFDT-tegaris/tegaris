@@ -420,6 +420,7 @@ async fn raw_original_artifacts_do_not_construct_fact_custody_or_allocate_databa
     capsule.hard_expiry_ns = now_ns().unwrap() + 1_000_000_000;
     let artifacts = BTreeMap::new();
     let original = OriginalTargetActivation {
+            policy_lineage: None,
         peer: &peer,
         capsule: &capsule,
         signed_token: b"asserted token",

@@ -2,6 +2,12 @@
 //! A current bootstrap must not substitute its profiles for past generations.
 use super::*;
 use openpc_runtime_agent::RuntimeCapsule;
+use std::sync::Mutex;
+
+struct VerifiedBundle {
+    key: Digest,
+    closure: BTreeSet<Digest>,
+}
 
 pub struct GovernedJournalAdmission {
     participant: String,
@@ -12,6 +18,7 @@ pub struct GovernedJournalAdmission {
     identity_key: Vec<u8>,
     fact_key: Vec<u8>,
     fact_key_id: String,
+    verified: Mutex<Option<VerifiedBundle>>,
 }
 
 impl GovernedJournalAdmission {
@@ -25,11 +32,37 @@ impl GovernedJournalAdmission {
             identity_key: trust.identity_runtime_public_key.into(),
             fact_key: trust.fact_verify_key.into(),
             fact_key_id: trust.fact_verify_key_id.into(),
+            verified: Mutex::new(None),
         }
     }
 }
 
 impl ArtifactAdmission for GovernedJournalAdmission {
+    fn validate_data_refresh_bundle(
+        &self,
+        approved_base: &RuntimeCapsule,
+        current: &RuntimeCapsule,
+        artifacts: &BTreeMap<Digest, Vec<u8>>,
+    ) -> RuntimeResult<BTreeSet<Digest>> {
+        // RuntimeAgent authenticates the base capsule/token and checks unchanged
+        // policy ancestry before dispatching here. Policy-owned source versions
+        // retain that approved generation; data and all time bounds are current.
+        let mut policy_context = current.clone();
+        policy_context.generation = approved_base.generation;
+        let mut verified = self.validate_bundle(&policy_context, artifacts)?;
+        let verifier =
+            openpc_runtime_agent::RuntimeWireVerifier::from_public_key_bytes(&self.authority_key)?;
+        verified.extend(
+            openpc_runtime_agent::routing_custody::verify_provider_evidence_refresh(
+                &verifier,
+                &self.signer,
+                approved_base,
+                current,
+                artifacts,
+            )?,
+        );
+        Ok(verified)
+    }
     fn validate(&self, _: &ArtifactComponent, _: &[u8]) -> RuntimeResult<()> {
         Err(RuntimeError::InvalidAuthorization)
     }
@@ -41,11 +74,34 @@ impl ArtifactAdmission for GovernedJournalAdmission {
         if capsule.target_runtime_id != self.target {
             return Err(RuntimeError::TargetIdentity);
         }
+        // Hash actual bytes, not caller-labelled digests. This memo belongs to
+        // one fixed trust owner and never contains a current authorization.
+        let mut contents = Vec::with_capacity(artifacts.len());
+        for (claimed, bytes) in artifacts {
+            let actual = Digest::of(bytes);
+            if &actual != claimed {
+                return Err(RuntimeError::InvalidDigest);
+            }
+            contents.push((claimed, actual, bytes.len()));
+        }
+        let key = Digest::of(pc_runtime_types::canonical_bytes(&(
+            capsule.digest()?,
+            contents,
+        ))?);
+        if let Some(hit) = self
+            .verified
+            .lock()
+            .map_err(|_| RuntimeError::RuntimeUnavailable)?
+            .as_ref()
+            .filter(|entry| entry.key == key)
+        {
+            return Ok(hit.closure.clone());
+        }
         let component = |schema| {
-            let mut found = capsule
-                .artifact_components
-                .iter()
-                .filter(|c| c.schema_id == schema);
+            let mut found = capsule.artifact_components.iter().filter(|c| {
+                c.schema_id == schema
+                    && (schema != 3010 || c.component_id == "openpc.identity.runtime-profile")
+            });
             let value = found.next().ok_or(RuntimeError::InvalidInput)?;
             if found.next().is_some() || !value.required {
                 return Err(RuntimeError::InvalidInput);
@@ -99,8 +155,16 @@ impl ArtifactAdmission for GovernedJournalAdmission {
             eprintln!("{{\"boundary\":\"runtime_journal_identity\",\"stage\":\"owner_construction\",\"reason\":\"{}\"}}", error);
             RuntimeError::InvalidAuthorization
         })?;
-        identity.validate_bundle(capsule, artifacts).inspect_err(|error| {
+        let closure = identity.validate_bundle(capsule, artifacts).inspect_err(|error| {
             eprintln!("{{\"boundary\":\"runtime_journal_identity\",\"stage\":\"bundle_validation\",\"pc_code\":\"{}\",\"reason\":\"{:?}\"}}", error.pc_code(), error);
-        })
+        })?;
+        *self
+            .verified
+            .lock()
+            .map_err(|_| RuntimeError::RuntimeUnavailable)? = Some(VerifiedBundle {
+            key,
+            closure: closure.clone(),
+        });
+        Ok(closure)
     }
 }

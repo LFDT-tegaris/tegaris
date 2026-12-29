@@ -2,10 +2,17 @@
 
 //! Closed runtime boundary types and deterministic authorization envelopes.
 
+mod actor_subject;
+pub mod allocation;
 mod authorization;
+pub mod ptv_fact_schema;
+pub mod workload_assertion_lifetime;
+pub use actor_subject::ActorSubject;
 mod configuration;
 mod digest;
 mod error;
+pub mod event;
+pub mod evidence_storage;
 mod generation;
 mod local_journal;
 mod request;
@@ -17,7 +24,7 @@ pub mod target_disposition;
 pub use authorization::{PurposeSigner, PurposeVerifier, ReplayAdmission, SignedEnvelope};
 pub use configuration::RuntimeConfiguration;
 pub use digest::{Digest, canonical_bytes};
-pub use error::{PublicRuntimeError, RuntimeError, RuntimeResult};
+pub use error::{PublicRuntimeError, RUNTIME_SUCCESS_CODE, RuntimeError, RuntimeResult};
 pub use generation::{
     ActivationReceipt, ActivationToken, DesiredGeneration, PreparedGeneration, TargetState,
 };

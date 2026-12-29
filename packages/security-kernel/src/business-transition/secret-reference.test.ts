@@ -4,7 +4,7 @@ import {
   signingSecretReferenceMaxLength,
 } from './secret-reference.js';
 
-describe('signing secret references', () => {
+describe('C17 signing secret references', () => {
   it('accepts exact opaque versions and the full canonical length bound', () => {
     expect(isExactSigningSecretReference('secret://local/control/evidence#v1.2', 'v1.2')).toBe(
       true,

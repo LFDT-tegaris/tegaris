@@ -35,8 +35,9 @@ export async function enqueueCiglProfile(
       prior.configuration_digest,analysis.runtime_target_id,analysis.definition->>'expectedGenerationDigest',analysis.policy_generation_digest
     from control.cigl_analysis analysis join control.runtime_activation_observation observation
       on observation.participant_id=analysis.participant_id and observation.privacy_domain_id=analysis.privacy_domain_id
-      and observation.runtime_target_id=analysis.runtime_target_id and observation.capsule_digest=analysis.capsule_digest
-      and observation.capsule_digest=analysis.definition->>'expectedGenerationDigest'
+      and observation.runtime_target_id=analysis.runtime_target_id
+      and observation.configuration_work_id=(select original_work_id
+        from openpc.runtime_capsule_activation_source(analysis.runtime_target_id,analysis.capsule_digest))
     join control.configuration_work prior on prior.configuration_work_id=observation.configuration_work_id
       and prior.participant_id=observation.participant_id and prior.privacy_domain_id=observation.privacy_domain_id
       and prior.work_kind='RUNTIME_ACTIVATION' and prior.runtime_target_id=observation.runtime_target_id

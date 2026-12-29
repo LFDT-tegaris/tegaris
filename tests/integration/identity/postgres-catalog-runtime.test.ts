@@ -1464,7 +1464,7 @@ describe('I02 catalog mutation PostgreSQL controls', () => {
           purposeDigest: `sha256:${sha256('catalog recovery').toString('hex')}`,
           actionIntentId: 'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1',
         };
-        // Component regressions for recovery and custodian separation. This fixture
+        // Component regressions for C17 recovery/custodian separation. This fixture
         // supplies signed approval state and does not qualify the public journey.
         for (const custodians of [
           [subjectId, custodianTwoId],

@@ -274,6 +274,206 @@ impl<T: Serialize + DeserializeOwned> LocalJournal<T> {
         result
     }
 
+    /// Persist an immutable content object under this writer's existing
+    /// directory fence. The owning manifest must commit its reference before
+    /// the object becomes admitted state. Presence alone is never a commit.
+    pub fn put_immutable_blob(&mut self, bytes: &[u8]) -> RuntimeResult<Digest> {
+        self.state()?;
+        if bytes.is_empty() || bytes.len() as u64 > MAXIMUM_JOURNAL_BYTES {
+            return Err(RuntimeError::EvidenceCapacity);
+        }
+        let result = (|| {
+            let disk = self.disk.as_ref().ok_or(RuntimeError::RuntimeUnavailable)?;
+            let digest = Digest::of(bytes);
+            let path = disk
+                .held_directory()
+                .join(format!("{}.blob", digest.as_str()));
+            if regular_file(&path)? {
+                let retained = Self::read_immutable_blob(&disk.directory, &digest)?;
+                if retained != bytes {
+                    return Err(RuntimeError::InvalidDigest);
+                }
+                let file = File::open(&path).map_err(unavailable)?;
+                sync_all(&file, &path).map_err(unavailable)?;
+            } else {
+                let pending = disk
+                    .held_directory()
+                    .join(format!("{}.blob.next", digest.as_str()));
+                // A content object becomes visible only by its complete link.
+                // An interrupted staging file is not a committed object.
+                if regular_file(&pending)? {
+                    fs::remove_file(&pending).map_err(unavailable)?;
+                }
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&pending)
+                    .map_err(unavailable)?;
+                file.write_all(bytes).map_err(unavailable)?;
+                sync_all(&file, &pending).map_err(unavailable)?;
+                fs::hard_link(&pending, &path).map_err(unavailable)?;
+                sync_all(&disk.directory_lock, &disk.directory).map_err(unavailable)?;
+                fs::remove_file(pending).map_err(unavailable)?;
+            }
+            sync_all(&disk.directory_lock, &disk.directory).map_err(unavailable)?;
+            disk.verify_custody()?;
+            Ok(digest)
+        })();
+        if result.is_err() {
+            self.healthy = false;
+        }
+        result
+    }
+
+    /// Atomically publish a versioned successor under the same directory lock.
+    /// The original journal stays unchanged; the domain validates the successor.
+    pub fn commit_owned_successor<S: Serialize>(
+        &mut self,
+        name: &str,
+        value: &S,
+    ) -> RuntimeResult<()> {
+        self.state()?;
+        let result = (|| {
+            let disk = self.disk.as_ref().ok_or(RuntimeError::RuntimeUnavailable)?;
+            if name.len() > 96
+                || !name.starts_with(&format!("{}-", disk.name))
+                || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return Err(RuntimeError::InvalidInput);
+            }
+            let bytes = serde_json::to_vec(value).map_err(unavailable)?;
+            if bytes.len() as u64 > MAXIMUM_JOURNAL_BYTES {
+                return Err(RuntimeError::EvidenceCapacity);
+            }
+            let pending = disk.held_directory().join(format!("{name}.next"));
+            // Only the published successor is committed. A prior unacknowledged
+            // staging write cannot be adopted or obstruct its exact continuation.
+            if regular_file(&pending)? {
+                fs::remove_file(&pending).map_err(unavailable)?;
+            }
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&pending)
+                .map_err(unavailable)?;
+            file.write_all(&bytes).map_err(unavailable)?;
+            sync_all(&file, &pending).map_err(unavailable)?;
+            let committed = disk.held_directory().join(format!("{name}.json"));
+            regular_file(&committed)?;
+            fs::rename(pending, committed).map_err(unavailable)?;
+            sync_all(&disk.directory_lock, &disk.directory).map_err(unavailable)?;
+            disk.verify_custody()
+        })();
+        if result.is_err() {
+            self.healthy = false;
+        }
+        result
+    }
+
+    /// Read-only content validation for off-path export. This does not recover
+    /// an interrupted writer, adopt a manifest or acknowledge custody.
+    pub fn read_immutable_blob(directory: &Path, digest: &Digest) -> RuntimeResult<Vec<u8>> {
+        let metadata = fs::symlink_metadata(directory).map_err(unavailable)?;
+        if !metadata.is_dir() || metadata.mode() & 0o077 != 0 {
+            return Err(RuntimeError::RuntimeUnavailable);
+        }
+        let path = directory.join(format!("{}.blob", digest.as_str()));
+        let metadata = fs::symlink_metadata(&path).map_err(unavailable)?;
+        if !metadata.is_file()
+            || metadata.mode() & 0o077 != 0
+            || metadata.len() > MAXIMUM_JOURNAL_BYTES
+        {
+            return Err(RuntimeError::RuntimeUnavailable);
+        }
+        let file = File::open(path).map_err(unavailable)?;
+        let held = file.metadata().map_err(unavailable)?;
+        if (held.dev(), held.ino()) != (metadata.dev(), metadata.ino()) {
+            return Err(RuntimeError::RuntimeUnavailable);
+        }
+        let mut bytes = Vec::new();
+        file.take(MAXIMUM_JOURNAL_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(unavailable)?;
+        if bytes.len() as u64 > MAXIMUM_JOURNAL_BYTES || Digest::of(&bytes) != *digest {
+            return Err(RuntimeError::InvalidDigest);
+        }
+        Ok(bytes)
+    }
+
+    /// The domain must first durably remove this reference from its manifest.
+    /// This method supplies only the existing exclusive directory/I/O fence.
+    pub fn remove_immutable_blob(&mut self, digest: &Digest) -> RuntimeResult<()> {
+        self.state()?;
+        let result = (|| {
+            let disk = self.disk.as_ref().ok_or(RuntimeError::RuntimeUnavailable)?;
+            let path = disk
+                .held_directory()
+                .join(format!("{}.blob", digest.as_str()));
+            if regular_file(&path)? {
+                Self::read_immutable_blob(&disk.directory, digest)?;
+                fs::remove_file(path).map_err(unavailable)?;
+                sync_all(&disk.directory_lock, &disk.directory).map_err(unavailable)?;
+            }
+            disk.verify_custody()
+        })();
+        if result.is_err() {
+            self.healthy = false;
+        }
+        result
+    }
+
+    /// Reconcile this owner's interrupted content writes only after the domain
+    /// authenticates its committed manifest under the exclusive writer fence.
+    /// Original journals and retained snapshots are never candidates.
+    pub fn reconcile_immutable_blobs(
+        &mut self,
+        retained: &std::collections::BTreeSet<Digest>,
+    ) -> RuntimeResult<()> {
+        self.state()?;
+        let result = (|| {
+            let disk = self.disk.as_ref().ok_or(RuntimeError::RuntimeUnavailable)?;
+            disk.verify_custody()?;
+            for entry in fs::read_dir(disk.held_directory()).map_err(unavailable)? {
+                let entry = entry.map_err(unavailable)?;
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                let (hash, staged) = if let Some(hash) = name.strip_suffix(".blob.next") {
+                    (hash, true)
+                } else if let Some(hash) = name.strip_suffix(".blob") {
+                    (hash, false)
+                } else {
+                    continue;
+                };
+                let Ok(digest) = Digest::parse(hash) else {
+                    continue;
+                };
+                if !staged && retained.contains(&digest) {
+                    continue;
+                }
+                let path = disk.held_directory().join(name);
+                if !regular_file(&path)? {
+                    continue;
+                }
+                // A complete content object's name must match its bytes. Torn
+                // staging files were never committed and have no such claim.
+                if !staged {
+                    Self::read_immutable_blob(&disk.directory, &digest)?;
+                }
+                fs::remove_file(path).map_err(unavailable)?;
+            }
+            sync_all(&disk.directory_lock, &disk.directory).map_err(unavailable)?;
+            disk.verify_custody()
+        })();
+        if result.is_err() {
+            self.healthy = false;
+        }
+        result
+    }
+
     fn retain_snapshot(&self) -> RuntimeResult<Option<Digest>> {
         let Some(disk) = &self.disk else {
             return Ok(None);

@@ -26,7 +26,7 @@ impl FactStore {
             .await
             .map_err(FactStoreError::from)?;
         let pending = sqlx::query("select pending.* from
-            (values ('CONTRACT_STATE_CALL'),('RELATIONSHIP'),('EXTERNAL_DECISION')) kinds(fact_type)
+            (values ('CONTRACT_STATE_CALL'),('RELATIONSHIP'),('EXTERNAL_DECISION'),('TRANSACTION_VISIBILITY')) kinds(fact_type)
             cross join lateral (
               select e.candidate_id,e.generation_id,e.fact_type,e.sequence,
                 convert_from(e.source_material,'UTF8')::jsonb->>'signedFactDigest' signed_fact_digest

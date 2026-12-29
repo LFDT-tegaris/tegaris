@@ -4,9 +4,33 @@ This guide is for platform engineers and security operators responsible for a de
 
 Read the [configuration reference](../reference/configuration.md), [interface reference](../reference/interfaces.md) and [operations guide](README.md) with the documentation from the deployed revision. Keep deployment addresses, credential identifiers, issuer records and change evidence in your institution's private operational system.
 
+## Verify each stage separately
+
+A certificate identifies a peer. A role or assignment grants scoped
+authority. A wallet lease and signed publications have their own validity
+windows. Check the window that the failed operation actually uses.
+
+| Stage        | Evidence to compare                                                |
+| ------------ | ------------------------------------------------------------------ |
+| Issuance     | Workload, issuer, serial or fingerprint and validity interval      |
+| Installation | Consumer mount, expected trust root and actual loaded certificate  |
+| Publication  | Signed generation, target scope and validity                       |
+| Serving      | Adopted generation, authenticated connection and original decision |
+
+When a certificate changes, record the original operation and confirm the
+successor belongs to the intended workload. Check each consumer before
+retiring old material. Issuance alone cannot tell you which certificate a
+running process uses. A valid certificate also cannot renew a human
+approval or an expired wallet lease.
+
+Use [workload credentials](../../apps/admin-web/app/workload-credentials/)
+for the administrative flow. Keep private keys out of logs and screenshots.
+The installation check covers fresh startup only. Continuous renewal after natural
+expiry requires separate verification.
+
 ## Implementation scope
 
-The Identity service implements governed workload certificate issuance, rotation, revocation and certificate readback. It validates the issued certificate against the configured issuer and requested workload identity. Workload certificates have a maximum lifetime of 24 hours in this revision; an institution's longer CA or web-server certificate lifetime does not change that bound.
+The Identity service implements governed workload certificate issuance, rotation, revocation and certificate readback. It validates the issued certificate against the configured issuer and requested workload identity. Workload certificates have a maximum lifetime of 24 hours in this revision. An institution's longer CA or web-server certificate lifetime does not change that bound.
 
 The local development fixture creates short-lived transport certificates and synthetic issuer material. It does not provide a generally qualified unattended renewal procedure covering every trust relationship in a persistent hosted development environment. Arrange and test the complete lifecycle before relying on that fixture for continuous availability. Changing a fixture's certificate-generation duration does not renew an existing installation.
 
@@ -25,7 +49,7 @@ For an institutional deployment, qualify the selected issuer, credential custody
 | Business authority and session          | Which actions an authenticated actor may perform                           | The relevant authorization owner                            | Scope, epochs, validity, approvals and operation readback                                                       |
 | Platform authority ceiling              | The installed upper bound for administration and runtime authority         | Platform governance and installation owners                 | Scope, authority epoch, expiry, current administrator bindings and recovery receipt                             |
 
-A signing key has its own validity interval as well as an admitted workload binding. Inspect both: renewing a certificate does not extend a signing key's lifetime or replace its trust record. Preserve historical public keys and trust snapshots when a new key is admitted.
+A signing key has its own validity interval as well as an admitted workload binding. Inspect both. Renewing a certificate does not extend a signing key's lifetime or replace its trust record. Preserve historical public keys and trust snapshots when a new key is admitted.
 
 Renewing public HTTPS leaves internal TLS and workload credentials unchanged. A valid transport certificate also leaves business authorization checks in force. Treat the effective deadline as the earliest relevant expiry across the leaf, its required chain, the admitted credential and the authority needed for the intended operation.
 
@@ -37,7 +61,7 @@ For recovery workflows, distinguish the installation record (`INSTALLED`), custo
 
 Start with the service configuration actually running. Follow each certificate, key reference and trust bundle to its consuming process. Include scheduled workers and infrequently used recovery paths, even when the main sign-in page works.
 
-For each connection, record:
+Maintain a record for each connection.
 
 - The source service, destination service and expected DNS or URI identity.
 - Whether server authentication or mutual TLS is required.
@@ -49,7 +73,7 @@ For each connection, record:
 
 Use references to keys in approved custody. Keep private keys, tokens, session cookies and issuer authentication material out of inventory exports and public issue reports. A certificate's subject or SAN may itself contain private infrastructure information.
 
-Inspect every certificate in a bundle. The first certificate's dates do not describe the whole bundle. Compare configured files with the certificate presented by the intended running endpoint; a file on disk may belong to another instance or may not have been reloaded.
+Inspect every certificate in a bundle. The first certificate's dates do not describe the whole bundle. Compare configured files with the certificate presented by the intended running endpoint. A file on disk may belong to another instance or may not have been reloaded.
 
 ## Inspect public certificate material
 
@@ -67,7 +91,7 @@ openssl x509 -in service-server.pem -noout -checkend 86400
 
 The final command checks a 24-hour expiry horizon for that certificate. A passing result says nothing about another chain member, stored credential state or application permissions. Choose alert thresholds that leave time for approval, issuance, distribution, validation and recovery. Short-lived credentials need an appropriately shorter operating cycle. See the [OpenSSL certificate inspection reference](https://docs.openssl.org/3.0/man1/openssl-x509/).
 
-Verify the intended trust path and purpose using the approved public chain files:
+Verify the intended trust path and purpose using the approved public chain files.
 
 ```sh
 openssl verify -CAfile trusted-roots.pem \
@@ -103,7 +127,7 @@ For a workload change, follow the governed Identity flow. Do not edit a credenti
 
 Trace the dependency chain for the exact intended write before acquiring a short-lived approval or recovery lease. A working console, renewed platform authority or successful read may not exercise the credential and key used to sign the eventual write.
 
-Record the following from the effective configuration and authoritative owners:
+Record the following from the effective configuration and authoritative owners.
 
 1. The caller credential actually configured for that operation, its admitted principal/audience, state, epoch and absolute expiry.
 2. The provider's presented server certificate, the caller's client certificate, and every CA/intermediate required by their mutual authentication. Check each member's validity and the running consumers' trust references.
@@ -113,7 +137,7 @@ Record the following from the effective configuration and authoritative owners:
 
 If any prerequisite is expired, stop before consuming the time-limited approval. Qualify the complete affected certificate and signing transition first. A successor leaf signed by an expired required CA, or a new credential still referenced by an old key admission, does not establish usable service trust.
 
-After the prerequisites pass, obtain the necessary short-lived authorization immediately before the intended operation. Record the earliest effective deadline and leave measured time for commit and readback. Preserve prior approvals, keys and receipts; they remain historical evidence even when a new operation needs current authority.
+After the prerequisites pass, obtain the necessary short-lived authorization immediately before the intended operation. Record the earliest effective deadline and leave measured time for commit and readback. Preserve prior approvals, keys and receipts. They remain historical evidence even when a new operation needs current authority.
 
 ### Check signing-key expiry before preparing a key
 
@@ -127,7 +151,7 @@ Check the actual admitted credential and presented certificate before starting t
 
 ## Workload rotation interfaces
 
-These routes are implemented by the Identity service. Use the configured application gateway and the authentication/authorization conventions from the [interface reference](../reference/interfaces.md). The table is a navigation aid; request schemas and owner responses in the selected revision define the exact contract.
+These routes are implemented by the Identity service. Use the configured application gateway and the authentication/authorization conventions from the [interface reference](../reference/interfaces.md). The table is a navigation aid. Request schemas and owner responses in the selected revision define the exact contract.
 
 | Request                                                | Purpose                                                                                  |
 | ------------------------------------------------------ | ---------------------------------------------------------------------------------------- |
@@ -144,16 +168,22 @@ If a request times out, read the original operation before retrying. Preserve it
 
 After a committed rotation, verify predecessor and successor states. Confirm which consumers have switched to the successor and test predecessor rejection according to the operation's semantics. Restoring an old container image does not reactivate a revoked credential.
 
+### Renewal policy and consumer adoption
+
+Inspect the [workload renewal policy](../../services/identity-service/src/contracts/workload-renewal-policy.ts) and [renewal workflow](../../services/identity-service/src/contracts/workload-renewal.ts) for the workload in question. Compare the granted lifetime, renewal lead time, recovery reserve and overlap with the actual remaining certificate lifetime. Review the selected policy and its approval under **Workload certificates**.
+
+For example, a service can receive a new certificate while an existing connection still presents the previous serial number. Check the replacement’s public fingerprint, the consumer’s loaded material, the authenticated peer and the serving generation. Verify the exact successor before retiring the predecessor. Keep the issuer operation reference if issuance succeeded but delivery failed. Do not request another credential merely to force a reload.
+
 ## Signing continuity during workload replacement
 
 Treat the signing key, its admitted grants and the caller's transport credential as separate dependencies. In this revision, ordinary business receipt signing checks that the caller credential is the credential named in the key's trust record. Keeping the same principal, workload name or public key does not by itself satisfy that check after a credential ID changes.
 
-The ordinary receipt-key rotation flow also checks the predecessor key's credential and its current validity. Its request names one workload credential; it is not a general transfer of a signing key between credentials. A successful workload certificate rotation therefore does not establish that existing receipt keys can sign through the successor. Confirm this before revoking a workload that owns an active signing key.
+The ordinary receipt-key rotation flow also checks the predecessor key's credential and its current validity. Its request names one workload credential. It is not a general transfer of a signing key between credentials. A successful workload certificate rotation therefore does not establish that existing receipt keys can sign through the successor. Confirm this before revoking a workload that owns an active signing key.
 
 | Dependency              | Required qualification                                                                                                                                 |
 | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Workload credential     | The successor is admitted through the governed Identity flow, with the expected principal, audience, public key, certificate and epoch.                |
-| Receipt-key ownership   | The selected signing key admits the actual caller credential through a supported signing workflow; a configuration alias cannot supply that authority. |
+| Receipt-key ownership   | The selected signing key admits the actual caller credential through a supported signing workflow. A configuration alias cannot supply that authority. |
 | Signing-provider caller | The provider authenticates the successor certificate and permits the intended method, key and scope.                                                   |
 | Historical attempts     | Original caller bindings, request bytes and observations remain intact and can be reconciled without resubmitting consumed effects.                    |
 | Lifecycle worker        | Key preparation, cutover, observation, revocation and recovery use an independently authorized worker with current credentials.                        |
@@ -164,18 +194,18 @@ Automatic workload renewal has additional family, policy, issuer, provider and s
 
 The custody provider and Tegaris record their results separately. A request can time out after the provider has changed a key but before Tegaris commits the final operation state. Rolling back the database transaction or restoring an image does not undo a provider revocation or retirement.
 
-Use the original operation and attempt to investigate this condition:
+Use the original operation and attempt to investigate this condition.
 
 1. Preserve the request, idempotency key, expected revision, approval reference and original operation/attempt references. Retain the first provider response and its binding to the exact key, method and scope in the approved private evidence store. Do not attach private keys or authentication tokens to an issue.
-2. Read the operation and affected resource through their authorized interfaces. Record the observed state and time. Keep a missing or incomplete result unresolved; it does not establish that the provider did nothing.
+2. Read the operation and affected resource through their authorized interfaces. Record the observed state and time. Keep a missing or incomplete result unresolved. It does not establish that the provider did nothing.
 3. Use the owning workflow's supported provider lookup or reconciliation path for that original attempt. Match its key identity, request binding and first observation. Do not issue another prepare, revoke or retire request merely to obtain a response.
 4. Compare the provider observation with the durable Tegaris result. If they disagree or the workflow cannot reconcile them, retain the evidence for the responsible maintainer and stop dependent changes. Do not edit protocol tables, manufacture a completion record or reactivate the predecessor to hide the disagreement.
 
 | Observation                                                          | Required interpretation                                                                                             |
 | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| Transport failed; provider outcome unknown                           | The effect is uncertain. Investigate the original attempt before another mutation.                                  |
-| Provider reports success; Tegaris operation incomplete               | The provider effect may already have occurred. Reconcile its original response with the unfinished operation.       |
-| Tegaris reports completion; provider identity or observation differs | Completion is not verified for the intended effect. Investigate the binding mismatch before using or retiring keys. |
+| Transport failed. Provider outcome unknown                           | The effect is uncertain. Investigate the original attempt before another mutation.                                  |
+| Provider reports success. Tegaris operation incomplete               | The provider effect may already have occurred. Reconcile its original response with the unfinished operation.       |
+| Tegaris reports completion. Provider identity or observation differs | Completion is not verified for the intended effect. Investigate the binding mismatch before using or retiring keys. |
 | Both report the same completed effect                                | Verify the resulting resource and caller behavior, then retain the linked evidence.                                 |
 
 Check authority expiry separately. An expired approval or recovery lease does not erase a recorded provider effect. Continue only through a workflow that explicitly supports the original unfinished operation under the required current authorization. Changing the clock, stored validity interval or request identity cannot establish that continuity.
@@ -194,13 +224,13 @@ Use an independent synthetic installation with the same affected service revisio
 6. Reconcile a retained pre-transition operation and any deliberately interrupted transition through their original references. Verify that recovery neither duplicates an effect nor adopts another attempt.
 7. Restart the affected rehearsal services and repeat successor authentication, a permitted operation and historical readback. Inspect the effective certificates and configuration after restart.
 
-Include expiry in the rehearsal when it affects the intended recovery path. Administrator authorization may remain available after a workload certificate expires, while the signing provider or ordinary key-rotation path may still require the original credential to be current. Establish each boundary independently; do not infer full recovery from a successful preparation request.
+Include expiry in the rehearsal when it affects the intended recovery path. Administrator authorization may remain available after a workload certificate expires, while the signing provider or ordinary key-rotation path may still require the original credential to be current. Establish each boundary independently. Do not infer full recovery from a successful preparation request.
 
 Stop before activation if any required owner cannot admit the successor, historical reconciliation fails, an approval expires, or the rollback procedure would require reactivating a revoked credential. Preserve the failed attempt and resolve the missing capability before scheduling a live cutover. Restoring files or an older image cannot reverse an already committed revocation.
 
 ## Verify the deployment
 
-Run these checks against the intended instance and retain the result of each required check:
+Run these checks against the intended instance and retain the result of each required check.
 
 | Check                       | Passing evidence                                                                                    |
 | --------------------------- | --------------------------------------------------------------------------------------------------- |
@@ -213,21 +243,21 @@ Run these checks against the intended instance and retain the result of each req
 | Restart                     | A controlled restart keeps the successor configuration and the intended retained state              |
 | Monitoring                  | Expiry observations identify the material actually in use and reach the responsible operator        |
 
-Service health, sign-in and a TLS handshake cover different parts of this matrix. Keep failures visible and record any check that could not be exercised. Use representative retained operations to verify history; do not replay a consumed business action merely to produce a new success result.
+Service health, sign-in and a TLS handshake cover different parts of this matrix. Keep failures visible and record any check that could not be exercised. Use representative retained operations to verify history. Do not replay a consumed business action merely to produce a new success result.
 
 ## Diagnose failures
 
 | Symptom                                   | First boundary to inspect                                                        | Next action                                                              |
 | ----------------------------------------- | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
-| Expired/not-yet-valid certificate         | The presented leaf, required chain and trusted clock                             | Identify the exact invalid member; arrange supported issuance/transition |
+| Expired/not-yet-valid certificate         | The presented leaf, required chain and trusted clock                             | Identify the exact invalid member. Arrange supported issuance/transition |
 | Unknown issuer or incomplete chain        | The peer's presented chain and the consumer's trust store                        | Correct the reviewed chain/trust distribution, then repeat verification  |
 | Hostname or URI mismatch                  | Endpoint identity, SAN and expected workload                                     | Correct routing or obtain the certificate for the intended identity      |
-| TLS succeeds but workload is rejected     | Current credential, fingerprint/public-key binding, state and validity           | Reconcile through Identity; verify the proper successor was admitted     |
+| TLS succeeds but workload is rejected     | Current credential, fingerprint/public-key binding, state and validity           | Reconcile through Identity. Verify the proper successor was admitted     |
 | Identity succeeds but operation is denied | Organization/privacy context, authority scope, epochs, approval and step-up      | Follow the owning authorization workflow                                 |
-| Signing provider rejects a prior attempt  | Original request, authenticated caller binding and retained provider observation | Reconcile the same attempt; preserve its original evidence and identity  |
+| Signing provider rejects a prior attempt  | Original request, authenticated caller binding and retained provider observation | Reconcile the same attempt. Preserve its original evidence and identity  |
 | Works until restart                       | Persisted service configuration and secret/certificate references                | Correct durable configuration and repeat restart acceptance              |
 
-For suspected key compromise, follow [SECURITY.md](../../SECURITY.md) and the institution's incident procedure. Revocation and recovery may take priority over availability; an ordinary planned renewal does not establish compromise recovery.
+For suspected key compromise, follow [SECURITY.md](../../SECURITY.md) and the institution's incident procedure. Revocation and recovery may take priority over availability. An ordinary planned renewal does not establish compromise recovery.
 
 ## Close the change
 

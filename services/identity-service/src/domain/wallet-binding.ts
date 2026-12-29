@@ -1,19 +1,17 @@
 import type { PoolClient } from 'pg';
 import { z } from 'zod';
+import { chainIdSchema } from './chain-id.js';
 import { IdentityKernelError } from './identity-errors.js';
 
 const uuid = z
   .string()
   .regex(/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u);
-const chain = z
-  .string()
-  .regex(/^[1-9][0-9]{0,19}$/u)
-  .refine((v) => BigInt(v) <= 18_446_744_073_709_551_615n);
+export const walletBindingAddressSchema = z.string().regex(/^0x[0-9a-f]{40}$/u);
 export const walletBindingCreation = z.strictObject({
   walletBindingId: uuid,
   subjectId: uuid,
-  chainId: chain,
-  walletAddress: z.string().regex(/^0x[0-9a-f]{40}$/u),
+  chainId: chainIdSchema,
+  walletAddress: walletBindingAddressSchema,
 });
 export const walletBindingRevocation = z.strictObject({
   walletBindingId: uuid,

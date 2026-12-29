@@ -7,7 +7,12 @@ mod identity;
 mod invocation;
 mod snapshot;
 mod state;
+mod wallet_authentication;
 pub use snapshot::{IdentitySnapshotTrust, RuntimeAuthorityProfile, VerifiedIdentitySnapshot};
+pub use wallet_authentication::{
+    ActorIdentityBindings, HumanWalletIdentityBindings, WalletRequestContext,
+    WalletRpcRequestEvidence,
+};
 
 pub use decision::{EvaluationInput, PolicyDecisionService};
 pub use identity::{

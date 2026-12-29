@@ -8,32 +8,8 @@ import {
 } from './catalog.js';
 
 describe('participant contract catalog', () => {
-  it('owns the frozen participant-side denominator', () => {
+  it('registers the participant contract types, states and events', () => {
     expect(participantContractTypes).toHaveLength(5);
-    const extensionOperations = [
-      'ID-OP-PARTICIPANT-FIRST-ADMIN-ROTATE',
-      'ID-OP-PARTICIPANT-FIRST-ADMIN-REVOKE',
-      'ID-OP-ENVELOPE-REVOKE',
-    ];
-    expect(
-      participantOperations
-        .filter((operation) => !extensionOperations.includes(operation.id))
-        .map((operation) => operation.id),
-    ).toEqual([
-      'ID-OP-PARTICIPANT-CREATE',
-      'ID-OP-PARTICIPANT-ACTIVATE',
-      'ID-OP-ENVELOPE-CREATE',
-      'ID-OP-ENVELOPE-ACTIVATE',
-      'ID-OP-ASSIGNMENT-CREATE',
-      'ID-OP-ASSIGNMENT-REVOKE',
-      'ID-OP-DELEGATION-ISSUE',
-      'ID-OP-DELEGATION-REVOKE',
-    ]);
-    expect(
-      participantOperations
-        .filter((operation) => extensionOperations.includes(operation.id))
-        .map((operation) => operation.id),
-    ).toEqual(extensionOperations);
     expect(Object.values(participantStates).flat()).toHaveLength(26);
     expect(participantEvents).toHaveLength(3);
   });

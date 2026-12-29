@@ -3,7 +3,6 @@ import {
   platformRecoveryContinuationSourcePolicy,
   platformRecoveryApprovalContinuationSourcePolicy,
   platformRecoveryApprovalHistoryIntent,
-  platformRecoveryApprovalHistoryLink,
 } from './platform-recovery-source.js';
 import { identityEnvelopeRecoveryEnrollments } from './identity-envelope-recovery.js';
 import { sql } from 'drizzle-orm';
@@ -71,41 +70,6 @@ export const platformRecoveryEnrollments = control
       revocationReasonDigest: bytea('revocation_reason_digest'),
     },
     (t) => [
-      uniqueIndex('platform_recovery_completion_source_uq')
-        .on(
-          t.participantId,
-          t.privacyDomainId,
-          sql`(${t.document}#>>'{source,continuation,recoveryId}')`,
-        )
-        .where(sql`${t.document}#>'{source}' ? 'activatedHandoff'`),
-      uniqueIndex('platform_recovery_completion_replacement_uq')
-        .on(
-          t.participantId,
-          t.privacyDomainId,
-          sql`(${t.document}#>>'{source,continuation,replacementId}')`,
-        )
-        .where(sql`${t.document}#>'{source}' ? 'activatedHandoff'`),
-      uniqueIndex('platform_recovery_closed_approval_source_uq')
-        .on(
-          t.participantId,
-          t.privacyDomainId,
-          sql`(${t.document}#>>'{source,closedApproval,approval,recoveryId}')`,
-        )
-        .where(sql`${t.document}#>'{source}' ? 'closedApproval'`),
-      uniqueIndex('platform_recovery_activated_handoff_source_uq')
-        .on(
-          t.participantId,
-          t.privacyDomainId,
-          sql`(${t.document}#>>'{source,pendingExpiry,preparation,recoveryId}')`,
-        )
-        .where(sql`${t.document}#>>'{source,pendingExpiry,schemaVersion}'='2'`),
-      uniqueIndex('platform_recovery_activated_handoff_replacement_uq')
-        .on(
-          t.participantId,
-          t.privacyDomainId,
-          sql`(${t.document}#>>'{source,pendingExpiry,preparation,replacementId}')`,
-        )
-        .where(sql`${t.document}#>>'{source,pendingExpiry,schemaVersion}'='2'`),
       unique('platform_recovery_enrollment_scope_uq').on(
         t.participantId,
         t.privacyDomainId,
@@ -156,7 +120,7 @@ export const platformRecoveryEnrollments = control
           and ${t.document}#>>'{source,recoveryId}'=${t.rootExpiryRecoveryId}::text
           and jsonb_typeof(${t.document}#>'{source,pendingExpiry}')='object'
           and ${t.document}#>>'{source,pendingExpiry,schema}'='pc.identity.platform-pending-administration-expiry'
-          and ${t.document}#>>'{source,pendingExpiry,schemaVersion}' in ('1','2')
+          and ${t.document}#>>'{source,pendingExpiry,schemaVersion}'='1'
           and not (${t.document} ? 'expiredReplacementId')),false)`,
       ),
       check(
@@ -269,9 +233,7 @@ export const platformRecoveryCases = control
         sql`not (${t.intent} ? 'continuation') or
         (${t.intent}->>'schema'='pc.identity.platform-recovery-intent'
           and jsonb_typeof(${t.intent}->'continuation')='object'
-          and not (${t.intent} ? 'supersession')
-          and (not (${t.intent}->'preparation' ? 'supersedes')
-            or coalesce(${t.intent}->>'completionSourceDigest' ~ '^sha256:[0-9a-f]{64}$', false))
+          and not (${t.intent} ? 'supersession') and not (${t.intent}->'preparation' ? 'supersedes')
           and ${t.intent}#>>'{continuation,recoveryId}'<>${t.recoveryId}::text
           and ${t.intent}#>>'{continuation,enrollmentId}'<>${t.enrollmentId}::text
           and ${t.intent}#>>'{continuation,replacementId}'=${t.intent}#>>'{preparation,replacementId}')`,
@@ -310,15 +272,6 @@ export const platformRecoveryCases = control
         'platform_recovery_case_window_ck',
         sql`${t.validUntil}>${t.validFrom} and ${t.validUntil}<=${t.validFrom}+case when ${t.intent}#>>'{lifetimes,profile}'='LOCAL_QA_10X' then interval '2 days' when ${t.intent}->>'schema'<>'pc.identity.identity-envelope-recovery-intent' and ${t.intent}#>>'{lifetimes,profile}'='LOCAL_QA' then interval '1 hour' else interval '15 minutes' end`,
       ),
-      uniqueIndex('platform_recovery_activated_handoff_case_uq')
-        .on(t.participantId, t.privacyDomainId, t.enrollmentId)
-        .where(sql`${t.intent}#>>'{pendingExpiry,schemaVersion}'='2'`),
-      uniqueIndex('platform_recovery_completion_case_uq')
-        .on(t.participantId, t.privacyDomainId, t.enrollmentId)
-        .where(sql`${t.intent} ? 'completionSourceDigest'`),
-      uniqueIndex('platform_recovery_closed_approval_case_uq')
-        .on(t.participantId, t.privacyDomainId, t.enrollmentId)
-        .where(sql`${t.intent} ? 'closedApprovalSourceDigest'`),
       check(
         'platform_recovery_case_supersession_ck',
         sql`not (${t.intent} ? 'supersession') or (jsonb_typeof(${t.intent}->'supersession')='object' and ${t.intent}#>>'{supersession,recoveryId}'<>${t.recoveryId}::text and ${t.intent}#>>'{supersession,replacementId}'=${t.intent}#>>'{preparation,supersedes,replacementId}' and ${t.intent}#>>'{supersession,expectedRevision}'=${t.intent}#>>'{preparation,supersedes,expectedRevision}' and ${t.intent}#>>'{supersession,successorDigest}'=${t.intent}#>>'{preparation,supersedes,successorDigest}')`,
@@ -337,15 +290,9 @@ export const platformRecoveryCases = control
         t.privacyDomainId,
         sql`source.source_purpose='PENDING_ADMINISTRATION_EXPIRY_RECOVERY'
           and source.document->>'schemaVersion'='4'
-          and ${platformRecoveryApprovalHistoryLink({
-            enrollmentId: t.enrollmentId,
-            enrollmentRevision: t.enrollmentRevision,
-            enrollmentDigest: t.enrollmentDigest,
-            recoveryId: t.recoveryId,
-            state: t.state,
-            validUntil: t.validUntil,
-            intentDigest: t.intentDigest,
-          })}
+          and source.enrollment_id=${t.enrollmentId} and source.row_version=${t.enrollmentRevision}
+          and source.document_digest=${t.enrollmentDigest}
+          and ${t.state}='EXPIRED' and ${t.validUntil}<=clock_timestamp()
           and ${t.intent}->'pendingExpiry'=source.document#>'{source,pendingExpiry}'
           and ${platformRecoveryApprovalHistoryIntent(t.intent, t.recoveryId)}
           and ${t.intentDigest}=sha256(convert_to(openpc.signing_canonical_json(${t.intent}),'UTF8'))
@@ -366,24 +313,7 @@ export const platformRecoveryCases = control
           and ${t.validUntil}<=source.valid_until
           and ${t.intent}->>'schema'='pc.identity.platform-recovery-intent'
           and ((${t.intent}->'continuation'=source.document#>'{source,continuation}' and source.source_purpose='ROOT_EXPIRY_RECOVERY_CONTINUATION')
-            or (${t.intent}->'pendingExpiry'=source.document#>'{source,pendingExpiry}' and source.source_purpose='PENDING_ADMINISTRATION_EXPIRY_RECOVERY')
-            or (source.source_purpose='ROOT_EXPIRY_RECOVERY' and source.document->>'schemaVersion'='2'
-              and ${t.intent}->'supersession'=jsonb_build_object(
-                'recoveryId',source.document#>>'{uneffectedPredecessor,recoveryId}',
-                'intentDigest',source.document#>>'{uneffectedPredecessor,intentDigest}',
-                'replacementId',source.document#>>'{uneffectedPredecessor,replacementId}',
-                'preparationDigest',source.document#>>'{uneffectedPredecessor,preparationDigest}',
-                'preparationOperationId',source.document#>>'{uneffectedPredecessor,preparationOperationId}',
-                'preparationApprovalId',source.document#>>'{uneffectedPredecessor,preparationApprovalId}',
-                'expectedRevision',source.document#>>'{uneffectedPredecessor,expectedRevision}',
-                'successorDigest',source.document#>>'{uneffectedPredecessor,successorDigest}')
-              and ${t.intent}#>'{preparation,supersedes}'=jsonb_build_object(
-                'replacementId',source.document#>>'{uneffectedPredecessor,replacementId}',
-                'expectedRevision',source.document#>>'{uneffectedPredecessor,expectedRevision}',
-                'successorDigest',source.document#>>'{uneffectedPredecessor,successorDigest}')
-              and ${t.intentDigest}=sha256(convert_to(openpc.signing_canonical_json(${t.intent}),'UTF8'))
-              and ${t.activationEvidenceDigest}=sha256(${t.activationEvidenceCbor})
-              and octet_length(${t.activationCose})>0))
+            or (${t.intent}->'pendingExpiry'=source.document#>'{source,pendingExpiry}' and source.source_purpose='PENDING_ADMINISTRATION_EXPIRY_RECOVERY'))
           and ${t.activationOperationId} is not null and ${t.activationEvidenceCbor} is not null
           and ${t.activationEvidenceDigest} is not null and ${t.activationCose} is not null
           and jsonb_typeof(${t.leaseBindings})='array' and jsonb_array_length(${t.leaseBindings})=2`,

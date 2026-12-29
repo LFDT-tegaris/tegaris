@@ -111,6 +111,18 @@ pub const OPERATION_CATALOG: [OperationDescriptor; 23] = [
         maker_checker_required: true,
     },
     OperationDescriptor {
+        id: "ID-OP-ASSIGNMENT-NARROW-SCOPE",
+        name: "Narrow Runtime assignment scope",
+        request_type: "Assignment",
+        response_type: "Assignment",
+        state_machine: "ASSIGNMENT",
+        allowed_from_states: &["ACTIVE"],
+        success_states: &["ACTIVE"],
+        action_intent_id: "ACT-PARTICIPANTS_UPDATE_RESOURCE-V1",
+        webauthn_step_up_required: true,
+        maker_checker_required: true,
+    },
+    OperationDescriptor {
         id: "ID-OP-ASSIGNMENT-REVOKE",
         name: "Revoke assignment",
         request_type: "Assignment",

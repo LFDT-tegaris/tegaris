@@ -21,7 +21,10 @@ import {
 import { readPlatformScopeReplacementSource } from './platform-scope-replacement-store.js';
 import { activatePlatformRecoveryLease } from './platform-recovery-activation.js';
 import { readPlatformRecoveryReceipt } from './platform-recovery-readback.js';
-import { platformRecoveryFixture } from '../domain/platform-recovery.test-fixture.js';
+import {
+  platformRecoveryFixture,
+  rootExpiryPlatformRecoveryFixture,
+} from '../domain/platform-recovery.test-fixture.js';
 import { envelopeFixtureId as id } from '../../../../packages/security-kernel/src/identity-envelope/fixture.js';
 vi.mock('./platform-recovery-case.js', () => ({
   readPlatformRecoveryCeremony: vi.fn(),
@@ -253,69 +256,42 @@ it('a failed fresh proof prevents all downstream state and lease writes', async 
   expect(v.query).toHaveBeenCalledOnce();
 });
 
-it.each([false, true])(
-  'previews an exact handoff without creating authority (unused predecessor: %s)',
-  async (unused) => {
-    const v = fixture('REQUEST');
-    const { source, intent } = platformRecoveryFixture();
-    const oldNames = [
-      intent.preparation.replacementId,
-      ...intent.preparation.administrators.flatMap((a) => [a.envelopeId, a.assignmentId]),
-    ];
-    const originalTargets = [...intent.preparation.successorScope.administration.resourceIds];
-    if (unused) source.root.grantable.administration.resourceIds.push(id(991));
-    vi.mocked(readPlatformRecoverySource).mockResolvedValue({
-      ...source,
-      preparation: intent.preparation,
-      ...(unused ? { uneffectedPreparation: intent.preparation } : {}),
-    } as never);
-    vi.mocked(readPlatformScopeReplacementSource).mockResolvedValue({
-      affectedTargets: [],
-    } as never);
-    vi.mocked(readPlatformRecoverySession).mockResolvedValue({
-      sessionId: id(800),
-      sessionEpoch: '1',
-      durationProfile: 'C17',
-      expiresAt: new Date(source.now.getTime() + 900_000),
-    });
-    const result = await executePlatformRecoveryCommand(
-      v.client,
-      v.actor,
-      v.enrollmentId,
-      { kind: 'SOURCE' },
-      'https://openpc.local',
-      id(900),
-      true,
-      v.signer,
-    );
-    expect(result).toMatchObject({
-      authority: 'NONE',
-      source: {
-        rootEpoch: '2',
-        rootRevision: '2',
-        executorPrincipalId: source.enrollment.recoveryPrincipal.principalId,
-      },
-    });
-    expect(result).toHaveProperty('preparation.predecessorDigest', source.rootDigest);
-    if (unused && 'preparation' in result) {
-      const next = result.preparation;
-      const newNames = [
-        next.replacementId,
-        ...next.administrators.flatMap((a) => [a.envelopeId, a.assignmentId]),
-      ];
-      expect(new Set(next.successorScope.administration.resourceIds)).toEqual(
-        new Set(
-          originalTargets.map((name) =>
-            oldNames.includes(name) ? newNames[oldNames.indexOf(name)] : name,
-          ),
-        ),
-      );
-      expect(next.successorScope.administration.resourceIds).not.toContain(id(991));
-    }
-    expect(v.query).not.toHaveBeenCalled();
-    expect(activatePlatformRecoveryLease).not.toHaveBeenCalled();
-  },
-);
+it('previews an exact current-source handoff without creating a case or authority', async () => {
+  const v = fixture('REQUEST');
+  const { source, intent } = platformRecoveryFixture();
+  vi.mocked(readPlatformRecoverySource).mockResolvedValue({
+    ...source,
+    preparation: intent.preparation,
+  } as never);
+  vi.mocked(readPlatformScopeReplacementSource).mockResolvedValue({ affectedTargets: [] } as never);
+  vi.mocked(readPlatformRecoverySession).mockResolvedValue({
+    sessionId: id(800),
+    sessionEpoch: '1',
+    durationProfile: 'C17',
+    expiresAt: new Date(source.now.getTime() + 900_000),
+  });
+  const result = await executePlatformRecoveryCommand(
+    v.client,
+    v.actor,
+    v.enrollmentId,
+    { kind: 'SOURCE' },
+    'https://openpc.local',
+    id(900),
+    true,
+    v.signer,
+  );
+  expect(result).toMatchObject({
+    authority: 'NONE',
+    source: {
+      rootEpoch: '2',
+      rootRevision: '2',
+      executorPrincipalId: source.enrollment.recoveryPrincipal.principalId,
+    },
+  });
+  expect(result).toHaveProperty('preparation.predecessorDigest', source.rootDigest);
+  expect(v.query).not.toHaveBeenCalled();
+  expect(activatePlatformRecoveryLease).not.toHaveBeenCalled();
+});
 it('rejects a foreign actor before exposing the recovery source or Root target catalogue', async () => {
   const v = fixture('REQUEST');
   const { source, intent } = platformRecoveryFixture();
@@ -486,3 +462,81 @@ it('opts the public platform schema into typed READ correspondence without widen
     platformRecoveryCommand.safeParse({ ...command, preparationDigest: 'invalid' }).success,
   ).toBe(false);
 });
+
+it.each(['bounded', 'expired'] as const)(
+  'keeps receipt-bound administrator preview within its %s declared deadline',
+  async (kind) => {
+    const v = fixture('REQUEST');
+    const f = rootExpiryPlatformRecoveryFixture();
+    const scope = f.source.enrollment.source.originalAdministrators;
+    const ends = [
+      BigInt(f.source.now.getTime() + (kind === 'bounded' ? 120000 : 60000)) * 1000000n + 1000n,
+      BigInt(f.source.now.getTime() + 180000) * 1000000n,
+    ];
+    if (kind === 'expired') ends[0] = BigInt(f.source.now.getTime() + 60000) * 1000000n;
+    for (const [i, admin] of scope.entries())
+      for (const key of ['usable', 'grantable'] as const)
+        admin[key].validUntilNs = ends[i]!.toString();
+    const preparation = structuredClone(f.intent.preparation);
+    preparation.administrators = structuredClone(scope).map(
+      ({
+        principalId,
+        envelopeId,
+        assignmentId,
+        roleId,
+        expectedRoleRevision,
+        roleDigest,
+        usable,
+        grantable,
+      }) => ({
+        principalId,
+        envelopeId,
+        assignmentId,
+        roleId,
+        expectedRoleRevision,
+        roleDigest,
+        usable,
+        grantable,
+      }),
+    );
+    vi.mocked(readPlatformRecoverySource).mockResolvedValue({ ...f.source, preparation } as never);
+    vi.mocked(readPlatformScopeReplacementSource).mockResolvedValue({
+      affectedTargets: [],
+    } as never);
+    vi.mocked(readPlatformRecoverySession).mockResolvedValue({
+      sessionId: id(800),
+      sessionEpoch: '1',
+      durationProfile: 'LOCAL_QA_10X',
+      expiresAt: new Date(f.source.now.getTime() + 3600000),
+    });
+    const action = executePlatformRecoveryCommand(
+      v.client,
+      v.actor,
+      v.enrollmentId,
+      { kind: 'SOURCE' },
+      'https://openpc.local',
+      id(900),
+      true,
+      v.signer,
+      { profile: 'LOCAL_QA_10X', leaseMs: 9000000, administratorMs: 36000000 },
+    );
+    if (kind === 'expired') await expect(action).rejects.toThrow();
+    else {
+      const result = (await action) as {
+        preparation: {
+          administrators: {
+            usable: { validUntilNs: string };
+            grantable: { validUntilNs: string };
+          }[];
+        };
+      };
+      for (const [i, admin] of result.preparation.administrators.entries()) {
+        expect(admin.usable.validUntilNs).toBe(ends[i]!.toString());
+        expect(admin.grantable.validUntilNs).toBe(ends[i]!.toString());
+      }
+      expect(scope[0]!.usable.validUntilNs).toBe(ends[0]!.toString());
+    }
+    expect(v.query).not.toHaveBeenCalled();
+    expect(activatePlatformRecoveryLease).not.toHaveBeenCalled();
+  },
+);

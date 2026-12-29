@@ -255,6 +255,11 @@ export const credentials = control
     },
     (table) => [
       unique('credential_participant_id_uq').on(table.participantId, table.credentialId),
+      unique('credential_principal_id_uq').on(
+        table.participantId,
+        table.principalId,
+        table.credentialId,
+      ),
       foreignKey({
         name: 'credential_principal_fk',
         columns: [table.participantId, table.principalId],
@@ -362,8 +367,10 @@ export const sessions = control
       refreshUsed: boolean('refresh_used').notNull().default(false),
       csrfSecret: bytea('csrf_secret').notNull(),
       issuedAt: auditTimestamp('issued_at').notNull(),
+      oidcAuthenticatedAt: auditTimestamp('oidc_authenticated_at'),
       lastSeenAt: auditTimestamp('last_seen_at').notNull(),
       durationProfile: text('duration_profile').notNull().default('C17'),
+      durationPolicyDigest: text('duration_policy_digest'),
       idleTimeoutMs: bigint('idle_timeout_ms', { mode: 'number' }).notNull().default(1800000),
       absoluteTimeoutMs: bigint('absolute_timeout_ms', { mode: 'number' })
         .notNull()
@@ -400,6 +407,11 @@ export const sessions = control
         foreignColumns: [privacyDomains.participantId, privacyDomains.privacyDomainId],
       }).onDelete('restrict'),
       uniqueIndex('session_participant_id_uq').on(table.participantId, table.sessionId),
+      uniqueIndex('session_principal_id_uq').on(
+        table.participantId,
+        table.principalId,
+        table.sessionId,
+      ),
       uniqueIndex('session_refresh_digest_uq').on(table.refreshTokenDigest),
       check('session_seen_ck', sql`${table.lastSeenAt} >= ${table.issuedAt}`),
       check(
@@ -416,7 +428,11 @@ export const sessions = control
         (${table.durationProfile}='C17' AND ${table.idleTimeoutMs}=1800000 AND ${table.absoluteTimeoutMs}=43200000)
         OR (${table.durationProfile}='LOCAL_QA' AND ${table.idleTimeoutMs}=86400000 AND ${table.absoluteTimeoutMs}=86400000)
         OR (${table.durationProfile}='LOCAL_QA_10X' AND ${table.idleTimeoutMs}=18000000 AND ${table.absoluteTimeoutMs}=432000000)
-      )`,
+        OR (${table.durationProfile}='LOCAL_TEST' AND ${table.idleTimeoutMs}>0
+          AND ${table.idleTimeoutMs}<${table.absoluteTimeoutMs} AND ${table.absoluteTimeoutMs}<=2147483647)
+      ) AND (CASE WHEN ${table.durationProfile}='LOCAL_TEST'
+        THEN coalesce(${table.durationPolicyDigest} ~ '^sha256:[0-9a-f]{64}$',false)
+        ELSE ${table.durationPolicyDigest} IS NULL END)`,
       ),
       check('session_expiry_order_ck', sql`${table.idleExpiresAt} <= ${table.absoluteExpiresAt}`),
       check(
@@ -457,6 +473,7 @@ export const webauthnEnrollments = control
       participantId: uuid('participant_id').notNull(),
       principalId: uuid('principal_id').notNull(),
       sessionId: uuid('session_id').notNull(),
+      initialPrivacyDomainId: uuid('initial_privacy_domain_id'),
       challengeDigest: bytea('challenge_digest').notNull().unique(),
       rpId: text('rp_id').notNull(),
       origin: text('origin').notNull(),
@@ -464,7 +481,6 @@ export const webauthnEnrollments = control
       consumedAt: auditTimestamp('consumed_at'),
       credentialId: uuid('credential_id'),
       replacedCredentialId: uuid('replaced_credential_id'),
-      governedInitialProfileDigest: bytea('governed_initial_profile_digest'),
       attestationDigest: bytea('attestation_digest'),
       rowVersion: bigint('row_version', { mode: 'bigint' })
         .notNull()
@@ -478,6 +494,11 @@ export const webauthnEnrollments = control
         name: 'webauthn_enrollment_session_fk',
         columns: [table.participantId, table.sessionId],
         foreignColumns: [sessions.participantId, sessions.sessionId],
+      }).onDelete('restrict'),
+      foreignKey({
+        name: 'webauthn_enrollment_initial_privacy_fk',
+        columns: [table.participantId, table.initialPrivacyDomainId],
+        foreignColumns: [privacyDomains.participantId, privacyDomains.privacyDomainId],
       }).onDelete('restrict'),
       foreignKey({
         name: 'webauthn_enrollment_principal_fk',
@@ -505,11 +526,6 @@ export const webauthnEnrollments = control
         sql`${table.attestationDigest} is null or octet_length(${table.attestationDigest}) = 32`,
       ),
       check('webauthn_enrollment_row_version_ck', sql`${table.rowVersion} > 0`),
-      check(
-        'webauthn_enrollment_initial_profile_ck',
-        sql`${table.governedInitialProfileDigest} is null
-        or (octet_length(${table.governedInitialProfileDigest})=32 and ${table.replacedCredentialId} is null)`,
-      ),
       participantIsolationPolicy(table.participantId),
     ],
   )
@@ -523,6 +539,7 @@ export const oidcTransactions = control.table(
       .default(sql`uuidv7()`),
     // An untrusted selection, held by the server transaction. Membership is resolved after OIDC proof.
     selectedParticipantId: uuid('selected_participant_id'),
+    expectedIdentityDigest: bytea('expected_identity_digest'),
     purpose: text('purpose').notNull().default('SESSION'),
     stateDigest: bytea('state_digest').notNull().unique(),
     nonceDigest: bytea('nonce_digest').notNull().unique(),
@@ -546,6 +563,10 @@ export const oidcTransactions = control.table(
   (table) => [
     check('oidc_transaction_challenge_ck', sql`length(${table.codeChallenge}) between 43 and 128`),
     check('oidc_transaction_expiry_ck', sql`${table.expiresAt} > ${table.createdAt}`),
+    check(
+      'oidc_transaction_expected_identity_ck',
+      sql`${table.expectedIdentityDigest} is null or (${table.purpose}='SESSION' and ${table.selectedParticipantId} is not null and octet_length(${table.expectedIdentityDigest})=32)`,
+    ),
     check(
       'oidc_transaction_purpose_ck',
       sql`${table.purpose} in ('SESSION','INVITATION') and (${table.purpose}='SESSION' or ${table.selectedParticipantId} is not null)`,
@@ -573,6 +594,8 @@ export const mfaChallenges = control
       verifiedProofMaxAgeMs: bigint('verified_proof_max_age_ms', { mode: 'number' })
         .notNull()
         .default(300000),
+      answerExpiresAt: auditTimestamp('answer_expires_at'),
+      durationPolicyDigest: text('duration_policy_digest'),
       expiresAt: auditTimestamp('expires_at').notNull(),
       consumedAt: auditTimestamp('consumed_at'),
       usedAt: auditTimestamp('used_at'),
@@ -585,6 +608,12 @@ export const mfaChallenges = control
         .default(sql`clock_timestamp()`),
     },
     (table) => [
+      unique('mfa_challenge_owner_id_uq').on(
+        table.participantId,
+        table.principalId,
+        table.sessionId,
+        table.mfaChallengeId,
+      ),
       foreignKey({
         name: 'mfa_challenge_session_fk',
         columns: [table.participantId, table.sessionId],
@@ -602,7 +631,11 @@ export const mfaChallenges = control
       check('mfa_challenge_row_version_ck', sql`${table.rowVersion} > 0`),
       check(
         'mfa_challenge_verified_proof_age_ck',
-        sql`${table.verifiedProofMaxAgeMs} in (300000,3000000)`,
+        sql`(CASE WHEN ${table.durationPolicyDigest} IS NULL
+          THEN ${table.verifiedProofMaxAgeMs} in (300000,3000000) AND ${table.answerExpiresAt} IS NULL
+          ELSE ${table.durationPolicyDigest} ~ '^sha256:[0-9a-f]{64}$'
+            AND ${table.verifiedProofMaxAgeMs} BETWEEN 1 AND 2147483647
+            AND ${table.answerExpiresAt} IS NOT NULL AND ${table.answerExpiresAt}>${table.createdAt} END)`,
       ),
       check(
         'mfa_challenge_signer_ck',

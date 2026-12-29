@@ -7,6 +7,12 @@ package openpc.internal.runtime.v1;
 message ReadDispositionRequest {
   bytes challenge = 1; // exactly 32 bytes, echoed on this authenticated response
 }
+message HistoricalDataPredecessor {
+  bytes signed_capsule = 1;
+  bytes activation_token = 2;
+  bytes activation_receipt = 3;
+  bytes lineage_cbor = 4;
+}
 message ReadDispositionResponse {
   bytes challenge = 1;
   bool established = 2; // false is NOT serving authority
@@ -14,6 +20,7 @@ message ReadDispositionResponse {
   string admission_digest = 4;
   bytes signed_delivery = 5; // empty + established means pending denial
   bytes signed_acknowledgement = 6;
+  HistoricalDataPredecessor historical_predecessor = 7;
 }
 message AcknowledgeDispositionRequest {
   string delivery_digest = 1;
@@ -27,26 +34,14 @@ message ReadOriginalConfirmationResponse {
   string admission_digest = 3;
   bytes signed_delivery = 4;
   bytes signed_acknowledgement = 5;
+  HistoricalDataPredecessor historical_predecessor = 6;
 }
 message AcknowledgeDispositionResponse {
   bool inserted = 1; // false is exact original replay
-}
-// Host-operator authority is additional to target mTLS. This creates only a
-// denial; no acknowledgement, serving grant or activation result is fabricated.
-message DenyExpiredActivationRequest {
-  bytes bundle = 1;
-  bytes nonce = 2;
-  bytes operator_mac = 3;
-}
-message DenyExpiredActivationResponse {
-  string delivery_digest = 1;
 }
 service TargetDispositionService {
   // Every method requires verified TLS workload identity and grpc-timeout.
   rpc ReadCurrent(ReadDispositionRequest) returns (ReadDispositionResponse);
   rpc ReadOriginalConfirmation(ReadDispositionRequest) returns (ReadOriginalConfirmationResponse);
   rpc Acknowledge(AcknowledgeDispositionRequest) returns (AcknowledgeDispositionResponse);
-  rpc DenyExpiredActivation(DenyExpiredActivationRequest) returns (DenyExpiredActivationResponse);
-  rpc HandoverUnsignedExpiredDenial(DenyExpiredActivationRequest) returns (DenyExpiredActivationResponse);
-  rpc HandoverExpiredCredentialDenial(DenyExpiredActivationRequest) returns (DenyExpiredActivationResponse);
 }

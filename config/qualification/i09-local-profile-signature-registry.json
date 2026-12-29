@@ -1,0 +1,33 @@
+{
+  "schemaVersion": "1.0",
+  "profileId": "OPENPC-I09-LOCAL-PROFILE-SIGNER-1",
+  "stage": "I09",
+  "algorithm": "ES256",
+  "publicKeyJwk": {
+    "kty": "EC",
+    "x": "HJy2Nq95MSu_ap7EPh2WMe4Kt8z-Zegyv8n3AgEWsEI",
+    "y": "R80H63CjMhti7xiGN-54qwQshbz9AWqO_q5OYMBfavo",
+    "crv": "P-256"
+  },
+  "receipts": [
+    {
+      "path": "config/qualification/i09-local-migration-recovery-profile.json",
+      "sha256": "c3043676f1b2ab2627092a8dddd123e2bd2f9f33fc39f1949556535425012f4e",
+      "stage": "I09",
+      "purpose": "I09_MIGRATION_RECOVERY",
+      "authority": "CURRENT_USER_AUTHORIZED_C17_LOCAL_TECHNICAL_OVERLAY",
+      "claimCeiling": "LOCAL_NON_PRODUCTION_TECHNICAL_PROOF_ONLY",
+      "signatureBase64": "MEUCIQDlCcmu5IQkDgGxIYi9zy+9S0i0TZWof8T9uTDmwP/eGQIgJMTbn3X9Rq6OGAVMVEahVO+4cJ3z6UOWntnflTpZt10="
+    },
+    {
+      "path": "config/qualification/i09-local-performance-capacity-profile.json",
+      "sha256": "5c9a1b58b2c9fbd9cd7be508c22b327d4174dc4d4a80ad4927c6791eca631f9c",
+      "stage": "I09",
+      "purpose": "I09_PERFORMANCE_CAPACITY",
+      "authority": "CURRENT_USER_AUTHORIZED_C17_LOCAL_TECHNICAL_OVERLAY",
+      "claimCeiling": "LOCAL_NON_PRODUCTION_TECHNICAL_PROOF_ONLY",
+      "signatureBase64": "MEUCIQCOau/sUsElt97IXeF2EVo+C5lYLDB77GtKjI0us99HNAIgOrutgCkcoEzZYeEqjwF7+eP0rH8poxQUjQsiJqXISZs="
+    }
+  ],
+  "claimCeiling": "LOCAL_NON_PRODUCTION_TECHNICAL_PROOF_ONLY"
+}

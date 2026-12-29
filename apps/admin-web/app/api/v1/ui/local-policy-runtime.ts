@@ -1,3 +1,8 @@
+import { visibilitySimulationRequestSchema } from '../../../../../../services/module-registry/src/event-simulation-contract';
+import {
+  eventPolicyAuthoringSchema,
+  eventPolicyWithdrawalVersionDraftSchema,
+} from '../../../../../../services/module-registry/src/event-policy-contract';
 import { createHash } from 'node:crypto';
 
 import { NextResponse, type NextRequest } from 'next/server';
@@ -6,6 +11,7 @@ import { z } from 'zod';
 import { processSnapshotSchema, routes, type ProcessSnapshot } from '@openpc/ui-shell';
 import { policySetResponseSchema } from '../../../../../../services/module-registry/src/policy-set-contract';
 import { policySetCollection } from './local-policy-set-workbench';
+import { humanContractSimulationRequest } from '../../../../../../services/module-registry/src/human-simulation-contract';
 import { isResponse, ownerJson, publicHeaders } from './local-governance-api';
 
 import {
@@ -120,6 +126,13 @@ const admittedVersionSchema = z
   })
   .strict();
 const createVersionSchema = z.union([
+  eventPolicyWithdrawalVersionDraftSchema,
+  z.strictObject({
+    policySetId: admittedVersionSchema.shape.policySetId,
+    semanticVersion: admittedVersionSchema.shape.semanticVersion,
+    eventAuthoring: eventPolicyAuthoringSchema,
+    reason: admittedVersionSchema.shape.reason,
+  }),
   admittedVersionSchema,
   z.strictObject({
     policySetId: admittedVersionSchema.shape.policySetId,
@@ -148,16 +161,11 @@ const contractSimulationSchema = z
   .strict();
 
 const simulationSchema = z.union([
-  z.strictObject({
-    policyVersionId: versionIdSchema,
-    visibilityPolicyId: z.string().regex(uuidV7Pattern),
-    purpose: z.string().min(1).max(256),
-    dimensions: z
-      .array(z.enum(['EXISTENCE', 'METADATA', 'PAYLOAD', 'EVIDENCE', 'EXPORT']))
-      .min(1)
-      .max(5),
-    fields: z.array(z.string().min(1).max(256)).max(64),
-  }),
+  z.discriminatedUnion('method', [
+    humanContractSimulationRequest.options[0].extend({ policyVersionId: versionIdSchema }),
+    humanContractSimulationRequest.options[1].extend({ policyVersionId: versionIdSchema }),
+  ]),
+  visibilitySimulationRequestSchema.safeExtend({ policyVersionId: versionIdSchema }),
   z.strictObject({
     policyVersionId: versionIdSchema,
     indexerProfileId: z.string().regex(uuidV7Pattern),
@@ -178,15 +186,34 @@ const simulationSchema = z.union([
       .max(16 * 1024 * 1024),
   }),
   contractSimulationSchema,
-  z.strictObject({
-    policyVersionId: versionIdSchema,
-    deploymentPolicyId: z.string().regex(uuidV7Pattern),
-    method: z.literal('eth_sendRawTransaction'),
-    signedTransaction: z
-      .string()
-      .regex(/^0x(?:[0-9a-f]{2})+$/u)
-      .max(262_146),
-  }),
+  z
+    .strictObject({
+      policyVersionId: versionIdSchema,
+      deploymentPolicyId: z.string().regex(uuidV7Pattern),
+      workloadId: z
+        .string()
+        .regex(
+          /^urn:openpc:workload:[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u,
+        )
+        .optional(),
+      runtimeTargetId: z
+        .string()
+        .regex(
+          /^urn:openpc:resource:[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u,
+        )
+        .optional(),
+      method: z.literal('eth_sendRawTransaction'),
+      signedTransaction: z
+        .string()
+        .regex(/^0x(?:[0-9a-f]{2})+$/u)
+        .max(262_146),
+    })
+    .refine(
+      (request) => (request.workloadId === undefined) === (request.runtimeTargetId === undefined),
+      {
+        message: 'Deployment simulation requires both workload and target references.',
+      },
+    ),
 ]);
 
 const createOperationSchema = z
@@ -463,6 +490,32 @@ export async function localPolicyAction(
         process.stderr.write(
           `OPENPC_POLICY_BFF_FAILURE stage=create-version status=${response.status} content_type=${response.headers.get('content-type') ?? 'missing'}\n`,
         );
+        if (
+          response.status === 422 &&
+          ['application/json', 'application/problem+json'].includes(
+            response.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase() ?? '',
+          )
+        ) {
+          const problem = await response
+            .clone()
+            .json()
+            .catch(() => undefined);
+          if (
+            problem?.type === 'https://errors.openpc.local/pc-policy-2003' &&
+            problem.code === 'PC-POLICY-2003' &&
+            problem.status === 422 &&
+            problem.title === 'Policy document rejected before version creation' &&
+            problem.truthState === 'FAILED' &&
+            problem.retryable === false
+          ) {
+            const safe = safeProblem('PC-DATA-6004', request);
+            const body = await safe.json();
+            return NextResponse.json(
+              { ...body, title: 'Policy document rejected before version creation' },
+              { status: safe.status, headers: safe.headers },
+            );
+          }
+        }
         return safeProblem(
           response.status === 409
             ? 'PC-RUNTIME-3007'
@@ -508,6 +561,13 @@ export async function localPolicyAction(
         request:
           'visibilityPolicyId' in body
             ? {
+                ...(body.humanIdentitySubjectId === undefined
+                  ? {}
+                  : {
+                      humanIdentitySubjectId: body.humanIdentitySubjectId,
+                      assignmentId: body.assignmentId,
+                      eventSample: body.eventSample,
+                    }),
                 visibilityPolicyId: body.visibilityPolicyId,
                 purpose: body.purpose,
                 dimensions: body.dimensions,
@@ -525,13 +585,29 @@ export async function localPolicyAction(
               : 'deploymentPolicyId' in body
                 ? {
                     deploymentPolicyId: body.deploymentPolicyId,
+                    ...(body.workloadId === undefined
+                      ? {}
+                      : { workloadId: body.workloadId, runtimeTargetId: body.runtimeTargetId }),
                     method: body.method,
                     signedTransaction: body.signedTransaction,
                   }
                 : {
                     contractMethodPolicyId: body.contractMethodPolicyId,
                     method: body.method,
-                    workloadId: body.workloadId,
+                    ...('humanIdentitySubjectId' in body
+                      ? {
+                          humanIdentitySubjectId: body.humanIdentitySubjectId,
+                          ...(body.method === 'eth_sendRawTransaction'
+                            ? {
+                                walletBindingId: body.walletBindingId,
+                                unsignedTransaction: body.unsignedTransaction,
+                                ...(body.privateFor === undefined
+                                  ? {}
+                                  : { privateFor: body.privateFor }),
+                              }
+                            : {}),
+                        }
+                      : { workloadId: body.workloadId }),
                     assignmentId: body.assignmentId,
                     calldata: body.calldata,
                   },

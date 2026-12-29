@@ -1,6 +1,7 @@
 //! Actual pinned provider observations for the closed reference deployment
 //! profile. The target must admit this profile and each observation capability
 //! before entry and in revalidate; connection installation alone is insufficient.
+use super::constructor_cigl::{ConstructorCiglInspectionV1, RestrictedConstructorSelectionV1};
 use super::{
     BoundDeployment, CreationInspection, CreationMechanism, DeploymentConstraints, keccak,
 };
@@ -30,19 +31,64 @@ pub struct DeploymentPreflight {
     anchor_digest: Digest,
     route_witness_set_digest: Digest,
     inspection: CreationInspection,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    constructor_cigl: Option<ConstructorCiglInspectionV1>,
     completed_at_ms: u64,
     valid_until_ms: u64,
     exchanges: Vec<(Digest, Digest)>,
 }
 impl DeploymentPreflight {
     pub fn digest(&self) -> RuntimeResult<Digest> {
-        canonical_bytes(&("openpc:deployment-preflight:v1", self)).map(Digest::of)
+        canonical_bytes(&(
+            if self.constructor_cigl.is_some() {
+                "openpc:deployment-preflight:v2"
+            } else {
+                "openpc:deployment-preflight:v1"
+            },
+            self,
+        ))
+        .map(Digest::of)
     }
     pub fn address(&self) -> &[u8; 20] {
         self.inspection.address()
     }
     pub fn valid_until_ms(&self) -> u64 {
         self.valid_until_ms
+    }
+    pub fn constructor_cigl(&self) -> Option<&ConstructorCiglInspectionV1> {
+        self.constructor_cigl.as_ref()
+    }
+    pub fn constructor_expectation(
+        &self,
+        selection: Option<&RestrictedConstructorSelectionV1>,
+        committed_witness_digest: &Digest,
+    ) -> RuntimeResult<Option<super::constructor_cigl::ConstructorCiglExpectationV1>> {
+        self.validate_constructor(selection)?;
+        match (selection, &self.constructor_cigl) {
+            (Some(selection), Some(inspection)) => {
+                super::constructor_cigl::ConstructorCiglExpectationV1::capture(
+                    selection,
+                    inspection,
+                    &self.binding,
+                    committed_witness_digest.clone(),
+                    self.anchor_digest.clone(),
+                    self.request_digest.clone(),
+                )
+                .map(Some)
+            }
+            (None, None) => Ok(None),
+            _ => Err(RuntimeError::GenerationMismatch),
+        }
+    }
+    pub fn validate_constructor(
+        &self,
+        selection: Option<&RestrictedConstructorSelectionV1>,
+    ) -> RuntimeResult<()> {
+        match (&self.constructor_cigl, selection) {
+            (None, None) => Ok(()),
+            (Some(inspection), Some(selection)) => inspection.validate_selection(selection),
+            _ => Err(RuntimeError::GenerationMismatch),
+        }
     }
     #[allow(clippy::too_many_arguments)]
     pub fn validate(
@@ -91,8 +137,39 @@ pub async fn observe_preflight(
     deadline: Instant,
     revalidate: &(dyn Fn() -> RuntimeResult<()> + Sync),
 ) -> RuntimeResult<DeploymentPreflight> {
+    observe_preflight_with_constructor(
+        connection,
+        request,
+        constraints,
+        transaction,
+        genesis_digest,
+        anchor,
+        route_witness_set_digest,
+        deadline,
+        revalidate,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn observe_preflight_with_constructor(
+    connection: &ConnectionLease,
+    request: &RuntimeRequest,
+    constraints: &DeploymentConstraints,
+    transaction: &SignedTransaction,
+    genesis_digest: &Digest,
+    anchor: &VerifiedChainAnchor,
+    route_witness_set_digest: &Digest,
+    deadline: Instant,
+    revalidate: &(dyn Fn() -> RuntimeResult<()> + Sync),
+    constructor: Option<&RestrictedConstructorSelectionV1>,
+) -> RuntimeResult<DeploymentPreflight> {
     crate::governed_write::validate_runtime_signed_command(request, transaction)?;
     let binding = constraints.bind(transaction)?;
+    if let Some(selection) = constructor {
+        selection.validate_binding(&binding)?;
+    }
     if let Some(invocation) = &request.invocation {
         crate::governed_write::validate_runtime_submission(request, transaction)?;
         if invocation.genesis_digest != *genesis_digest
@@ -124,18 +201,28 @@ pub async fn observe_preflight(
         .clone();
     let started =
         crate::provider_connection::now_ms().map_err(|_| RuntimeError::RuntimeUnavailable)?;
-    let valid_until_ms = request
+    let mut valid_until_ms = request
         .deadline_at_ms
         .min(record.valid_until_ms)
         .min(anchor.valid_until_ns() / 1_000_000)
         .min(
             started.saturating_add(pc_policy_core::transaction_policy::MAX_TRANSACTION_DEADLINE_MS),
         );
+    if let Some(selection) = constructor {
+        valid_until_ms =
+            valid_until_ms.min(started.saturating_add(u64::from(selection.limits().timeout_ms)));
+    }
     if started >= valid_until_ms || Instant::now() >= deadline {
         return Err(RuntimeError::BudgetExhausted);
     }
-    let deadline =
+    let mut deadline =
         deadline.min(Instant::now() + std::time::Duration::from_millis(valid_until_ms - started));
+    if let Some(selection) = constructor {
+        deadline = deadline.min(
+            Instant::now()
+                + std::time::Duration::from_millis(u64::from(selection.limits().timeout_ms)),
+        );
+    }
     let mut observer = ObservationRpc {
         connection,
         request_digest: &request.request_digest,
@@ -156,7 +243,10 @@ pub async fn observe_preflight(
         return Err(RuntimeError::GenerationMismatch);
     }
     let header = observer
-        .rpc("eth_getBlockByNumber", json!(["latest", false]))
+        .rpc(
+            "eth_getBlockByNumber",
+            json!([format!("0x{:x}", anchor.anchor().block_number), false]),
+        )
         .await?;
     validate_header(&header, anchor.anchor(), transaction)?;
     let selected =
@@ -263,26 +353,55 @@ pub async fn observe_preflight(
     let call = transaction
         .simulation_call()
         .map_err(|_| RuntimeError::InvalidInput)?;
-    let call_trace = observer.rpc("debug_traceCall",json!([call,selected,{
-        "tracer":"callTracer","timeout":"5s","tracerConfig":{"onlyTopCall":false,"withLog":false}
-    }])).await?;
+    let mut remaining_trace_bytes = constructor.map_or(8 * 1024 * 1024, |selection| {
+        selection.limits().max_response_bytes as usize
+    });
+    let trace_timeout = || -> RuntimeResult<String> {
+        if constructor.is_none() {
+            return Ok("5s".into());
+        }
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(RuntimeError::BudgetExhausted)?;
+        let millis = remaining.as_millis();
+        if millis == 0 {
+            return Err(RuntimeError::BudgetExhausted);
+        }
+        Ok(format!("{millis}ms"))
+    };
+    let call_trace = observer.rpc_with_response_budget("debug_traceCall",json!([call,selected,{
+        "tracer":"callTracer","timeout":trace_timeout()?,"tracerConfig":{"onlyTopCall":false,"withLog":false}
+    }]),4 * 1024 * 1024,&mut remaining_trace_bytes).await?;
     if call_trace.get("error").is_some() || call_trace.get("revertReason").is_some() {
         return Err(RuntimeError::ResponseWithheld);
     }
-    let opcode_trace = observer.rpc("debug_traceCall",json!([call,selected,{
-        "timeout":"5s","enableMemory":false,"disableStack":true,"disableStorage":true,"enableReturnData":false,"limit":0
-    }])).await?;
-    let inspection = binding.inspect_single_creation(
-        &crate::rfc8785_canonical_bytes(&call_trace).map_err(|_| RuntimeError::ResponseWithheld)?,
-        &crate::rfc8785_canonical_bytes(&opcode_trace)
-            .map_err(|_| RuntimeError::ResponseWithheld)?,
-        nonce,
-    )?;
+    let opcode_trace = observer.rpc_with_response_budget("debug_traceCall",json!([call,selected,{
+        "timeout":trace_timeout()?,"enableMemory":false,"disableStack":true,"disableStorage":true,"enableReturnData":false,"limit":0
+    }]),4 * 1024 * 1024,&mut remaining_trace_bytes).await?;
+    let call_bytes =
+        crate::rfc8785_canonical_bytes(&call_trace).map_err(|_| RuntimeError::ResponseWithheld)?;
+    let opcode_bytes = crate::rfc8785_canonical_bytes(&opcode_trace)
+        .map_err(|_| RuntimeError::ResponseWithheld)?;
+    let inspection = binding.inspect_single_creation(&call_bytes, &opcode_bytes, nonce)?;
+    let constructor_cigl = constructor
+        .map(|selection| {
+            ConstructorCiglInspectionV1::inspect(
+                selection,
+                &binding,
+                &inspection,
+                &call_bytes,
+                &opcode_bytes,
+            )
+        })
+        .transpose()?;
     if inspection.address() != &predicted {
         return Err(RuntimeError::GenerationMismatch);
     }
     let header = observer
-        .rpc("eth_getBlockByNumber", json!(["latest", false]))
+        .rpc(
+            "eth_getBlockByNumber",
+            json!([format!("0x{:x}", anchor.anchor().block_number), false]),
+        )
         .await?;
     validate_header(&header, anchor.anchor(), transaction)?;
     revalidate()?;
@@ -296,6 +415,7 @@ pub async fn observe_preflight(
         anchor_digest: anchor.anchor().semantic_digest()?,
         route_witness_set_digest: route_witness_set_digest.clone(),
         inspection,
+        constructor_cigl,
         completed_at_ms,
         valid_until_ms,
         exchanges: observer.exchanges,

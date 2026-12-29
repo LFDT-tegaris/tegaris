@@ -69,11 +69,14 @@ export const businessSigningKeys = control
         table.signerId,
         table.signingPurposeCode,
       ),
-      check('business_signing_key_purpose_ck', sql`${table.signingPurposeCode} in (338,371,376)`),
+      check(
+        'business_signing_key_purpose_ck',
+        sql`${table.signingPurposeCode} in (338,371,376,377)`,
+      ),
       check(
         'business_signing_key_envelope_epochs_ck',
         sql`(${table.signingPurposeCode} in (338,376) and ${table.envelopeWorkloadParticipantEpoch} is null and ${table.envelopeWorkloadPrincipalEpoch} is null)
-        or (${table.signingPurposeCode}=371 and ${table.envelopeWorkloadParticipantEpoch} is not null and ${table.envelopeWorkloadPrincipalEpoch} is not null
+        or (${table.signingPurposeCode} in (371,377) and ${table.envelopeWorkloadParticipantEpoch} is not null and ${table.envelopeWorkloadPrincipalEpoch} is not null
           and ${table.envelopeWorkloadParticipantEpoch} between 0 and 18446744073709551615 and ${table.envelopeWorkloadPrincipalEpoch} between 0 and 18446744073709551615)`,
       ),
       foreignKey({

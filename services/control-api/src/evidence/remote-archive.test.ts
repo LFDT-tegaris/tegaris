@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { canonicalJson, sha256 } from '../configuration/digest.js';
 import { uuidv7 } from '../configuration/governed-mutation-http.js';
 import { sealSegment } from './segment.js';
@@ -62,7 +62,7 @@ type FixtureOptions = {
   port?: number;
 };
 const fixtureUrl = new URL(
-  '../../../../tests/integration/local-runtime/evidence-remote-archive-fixture.mjs',
+  '../../../../tests/integration/runtime-fixtures/evidence-remote-archive-fixture.mjs',
   import.meta.url,
 );
 const { startRemoteArchiveFixture } = (await import(fixtureUrl.href)) as {
@@ -236,27 +236,21 @@ it('checks elapsed admission synchronously when credential work delays the abort
 
 it('shares one deadline across nested requests instead of renewing it for readback', async () => {
   const f = await setup();
-  const clock = vi.spyOn(performance, 'now').mockReturnValue(10_000);
   let calls = 0;
-  const transport = new S3ArchiveTransport({ ...f.profile, requestTimeoutMs: 5000 }, async () => {
+  const transport = new S3ArchiveTransport({ ...f.profile, requestTimeoutMs: 300 }, async () => {
     calls++;
-    if (calls === 2) clock.mockReturnValue(15_500);
+    await new Promise((resolve) => setTimeout(resolve, 180));
     return f.credentials;
   });
-  try {
-    await expect(
-      transport.withinDeadline(async () => {
-        await transport.discoverVersions('first');
-        clock.mockReturnValue(14_500);
-        await transport.withinDeadline(() => transport.discoverVersions('second'));
-      }),
-    ).rejects.toMatchObject({ code: 'UNAVAILABLE' });
-    expect(calls).toBe(2);
-    expect(f.external.counts.lists).toBe(1);
-    expect(f.external.counts.puts).toBe(0);
-  } finally {
-    clock.mockRestore();
-  }
+  await expect(
+    transport.withinDeadline(async () => {
+      await transport.discoverVersions('first');
+      await transport.withinDeadline(() => transport.discoverVersions('second'));
+    }),
+  ).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+  expect(calls).toBe(2);
+  expect(f.external.counts.lists).toBe(1);
+  expect(f.external.counts.puts).toBe(0);
 });
 
 describe('SEM-055–059 remote external-interface proof; SQL custody and WORM qualification remain open', () => {

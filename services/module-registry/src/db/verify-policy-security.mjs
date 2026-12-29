@@ -1,19 +1,22 @@
+import { readdir, readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { migrationInputs } from '../../../../scripts/migrations/legacy-inputs.mjs';
 
 const tailMarker = '-- OPENPC GENERATED POLICY SECURITY TAIL; DO NOT EDIT';
 const directory = fileURLToPath(
   new URL('../../../../migrations/postgres/policy/', import.meta.url),
 );
-const { migrations, readMigration } = await migrationInputs(directory);
-const sources = await Promise.all(migrations.map(readMigration));
+const migrations = (await readdir(directory)).filter((name) => name.endsWith('.sql')).sort();
+const sources = await Promise.all(
+  migrations.map((name) => readFile(join(directory, name), 'utf8')),
+);
 const history = sources.join('\n');
 const latest = sources.at(-1);
 if (latest === undefined || !latest.includes(tailMarker)) {
   throw new Error('Policy migration security contract is missing');
 }
 if (/\bALTER ROLE\b/u.test(history)) {
-  throw new Error('Policy migrations must not alter shared role attributes');
+  throw new Error('Policy migrations must not alter shared C17 role attributes');
 }
 
 const tables = [...history.matchAll(/CREATE TABLE "control"\."([^"]+)"/gu)]

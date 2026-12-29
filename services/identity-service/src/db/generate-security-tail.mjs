@@ -1,15 +1,9 @@
-import {
-  governedInitialEnrollmentGuardsSql,
-  governedInitialEnrollmentGrantsSql,
-} from './governed-initial-enrollment-guards.mjs';
-import { migrationInputs } from '../../../../scripts/migrations/legacy-inputs.mjs';
-import { workloadSigningHandoverPossessionGuardsSql } from './workload-signing-handover-possession-guards.mjs';
-import {
-  workloadSigningHandoverAdmissionGuardsSql,
-  workloadSigningHandoverAdmissionGrantsSql,
-} from './workload-signing-handover-admission-guards.mjs';
-import { workloadSigningHandoverExecutionGuardsSql } from './workload-signing-handover-execution-guards.mjs';
-import { workloadSigningHandoverPreparationGuardsSql } from './workload-signing-handover-preparation-guards.mjs';
+import { explorerOidcContextDefinition, explorerOidcContextGrants } from './explorer-oidc-context-guards.mjs';
+import { isExplorerIdentityTable } from './explorer-identity-migration.mjs';
+import { runtimePublicationGrantsSql } from './runtime-publication-guards.mjs';
+import { walletRpcGuardsSql } from './wallet-rpc-guards.mjs';
+import { completeSecurityRecordGuardSql } from './complete-security-record-guard.mjs';
+import { initialAdministratorEnrollmentGuardsSql } from './initial-administrator-enrollment-guards.mjs';
 import {
   qaSessionDurationGuardsSql,
   orderQaSessionDurationUpgrade,
@@ -29,6 +23,7 @@ import {
   rootExpiryRecoveryGuardsSql,
   rootExpiryRecoveryGrantsSql,
   rootExpiryAncestryPreambleSql,
+  platformScopePendingRootAncestryPreambleSql,
 } from './root-expiry-recovery-guards.mjs';
 import {
   discoveryCertificateIssuerAttemptGuardsSql,
@@ -58,10 +53,7 @@ import {
 import { identityEnvelopeRecoveryGuardsSql } from './identity-envelope-recovery-guards.mjs';
 import { identityEnvelopeRecoveryLeaseGuardsSql } from './identity-envelope-recovery-lease-guards.mjs';
 import { workloadCredentialContinuationReadSql } from './workload-credential-successor.mjs';
-import {
-  identityEnvelopeRotationGuardsSql,
-  identityEnvelopeRotationGrantsSql,
-} from './identity-envelope-rotation-guards.mjs';
+import { identityEnvelopeRotationGuardsSql } from './identity-envelope-rotation-guards.mjs';
 import { identityEnvelopeSelectionGuardsSql } from './identity-envelope-selection-guards.mjs';
 import {
   administrationResourceScopeSql,
@@ -83,11 +75,7 @@ import {
   authenticationOccurrenceGuardsSql,
   authenticationOccurrenceGrantsSql,
 } from './authentication-occurrence-guards.mjs';
-import {
-  platformContextGuardsSql,
-  platformContextGrantsSql,
-  platformContextReadSql,
-} from './platform-context-guards.mjs';
+import { platformContextGuardsSql, platformContextGrantsSql } from './platform-context-guards.mjs';
 import { platformEnvelopeScopeGuardsSql } from './platform-envelope-scope-guards.mjs';
 import {
   platformScopeReplacementGuardsSql,
@@ -107,6 +95,7 @@ import {
 import { directoryGuardsSql } from './directory-guards.mjs';
 import { invitationGuardsSql } from './invitation-guards.mjs';
 import { bootstrapCustodyGuardsSql } from './bootstrap-custody-guards.mjs';
+import { participantBootstrapInviteeGuardsSql } from './participant-bootstrap-invitee-guards.mjs';
 import { directoryGroupGuardsSql, directoryGroupGrantsSql } from './directory-group-guards.mjs';
 import { signingOperationEvidenceGuardsSql } from './signing-operation-evidence-guards.mjs';
 import { identitySubjectUpgradeSql, identitySubjectGuardsSql } from './identity-subject-guards.mjs';
@@ -115,6 +104,7 @@ import {
   identityOidcBindingGuardsSql,
   identityOidcBindingGrantsSql,
 } from './identity-oidc-binding-guards.mjs';
+import { platformInitialGuardsSql, platformInitialGrantsSql } from './platform-initial-guards.mjs';
 import {
   scopeFunctionRevocations,
   restoreFunctionGrantsAfterReset,
@@ -122,7 +112,7 @@ import {
   verifyFunctionGrants,
 } from './function-grants.ts';
 import { signingGovernanceSql, signingGovernanceGrantsSql } from './signing-governance-guards.mjs';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { orderControlMigrationConstraints } from './control-migration-order.ts';
@@ -163,7 +153,7 @@ const tailMarker = '-- OPENPC GENERATED SECURITY TAIL; DO NOT EDIT';
 const directory = fileURLToPath(
   new URL('../../../../migrations/postgres/identity/', import.meta.url),
 );
-const { migrations, readMigration } = await migrationInputs(directory);
+const migrations = (await readdir(directory)).filter((name) => name.endsWith('.sql')).sort();
 const migration = selectNewControlMigration(process.argv.slice(2), migrations);
 
 const path = join(directory, migration);
@@ -200,7 +190,7 @@ if (base.includes('CONSTRAINT "wr_signing_profile_exact_ck"')) {
 const history = (
   await Promise.all(
     migrations.map(async (name) => {
-      const contents = await readMigration(name);
+      const contents = await readFile(join(directory, name), 'utf8');
       const unwrapped = contents.includes(preambleEnd)
         ? contents.slice(contents.indexOf(preambleEnd) + preambleEnd.length)
         : contents;
@@ -220,6 +210,7 @@ const allTables = [...history.matchAll(/CREATE TABLE "control"\."([^"]+)"/gu)]
   .map((match) => match[1])
   .filter((table, index, tables) => tables.indexOf(table) === index)
   .sort();
+const hasExplorerOidcContext = migrations.some((name) => name.endsWith('_explorer_oidc_context.sql'));
 const discoveryPreapprovalReady = [
   'participant',
   'privacy_domain',
@@ -382,7 +373,9 @@ if (base.includes('CREATE TABLE "control"."authority_role"')) {
   if (match === null) throw new Error('Assignment role migration binding is missing');
   base = base.replace(match[0], () => authorityRoleUpgradeSql + '\n' + match[0]);
 }
+const sharedTables = allTables.filter((table) => !isExplorerIdentityTable(table));
 const quotedAllTables = quoteTables(allTables);
+const quotedSharedTables = quoteTables(sharedTables);
 if (base.includes('CREATE TABLE "control"."identity_oidc_binding"'))
   base =
     base.replaceAll(identityOidcBindingUpgradeSql.trim(), '').trimEnd() +
@@ -392,14 +385,9 @@ if (base.includes('CREATE TABLE "control"."identity_subject"')) {
   base =
     base.replace(identitySubjectUpgradeSql.trim(), '').trimEnd() + '\n' + identitySubjectUpgradeSql;
 }
-const mutableRuntimeTables = allTables.filter(
+const mutableRuntimeTables = sharedTables.filter(
   (table) =>
     ![
-      'workload_signing_handover',
-      'workload_signing_handover_attempt',
-      'workload_signing_handover_generation',
-      'workload_signing_handover_dispatch',
-      'workload_signing_handover_observation',
       'action_intent',
       'approval_decision_record',
       'authority_envelope',
@@ -423,6 +411,7 @@ const mutableRuntimeTables = allTables.filter(
       'identity_envelope_activation',
       'mutation_evidence',
       'mutation_candidate',
+      'participant_creation_continuation',
       'outbox_aggregate_head',
       'outbox_event',
       'pending_delivery',
@@ -452,30 +441,15 @@ const mutableRuntimeTables = allTables.filter(
       'identity_envelope_rotation_attempt',
       'identity_runtime_snapshot',
       'identity_runtime_snapshot_content',
+      'identity_runtime_snapshot_profile',
       'identity_runtime_authority_set',
     ].includes(table),
 );
 const hasBusinessReceipts = allTables.includes('audit_occurrence');
-// Post-reset fragments must contain ACL statements only. Moving a function or
-// trigger here would bypass ownership normalization and the shared reset.
-const envelopeRotationAcl = identityEnvelopeRotationGrantsSql
-  .split(';')
-  .map((statement) => statement.trim())
-  .filter(Boolean);
-if (
-  envelopeRotationAcl.length !== 4 ||
-  envelopeRotationAcl.some((statement) => !/^(GRANT|REVOKE)\b/u.test(statement))
-)
-  throw new Error('Envelope rotation grants must contain only the four owned ACL statements');
 const [rotationDefinitions, rotationGrants] = allTables.includes('signing_key_rotation')
   ? signingRotationGuardsSql.split(/(?=REVOKE INSERT,UPDATE ON control\.qualified_receipt_inbox)/u)
   : ['', ''];
 const businessImmutableTables = [
-  'workload_signing_handover',
-  'workload_signing_handover_attempt',
-  'workload_signing_handover_generation',
-  'workload_signing_handover_dispatch',
-  'workload_signing_handover_observation',
   'business_transition_profile',
   'business_signing_key',
   'business_signing_grant',
@@ -498,10 +472,6 @@ const businessGuards = hasBusinessReceipts
       authoritySnapshotGuardsSql +
       businessCustodyGuardsSql +
       receiptSigningAttemptGuardsSql +
-      workloadSigningHandoverPreparationGuardsSql +
-      workloadSigningHandoverExecutionGuardsSql +
-      workloadSigningHandoverPossessionGuardsSql +
-      workloadSigningHandoverAdmissionGuardsSql +
       businessImmutableTables
         .map(
           (table) => `
@@ -542,7 +512,6 @@ CREATE POLICY key_governor_identity_read ON control.${table} AS PERMISSIVE FOR S
  USING(openpc.matches_participant(participant_id));`,
   )
   .join('')}
-GRANT INSERT ON control.workload_signing_handover_generation,control.workload_signing_handover,control.workload_signing_handover_attempt,control.workload_signing_handover_dispatch,control.workload_signing_handover_observation TO openpc_control_runtime,openpc_control_platform_runtime;
 GRANT INSERT ON control.audit_occurrence,control.evidence_record,control.receipt_signing_attempt,control.signing_rotation_attestation TO openpc_control_runtime,openpc_control_platform_runtime;
 GRANT INSERT,UPDATE(last_sequence,updated_at) ON control.business_outbox_head TO openpc_control_runtime,openpc_control_platform_runtime;
 GRANT UPDATE(row_version) ON control.business_signing_selection,control.business_signing_key_state TO openpc_control_runtime,openpc_control_platform_runtime;
@@ -552,10 +521,6 @@ GRANT INSERT,SELECT ON control.workload_renewal_signing_profile,control.workload
 -- PostgreSQL row locks require a column UPDATE privilege. The selection's
 -- immutable trigger rejects every actual UPDATE/DELETE, including this column.
 GRANT UPDATE(admission_version) ON control.workload_renewal_signing_selection TO openpc_control_runtime,openpc_control_platform_runtime;
--- Permit a consistency row lock, not a selector write. The selection guard
--- requires a changed signer and exact governed provenance for any UPDATE,
--- while this column grant cannot update signer_id.
-GRANT UPDATE(admission_version) ON control.identity_envelope_signing_selection TO openpc_control_runtime,openpc_control_platform_runtime;
 GRANT SELECT ON control.workload_credential_family,control.privacy_domain TO openpc_control_key_governor;
 DROP POLICY IF EXISTS wr_signing_installation_family_read ON control.workload_credential_family;
 CREATE POLICY wr_signing_installation_family_read ON control.workload_credential_family AS PERMISSIVE FOR SELECT TO openpc_control_key_governor
@@ -698,6 +663,7 @@ RETURNS boolean LANGUAGE sql STABLE STRICT SECURITY INVOKER SET search_path = pg
 AS $$ SELECT p_privacy_domain_id = openpc.current_privacy_domain_id() $$;
 ${base.includes('openpc.platform_recovery_continuation_root_matches(') || base.includes('openpc.platform_history_') ? platformRecoveryContinuationRootPreambleSql : ''}
 ${base.includes('openpc.root_expiry_pending_ancestry(') ? rootExpiryAncestryPreambleSql : ''}
+${allTables.includes('platform_scope_replacement') && allTables.includes('root_expiry_recovery_enrollment') ? platformScopePendingRootAncestryPreambleSql : ''}
 ${
   base.includes('openpc.platform_recovery_installation_source_current(')
     ? `
@@ -766,7 +732,6 @@ GRANT EXECUTE ON FUNCTION openpc.read_workload_credential_continuation_ids(uuid,
 `
     : ''
 }
-${base.includes('openpc.platform_context_scoped_read_current(') ? platformContextReadSql : ''}
 ${preambleEnd}`;
 
 const securityTail = `${tailMarker}
@@ -967,102 +932,7 @@ RETURNS trigger LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path = pg_
 BEGIN
   RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'DATA-6020-IMMUTABLE-ROW', DETAIL = TG_TABLE_SCHEMA || '.' || TG_TABLE_NAME;
 END $$;
-CREATE OR REPLACE FUNCTION openpc.require_complete_security_record()
-RETURNS trigger LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path = pg_catalog AS $$
-DECLARE row_document jsonb := to_jsonb(NEW);
-BEGIN
-  IF TG_TABLE_NAME = 'idempotency_record' AND (
-    row_document->>'catalog_operation_id' IN ('ID-OP-WEBAUTHN-VERIFY','POL-OP-ACTIVATE')
-    AND row_document->>'webauthn_assertion_binding_digest' IS NULL
-  ) THEN
-    RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'DATA-6021-INCOMPLETE-SECURITY-RECORD', DETAIL = TG_TABLE_SCHEMA || '.' || TG_TABLE_NAME;
-  END IF;
-  IF TG_TABLE_NAME = 'approval_decision_record' AND (
-    row_document->>'approver_principal_epoch' IS NULL
-    OR row_document->>'approver_authority_envelope_id' IS NULL
-    OR row_document->>'approver_envelope_epoch' IS NULL
-    OR row_document->>'approver_assignment_id' IS NULL
-    OR row_document->>'signer_credential_id' IS NULL
-    OR row_document->>'aggregate_version' IS NULL
-    OR row_document->>'candidate_digest' IS NULL OR row_document->>'evidence_cbor' IS NULL
-    OR (row_document->>'mfa_challenge_id' IS NOT NULL AND (
-      row_document->>'approver_participant_epoch' IS NULL
-      OR row_document->>'approver_assignment_row_version' IS NULL
-      OR row_document->>'approver_delegation_epoch' IS NULL
-    ))
-  ) THEN
-    RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'DATA-6021-INCOMPLETE-SECURITY-RECORD', DETAIL = TG_TABLE_SCHEMA || '.' || TG_TABLE_NAME;
-  END IF;
-  IF TG_TABLE_NAME = 'mutation_evidence' AND (
-    row_document->>'evidence_role'='IDENTITY_PROOF_INPUT' OR row_document->>'catalog_operation_id'='ID-OP-INVITATION-ACCEPT'
-  ) THEN
-    IF NOT coalesce((row_document->>'evidence_role'='IDENTITY_PROOF_INPUT'
-      AND row_document->>'evidence_format'='IDENTITY_RUNTIME_ASSERTION_3002_2_13'
-      AND row_document->>'catalog_operation_id'='ID-OP-INVITATION-ACCEPT'
-      AND row_document->>'action_intent_id'='ACT-PARTICIPANT_CREATE_MEMBER-V1'
-      AND row_document->>'aggregate_type'='invitation-redemption'
-      AND row_document->>'aggregate_version' IS NOT NULL
-      AND row_document->>'bound_participant_epoch' IS NOT NULL AND row_document->>'bound_principal_epoch' IS NOT NULL
-      AND octet_length((row_document->>'candidate_digest')::bytea)=32
-      AND (row_document->>'evidence_digest')::bytea=sha256((row_document->>'evidence_cbor')::bytea)
-      AND row_document->>'checker_principal_id' IS NULL AND row_document->>'approval_request_id' IS NULL
-      AND row_document->>'mfa_challenge_id' IS NULL AND row_document->>'signer_credential_id' IS NULL
-      AND row_document->>'webauthn_assertion_binding_digest' IS NULL
-      AND row_document->>'bound_authority_envelope_id' IS NULL AND row_document->>'bound_envelope_epoch' IS NULL
-      AND row_document->>'bound_assignment_id' IS NULL),false) THEN
-      RAISE EXCEPTION 'DATA-6021-INCOMPLETE-IDENTITY-PROOF';
-    END IF;
-  ELSIF TG_TABLE_NAME = 'mutation_evidence' AND row_document->>'catalog_operation_id'='ID-OP-PARTICIPANT-FIRST-ADMIN-ACCEPT' THEN
-    IF NOT coalesce((row_document->>'evidence_role'='AUTHORIZATION_INPUT'
-      AND row_document->>'evidence_format'='IDENTITY_RUNTIME_ASSERTION_3002_2_13'
-      AND row_document->>'action_intent_id'='ACT-PARTICIPANT_ACTIVATE_CONTEXT-V1'
-      AND row_document->>'aggregate_type'='participant'
-      AND row_document->>'aggregate_id'=row_document->>'participant_id'
-      AND octet_length((row_document->>'webauthn_assertion_binding_digest')::bytea)=32
-      AND (row_document->>'evidence_digest')::bytea=sha256((row_document->>'evidence_cbor')::bytea)
-      AND row_document->>'bound_authority_envelope_id' IS NULL AND row_document->>'bound_assignment_id' IS NULL
-      AND EXISTS (
-        SELECT 1 FROM control.participant_bootstrap_custody custody
-        JOIN control.mfa_challenge challenge ON challenge.participant_id=custody.participant_id
-          AND challenge.principal_id=custody.candidate_membership_id AND challenge.session_id=custody.candidate_session_id
-          AND challenge.mfa_challenge_id=(row_document->>'mfa_challenge_id')::uuid
-          AND challenge.action_intent_id=row_document->>'action_intent_id'
-          AND challenge.resource_digest=(row_document->>'candidate_digest')::bytea
-          AND challenge.used_at IS NULL AND challenge.consumed_at IS NULL AND challenge.expires_at>clock_timestamp()
-        JOIN control.credential credential ON credential.participant_id=custody.participant_id
-          AND credential.principal_id=custody.candidate_membership_id AND credential.credential_id=(row_document->>'signer_credential_id')::uuid
-          AND credential.kind='WEBAUTHN' AND credential.state='ACTIVE'
-        WHERE custody.participant_id=(row_document->>'participant_id')::uuid
-          AND custody.candidate_membership_id=(row_document->>'principal_id')::uuid
-          AND custody.state='CLAIM_PENDING' AND custody.expires_at>clock_timestamp()
-          AND custody.participant_epoch=(row_document->>'bound_participant_epoch')::numeric
-          AND custody.participant_epoch=(row_document->>'aggregate_version')::numeric
-      )),false) THEN RAISE EXCEPTION 'DATA-6021-INCOMPLETE-FIRST-ADMIN-CUSTODY'; END IF;
-  ELSIF TG_TABLE_NAME = 'mutation_evidence' AND (
-    row_document->>'catalog_operation_id' = 'LEGACY'
-    OR row_document->>'aggregate_version' IS NULL
-    OR row_document->>'bound_authority_envelope_id' IS NULL
-    OR row_document->>'bound_envelope_epoch' IS NULL
-    OR row_document->>'bound_assignment_id' IS NULL
-    OR (row_document->>'catalog_operation_id' IN ('ID-OP-WEBAUTHN-VERIFY','POL-OP-ACTIVATE')
-        AND (row_document->>'webauthn_assertion_binding_digest' IS NULL
-             OR row_document->>'signer_credential_id' IS NULL))
-  ) THEN
-    RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'DATA-6021-INCOMPLETE-SECURITY-RECORD', DETAIL = TG_TABLE_SCHEMA || '.' || TG_TABLE_NAME;
-  END IF;
-  IF TG_TABLE_NAME = 'outbox_event' AND (
-    row_document->>'aggregate_type' IN ('webauthn-verification','policy-activation')
-    AND row_document->>'webauthn_assertion_binding_digest' IS NULL
-  ) THEN
-    RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'DATA-6021-INCOMPLETE-SECURITY-RECORD', DETAIL = TG_TABLE_SCHEMA || '.' || TG_TABLE_NAME;
-  END IF;
-  IF TG_TABLE_NAME = 'credential' AND row_document->>'kind' = 'WEBAUTHN'
-     AND row_document->>'state' IN ('ACTIVE','ROTATING')
-     AND row_document->>'public_key_spki_der' IS NULL THEN
-    RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'DATA-6021-INCOMPLETE-SECURITY-RECORD', DETAIL = TG_TABLE_SCHEMA || '.' || TG_TABLE_NAME;
-  END IF;
-  RETURN NEW;
-END $$;
+${completeSecurityRecordGuardSql}
 DROP TRIGGER IF EXISTS approval_decision_immutable ON "control"."approval_decision_record";
 CREATE TRIGGER approval_decision_immutable BEFORE UPDATE OR DELETE ON "control"."approval_decision_record"
 FOR EACH ROW EXECUTE FUNCTION openpc.reject_mutation();
@@ -1091,8 +961,9 @@ ${history.includes('authority_group_member_active_uq') ? authorityGroupGuardsSql
 ${allTables.includes('directory_connector') ? directoryGuardsSql : ''}
 ${allTables.includes('participant_invitation') ? invitationGuardsSql : ''}
 ${allTables.includes('participant_bootstrap_custody') ? bootstrapCustodyGuardsSql : ''}
+${allTables.includes('participant_bootstrap_invitee') ? participantBootstrapInviteeGuardsSql : ''}
 ${allTables.includes('participant_lifecycle_transition') ? participantLifecycleGuardsSql : ''}
-${allTables.includes('platform_context') ? platformContextReadSql + platformContextGuardsSql : ''}
+${allTables.includes('platform_context') ? platformContextGuardsSql : ''}
 ${allTables.includes('platform_envelope_scope') ? platformEnvelopeScopeGuardsSql : ''}
 ${allTables.includes('platform_scope_replacement') ? platformScopeReplacementGuardsSql : ''}
 ${discoveryPreapprovalReady ? discoveryApprovalResumeSourceSql + discoveryApprovalResumeGuardsSql + discoveryApprovalResumeTargetSql + discoveryPreapprovalTargetGuardsSql + discoveryPreapprovalFinalGuardsSql : ''}
@@ -1107,6 +978,8 @@ ${history.includes('"mfa_challenge" ADD COLUMN "resource_id"') ? mfaChallengeRes
 ${allTables.includes('wallet_binding') ? walletBindingGuardsSql : ''}
 ${allTables.includes('identity_subject') ? identitySubjectGuardsSql : ''}
 ${allTables.includes('identity_oidc_binding') ? identityOidcBindingGuardsSql : ''}
+${hasExplorerOidcContext ? explorerOidcContextDefinition : ''}
+${allTables.includes('platform_initial_installation') ? platformInitialGuardsSql : ''}
 ${(
   rotationDefinitions +
   (allTables.includes('signing_continuation')
@@ -1117,7 +990,7 @@ ${(
   (match, name, _body, table) => `DROP TRIGGER IF EXISTS ${name} ON control.${table};\n${match}`,
 )}
 ${allTables.includes('authentication_occurrence') ? authenticationOccurrenceGuardsSql : ''}
-${allTables.includes('governed_initial_enrollment_profile') ? governedInitialEnrollmentGuardsSql : ''}
+${history.includes('"oidc_authenticated_at"') && history.includes('"initial_privacy_domain_id"') ? initialAdministratorEnrollmentGuardsSql : ''}
 ${allTables.includes('installed_secret_recipient') ? secretRecipientGuardsSql : ''}
 ${allTables.includes('notification_completion_phase_admission') ? notificationCompletionAdmissionSql : ''}
 DO $ownership$
@@ -1139,7 +1012,7 @@ REVOKE ALL ON ALL FUNCTIONS IN SCHEMA openpc, control FROM PUBLIC;
 REVOKE ALL ON ${quotedAllTables} FROM "openpc_control_runtime", "openpc_control_worker", "openpc_control_platform_runtime", "openpc_control_reader", "openpc_control_maintenance", "openpc_backup_operator";
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA openpc, control FROM "openpc_control_runtime", "openpc_control_worker", "openpc_control_platform_runtime", "openpc_control_reader", "openpc_control_maintenance", "openpc_backup_operator";
 GRANT EXECUTE ON FUNCTION openpc.require_uuid_setting(text), openpc.set_request_context(text,uuid,uuid,uuid,text,boolean), openpc.assert_request_context(boolean), openpc.matches_participant(uuid), openpc.matches_privacy(uuid), openpc.current_participant_id(), openpc.current_privacy_domain_id(), openpc.current_operation_id(), openpc.current_action_intent_id() TO "openpc_control_runtime", "openpc_control_worker", "openpc_control_platform_runtime", "openpc_control_reader", "openpc_control_key_governor";
-GRANT SELECT ON ${quotedAllTables} TO "openpc_control_runtime", "openpc_control_platform_runtime", "openpc_control_reader";
+GRANT SELECT ON ${quotedSharedTables} TO "openpc_control_runtime", "openpc_control_platform_runtime", "openpc_control_reader";
 ${allTables.includes('platform_context') ? platformContextGrantsSql : ''}
 ${allTables.includes('platform_scope_replacement') ? platformScopeReplacementGrantsSql + platformScopeReplacementSourcePoliciesSql : ''}
 ${allTables.includes('platform_recovery_enrollment') ? platformRecoveryGrantsSql + platformRecoveryLeaseGrantsSql + platformRecoveryResourceGrantsSql : ''}
@@ -1159,6 +1032,7 @@ GRANT UPDATE (state, lease_owner, lease_expires_at, next_retry_at, safe_reason)
   ON "control"."pending_delivery"
   TO "openpc_control_runtime", "openpc_control_platform_runtime";
 GRANT INSERT ON "control"."approval_decision_record" TO "openpc_control_runtime", "openpc_control_platform_runtime";
+${allTables.includes('participant_creation_continuation') ? 'GRANT INSERT ON control.participant_creation_continuation TO openpc_control_runtime,openpc_control_platform_runtime;' : ''}
 GRANT INSERT ON "control"."authority_envelope", "control"."revocation" TO "openpc_control_runtime", "openpc_control_platform_runtime";
 GRANT UPDATE (state, checker_principal_id, cose_sign1, last_mutation_operation_id, row_version, updated_at) ON "control"."authority_envelope" TO "openpc_control_runtime", "openpc_control_platform_runtime";
 ${
@@ -1179,18 +1053,16 @@ ${identityEnvelopeActivationSourceGrantsSql}`
 }
 GRANT INSERT ON "control"."mutation_candidate" TO "openpc_control_runtime", "openpc_control_platform_runtime";
 GRANT UPDATE (state, consumed_operation_id, updated_at) ON "control"."mutation_candidate" TO "openpc_control_runtime", "openpc_control_platform_runtime";
-${hasBusinessReceipts ? workloadSigningHandoverAdmissionGrantsSql : ''}
 GRANT INSERT, UPDATE (last_sequence, updated_at) ON "control"."outbox_aggregate_head" TO "openpc_control_runtime", "openpc_control_platform_runtime";
 GRANT SELECT, INSERT, UPDATE ON "control"."idempotency_record", "control"."outbox_aggregate_head", "control"."outbox_event" TO "openpc_control_worker";
-GRANT SELECT ON ${quotedAllTables} TO "openpc_control_worker";
-GRANT SELECT, INSERT, UPDATE, DELETE ON ${quotedAllTables} TO "openpc_control_maintenance";
-GRANT SELECT ON ${quotedAllTables} TO "openpc_backup_operator";
+GRANT SELECT ON ${quotedSharedTables} TO "openpc_control_worker";
+GRANT SELECT, INSERT, UPDATE, DELETE ON ${quotedSharedTables} TO "openpc_control_maintenance";
+GRANT SELECT ON ${quotedSharedTables} TO "openpc_backup_operator";
 ${businessGrants}
 ${discoveryPreapprovalReady ? discoveryApprovalResumeGrantsSql + discoveryApprovalResumeTargetGrantsSql + discoveryPreapprovalTargetGrantsSql : ''}
 ${allTables.includes('platform_recovery_enrollment') && allTables.includes('identity_envelope_proposal') ? platformRecoveryApprovalResumeGrantsSql : ''}
 ${mutationResumeGrantsSql}
 ${rotationGrants}
-${allTables.includes('identity_envelope_rotation_step') ? identityEnvelopeRotationGrantsSql : ''}
 ${allTables.includes('signing_continuation') ? signingContinuationGrantsSql : ''}
 ${allTables.includes('signing_authorization_generation') ? signingGovernanceGrantsSql : ''}
 ${allTables.includes('signing_key_rotation') ? signingAttemptAuthorityGrantsSql : ''}
@@ -1233,6 +1105,8 @@ CREATE TRIGGER identity_runtime_scope_version_guard BEFORE INSERT OR UPDATE OR D
 `
     : ''
 }
+${allTables.includes('identity_runtime_snapshot_profile') ? runtimePublicationGrantsSql : ''}
+${allTables.includes('wallet_rpc_lease') && allTables.includes('wallet_rpc_challenge') ? walletRpcGuardsSql : ''}
 ${allTables.includes('session') ? qaSessionDurationGuardsSql : ''}
 ${allTables.includes('root_expiry_recovery_enrollment') ? rootExpiryRecoveryGrantsSql : ''}
 ${allTables.includes('workload_renewal_intent') ? workloadRenewalGuardsSql : ''}
@@ -1241,14 +1115,15 @@ ${allTables.includes('workload_renewal_signing_profile') ? workloadRenewalSignin
 ALTER DEFAULT PRIVILEGES FOR ROLE "openpc_control_owner" IN SCHEMA openpc REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
 ALTER DEFAULT PRIVILEGES FOR ROLE "openpc_control_owner" IN SCHEMA control REVOKE ALL ON TABLES FROM PUBLIC;
 ${allTables.includes('identity_oidc_binding') ? identityOidcBindingGrantsSql : ''}
+${hasExplorerOidcContext ? explorerOidcContextGrants : ''}
+${allTables.includes('platform_initial_installation') ? platformInitialGrantsSql : ''}
 ${allTables.includes('authentication_occurrence') ? authenticationOccurrenceGrantsSql : ''}
-${allTables.includes('governed_initial_enrollment_profile') ? governedInitialEnrollmentGrantsSql : ''}
 ${allTables.includes('installed_secret_recipient') ? secretRecipientGrantsSql : ''}
 ${allTables.includes('notification_completion_phase_admission') ? notificationCompletionAdmissionGrantsSql : ''}
 ALTER DEFAULT PRIVILEGES FOR ROLE "openpc_control_owner" IN SCHEMA control REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;`;
 
 const priorDefinitions = (
-  await Promise.all(migrations.slice(0, -1).map((name) => readMigration(name)))
+  await Promise.all(migrations.slice(0, -1).map((name) => readFile(join(directory, name), 'utf8')))
 ).join('\n');
 const unscopedSql = `${requestContextPreamble}\n${base}\n${securityTail}\n`;
 const migrationSql = restoreFunctionGrantsAfterReset(

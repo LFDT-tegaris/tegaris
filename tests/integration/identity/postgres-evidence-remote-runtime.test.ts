@@ -16,7 +16,7 @@ const adminUrl = process.env.OPENPC_I02_ADMIN_DATABASE_URL;
 const workerUrl = process.env.OPENPC_DEPLOYMENT_COMPILATION_DATABASE_URL;
 const runtimeUrl = process.env.OPENPC_I02_RUNTIME_DATABASE_URL;
 const integration = adminUrl && workerUrl && runtimeUrl ? it : it.skip;
-const fixtureUrl = new URL('../local-runtime/evidence-remote-archive-fixture.mjs', import.meta.url);
+const fixtureUrl = new URL('../runtime-fixtures/evidence-remote-archive-fixture.mjs', import.meta.url);
 const { startRemoteArchiveFixture } = (await import(fixtureUrl.href)) as {
   startRemoteArchiveFixture(options: {
     root: string;

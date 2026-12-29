@@ -2,7 +2,6 @@ import { createPublicKey, verify } from 'node:crypto';
 import {
   identityEnvelopeRecoveryReceivingTrust,
   signedIdentityEnvelopeRecoveryEnrollment,
-  identityEnvelopeRecoveryCustodyPurpose,
   type IdentityEnvelopeRecoveryEnrollment,
 } from '../contracts/identity-envelope-recovery.js';
 import {
@@ -16,10 +15,7 @@ import { PlatformRecoveryError } from './platform-recovery-policy.js';
 export function identityEnvelopeRecoveryCustodyPreimage(
   document: IdentityEnvelopeRecoveryEnrollment,
 ): Buffer {
-  return Buffer.from(
-    `${identityEnvelopeRecoveryCustodyPurpose}\0${canonicalAuthorizationJson(document)}`,
-    'utf8',
-  );
+  return Buffer.from(`${document.purpose}\0${canonicalAuthorizationJson(document)}`, 'utf8');
 }
 
 /** Original signature evidence only, independent of today's clock. This cannot
@@ -40,6 +36,12 @@ function authenticateOriginalCustody(installedTrust: unknown, input: unknown) {
     const signed = signedIdentityEnvelopeRecoveryEnrollment.parse(input);
     const document = signed.document;
     if (
+      trust.schemaVersion !== document.schemaVersion ||
+      trust.purpose !== document.purpose ||
+      (trust.schemaVersion === 2 &&
+        (document.schemaVersion !== 2 ||
+          canonicalAuthorizationDigest(trust.pendingReplacement) !==
+            canonicalAuthorizationDigest(document.pendingReplacement))) ||
       trust.participantId !== document.participantId ||
       trust.privacyDomainId !== document.privacyDomainId ||
       trust.platformContextId !== document.platformContextId ||

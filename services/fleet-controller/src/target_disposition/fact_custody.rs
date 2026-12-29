@@ -44,6 +44,7 @@ pub struct TargetFactTrust<'a> {
 /// authenticate these exact bytes and their durable original work/target.
 #[derive(Clone, Copy)]
 pub struct OriginalTargetActivation<'a> {
+    pub policy_lineage: Option<&'a openpc_runtime_agent::data_refresh::DataRefreshLineage>,
     pub peer: &'a crate::TargetIdentity,
     pub capsule: &'a RuntimeCapsule,
     pub signed_token: &'a [u8],
@@ -55,7 +56,7 @@ pub struct OriginalTargetActivation<'a> {
 /// sources in its existing transaction and reacquire the returned Facts.
 pub struct PreparedRuntimeFacts {
     capsule_digest: Digest,
-    workload: String,
+    actor_scope: PolicyActorScope,
     facts: PreparedTargetFacts,
     fact_state_digest: Digest,
 }
@@ -63,8 +64,8 @@ impl PreparedRuntimeFacts {
     pub fn capsule_digest(&self) -> &Digest {
         &self.capsule_digest
     }
-    pub fn workload_id(&self) -> &str {
-        &self.workload
+    pub fn actor_scope(&self) -> &PolicyActorScope {
+        &self.actor_scope
     }
     pub fn facts(&self) -> &PreparedTargetFacts {
         &self.facts
@@ -129,6 +130,27 @@ impl TargetDispositionStore {
         artifacts: &BTreeMap<Digest, Vec<u8>>,
         maximum_wait_ms: u64,
     ) -> Result<PreparedRuntimeFacts> {
+        self.prepare_target_fact_custody_with_lineage(
+            reader,
+            trust,
+            capsule,
+            artifacts,
+            maximum_wait_ms,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_target_fact_custody_with_lineage(
+        &self,
+        reader: &PolicyFactReader,
+        trust: TargetFactTrust<'_>,
+        capsule: &RuntimeCapsule,
+        artifacts: &BTreeMap<Digest, Vec<u8>>,
+        maximum_wait_ms: u64,
+        policy_lineage: Option<&openpc_runtime_agent::data_refresh::DataRefreshLineage>,
+    ) -> Result<PreparedRuntimeFacts> {
         let input = authenticated_dependencies(
             &self.runtime_control,
             &self.participant,
@@ -136,6 +158,7 @@ impl TargetDispositionStore {
             &trust,
             capsule,
             artifacts,
+            policy_lineage,
         )?;
         let facts = reader
             .prepare_target_custody(
@@ -148,7 +171,7 @@ impl TargetDispositionStore {
             .map_err(|_| unavailable())?;
         Ok(PreparedRuntimeFacts {
             capsule_digest: capsule.digest().map_err(|_| unavailable())?,
-            workload: input.workload,
+            actor_scope: input.actor_scope,
             facts,
             fact_state_digest: capsule.policy_fact_state_digest.clone(),
         })
@@ -161,7 +184,7 @@ impl TargetDispositionStore {
     ) -> Result<PreparedDispositionSource<'a>> {
         match selection {
             DispositionSource::FactFree(signer) => Ok(PreparedDispositionSource::FactFree {
-                workload: self.fact_free_restore_workload(
+                actor_scope: self.fact_free_restore_scope(
                     original.capsule,
                     original.artifacts,
                     signer,
@@ -170,12 +193,13 @@ impl TargetDispositionStore {
             DispositionSource::FactBound { reader, trust } => {
                 Ok(PreparedDispositionSource::FactBound {
                     prepared: Box::new(
-                        self.prepare_target_fact_custody(
+                        self.prepare_target_fact_custody_with_lineage(
                             reader,
                             trust,
                             original.capsule,
                             original.artifacts,
                             5000,
+                            original.policy_lineage,
                         )
                         .await?,
                     ),
@@ -195,7 +219,7 @@ pub(super) enum DispositionSource<'a> {
 }
 pub(super) enum PreparedDispositionSource<'a> {
     FactFree {
-        workload: String,
+        actor_scope: PolicyActorScope,
     },
     FactBound {
         prepared: Box<PreparedRuntimeFacts>,
@@ -203,10 +227,10 @@ pub(super) enum PreparedDispositionSource<'a> {
     },
 }
 impl PreparedDispositionSource<'_> {
-    pub(super) fn workload(&self) -> &str {
+    pub(super) fn actor_scope(&self) -> &PolicyActorScope {
         match self {
-            Self::FactFree { workload } => workload,
-            Self::FactBound { prepared, .. } => prepared.workload_id(),
+            Self::FactFree { actor_scope } => actor_scope,
+            Self::FactBound { prepared, .. } => prepared.actor_scope(),
         }
     }
     pub(super) async fn lock<'a, 'connection>(
@@ -259,28 +283,6 @@ impl PreparedDispositionSource<'_> {
         if matches!(self, Self::FactFree { .. }) {
             return Ok(());
         }
-        let target_key = store
-            .runtime_target_keys
-            .lock()
-            .map_err(|_| unavailable())?
-            .get(&original.peer.target_id)
-            .cloned()
-            .ok_or_else(unavailable)?;
-        let token = store
-            .runtime_control
-            .verify_activation_token(original.signed_token)
-            .map_err(|_| unavailable())?;
-        let receipt = RuntimeWireVerifier::from_public_key_bytes(&target_key)
-            .and_then(|verifier| verifier.verify_receipt(original.signed_receipt))
-            .map_err(|_| unavailable())?;
-        super::restore_custody::require_original_custody(
-            original.capsule,
-            &token,
-            &receipt,
-            &delivery.source,
-            &original.peer.target_id,
-            now_ns()?,
-        )?;
         let (proof_column, operation, commitment_key) = match delivery.action {
             pc_runtime_types::target_disposition::TargetDispositionAction::ConfirmActivation => {
                 ("activation_proof", "CONFIRM", "activationProof")
@@ -327,6 +329,9 @@ impl PreparedDispositionSource<'_> {
         {
             return Err(unavailable());
         }
+        store
+            .verify_activation_proof_binding(original, &delivery.source, &proof)
+            .await?;
         sources.require_replay_proof(&proof, original)?;
         store
             .lock_current_sources(
@@ -386,8 +391,7 @@ impl<'a, 'connection> LockedDispositionSources<'a, 'connection> {
                     .get("capsuleDigest")
                     .and_then(serde_json::Value::as_str)
                     != Some(prepared.capsule_digest.as_str())
-                    || proof.get("workloadId").and_then(serde_json::Value::as_str)
-                        != Some(prepared.workload.as_str())
+                    || !prepared.actor_scope.matches_proof(proof)
                     || until == 0
                     || until > prepared.facts.valid_until_ns()
                     || until > capsule_until
@@ -415,8 +419,7 @@ impl<'a, 'connection> LockedDispositionSources<'a, 'connection> {
         };
         issuer_proof_bytes(proof)?;
         if proof.get("sourceMode").and_then(serde_json::Value::as_str) != Some("FACT_BOUND")
-            || proof.get("workloadId").and_then(serde_json::Value::as_str)
-                != Some(prepared.workload.as_str())
+            || !prepared.actor_scope.matches_proof(proof)
             || proof
                 .get("capsuleDigest")
                 .and_then(serde_json::Value::as_str)
@@ -431,10 +434,6 @@ impl<'a, 'connection> LockedDispositionSources<'a, 'connection> {
                 != Some(&serde_json::json!(
                     original.capsule.identity_snapshot_manifest_digest
                 ))
-            || proof.get("originalReceiptDigest")
-                != Some(&serde_json::json!(Digest::of(original.signed_receipt)))
-            || proof.get("originalTokenDigest")
-                != Some(&serde_json::json!(Digest::of(original.signed_token)))
         {
             return Err(unavailable());
         }
@@ -508,14 +507,16 @@ pub(super) fn issuer_proof_bytes(proof: &serde_json::Value) -> Result<Vec<u8>> {
 }
 pub(super) async fn finish_fact_commit(fence: Option<RetainedFactCommitFence>) -> Result<()> {
     if let Some(mut fence) = fence {
-        fence.revalidate().await.map_err(|_| unavailable())?;
-        fence.release().await.map_err(|_| unavailable())?;
+        let validation = fence.revalidate().await.map_err(|_| unavailable());
+        let release = fence.release().await.map_err(|_| unavailable());
+        validation?;
+        release?;
     }
     Ok(())
 }
 
 struct AuthenticatedDependencies {
-    workload: String,
+    actor_scope: PolicyActorScope,
     shard: VerifiedShard,
     required: Vec<FactReference>,
     valid_until_ns: u64,
@@ -543,6 +544,7 @@ fn authenticated_dependencies(
     trust: &TargetFactTrust<'_>,
     capsule: &RuntimeCapsule,
     artifacts: &BTreeMap<Digest, Vec<u8>>,
+    policy_lineage: Option<&openpc_runtime_agent::data_refresh::DataRefreshLineage>,
 ) -> Result<AuthenticatedDependencies> {
     let now = now_ns()?;
     require_capsule_time(capsule, now)?;
@@ -564,7 +566,7 @@ fn authenticated_dependencies(
     let (configuration, policy) = invocation
         .analysis_source_bytes(capsule, artifacts)
         .map_err(|_| unavailable())?;
-    let workload = pc_policy_core::invocation::active_invocation_workload(
+    let actor_scope = PolicyActorScope::from_configuration(
         configuration,
         &capsule.named_set_registry_digest,
         participant,
@@ -593,7 +595,11 @@ fn authenticated_dependencies(
         privacy.into(),
         Arc::new(RejectUnrelated),
     )
-    .and_then(|owner| owner.admit(capsule, artifacts))
+    .and_then(|owner| {
+        owner
+            .with_data_refresh_lineage(policy_lineage.cloned())
+            .admit(capsule, artifacts)
+    })
     .map_err(|_| unavailable())?;
     let routing: RoutingSnapshotSource = decode(routing_bytes)?;
     let certification: ProviderCertificationSource = decode(certification_bytes)?;
@@ -631,7 +637,7 @@ fn authenticated_dependencies(
         }
     }
     Ok(AuthenticatedDependencies {
-        workload,
+        actor_scope,
         shard,
         required,
         valid_until_ns,
@@ -742,7 +748,7 @@ fn dependency_deadline(
     }
     Ok(until)
 }
-fn now_ns() -> Result<u64> {
+pub(super) fn now_ns() -> Result<u64> {
     u64::try_from(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

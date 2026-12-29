@@ -5,7 +5,7 @@ import {
   recoveryCaseReadback,
   recoveryQualification,
   recoveryMutation,
-} from '../../../../lib/recovery-workflow';
+} from '../../../../lib/workbench-shared/lib/recovery-workflow';
 import {
   csrf,
   digest,

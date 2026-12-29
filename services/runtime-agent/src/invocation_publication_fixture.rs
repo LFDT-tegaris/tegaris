@@ -64,6 +64,7 @@ pub(crate) fn install_request(
     material: Option<RequestMaterial>,
 ) -> Arc<InvocationArtifactAdmission> {
     let mut configuration = ActiveInvocationConfigurationV1 {
+        participant_scope: None,
         workload_scope: None,
         visibility_resources: Vec::new(),
         deployment_policies: Vec::new(),
@@ -130,6 +131,7 @@ pub(crate) fn install_request(
             policy
                 .rpc_policies
                 .push(pc_policy_core::rpc_policy::RpcSurfacePolicy {
+                    event_scope: None,
                     schema_version: "1.0.0".into(),
                     participant_id: participant.into(),
                     privacy_domain_id: privacy.into(),
@@ -292,6 +294,8 @@ fn install_visibility(
             });
         policy.visibility_policies.push(VisibilityPolicy {
             policy_id: format!("018f0000-0000-7000-8000-000000000{:03}", 700 + index),
+            owner_policy_id: None,
+            event_filter: None,
             selector,
             mode: VisibilityMode::Static,
             effect: RpcEffect::Allow,
@@ -319,6 +323,7 @@ fn install_visibility(
         });
     }
     policy.rpc_policies.push(RpcSurfacePolicy {
+        event_scope: None,
         schema_version: "1.0.0".into(),
         participant_id: participant.into(),
         privacy_domain_id: privacy.into(),
@@ -356,7 +361,7 @@ fn install_initial_analysis(
     if matches!(mode, CiglFixture::InitialWrongChain) {
         definition.scope = SettingsScope::Chain {
             chain_id: "92870".into(),
-            network_id: "devnet".into(),
+            network_id: "watr-testnet".into(),
             genesis_digest: format!("sha256:{}", Digest::of("other genesis").as_str()),
         };
     }

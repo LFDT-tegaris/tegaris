@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "semanticVersion": "1.0.0",
+  "owner": "pc.fact-bridge",
+  "name": "PtvJournalSourceV1",
+  "schemaId": 21309,
+  "purpose": "openpc:ptv-journal-source:v1",
+  "wire": {
+    "profile": "PC-CBOR-1",
+    "maximumPayloadBytes": 1048576,
+    "fields": [
+      "schemaDigest",
+      "participantId",
+      "privacyDomainId",
+      "runtimeTargetId",
+      "projectionDigest",
+      "projectionCbor"
+    ]
+  },
+  "authorityRules": [
+    "Authenticates the exact durable Broker journal projection; conveys no admission or serving authority.",
+    "Historical mined observation timestamps and validity are preserved as provenance, not current capability.",
+    "Fact first admission requires current workload/source authority and independent fresh canonical chain verification.",
+    "Existing V2 source, Fact, shard and index semantics remain unchanged."
+  ]
+}

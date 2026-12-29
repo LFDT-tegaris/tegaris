@@ -209,8 +209,13 @@ fn projection_plan(profile: &ClientIndexerProfileV1) -> ProjectionPlanV1 {
 
 fn invocation_asset(workload_id: &str) -> InvocationConfigurationAssetV1 {
     InvocationConfigurationAssetV1 {
+        ptv_fact_admission_profile: None,
+        actor_scope: None,
+        ptv_source: None,
+        ptv_recipient_policy: None,
         asset_id: "local-read-uint256".into(),
         runtime_binding_id: None,
+        runtime_binding_revision: None,
         transaction_policy: None,
         tenant_id: "018f0000-0000-7000-8000-000000000101".into(),
         privacy_domain_id: "018f0000-0000-7000-8000-000000000201".into(),
@@ -398,6 +403,7 @@ pub fn build_local_configuration_fixture_in_scope(
     asset.privacy_domain_id = scope.1.into();
     let configuration_cbor =
         encode_active_invocation_configuration(&ActiveInvocationConfigurationV1 {
+            participant_scope: None,
             workload_scope: None,
             visibility_resources: Vec::new(),
             deployment_policies: Vec::new(),
@@ -407,6 +413,7 @@ pub fn build_local_configuration_fixture_in_scope(
         })
         .map_err(|_| "configuration fixture rejected".to_owned())?;
     let rpc_policy = pc_policy_core::rpc_policy::RpcSurfacePolicy {
+        event_scope: None,
         schema_version: "1.0.0".into(),
         participant_id: scope.0.into(),
         privacy_domain_id: scope.1.into(),

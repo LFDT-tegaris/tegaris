@@ -1,3 +1,4 @@
+import { moduleSuccessorOperation } from '../../../../../packages/security-kernel/src/module-mutation-operations.js';
 import { sql } from 'drizzle-orm';
 import {
   bigint,
@@ -91,7 +92,7 @@ export const businessTransitionProfiles = control.table(
     ),
     check(
       'business_profile_catalog_ck',
-      sql`${table.catalogOperationId} ~ '^(ID|CFG)-OP-[A-Z0-9-]+$' or ${table.catalogOperationId} in ('MOD-OP-REGISTER','MOD-OP-INSTALL','MOD-OP-ENABLE','MOD-OP-DISABLE','OPS-OP-ADVANCE-SIGNING-KEY-ROTATION','OPS-OP-RECOVER-SIGNING-KEY-ROTATION')`,
+      sql`${table.catalogOperationId} ~ '^(ID|CFG)-OP-[A-Z0-9-]+$' or ${table.catalogOperationId}=${sql.raw("'" + moduleSuccessorOperation.catalogOperationId + "'")} or ${table.catalogOperationId} in ('MOD-OP-REGISTER','MOD-OP-INSTALL','MOD-OP-ENABLE','MOD-OP-DISABLE','OPS-OP-ADVANCE-SIGNING-KEY-ROTATION','OPS-OP-RECOVER-SIGNING-KEY-ROTATION')`,
     ),
     check('business_profile_resource_ck', sql`${table.resourceType} ~ '^[a-z][a-z0-9-]{0,62}$'`),
     check('business_profile_aggregate_ck', sql`${table.aggregateType} ~ '^[a-z][a-z0-9-]{0,62}$'`),

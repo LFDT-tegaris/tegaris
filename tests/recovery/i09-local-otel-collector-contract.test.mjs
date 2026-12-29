@@ -9,7 +9,7 @@ test('I09 local OTel collector closes all signal contexts and emits a reviewable
   const [collector, unavailable, compose] = await Promise.all([
     readFile(resolve(root, 'containers/i09-local-otel-collector.yaml'), 'utf8'),
     readFile(resolve(root, 'containers/i09-local-otel-unavailable.yaml'), 'utf8'),
-    readFile(resolve(root, 'deploy/compose/local/i09-observability.compose.yaml'), 'utf8'),
+    readFile(resolve(root, 'tests/fixtures/installation/i09-observability.compose.yaml'), 'utf8'),
   ]);
 
   assert.match(collector, /transform\/closed_schema/);

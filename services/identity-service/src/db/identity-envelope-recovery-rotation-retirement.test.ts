@@ -16,8 +16,8 @@ vi.mock('./identity-envelope-rotation-successor-source.js', () => ({
 }));
 vi.mock('./identity-envelope-recovery-rotation-prepare.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./identity-envelope-recovery-rotation-prepare.js')>()),
-  resolveIdentityEnvelopeRecoveryRotationPhase: owner.publish,
-  resolveIdentityEnvelopeRecoveryDistributedDescriptor: owner.distributed,
+  publishIdentityEnvelopeRecoveryRotationPhase: owner.publish,
+  readIdentityEnvelopeRecoveryDistributedDescriptor: owner.distributed,
 }));
 beforeEach(() => vi.resetAllMocks());
 function immutableRow(t: ReturnType<typeof identityEnvelopeEffectiveProofFixture>['trust']) {

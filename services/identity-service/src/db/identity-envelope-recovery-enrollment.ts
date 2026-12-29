@@ -14,7 +14,10 @@ import { verifyIdentityEnvelopeRecoveryCustody } from '../domain/identity-envelo
 import { PlatformRecoveryError } from '../domain/platform-recovery-policy.js';
 import { readCurrentPlatformScope } from './platform-envelope-scope.js';
 import { assertPlatformRecoverySigners } from './platform-recovery-enrollment.js';
-import { captureIdentityEnvelopeRotationSource } from './identity-envelope-rotation-candidate.js';
+import {
+  captureIdentityEnvelopeRotationSource,
+  captureEnrolledIdentityEnvelopeIssuerReplacementSource,
+} from './identity-envelope-rotation-candidate.js';
 import { writeRecoveryDiagnostic } from '../platform-recovery-diagnostics.js';
 
 const deny = () => {
@@ -82,7 +85,12 @@ async function readInstallationSource(
     | 'installationDigest'
     | 'installationEnvironmentId'
     | 'profile'
-  >,
+  > & {
+    readonly pendingReplacement?: Extract<
+      IdentityEnvelopeRecoveryReceivingTrust,
+      { schemaVersion: 2 }
+    >['pendingReplacement'];
+  },
   localQaEnabled: boolean,
   mark: (stage: string) => void,
 ) {
@@ -119,9 +127,22 @@ async function readInstallationSource(
   if (selected.rowCount !== 1 || !row || !Buffer.isBuffer(row.bytes)) deny();
   const current = row!;
   const now = new Date(current.now);
+  const pendingAllowed = trust.pendingReplacement
+    ? (
+        await client.query<{ permitted: boolean }>(
+          `select openpc.identity_envelope_recovery_pending_source_current($1,$2,$3,$4) permitted`,
+          [
+            trust.participantId,
+            trust.privacyDomainId,
+            trust.platformContextId,
+            trust.pendingReplacement,
+          ],
+        )
+      ).rows[0]?.permitted === true
+    : !current.pending;
   if (
     current.sourceAuthenticated !== true ||
-    current.pending ||
+    !pendingAllowed ||
     root.ownerParticipantId !== trust.participantId ||
     root.installationPrivacyDomainId !== trust.privacyDomainId ||
     root.environmentId !== trust.installationEnvironmentId ||
@@ -307,12 +328,20 @@ async function enrollSignedCustody(
   mark('CURRENT_CUSTODIAN_CREDENTIALS');
   await assertPlatformRecoverySigners(client, enrollment, options.localQaEnabled);
   mark('CURRENT_ISSUER_AND_OLD_TRUST');
-  const current = await captureIdentityEnvelopeRotationSource(
-    client,
-    enrollment,
-    enrollment.request,
-    options.identityRuntimeVerifier,
-  );
+  const current =
+    enrollment.schemaVersion === 2
+      ? await captureEnrolledIdentityEnvelopeIssuerReplacementSource(
+          client,
+          enrollment,
+          enrollment.enrollmentId,
+          options.identityRuntimeVerifier,
+        )
+      : await captureIdentityEnvelopeRotationSource(
+          client,
+          enrollment,
+          enrollment.request,
+          options.identityRuntimeVerifier,
+        );
   if (
     enrollment.issuerPrincipalId !== current.issuer.workloadPrincipalId ||
     enrollment.issuerParticipantEpoch !== current.issuer.workloadParticipantEpoch ||

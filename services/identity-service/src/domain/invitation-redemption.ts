@@ -1,9 +1,15 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type { PoolClient } from 'pg';
 import { lockAuthorityFence } from '../db/authority-fence.js';
 import { canonicalAuthorizationDigest } from '../contracts/authorization.js';
 import { fenceInvitationAuthority, type InvitationAuthority } from './invitation-authority.js';
 import { IdentityKernelError } from './identity-errors.js';
+import type { InitialParticipantGrantVerifier } from './initial-participant-authority-verifier.js';
+import { readInvitationRoleSnapshot } from './participant-role-snapshot.js';
+import { issueInvitationRoleGrant } from './invitation-role-grant.js';
+import { activateInvitedMember } from './invitation-membership-activation.js';
+import type { InvitationRoleSnapshot } from '../contracts/invitation-operations.js';
 import { localOperationId } from './local-operation-id.js';
 import {
   fenceBootstrapInvitation,
@@ -44,7 +50,10 @@ export interface InvitationAcceptance {
   readonly tokenVersion: string;
   readonly membershipId: string;
   readonly membershipStateAtAcceptance: 'PROVISIONED' | 'ACTIVE';
-  readonly roleIntent: { readonly roleId: string; readonly authorityGranted: false };
+  readonly roleIntent: {
+    readonly roleId?: string;
+    readonly authorityGranted: boolean;
+  };
   readonly acceptedAt: string;
   readonly operationId: string;
   readonly bootstrap?: {
@@ -64,11 +73,13 @@ interface InvitationToken {
   expires_at: Date;
   row_version: string;
   display_name: string;
-  intended_role_id: string;
+  intended_role_id: string | null;
   recipient_issuer: string;
-  recipient_subject: string;
+  recipient_subject: string | null;
+  recipient_email: string | null;
   recipient_audience: string;
   issuance_authority: InvitationAuthority | null;
+  roleSnapshot?: InvitationRoleSnapshot;
 }
 const sha = (value: string) => createHash('sha256').update(value).digest();
 const digestText = (value: Buffer) => `sha256:${value.toString('hex')}`;
@@ -98,28 +109,43 @@ async function fencePendingInvitation(
   scope: InvitationScope,
   version: string,
   tokenDigest: Buffer,
+  verifier: InitialParticipantGrantVerifier,
 ): Promise<InvitationToken> {
   const observed = await currentInvitation(client, scope);
   if (
     observed.state !== 'PENDING' ||
     observed.token_version !== version ||
     !equal(observed.token_digest, tokenDigest)
-  )
+  ) {
     throw denied();
+  }
   const bootstrap = await fenceBootstrapInvitation(
     client,
     scope.participantId,
     scope.privacyDomainId,
     scope.invitationId,
   );
-  if (!bootstrap)
-    await fenceInvitationAuthority(
+  let roleSnapshot: InvitationToken['roleSnapshot'];
+  if (!bootstrap) {
+    const approvedRole = await fenceInvitationAuthority(
       client,
       scope.participantId,
       scope.privacyDomainId,
       observed.operation_id,
       observed.issuance_authority,
+      verifier,
     );
+    if (observed.intended_role_id) {
+      const currentRole = await readInvitationRoleSnapshot(
+        client,
+        scope.participantId,
+        scope.privacyDomainId,
+        observed.intended_role_id,
+      );
+      if (!isDeepStrictEqual(approvedRole, currentRole)) throw denied();
+      roleSnapshot = currentRole;
+    } else if (approvedRole) throw denied();
+  }
   const current = await currentInvitation(client, scope, true);
   if (
     current.state !== 'PENDING' ||
@@ -128,23 +154,36 @@ async function fencePendingInvitation(
     !equal(current.token_digest, tokenDigest)
   )
     throw denied();
-  const valid = await client.query(
-    `select 1 from control.authority_role where participant_id=$1 and authority_role_id=$2 and state='ACTIVE'
-    and $3::timestamptz>clock_timestamp() for share`,
-    [scope.participantId, current.intended_role_id, current.expires_at],
-  );
-  if (valid.rowCount !== 1) throw denied();
-  return current;
+  if (current.expires_at <= new Date()) throw denied();
+  if (current.intended_role_id) {
+    const valid = await client.query(
+      `select 1 from control.authority_role where participant_id=$1 and authority_role_id=$2 and state='ACTIVE'
+      and $3::timestamptz>clock_timestamp() for share`,
+      [scope.participantId, current.intended_role_id, current.expires_at],
+    );
+    if (valid.rowCount !== 1) throw denied();
+  } else if (bootstrap) throw denied();
+  return roleSnapshot ? { ...current, roleSnapshot } : current;
 }
 
 export async function beginInvitationProof(
   client: PoolClient,
-  scope: InvitationScope & { readonly tokenVersion: string; readonly token: string },
+  scope: InvitationScope & {
+    readonly tokenVersion: string;
+    readonly token: string;
+  },
   configuration: OidcClientConfiguration,
   now: Date,
+  verifier: InitialParticipantGrantVerifier,
 ) {
   const tokenDigest = sha(scope.token);
-  const invitation = await fencePendingInvitation(client, scope, scope.tokenVersion, tokenDigest);
+  const invitation = await fencePendingInvitation(
+    client,
+    scope,
+    scope.tokenVersion,
+    tokenDigest,
+    verifier,
+  );
   if (
     invitation.recipient_issuer !== configuration.issuer ||
     invitation.recipient_audience !== configuration.clientId
@@ -220,6 +259,7 @@ export async function invitationProofContext(
   request: InvitationProofRequest,
   custody: OidcTransactionCustody,
   configuration: OidcClientConfiguration,
+  verifier: InitialParticipantGrantVerifier,
 ) {
   if (await readBootstrapCustody(client, request.participantId, request.invitationId)) {
     await proofRow(client, request, custody);
@@ -246,7 +286,7 @@ export async function invitationProofContext(
     row.redirect_uri !== configuration.redirectUri
   )
     throw denied();
-  await fencePendingInvitation(client, request, row.token_version, row.token_digest);
+  await fencePendingInvitation(client, request, row.token_version, row.token_digest, verifier);
   return { exchange: oidcExchangeFromRow(row, custody) };
 }
 
@@ -257,6 +297,7 @@ export async function completeInvitationProof(
   custody: OidcTransactionCustody,
   identity: VerifiedOidcIdentity,
   signer: IdentityRuntimeEvidenceSigner,
+  verifier: InitialParticipantGrantVerifier,
 ) {
   // Serialize at the authority root before reading receipts or locking child aggregates.
   // A concurrent committed callback is then observed as an exact retry.
@@ -283,6 +324,7 @@ export async function completeInvitationProof(
     request,
     observed.token_version,
     observed.token_digest,
+    verifier,
   );
   const oidc = await proofRow(client, request, custody, true);
   const proof = identity.proofEvidence;
@@ -294,7 +336,10 @@ export async function completeInvitationProof(
     identity.issuer !== oidc.issuer ||
     identity.audience !== oidc.client_id ||
     identity.issuer !== invitation.recipient_issuer ||
-    identity.subject !== invitation.recipient_subject ||
+    ((invitation.recipient_email ?? null) === null
+      ? identity.subject !== invitation.recipient_subject
+      : !identity.verifiedEmail ||
+        identity.verifiedEmail.trim().toLowerCase() !== invitation.recipient_email) ||
     identity.audience !== invitation.recipient_audience ||
     identity.authorizedParty !== identity.audience ||
     !equal(oidc.nonce_digest, sha(identity.nonce)) ||
@@ -329,7 +374,11 @@ export async function completeInvitationProof(
   if (!member) {
     const membershipId = localOperationId();
     member = (
-      await client.query<{ principal_id: string; state: string; authority_epoch: string }>(
+      await client.query<{
+        principal_id: string;
+        state: string;
+        authority_epoch: string;
+      }>(
         `insert into control.principal(principal_id,participant_id,kind,display_label,state,authority_epoch)
         values($1,$2,'USER',$3,'PROVISIONED',0) returning principal_id,state,authority_epoch::text`,
         [membershipId, request.participantId, invitation.display_name],
@@ -341,7 +390,10 @@ export async function completeInvitationProof(
     );
   }
   if (member.state !== 'PROVISIONED' && member.state !== 'ACTIVE') throw denied();
-  const credentials = await client.query<{ principal_id: string; valid: boolean }>(
+  const credentials = await client.query<{
+    principal_id: string;
+    valid: boolean;
+  }>(
     `select principal_id,state='ACTIVE' and credential_epoch>0 and valid_from<=clock_timestamp()
       and (valid_until is null or valid_until>clock_timestamp()) valid from control.credential
       where participant_id=$1 and kind='OIDC_SUBJECT' and issuer=$2 and subject=$3 and audience=$4 for share`,
@@ -372,6 +424,49 @@ export async function completeInvitationProof(
     )
   ).rows[0]?.authority_epoch;
   if (!participantEpoch) throw denied();
+  const bootstrapSession = bootstrap
+    ? await startBootstrapAcceptanceSession(
+        client,
+        bootstrap,
+        member.principal_id,
+        member.authority_epoch,
+      )
+    : undefined;
+  if (bootstrap && bootstrap.invitee_position !== null && bootstrapSession)
+    await fenceBootstrapInvitation(
+      client,
+      request.participantId,
+      request.privacyDomainId,
+      request.invitationId,
+    );
+  if (!bootstrap) {
+    if (!invitation.issuance_authority) throw denied();
+    const principalEpoch = invitation.roleSnapshot
+      ? (
+          await issueInvitationRoleGrant(client, {
+            participantId: request.participantId,
+            privacyDomainId: request.privacyDomainId,
+            invitationId: request.invitationId,
+            operationId,
+            principalId: member.principal_id,
+            principalState: member.state,
+            principalEpoch: member.authority_epoch,
+            participantEpoch,
+            role: invitation.roleSnapshot,
+            authority: invitation.issuance_authority,
+            now,
+            signer,
+            verifier,
+          })
+        ).principalEpoch
+      : await activateInvitedMember(client, {
+          participantId: request.participantId,
+          principalId: member.principal_id,
+          state: member.state,
+          epoch: member.authority_epoch,
+        });
+    member = { ...member, state: 'ACTIVE', authority_epoch: principalEpoch };
+  }
   const result: InvitationAcceptance = {
     invitationId: request.invitationId,
     participantId: request.participantId,
@@ -379,20 +474,14 @@ export async function completeInvitationProof(
     state: 'ACCEPTED',
     tokenVersion: oidc.token_version,
     membershipId: member.principal_id,
-    membershipStateAtAcceptance: member.state,
-    roleIntent: { roleId: invitation.intended_role_id, authorityGranted: false },
+    membershipStateAtAcceptance: member.state === 'ACTIVE' ? 'ACTIVE' : 'PROVISIONED',
+    roleIntent: {
+      ...(invitation.intended_role_id ? { roleId: invitation.intended_role_id } : {}),
+      authorityGranted: bootstrap === undefined && invitation.roleSnapshot !== undefined,
+    },
     acceptedAt: now.toISOString(),
     operationId,
-    ...(bootstrap
-      ? {
-          bootstrap: await startBootstrapAcceptanceSession(
-            client,
-            bootstrap,
-            member.principal_id,
-            member.authority_epoch,
-          ),
-        }
-      : {}),
+    ...(bootstrapSession ? { bootstrap: bootstrapSession } : {}),
   };
   const inputs: InvitationProofEvidence = {
     operationId,
@@ -410,6 +499,7 @@ export async function completeInvitationProof(
       identity.issuer,
       identity.subject,
       identity.audience,
+      ...(invitation.recipient_email ? [invitation.recipient_email] : []),
     ]),
     oidcConfigurationDigest: canonicalAuthorizationDigest([
       oidc.issuer,

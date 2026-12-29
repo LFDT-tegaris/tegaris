@@ -292,9 +292,11 @@ fn signed_source_policy_cannot_claim_an_unpublished_fact_dependency() {
 #[test]
 fn source_custody_restarts_without_fact_artifacts_and_replays_only_original_activation() {
     let f = Fixture::new();
-    let directory = std::env::var_os("OPENPC_TEST_TMP_ROOT")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .unwrap()
+        .join("Agents/tmp")
         .join(format!("source-custody-{}", uuid::Uuid::now_v7()));
     let open = || {
         RuntimeAgent::open_canonical(

@@ -1,27 +1,27 @@
-import { writeFile } from 'node:fs/promises';
+import { readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { moduleLifecycleGuardSql } from './module-lifecycle-guards.mjs';
 import { policyGenerationFenceSql } from './policy-generation-fence.mjs';
-import { migrationInputs } from '../../../../scripts/migrations/legacy-inputs.mjs';
 
 const tailMarker = '-- OPENPC GENERATED POLICY SECURITY TAIL; DO NOT EDIT';
 const directory = fileURLToPath(
   new URL('../../../../migrations/postgres/policy/', import.meta.url),
 );
-const { migrations, readMigration, isHistoricalMigration } = await migrationInputs(directory);
+const migrations = (await readdir(directory)).filter((name) => name.endsWith('.sql')).sort();
 const migration = migrations.at(-1);
 if (migration === undefined) throw new Error('Drizzle did not generate a PostgreSQL migration');
-if (isHistoricalMigration(migration)) {
-  throw new Error('Applied policy migration bytes are immutable; create a new Drizzle migration');
-}
 
 const path = join(directory, migration);
-const generated = await readMigration(migration);
+const generated = await readFile(path, 'utf8');
+if (generated.includes(tailMarker))
+  throw new Error('Refusing to rewrite a previously projected policy migration');
 const base = generated.split(tailMarker, 1)[0].trimEnd();
 const history = (
   await Promise.all(
-    migrations.map(async (name) => (await readMigration(name)).split(tailMarker, 1)[0]),
+    migrations.map(
+      async (name) => (await readFile(join(directory, name), 'utf8')).split(tailMarker, 1)[0],
+    ),
   )
 ).join('\n');
 const tables = [...history.matchAll(/CREATE TABLE "control"\."([^"]+)"/gu)]
@@ -46,6 +46,7 @@ const ownership = tables
   .map((table) => `ALTER TABLE "control"."${table}" OWNER TO "openpc_control_owner";`)
   .join('\n');
 const immutable = [
+  'module_successor_transition',
   'module_version',
   'module_lifecycle_evaluation',
   'policy_artifact',
@@ -67,6 +68,7 @@ const runtimeInsert = [
   'policy_release_bundle',
   'policy_simulation',
   'policy_version',
+  'module_successor_transition',
 ];
 const runtimeMutate = [
   'policy_activation',

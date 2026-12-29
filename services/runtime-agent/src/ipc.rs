@@ -155,9 +155,11 @@ mod tests {
     struct Directory(PathBuf);
     impl Directory {
         fn new() -> Self {
-            let path = std::env::var_os("OPENPC_TEST_TMP_ROOT")
-                .map(PathBuf::from)
-                .unwrap_or_else(std::env::temp_dir)
+            let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .ancestors()
+                .nth(3)
+                .unwrap()
+                .join("Agents/tmp")
                 .join(format!(
                     "ipc-{}-{}",
                     std::process::id(),

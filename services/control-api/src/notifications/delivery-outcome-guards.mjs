@@ -70,8 +70,7 @@ CREATE TRIGGER notification_delivery_observation_immutable BEFORE UPDATE OR DELE
 REVOKE ALL ON FUNCTION openpc.check_notification_delivery_observation_original(control.notification_delivery_observation),openpc.deny_notification_delivery_observation_mutation() FROM PUBLIC;
 `;
 
-/** Install only with the distinct outcome table. INSERT remains closed until
- * canonical supplies native signer admission and the full atomic result owner. */
+/** Protect stored outcomes from changes. Inserts require separate authorization. */
 export const notificationDeliveryOutcomeImmutabilityGuardsSql = `
 CREATE OR REPLACE FUNCTION openpc.deny_notification_delivery_outcome_mutation() RETURNS trigger
 LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog AS $$

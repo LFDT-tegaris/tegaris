@@ -59,7 +59,17 @@ function targetKey(targetId: string): string {
   }
 }
 
-function receiptInput(row: AnalysisRow, bytes: Buffer) {
+async function receiptInput(client: PoolClient, row: AnalysisRow, bytes: Buffer) {
+  if (bytes.length < 1 || bytes.length > 2_097_152)
+    throw new ConfigurationRepositoryError('PC-DATA-6004');
+  const source = await client.query<{ capsule: string; compatible: boolean }>(
+    `select openpc.cigl_receipt_capsule($1) capsule,
+      openpc.cigl_capsules_share_source($2,$3,openpc.cigl_receipt_capsule($1)) compatible`,
+    [bytes, row.runtime_target_id, row.capsule_digest],
+  );
+  const observedCapsule = source.rows[0];
+  if (!observedCapsule?.compatible || !digestSchema.safeParse(observedCapsule.capsule).success)
+    throw new ConfigurationRepositoryError('PC-AUTH-0005');
   const definition = ciglAnalysisDefinitionSchema.parse(row.definition);
   return {
     signedBytes: `0x${bytes.toString('hex')}`,
@@ -67,8 +77,14 @@ function receiptInput(row: AnalysisRow, bytes: Buffer) {
     expected: {
       analysisId: row.analysis_id,
       targetRuntimeId: row.runtime_target_id,
-      capsuleDigest: row.capsule_digest.slice(7),
-      transactionHash: [...Buffer.from(definition.transactionHash.slice(2), 'hex')],
+      capsuleDigest: observedCapsule.capsule.slice(7),
+      ...('executionKind' in definition
+        ? {
+            executionKind: definition.executionKind,
+            executionContextVersion: definition.executionContextVersion,
+            callIntentDigest: definition.callIntentDigest.slice(7),
+          }
+        : { transactionHash: [...Buffer.from(definition.transactionHash.slice(2), 'hex')] }),
       participantId: row.participant_id,
       privacyDomainId: row.privacy_domain_id,
       workloadId: definition.workloadId,
@@ -81,12 +97,12 @@ function receiptInput(row: AnalysisRow, bytes: Buffer) {
     nowMs: Number(row.now_ms),
   };
 }
-function verify(row: AnalysisRow, bytes: Buffer) {
+async function verify(client: PoolClient, row: AnalysisRow, bytes: Buffer) {
   return verifiedCiglAnalysisSchema.parse(
-    configurationCoreCommand('READ_CIGL_ANALYSIS', receiptInput(row, bytes)),
+    configurationCoreCommand('READ_CIGL_ANALYSIS', await receiptInput(client, row, bytes)),
   );
 }
-function verifyReview(row: AnalysisRow, review: CiglActionReview) {
+async function verifyReview(client: PoolClient, row: AnalysisRow, review: CiglActionReview) {
   if (row.signed_receipt === null) throw new ConfigurationRepositoryError('PC-DATA-6007');
   try {
     const result = z
@@ -98,7 +114,7 @@ function verifyReview(row: AnalysisRow, review: CiglActionReview) {
       })
       .parse(
         configurationCoreCommand('REVIEW_CIGL_ANALYSIS', {
-          receipt: receiptInput(row, row.signed_receipt),
+          receipt: await receiptInput(client, row, row.signed_receipt),
           review: {
             analysisDigest: review.analysisDigest.slice(7),
             actions: review.actions.map((action) => ({
@@ -207,7 +223,7 @@ export class CiglAnalysisRepository {
         const bytes = Buffer.from(input.signedReceipt.slice(2), 'hex');
         let verified;
         try {
-          verified = verify(row, bytes);
+          verified = await verify(client, row, bytes);
         } catch (error) {
           if (error instanceof ConfigurationRepositoryError) throw error;
           throw new ConfigurationRepositoryError('PC-DATA-6004');
@@ -249,7 +265,7 @@ export class CiglAnalysisRepository {
           new Date(row.expires_at).getTime() <= Number(row.now_ms)
         )
           throw new ConfigurationRepositoryError('PC-DATA-6007');
-        verifyReview(row, review);
+        await verifyReview(client, row, review);
         await client.query(
           `update control.cigl_analysis set state='REVIEWED',revision=3,review_definition=$2::jsonb,review_digest=$3,
         publication_operation_id=$4,publication_authority_digest=$5 where analysis_id=$1`,
@@ -282,7 +298,7 @@ export class CiglAnalysisRepository {
       let observation = null;
       if (row.signed_receipt !== null) {
         try {
-          observation = verify(row, row.signed_receipt);
+          observation = await verify(client, row, row.signed_receipt);
           if (
             observation.receiptDigest !== row.receipt_digest ||
             observation.analysisDigest !== row.analysis_digest
@@ -297,7 +313,7 @@ export class CiglAnalysisRepository {
         try {
           const definition = ciglActionReviewSchema.parse(row.review_definition);
           if (sha256(definition) !== row.review_digest) throw new Error('review digest mismatch');
-          verifyReview(row, definition);
+          await verifyReview(client, row, definition);
           const profile = await readCiglProfile(
             client,
             row.analysis_id,

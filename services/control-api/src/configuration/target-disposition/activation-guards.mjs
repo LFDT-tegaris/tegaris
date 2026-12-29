@@ -1,3 +1,5 @@
+import { policyActorScopeProofFieldsSql } from './policy-scope-guards.mjs';
+
 /** Confirms an already observed native effect. It cannot execute activation or
  * turn an absent/failed effect into a success. Native custody and current sources
  * are attested under a separate MAC domain in this exact transaction. */
@@ -27,14 +29,14 @@ BEGIN
  IF proof IS DISTINCT FROM (jsonb_build_object('version',1,'transactionId',pg_current_xact_id()::text,
   'targetId',proof->'targetId','source',proof->'source','target',proof->'target',
   'capsuleDigest',proof->'capsuleDigest','capsuleValidUntilNs',proof->'capsuleValidUntilNs',
-  'policyGenerationDigest',proof->'policyGenerationDigest','workloadId',proof->'workloadId',
+  'policyGenerationDigest',proof->'policyGenerationDigest',
   'identityManifestDigest',proof->'identityManifestDigest','sourceMode',proof->'sourceMode',
   'originalReceiptDigest',proof->'originalReceiptDigest','originalTokenDigest',proof->'originalTokenDigest',
-  'occurrenceId',proof->'occurrenceId') || CASE WHEN proof->>'sourceMode'='FACT_BOUND'
+  'occurrenceId',proof->'occurrenceId') || ${policyActorScopeProofFieldsSql} || CASE WHEN proof->>'sourceMode'='FACT_BOUND'
    THEN jsonb_build_object('factCustody',proof->'factCustody') ELSE '{}'::jsonb END)
   OR jsonb_typeof(proof->'source') IS DISTINCT FROM 'object'
   OR jsonb_typeof(proof->'target') IS DISTINCT FROM 'object'
-  OR coalesce(proof->>'workloadId','') !~ '^urn:openpc:workload:[A-Za-z0-9:._-]{1,140}$'
+  OR NOT openpc.runtime_policy_actor_scope_valid(proof)
   OR coalesce(proof->>'capsuleValidUntilNs','') !~ '^[1-9][0-9]{0,19}$'
   OR (proof->>'capsuleValidUntilNs')::numeric>18446744073709551615
   OR (proof->>'capsuleValidUntilNs')::numeric<=extract(epoch from clock_timestamp())*1000000000
@@ -56,7 +58,8 @@ BEGIN
  SELECT * INTO STRICT original FROM control.configuration_work w WHERE w.participant_id=pid AND w.privacy_domain_id=privacy
   AND w.configuration_work_id=(source->>'original_work_id')::uuid AND w.runtime_target_id=target FOR SHARE NOWAIT;
  SELECT * INTO STRICT input FROM control.runtime_configuration_input i WHERE i.participant_id=pid AND i.privacy_domain_id=privacy
-  AND i.runtime_configuration_input_id=(source->>'runtime_configuration_input_id')::uuid FOR SHARE NOWAIT;
+  AND i.runtime_configuration_input_id=original.runtime_configuration_input_id
+   AND i.runtime_configuration_input_id=(source->>'runtime_configuration_input_id')::uuid FOR SHARE NOWAIT;
  IF source IS DISTINCT FROM jsonb_build_object('runtime_configuration_input_id',input.runtime_configuration_input_id::text,
   'configuration_digest',encode(input.configuration_digest,'hex'),'module_installation_id',input.module_installation_id::text,
   'module_configuration_generation_id',input.module_configuration_generation_id::text,
@@ -72,7 +75,7 @@ BEGIN
  SELECT * INTO STRICT current_target FROM control.runtime_target t WHERE t.participant_id=pid AND t.privacy_domain_id=privacy
   AND t.runtime_target_id=target FOR SHARE NOWAIT;
  IF NOT coalesce(((original.state='COMPLETED' AND current_target.active_generation_digest='sha256:'||(proof->>'capsuleDigest'))
-  OR (original.state IN ('LEASED','RECONCILING') AND openpc.runtime_work_predecessor_matches(original.configuration_work_id)
+  OR (original.state IN ('LEASED','RECONCILING') AND current_target.active_generation_digest IS NOT DISTINCT FROM original.predecessor_digest
    AND current_target.desired_generation_digest=original.generation_digest)),false)
  THEN RAISE EXCEPTION 'TARGET-DISPOSITION-ACTIVATION-TARGET'; END IF;
  SELECT * INTO head FROM control.runtime_target_disposition_admission a
@@ -82,12 +85,19 @@ BEGIN
   next_revision:=1; previous_digest:=NULL;
  ELSE
   IF head.binding->>'action' IS DISTINCT FROM 'Withdraw'
-   OR (head.binding->'cause'->>'kind' IN ('Activation','UnsignedWithdrawalRecovery')) IS NOT TRUE
+   OR (head.binding->'cause'->>'kind' IN ('Activation','UnsignedWithdrawalRecovery','UndeliveredConfirmationRecovery')) IS NOT TRUE
    OR head.binding->'cause'->>'work_id' IS DISTINCT FROM original.configuration_work_id::text
    OR head.binding->'cause'->>'operation_id' IS DISTINCT FROM original.operation_id::text
    OR (head.binding->'cause'->>'execution_attempt_id' IS NOT NULL
     AND head.binding->'cause'->>'execution_attempt_id' IS DISTINCT FROM original.execution_attempt_id::text)
-   OR original.predecessor_digest IS DISTINCT FROM 'sha256:'||(head.binding->'source'->>'capsule_digest')
+   OR (original.predecessor_digest IS DISTINCT FROM 'sha256:'||(head.binding->'source'->>'capsule_digest')
+    AND NOT EXISTS(SELECT 1 FROM control.runtime_data_refresh_observation r
+     WHERE r.participant_id=pid AND r.privacy_domain_id=privacy AND r.runtime_target_id=target
+      AND r.capsule_digest=original.predecessor_digest
+      AND r.capsule_digest=current_target.active_generation_digest
+      AND r.xds_version_digest=current_target.xds_version_digest
+      AND r.original_work_id::text=head.binding->'source'->>'original_work_id'
+      AND r.source_proof->'source'=head.binding->'source'))
    OR head.binding->'source'->>'capsule_digest' IS NOT DISTINCT FROM proof->>'capsuleDigest'
    OR head.binding->'source'->>'original_work_id' IS NOT DISTINCT FROM original.configuration_work_id::text
    OR head.binding->'target' IS DISTINCT FROM identity

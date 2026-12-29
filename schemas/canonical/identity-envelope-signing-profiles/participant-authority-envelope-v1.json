@@ -1,0 +1,12 @@
+{
+  "profileId": "pc.identity.participant-authority-envelope.v1",
+  "profileVersion": 1,
+  "schemaId": 24040,
+  "schemaVersion": 1,
+  "schemaDefinitionDigest": "sha256:4e24f7b3a9df349a711dd0d95b253ff5e14eb9542a12ac6c0018b46430dd5bef",
+  "purpose": "pc.cose.participant-authority-envelope.v1",
+  "purposeCode": 377,
+  "actionIntentId": "ACT-PARTICIPANT_ACTIVATE_CONTEXT-V1",
+  "catalogOperationId": "ID-OP-ENVELOPE-ACTIVATE",
+  "aggregateType": "authority-envelope"
+}

@@ -6,6 +6,8 @@ use pc_runtime_types::{RuntimeError, RuntimeResult};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
+pub(crate) const MAXIMUM_WALLET_ASSOCIATIONS: usize = 4096;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WalletAssociation {
     id: String,
@@ -24,6 +26,24 @@ impl WalletAssociation {
 
 pub(super) struct WalletAssociations(Vec<WalletAssociation>);
 impl WalletAssociations {
+    pub(super) fn require_binding(
+        &self,
+        id: &str,
+        epoch: u64,
+        chain: u64,
+        address: &[u8; 20],
+    ) -> RuntimeResult<()> {
+        if self.0.iter().any(|binding| {
+            binding.id == id
+                && binding.epoch == epoch
+                && binding.chain_id == chain
+                && binding.address == *address
+        }) {
+            Ok(())
+        } else {
+            Err(RuntimeError::InvalidAuthorization)
+        }
+    }
     pub fn parse(
         value: Option<&Value>,
         participant: &str,
@@ -36,7 +56,7 @@ impl WalletAssociations {
         };
         let records = value
             .as_array()
-            .filter(|records| records.len() <= 4096)
+            .filter(|records| records.len() <= MAXIMUM_WALLET_ASSOCIATIONS)
             .ok_or(RuntimeError::InvalidInput)?;
         let mut ids = BTreeSet::new();
         let mut accounts = BTreeSet::new();
@@ -110,17 +130,12 @@ impl WalletAssociations {
         &self,
         transaction: &SignedTransaction,
     ) -> RuntimeResult<WalletAssociation> {
-        self.for_account(transaction.chain_id(), transaction.signer())
-    }
-
-    pub fn for_account(
-        &self,
-        chain_id: u64,
-        address: &[u8; 20],
-    ) -> RuntimeResult<WalletAssociation> {
         self.0
             .iter()
-            .find(|binding| binding.chain_id == chain_id && &binding.address == address)
+            .find(|binding| {
+                binding.chain_id == transaction.chain_id()
+                    && &binding.address == transaction.signer()
+            })
             .cloned()
             .ok_or(RuntimeError::Denied)
     }
@@ -209,31 +224,5 @@ mod tests {
         let mut other = record();
         other["wallet_binding_id"] = json!("other");
         assert!(parse(&json!([record(), other])).is_err());
-    }
-
-    #[test]
-    fn call_sender_cannot_borrow_a_wallet_from_another_chain_or_principal() {
-        let signer = *transaction().signer();
-        let active = parse(&json!([record()])).unwrap();
-        assert_eq!(active.for_account(1, &signer).unwrap().id(), "binding");
-        assert!(active.for_account(2, &signer).is_err());
-        assert!(active.for_account(1, &[0x35; 20]).is_err());
-        let mut revoked = record();
-        revoked["state"] = json!("REVOKED");
-        assert!(
-            parse(&json!([revoked]))
-                .unwrap()
-                .for_account(1, &signer)
-                .is_err()
-        );
-        let mut foreign = record();
-        foreign["subject_id"] = json!("other-principal");
-        assert!(parse(&json!([foreign])).is_err());
-        assert!(
-            WalletAssociations::parse(None, "participant", "privacy", "principal")
-                .unwrap()
-                .for_account(1, &signer)
-                .is_err()
-        );
     }
 }

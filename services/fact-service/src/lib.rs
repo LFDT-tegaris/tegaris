@@ -8,6 +8,8 @@ mod capability;
 pub mod consumer_profile;
 pub mod deployment;
 mod policy_lease;
+pub mod ptv;
+pub mod ptv_publication;
 pub mod retirement;
 pub mod source_authority;
 pub mod workload_authority;
@@ -21,8 +23,10 @@ mod store;
 pub use pc_evidence as evidence;
 pub use pc_facts_core as facts;
 pub use signing::{
-    FactSignatureVerifier, FactSigningError, LocalFactContext, PurposeBoundFactSigner, SignedFact,
-    SignedShard, VerifiedLocalFacts, VerifiedShard, signed_fact_digest,
+    CurrentPtvLookup, FactSignatureVerifier, FactSigningError, LocalFactContext,
+    PtvAdmissionReceipt, PtvShardArtifact, PurposeBoundFactSigner, SignedFact, SignedShard,
+    VerifiedLocalFacts, VerifiedPtvAdmissionReceipt, VerifiedPtvIndex, VerifiedShard,
+    signed_fact_digest,
 };
 pub use store::{
     ArtifactFilter, ArtifactPage, ArtifactPageRequest, DurableAdmissionOutcome,
@@ -31,8 +35,8 @@ pub use store::{
     FactProjection, FactRetirementBlocker, FactRetirementPreflight, FactRetirementPreflightRequest,
     FactRetirementPreflightResult, FactRetirementSelection, FactRetirementSelectionRequest,
     FactStore, FactStoreError, LifecycleSnapshot, PendingFactAdmissionDelivery, PolicyFactLease,
-    PolicyFactReader, PolicyFactSnapshot, PreparedTargetFacts, VerifiedFactAdmissionDelivery,
-    VerifiedPolicyFactValue,
+    PolicyFactReader, PolicyFactSnapshot, PreparedTargetFacts, PtvPublicationLease,
+    VerifiedFactAdmissionDelivery, VerifiedPolicyFactValue,
 };
 
 pub const LOGICAL_SERVICE_ID: &str = "LS-FACT-BRIDGE";

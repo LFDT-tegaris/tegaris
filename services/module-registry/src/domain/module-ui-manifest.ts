@@ -61,7 +61,7 @@ export const moduleUiTestKinds = [
   'UNINSTALL',
 ] as const;
 
-/** ModuleUiManifestV1 document shape. Evidence identifiers describe
+/** Exact C17 ModuleUiManifestV1 document shape. Evidence identifiers declare
  * obligations, not proof that certification, budgets or admission passed. */
 export const moduleUiManifestSchema = z.strictObject({
   schemaVersion: z.literal('1.0'),

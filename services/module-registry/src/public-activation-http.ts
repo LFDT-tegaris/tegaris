@@ -1,3 +1,5 @@
+import { policyActivationPreviewSchema } from './policy-activation-preview.js';
+import { getPolicyActivationRecoverySource } from './db/policy-activation-recovery-store.js';
 import { getPolicyActivationRenewalSource } from './db/policy-activation-renewal-store.js';
 import { createHash } from 'node:crypto';
 
@@ -49,6 +51,7 @@ const listSchema = z.strictObject({
 });
 const createSchema = z.strictObject({
   activationPreviewDigest: digest.optional(),
+  reviewedPreview: policyActivationPreviewSchema.optional(),
   releaseBundleId: resourceUrn,
   targetGenerationDigest: digest,
   matchedTargetCount: uint64,
@@ -124,6 +127,31 @@ export function registerPublicActivationRoutes(
       }
     },
   );
+  app.get(
+    '/api/v1/activation-occurrences/:activationOccurrenceId/recovery-preview',
+    async (request, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      try {
+        const h = headers(request, false);
+        const occurrenceId = id(paramsSchema.parse(request.params).activationOccurrenceId);
+        z.strictObject({}).parse(request.query);
+        const actionIntentId = 'ACT-ACTIVATION_OCCURRENCES_READ_RESOURCE-V1';
+        const authorized = await options.authorize(request.headers, {
+          actionIntentId,
+          resourceId: occurrenceId,
+          stepUpRequired: false,
+        });
+        const result = await getPolicyActivationRecoverySource(
+          options.pool,
+          scope(authorized.actor, authorized.privacyDomainId, h, actionIntentId, occurrenceId),
+          occurrenceId,
+        );
+        return responseHeaders(reply, h, sha256(result)).send(result);
+      } catch (error) {
+        return problem(reply, error, trace(request.headers));
+      }
+    },
+  );
   app.post('/api/v1/activation-occurrences', async (request, reply) => {
     try {
       const h = headers(request, true);
@@ -148,6 +176,7 @@ export function registerPublicActivationRoutes(
           matchedTargetCount: body.matchedTargetCount,
           totalTargetCount: body.totalTargetCount,
           request: body,
+          ...(body.reviewedPreview === undefined ? {} : { reviewedPreview: body.reviewedPreview }),
           ...(body.resourceReservationId === undefined
             ? {}
             : { resourceReservationId: body.resourceReservationId }),

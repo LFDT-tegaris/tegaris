@@ -48,10 +48,12 @@ fn provider_key(
 
 mod attempt;
 mod profile;
+mod provider_codec;
 mod read;
 mod temporal;
 mod witness;
 mod write;
+pub use provider_codec::{decode_provider_profile_pc_cbor, encode_provider_profile_pc_cbor};
 
 use attempt::*;
 pub(crate) use profile::{
@@ -88,18 +90,6 @@ pub fn validate_candidate_authority(
     } else {
         Err(invalid("candidate authority"))
     }
-}
-
-pub fn encode_provider_profile_pc_cbor(
-    value: &ProviderProfileV1,
-) -> Result<Vec<u8>, ProviderContractError> {
-    encode_canonical_cbor(value, "provider profile PC-CBOR")
-}
-
-pub fn decode_provider_profile_pc_cbor(
-    bytes: &[u8],
-) -> Result<ProviderProfileV1, ProviderContractError> {
-    decode_canonical_cbor(bytes, "provider profile PC-CBOR")
 }
 
 pub fn encode_client_indexer_profile_pc_cbor(

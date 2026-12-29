@@ -5,7 +5,7 @@ use crate::{
     observation_rpc::ObservationRpc,
     provider_connection::{ConnectionLease, ConnectionRecord, now_ms},
     route_witness::VerifiedChainAnchor,
-    write_preflight::{data, hex, rpc_hash, validate_header},
+    write_preflight::{data, hex, rpc_hash, validate_header, WritePreflight},
 };
 use pc_runtime_types::RuntimeRequest;
 use serde_json::json;
@@ -26,6 +26,8 @@ pub struct ObservedCiglTrace {
     request_digest: Digest,
     transaction_hash: [u8; 32],
     anchor_digest: Digest,
+    preflight_digest: Digest,
+    reused_root_code: bool,
     profile_digest: Digest,
     route_witness_set_digest: Digest,
     completed_at_ms: u64,
@@ -50,11 +52,13 @@ impl ObservedCiglTrace {
     }
     pub fn digest(&self) -> RuntimeResult<Digest> {
         canonical_bytes(&(
-            "openpc:cigl-observation:v2",
+            "openpc:cigl-observation:v3",
             &self.connection,
             &self.request_digest,
             self.transaction_hash,
             &self.anchor_digest,
+            &self.preflight_digest,
+            self.reused_root_code,
             &self.profile_digest,
             &self.route_witness_set_digest,
             self.completed_at_ms,
@@ -84,7 +88,7 @@ impl ObservedCiglTrace {
             || &self.route_witness_set_digest != scope.route_witness_set_digest
             || now < self.completed_at_ms
             || now >= self.valid_until_ms
-            || self.exchanges.len() != 4 + self.code_observations.len()
+            || self.exchanges.len() != 3 + self.code_observations.len() - usize::from(self.reused_root_code)
         {
             return Err(RuntimeError::GenerationMismatch);
         }
@@ -102,10 +106,11 @@ pub async fn observe_signed(
     transaction: &SignedTransaction,
     anchor: &VerifiedChainAnchor,
     scope: &ObservationScope<'_>,
+    preflight: WritePreflight,
     limits: TraceLimits,
     deadline: Instant,
     revalidate: &(dyn Fn() -> RuntimeResult<()> + Sync),
-) -> RuntimeResult<ObservedCiglTrace> {
+) -> RuntimeResult<(WritePreflight, ObservedCiglTrace)> {
     limits.validate()?;
     crate::governed_write::validate_runtime_signed_command(request, transaction)?;
     let record = connection
@@ -113,15 +118,19 @@ pub async fn observe_signed(
         .map_err(|_| RuntimeError::GenerationMismatch)?
         .clone();
     let started = now_ms().map_err(|_| RuntimeError::RuntimeUnavailable)?;
+    preflight.validate_binding(
+        &record,
+        request,
+        transaction,
+        anchor,
+        scope.route_witness_set_digest,
+        started,
+    )?;
     let valid_until_ms = request
         .deadline_at_ms
         .min(record.valid_until_ms)
-        .min(anchor.valid_until_ns() / 1_000_000)
-        .min(
-            started
-                .checked_add(u64::from(limits.timeout_ms))
-                .ok_or(RuntimeError::InvalidInput)?,
-        );
+        .min(preflight.valid_until_ms())
+        .min(anchor.valid_until_ns() / 1_000_000);
     if started >= valid_until_ms
         || scope.profile_digest == &Digest::of([])
         || scope.route_witness_set_digest == &Digest::of([])
@@ -129,7 +138,10 @@ pub async fn observe_signed(
     {
         return Err(RuntimeError::GenerationMismatch);
     }
-    let deadline = deadline.min(Instant::now() + Duration::from_millis(valid_until_ms - started));
+    // The trace limit bounds acquisition. Completed evidence remains bound to
+    // the original request and chain observation, including the closing check.
+    let observation_ms = (valid_until_ms - started).min(u64::from(limits.timeout_ms));
+    let deadline = deadline.min(Instant::now() + Duration::from_millis(observation_ms));
     anchor.revalidate_time(
         started
             .checked_mul(1_000_000)
@@ -141,14 +153,10 @@ pub async fn observe_signed(
         deadline,
         revalidate,
         exchanges: Vec::with_capacity(4),
-        maximum_calls: 4 + usize::from(limits.max_frames) * 2,
+        maximum_calls: 3 + usize::from(limits.max_frames) * 2,
         maximum_depth: limits.json_depth()?,
         purpose: "cigl",
     };
-    let header = observer
-        .rpc("eth_getBlockByNumber", json!(["latest", false]))
-        .await?;
-    validate_header(&header, anchor.anchor(), transaction)?;
     let call = transaction
         .simulation_call()
         .map_err(|_| RuntimeError::InvalidInput)?;
@@ -191,34 +199,54 @@ pub async fn observe_signed(
         steps,
     };
     let mut code_observations = BTreeMap::new();
-    let addresses: BTreeSet<_> = trace
+    let mut addresses: BTreeSet<_> = trace
         .inspection
         .frames
         .iter()
         .flat_map(|frame| [frame.target, frame.execution_address])
         .collect();
-    for address in addresses {
-        let value = observer
-            .rpc_with_response_limit(
-                "eth_getCode",
-                json!([hex(&address), selected]),
-                limits.max_response_bytes as usize,
-            )
-            .await?;
-        let code = data(&value, 24_576)?;
-        code_observations.insert(address, Digest::of(code));
+    let response_limit = limits.max_response_bytes as usize;
+    if let Some((address, digest)) = preflight.root_code(response_limit) {
+        if addresses.remove(&address) {
+            code_observations.insert(address, digest.clone());
+        }
+    }
+    let reused_root_code = !code_observations.is_empty();
+    let addresses: Vec<_> = addresses.into_iter().collect();
+    for batch in addresses.chunks(4) {
+        let calls = batch
+            .iter()
+            .map(|address| ("eth_getCode", json!([hex(address), selected])))
+            .collect();
+        let values = observer.rpc_batch_limited(calls, response_limit).await?;
+        for (address, (value, _)) in batch.iter().zip(values) {
+            let code = data(&value, 24_576)?;
+            code_observations.insert(*address, Digest::of(code));
+        }
     }
     let header = observer
         .rpc("eth_getBlockByNumber", json!(["latest", false]))
         .await?;
     validate_header(&header, anchor.anchor(), transaction)?;
     revalidate()?;
+    if Instant::now() >= deadline {
+        return Err(RuntimeError::BudgetExhausted);
+    }
     let completed_at_ms = now_ms().map_err(|_| RuntimeError::RuntimeUnavailable)?;
+    let closing_exchange = observer
+        .exchanges
+        .last()
+        .cloned()
+        .ok_or(RuntimeError::ResponseWithheld)?;
+    let preflight = preflight.close_with_cigl(closing_exchange, completed_at_ms)?;
+    let preflight_digest = preflight.digest()?;
     let proof = ObservedCiglTrace {
         connection: record,
         request_digest: request.request_digest.clone(),
         transaction_hash: *transaction.hash(),
         anchor_digest: anchor.anchor().semantic_digest()?,
+        preflight_digest,
+        reused_root_code,
         profile_digest: scope.profile_digest.clone(),
         route_witness_set_digest: scope.route_witness_set_digest.clone(),
         completed_at_ms,
@@ -237,5 +265,5 @@ pub async fn observe_signed(
         scope,
         completed_at_ms,
     )?;
-    Ok(proof)
+    Ok((preflight, proof))
 }

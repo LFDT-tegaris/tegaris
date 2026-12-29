@@ -37,13 +37,10 @@ const context: ReadContext = {
   },
 };
 
-function harness(admitted = true, lockTimeoutMs = 0, gateError?: Error) {
+function harness(admitted = true) {
   const events: string[] = [];
-  const query = vi.fn(async (sql: string, _values?: readonly unknown[]) => {
+  const query = vi.fn(async (sql: string) => {
     events.push(sql);
-    if (sql.startsWith('select setting as'))
-      return { rowCount: 1, rows: [{ timeoutMs: String(lockTimeoutMs) }] };
-    if (sql.startsWith('select pg_advisory_xact_lock(') && gateError) throw gateError;
     if (sql.includes('from control.assignment assignment')) {
       const bound = context.authorization;
       return {
@@ -84,69 +81,6 @@ function harness(admitted = true, lockTimeoutMs = 0, gateError?: Error) {
 beforeEach(() => vi.resetAllMocks());
 
 describe('current runtime custody reads', () => {
-  it('queues the runtime source before authority and restores the caller timeout', async () => {
-    const h = harness();
-    const read = vi.fn(async () => 'current');
-    await expect(h.reader.executeCurrent(context, read)).resolves.toBe('current');
-    const gate = h.events.findIndex((event) => event.startsWith('select pg_advisory_xact_lock('));
-    expect(gate).toBeGreaterThan(-1);
-    expect(gate).toBeLessThan(h.events.indexOf('authority-fence'));
-    expect(h.events[gate]).toContain('openpc.current_participant_id()::text');
-    expect(h.query).toHaveBeenCalledWith("select set_config('lock_timeout',$1,true)", ['3750ms']);
-    expect(h.query).toHaveBeenCalledWith("select set_config('lock_timeout',$1,true)", ['0ms']);
-    expect(read).toHaveBeenCalledTimes(1);
-    expect(h.connect).toHaveBeenCalledTimes(1);
-    expect(h.release).toHaveBeenCalledTimes(1);
-  });
-  it('denies a timed-out queued source without fencing authority, invoking the callback or retrying', async () => {
-    const h = harness(true, 0, Object.assign(new Error('lock timeout'), { code: '55P03' })),
-      read = vi.fn();
-    await expect(h.reader.executeCurrent(context, read)).rejects.toMatchObject({
-      code: 'PC-DATA-6007',
-    });
-    expect(read).not.toHaveBeenCalled();
-    expect(fenceBoundAuthorities).not.toHaveBeenCalled();
-    expect(h.connect).toHaveBeenCalledTimes(1);
-    expect(h.events).not.toContain('commit');
-    expect(h.events.at(-1)).toBe('rollback');
-    expect(h.release).toHaveBeenCalledWith(false);
-  });
-  it('never extends a tighter caller lock timeout and restores it before reading', async () => {
-    const h = harness(true, 1000);
-    await h.reader.executeCurrent(context, async () => {
-      expect(
-        h.query.mock.calls
-          .filter(([sql]) => sql === "select set_config('lock_timeout',$1,true)")
-          .map(([, values]) => values),
-      ).toEqual([['1000ms'], ['1000ms']]);
-      return 'current';
-    });
-  });
-  it('rechecks an authority that expired while queued before any source callback', async () => {
-    const h = harness();
-    vi.mocked(fenceBoundAuthorities).mockRejectedValueOnce(new AuthorityFenceError());
-    const read = vi.fn();
-    await expect(h.reader.executeCurrent(context, read)).rejects.toMatchObject({
-      code: 'PC-AUTH-0005',
-    });
-    expect(read).not.toHaveBeenCalled();
-    expect(h.events).not.toContain('commit');
-    expect(h.events.at(-1)).toBe('rollback');
-  });
-  it('does not replay a callback after a queued read was admitted', async () => {
-    const h = harness(),
-      read = vi.fn(async () => {
-        throw Object.assign(new Error('producer contention'), { code: '55P03' });
-      });
-    await expect(h.reader.executeCurrent(context, read)).rejects.toMatchObject({ code: '55P03' });
-    expect(read).toHaveBeenCalledTimes(1);
-    expect(h.connect).toHaveBeenCalledTimes(1);
-  });
-  it('keeps ordinary reads outside the runtime producer queue', async () => {
-    const h = harness();
-    await h.reader.execute(context, async () => 'read');
-    expect(h.events.some((event) => event.startsWith('select pg_advisory_xact_lock('))).toBe(false);
-  });
   it('fences runtime authority before reading current guarded metadata and again before commit', async () => {
     const h = harness();
     const result = await h.reader.executeCurrent(context, async () => {

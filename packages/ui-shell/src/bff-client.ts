@@ -52,16 +52,23 @@ const webAuthnChallengeSchema = z
           )
           .min(1)
           .max(20),
-        timeout: z.number().int().positive().max(3_000_000),
+        timeout: z.number().int().positive().max(2_147_483_647),
         userVerification: z.literal('required'),
       })
       .strict(),
     expiresAt: z.string().regex(rfc3339MicrosUtcPattern),
-    durationProfile: z.literal('LOCAL_QA_10X').optional(),
-    functionalTest: z.literal(true).optional(),
+    durationProfile: z.enum(['LOCAL_QA_10X', 'LOCAL_TEST']).optional(),
   })
   .strict()
-  .refine((value) => value.publicKey.timeout <= (value.durationProfile ? 3_000_000 : 300_000));
+  .refine(
+    (value) =>
+      value.publicKey.timeout <=
+      (value.durationProfile === 'LOCAL_TEST'
+        ? 2_147_483_647
+        : value.durationProfile
+          ? 3_000_000
+          : 300_000),
+  );
 const webAuthnVerifiedSchema = z
   .object({
     status: z.literal('verified'),
@@ -147,6 +154,11 @@ async function throwSafeProblem(
   );
 }
 
+/** Generates a new UUIDv7 for request correlation. */
+export function createRequestId(): string {
+  return uuidV7();
+}
+
 function uuidV7(): string {
   const bytes = new Uint8Array(16);
   globalThis.crypto.getRandomValues(bytes);
@@ -186,7 +198,11 @@ function exactResponseHeaders(response: Response, requestId: string, correlation
   }
 }
 
-export async function readSnapshot(domain: string, signal?: AbortSignal): Promise<ProcessSnapshot> {
+export async function readSnapshot(
+  domain: string,
+  signal?: AbortSignal,
+  participantRef: string = localFactAction.participantRef,
+): Promise<ProcessSnapshot> {
   const path = `/api/v1/ui/process-domains/${encodeURIComponent(domain)}`;
   assertSameOriginPath(path);
   const requestId = uuidV7();
@@ -195,7 +211,7 @@ export async function readSnapshot(domain: string, signal?: AbortSignal): Promis
     credentials: 'same-origin',
     headers: requestHeaders({
       'OpenPC-API-Version': '1',
-      'OpenPC-Participant-ID': localFactAction.participantRef,
+      'OpenPC-Participant-ID': participantRef,
       'X-Request-ID': requestId,
       'X-Correlation-ID': correlationId,
     }),
@@ -264,18 +280,53 @@ export async function invokeAction(
   return localOperationSchema.parse(await parseResponse(response, 'application/json'));
 }
 
+export async function reconcileWebAuthnApproval(
+  binding: {
+    actionIntentId: string;
+    actionIntentDigest: string;
+    resourceId: string;
+    resourceDigest: string;
+  },
+  challengeDigest: string,
+): Promise<void> {
+  const response = await fetch('/api/v1/ui/webauthn/assertion/reconcile', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: requestHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({
+      actionIntentId: binding.actionIntentId,
+      actionIntentDigest: binding.actionIntentDigest,
+      resourceId: binding.resourceId,
+      resourceDigest: binding.resourceDigest,
+      challengeDigest,
+    }),
+  });
+  if (!response.ok) return throwSafeProblem(response);
+  z.strictObject({ status: z.literal('retired_unused') }).parse(
+    await parseResponse(response, 'application/json'),
+  );
+}
+
 export async function performWebAuthnStepUp(
   action: Pick<AuthorizedAction, 'actionIntentId' | 'actionIntentDigest' | 'stepUp'> &
     Partial<AuthorizedAction>,
   binding?: { readonly resourceId: string; readonly resourceDigest: string },
-  lifecycle?: { readonly signal?: AbortSignal; readonly isCurrent?: () => boolean },
+  lifecycle?: {
+    readonly signal?: AbortSignal;
+    readonly isCurrent?: () => boolean;
+    readonly beforeVerification?: (challenge: string) => void | Promise<void>;
+  },
 ): Promise<void> {
   const assertCurrent = () => {
     if (lifecycle?.signal?.aborted || lifecycle?.isCurrent?.() === false)
       throw new DOMException('The operation was cancelled.', 'AbortError');
   };
   assertCurrent();
-  if (action.stepUp !== 'FRESH_WEBAUTHN_MAX_5M') {
+  if (
+    action.stepUp !== 'FRESH_WEBAUTHN_MAX_5M' ||
+    typeof PublicKeyCredential === 'undefined' ||
+    !navigator.credentials
+  ) {
     throw new Error('WebAuthn step-up is unavailable.');
   }
   const actionBinding = {
@@ -302,71 +353,30 @@ export async function performWebAuthnStepUp(
     if (
       !Number.isFinite(deadline) ||
       remaining <= 0 ||
-      remaining > (challenge.durationProfile ? 3_000_000 : 300_000)
+      remaining >
+        (challenge.durationProfile === 'LOCAL_TEST'
+          ? challenge.publicKey.timeout
+          : challenge.durationProfile
+            ? 3_000_000
+            : 300_000)
     )
       throw new Error('The WebAuthn challenge expired or has an invalid deadline.');
     return remaining;
   };
   const remaining = assertChallengeLive();
-  if (challenge.functionalTest) {
-    const response = await fetch('/api/v1/ui/webauthn/assertion/functional', {
-      method: 'POST',
-      ...(lifecycle?.signal ? { signal: lifecycle.signal } : {}),
-      credentials: 'same-origin',
-      headers: requestHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ ...actionBinding, challenge: challenge.publicKey.challenge }),
-    });
-    assertCurrent();
-    if (!response.ok) return throwSafeProblem(response);
-    webAuthnVerifiedSchema.parse(await parseResponse(response, 'application/json'));
-    return;
-  }
-  if (typeof PublicKeyCredential === 'undefined' || !navigator.credentials)
-    throw new Error('WebAuthn step-up is unavailable.');
-  const credential = await (async () => {
-    const controller = new AbortController();
-    const timeout = Math.min(challenge.publicKey.timeout, remaining);
-    let cancel = () => {};
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const interrupted = new Promise<never>((_resolve, reject) => {
-      cancel = () => {
-        const error = new DOMException('The operation was cancelled.', 'AbortError');
-        reject(error);
-        controller.abort(error);
-      };
-      timer = setTimeout(() => {
-        const error = new Error(
-          'Authenticator verification timed out. Try again and approve your browser’s prompt.',
-        );
-        reject(error);
-        controller.abort(error);
-      }, timeout);
-      lifecycle?.signal?.addEventListener('abort', cancel, { once: true });
-      if (lifecycle?.signal?.aborted) cancel();
-    });
-    try {
-      // Some browsers leave the credential promise pending after its timeout or cancellation.
-      return await Promise.race([
-        interrupted,
-        navigator.credentials.get({
-          signal: controller.signal,
-          publicKey: {
-            challenge: decodeBase64Url(challenge.publicKey.challenge),
-            rpId: challenge.publicKey.rpId,
-            allowCredentials: challenge.publicKey.allowCredentials.map((allowed) => ({
-              id: decodeBase64Url(allowed.id),
-              type: allowed.type,
-            })),
-            timeout,
-            userVerification: challenge.publicKey.userVerification,
-          },
-        }),
-      ]);
-    } finally {
-      clearTimeout(timer);
-      lifecycle?.signal?.removeEventListener('abort', cancel);
-    }
-  })();
+  const credential = await navigator.credentials.get({
+    ...(lifecycle?.signal ? { signal: lifecycle.signal } : {}),
+    publicKey: {
+      challenge: decodeBase64Url(challenge.publicKey.challenge),
+      rpId: challenge.publicKey.rpId,
+      allowCredentials: challenge.publicKey.allowCredentials.map((allowed) => ({
+        id: decodeBase64Url(allowed.id),
+        type: allowed.type,
+      })),
+      timeout: Math.min(challenge.publicKey.timeout, remaining),
+      userVerification: challenge.publicKey.userVerification,
+    },
+  });
   assertCurrent();
   if (!(credential instanceof PublicKeyCredential)) {
     throw new Error('The authenticator did not return a public-key credential.');
@@ -382,6 +392,11 @@ export async function performWebAuthnStepUp(
   }
   assertCurrent();
   assertChallengeLive();
+  if (lifecycle?.beforeVerification) {
+    await lifecycle.beforeVerification(challenge.publicKey.challenge);
+    assertCurrent();
+    assertChallengeLive();
+  }
   const verificationResponse = await fetch('/api/v1/ui/webauthn/assertion/verify', {
     method: 'POST',
     ...(lifecycle?.signal ? { signal: lifecycle.signal } : {}),

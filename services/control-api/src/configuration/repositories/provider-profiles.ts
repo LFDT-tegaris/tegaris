@@ -1,3 +1,7 @@
+import { providerMutationProvenance } from './provider-renewal-provenance.js';
+import type { providerRenewalAuthorizationSchema } from '../resource-contracts.js';
+import { readBlockAuthoritySchema } from '../cigl/read-block-authority.js';
+import type { z } from 'zod';
 import type { Pool } from 'pg';
 import type { IdentityRuntimeVerifier } from '../../../../identity-service/src/domain/identity-runtime-crypto.js';
 
@@ -20,6 +24,11 @@ export interface ProviderProfileRecord {
   readonly authority: 'NEVER_GRANTS';
   readonly admissionScope?: 'FULL_CORPUS' | 'BOUNDED_QA' | null;
   readonly historicalReorgConformance?: 'OBSERVED' | 'NOT_TESTED' | null;
+  readonly readBlockAuthority?: z.infer<typeof readBlockAuthoritySchema> | null;
+  readonly renewalAnchor?: Omit<
+    z.infer<typeof providerRenewalAuthorizationSchema>,
+    'validUntil'
+  > | null;
   readonly revision: string;
   readonly createdAt: string;
   readonly updatedAt: string;
@@ -28,8 +37,14 @@ export interface ProviderProfileRecord {
 type ProviderRow = Omit<ProviderProfileRecord, 'authority'>;
 
 function record(row: ProviderRow): ProviderProfileRecord {
+  const { readBlockAuthority, ...properties } = row;
   return {
-    ...row,
+    ...properties,
+    ...(readBlockAuthority === undefined || readBlockAuthority === null
+      ? {}
+      : {
+          readBlockAuthority: readBlockAuthoritySchema.parse(readBlockAuthority),
+        }),
     admissionScope: row.admissionScope ?? null,
     historicalReorgConformance: row.historicalReorgConformance ?? null,
     providerProfileId: `urn:openpc:resource:${row.providerProfileId}`,
@@ -41,6 +56,12 @@ function record(row: ProviderRow): ProviderProfileRecord {
 }
 
 const observationProjection = `
+  (select jsonb_build_object('qualificationObservationDigest',o.observation_digest,'configurationDigest',o.configuration_digest)
+   from control.provider_probe_observation o where o.observation_id=provider_profile.qualification_observation_id
+    and o.provider_profile_id=provider_profile.provider_profile_id and o.participant_id=provider_profile.participant_id
+    and o.privacy_domain_id=provider_profile.privacy_domain_id and o.input_digest=provider_profile.behavior_fingerprint
+    and o.observed_revision+2=provider_profile.revision and o.state='OBSERVED') as "renewalAnchor",
+
   (select o.observation->>'admission_scope' from control.provider_probe_observation o
     where o.observation_id=provider_profile.qualification_observation_id
       and o.provider_profile_id=provider_profile.provider_profile_id
@@ -50,7 +71,12 @@ const observationProjection = `
     where o.observation_id=provider_profile.qualification_observation_id
       and o.provider_profile_id=provider_profile.provider_profile_id
       and o.input_digest=provider_profile.behavior_fingerprint
-      and o.state='OBSERVED') as "historicalReorgConformance"`;
+      and o.state='OBSERVED') as "historicalReorgConformance",
+  (select o.observation->'read_block_authority' from control.provider_probe_observation o
+    where o.observation_id=provider_profile.qualification_observation_id
+      and o.provider_profile_id=provider_profile.provider_profile_id
+      and o.input_digest=provider_profile.behavior_fingerprint
+      and o.state='OBSERVED') as "readBlockAuthority"`;
 
 export class ProviderProfileRepository {
   private readonly mutations: AtomicConfigurationMutation;
@@ -112,7 +138,7 @@ export class ProviderProfileRepository {
         `insert into control.provider_profile
           (provider_profile_id,participant_id,privacy_domain_id,chain_id,endpoint_secret_ref,
            behavior_fingerprint,policy_generation_digest)
-         select $1,$2,$3,$4,$5,$6,openpc.configuration_policy_provenance($2::uuid,$3::uuid)
+         values ($1,$2,$3,$4,$5,$6,null)
          returning provider_profile_id as "providerProfileId",participant_id as "participantId",
            chain_id as "chainId",endpoint_secret_ref as "endpointSecretRef",
            behavior_fingerprint as "behaviorFingerprint",state,revision::text,
@@ -139,20 +165,83 @@ export class ProviderProfileRepository {
     context: MutationContext,
     replacementDigest: string,
   ): Promise<OperationRecord> {
-    return this.update(
-      context,
-      'provider-profile.updated.v1',
-      `update control.provider_profile set behavior_fingerprint=$1,state='REGISTERED',
-         qualification_observation_id=null,
-         policy_generation_digest=openpc.configuration_policy_provenance(provider_profile.participant_id,provider_profile.privacy_domain_id),
-         revision=revision+1,updated_at=clock_timestamp()
-       where provider_profile_id=$2 and revision=$3 and state<>'RETIRED'`,
-      [replacementDigest, context.resourceId, context.expectedRevision],
-    );
+    return this.mutations.execute(context, async (client) => {
+      const policy = await providerMutationProvenance(client, context, replacementDigest, 'UPDATE');
+      const changed = await client.query<ProviderRow>(
+        `update control.provider_profile set behavior_fingerprint=$1,state='REGISTERED',
+           qualification_observation_id=null,policy_generation_digest=$4,
+           revision=revision+1,updated_at=clock_timestamp()
+         where provider_profile_id=$2 and revision=$3 and state<>'RETIRED'
+         returning provider_profile_id as "providerProfileId",participant_id as "participantId",
+           chain_id as "chainId",endpoint_secret_ref as "endpointSecretRef",
+           behavior_fingerprint as "behaviorFingerprint",state,revision::text,
+           created_at::text as "createdAt",updated_at::text as "updatedAt"`,
+        [replacementDigest, context.resourceId, context.expectedRevision, policy],
+      );
+      if (changed.rowCount !== 1) throw new ConfigurationRepositoryError('PC-DATA-6007');
+      const result = record(changed.rows[0]!);
+      return {
+        result,
+        revision: result.revision,
+        outboxEventType: 'provider-profile.updated.v1',
+      };
+    });
+  }
+
+  async authorizeRenewal(
+    context: MutationContext,
+    fingerprint: string,
+    authorization: z.infer<typeof providerRenewalAuthorizationSchema>,
+  ): Promise<OperationRecord> {
+    return this.mutations.execute(context, async (client) => {
+      // The ordinary update's provenance check locks the exact provider revision
+      // and verifies its completed qualification even after the observation expires.
+      // The profile lock pins the pointer and the completed observation is immutable.
+      await providerMutationProvenance(client, context, fingerprint, 'UPDATE');
+      const bound = await client.query(
+        `select 1 from control.provider_profile p
+         join control.provider_probe_observation o
+           on o.participant_id=p.participant_id and o.privacy_domain_id=p.privacy_domain_id
+          and o.provider_profile_id=p.provider_profile_id and o.observation_id=p.qualification_observation_id
+         join control.runtime_configuration_input_current_metadata i
+           on i.participant_id=p.participant_id and i.privacy_domain_id=p.privacy_domain_id
+          -- A retained Fact-only source has its own immutable qualification anchor.
+          and (o.configuration_digest='sha256:'||encode(i.configuration_digest,'hex')
+            or (i.resource_bindings @> jsonb_build_array(jsonb_build_object(
+            'kind','PtvFactAdmissionProfile','profile',jsonb_build_object('providers',jsonb_build_array(
+              jsonb_build_object('providerProfileId',p.provider_profile_id::text,
+                'providerProfileDigest',substr(p.behavior_fingerprint,8))))))
+          and not i.resource_bindings @> jsonb_build_array(jsonb_build_object(
+            'kind','ProviderProfile','id',p.provider_profile_id::text))))
+         where p.participant_id=$1 and p.privacy_domain_id=$2 and p.provider_profile_id=$3
+           and p.revision=$4 and p.state in ('QUALIFIED','ACTIVE')
+           and p.behavior_fingerprint=$5 and o.observation_digest=$6 and o.configuration_digest=$7
+           and $8::timestamptz>clock_timestamp()`,
+        [
+          context.authorization.participantId,
+          context.authorization.privacyDomainId,
+          context.resourceId,
+          context.expectedRevision,
+          fingerprint,
+          authorization.qualificationObservationDigest,
+          authorization.configurationDigest,
+          authorization.validUntil,
+        ],
+      );
+      if (bound.rowCount !== 1) throw new ConfigurationRepositoryError('PC-DATA-6007');
+      // The atomic mutation stores the consumed signed candidate and operation
+      // receipt. The renewal authorization is read from that original custody.
+      return {
+        result: { renewalAuthorizedUntil: authorization.validUntil },
+        revision: context.expectedRevision,
+        outboxEventType: 'provider-profile.renewal-authorized.v1',
+      };
+    });
   }
 
   async qualify(context: MutationContext, inputDigest: string): Promise<OperationRecord> {
     return this.mutations.execute(context, async (client, _resourceId, operationId) => {
+      const policy = await providerMutationProvenance(client, context, inputDigest, 'QUALIFY');
       const changed = await client.query<ProviderRow>(
         `with candidate as (
            update control.provider_profile set state='SHADOW',
@@ -162,7 +251,7 @@ export class ProviderProfileRepository {
                 and observation.observed_revision=provider_profile.revision
                 and observation.input_digest=provider_profile.behavior_fingerprint
                 and observation.state='OBSERVED' and observation.valid_until>clock_timestamp()),
-             policy_generation_digest=openpc.configuration_policy_provenance(provider_profile.participant_id,provider_profile.privacy_domain_id),
+             policy_generation_digest=$5,
              revision=revision+1,updated_at=clock_timestamp()
             where provider_profile_id=$1 and revision=$2 and behavior_fingerprint=$3
               and state='SHADOW' and qualification_observation_id is null
@@ -213,7 +302,7 @@ export class ProviderProfileRepository {
           chain_id as "chainId",endpoint_secret_ref as "endpointSecretRef",
           behavior_fingerprint as "behaviorFingerprint",state,revision::text,
           created_at::text as "createdAt",updated_at::text as "updatedAt" from candidate`,
-        [context.resourceId, context.expectedRevision, inputDigest, operationId],
+        [context.resourceId, context.expectedRevision, inputDigest, operationId, policy],
       );
       if (changed.rowCount !== 1) throw new ConfigurationRepositoryError('PC-DATA-6007');
       const result = record(changed.rows[0]!);

@@ -1,199 +1,309 @@
 'use client';
 
-import { useEffect, useId, useRef, useState } from 'react';
-import type {
-  FactRetirementHosts,
-  CandidateRetirementHosts,
-  RetentionPoliciesPage,
-} from '../app/api/v1/ui/local-evidence-workbench';
+import { Box, Button, Flex, Text } from '@chakra-ui/react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useEffect, useState } from 'react';
+import { z } from 'zod';
+import { type SimulationActor } from '../lib/event-simulation';
+import { type FactRetirementInput } from '../lib/fact-retirement';
+import { verifySessionActor } from '../lib/verify-session-actor';
+import { FloatingInput } from './floating-field';
+import { FloatingChakraSelect } from './chakra-select';
 
-interface Binding {
-  actorKey: string;
-  actor: { participantId: string; privacyDomainId: string };
-}
-interface Hosts extends Binding {
-  evidenceId: string;
-  hosts: FactRetirementHosts | CandidateRetirementHosts;
-}
-const button = 'rounded border border-[color:var(--border)] px-3 py-2 disabled:opacity-50';
-const field =
-  'mt-1 w-full rounded border border-[color:var(--border)] bg-[color:var(--surface)] p-2';
-
-export function FactRetirementPreparation({
-  binding,
-  evidenceId,
-  policies,
-  onPrepare,
-  source = 'fact',
-}: {
-  binding: Binding;
-  evidenceId: string;
-  policies: RetentionPoliciesPage | null;
-  source?: 'fact' | 'candidate';
-  onPrepare: (fields: {
-    evidenceId: string;
-    hostDigest: string;
-    retentionPolicyId: string;
-  }) => void;
-}) {
-  const id = useId();
-  const label = source === 'fact' ? 'Fact' : 'candidate';
-  const dataClass = source === 'fact' ? 'ADMITTED_FACT' : 'CANDIDATE_PROJECTION';
-  const deletionMode = source === 'fact' ? 'ROW_DELETE' : 'PROJECTION_DELETE';
-  const [hosts, setHosts] = useState<FactRetirementHosts | CandidateRetirementHosts>();
-  const [target, setTarget] = useState('');
-  const [policy, setPolicy] = useState('');
-  const [error, setError] = useState('');
-  const [prepared, setPrepared] = useState(false);
-  const alert = useRef<HTMLParagraphElement>(null);
-  const active =
-    policies?.items.filter(
-      (item) =>
-        item.state === 'ACTIVE' &&
-        item.dataClass === dataClass &&
-        item.deletionMode === deletionMode,
-    ) ?? [];
-  useEffect(() => {
-    const abort = new AbortController();
-    setHosts(undefined);
-    setTarget('');
-    setPolicy('');
-    setPrepared(false);
-    setError('');
-    void (async () => {
-      try {
-        const response = await fetch(
-          `/api/v1/ui/evidence-workbench?${new URLSearchParams({ [source === 'fact' ? 'factRetirementRecordId' : 'candidateRetirementRecordId']: evidenceId.slice(-36) })}`,
-          {
-            cache: 'no-store',
-            signal: abort.signal,
-          },
-        );
-        const value = await response.json();
-        if (!response.ok)
-          throw new Error(
-            `${label} retirement targets are unavailable${value?.code ? ` (${value.code})` : ''}.`,
-          );
-        const current = value as Hosts;
-        if (
-          current.actorKey !== binding.actorKey ||
-          current.evidenceId !== evidenceId ||
-          current.actor.participantId !== binding.actor.participantId ||
-          current.actor.privacyDomainId !== binding.actor.privacyDomainId ||
-          current.hosts.authority !== 'NONE' ||
-          current.hosts.items.some(
-            (host) =>
-              host.store !== (source === 'fact' ? 'openpc_facts' : 'openpc_candidate_index'),
-          )
+const reference = z.string().regex(/^urn:openpc:resource:[0-9a-f-]{36}$/u);
+const hostsResponse = z.object({
+  actor: z.object({ participantId: z.string(), privacyDomainId: z.string() }),
+  evidenceId: reference,
+  hosts: z.object({
+    authority: z.literal('NONE'),
+    items: z
+      .array(
+        z.object({
+          hostDigest: z.string().regex(/^[0-9a-f]{64}$/u),
+          targetId: z.string(),
+          store: z.string(),
+        }),
+      )
+      .max(256),
+  }),
+});
+const policiesResponse = z.object({
+  actor: z.object({ participantId: z.string(), privacyDomainId: z.string() }),
+  retentionPoliciesUnavailable: z.boolean(),
+  retentionPolicies: z
+    .object({
+      items: z
+        .array(
+          z.object({
+            retentionPolicyId: reference,
+            participantId: z.string(),
+            state: z.string(),
+            dataClass: z.string(),
+            deletionMode: z.string(),
+            policyVersion: z.string(),
+          }),
         )
-          throw new Error('Context changed. Reload the evidence catalogue.');
-        if (!abort.signal.aborted) setHosts(current.hosts);
-      } catch (cause) {
-        if (!abort.signal.aborted)
-          setError(cause instanceof Error ? cause.message : 'Retirement targets are unavailable.');
-      }
-    })();
-    return () => abort.abort();
-  }, [
-    binding.actorKey,
-    binding.actor.participantId,
-    binding.actor.privacyDomainId,
-    evidenceId,
-    source,
-    label,
-  ]);
+        .max(50),
+      nextCursor: z.string().nullable(),
+    })
+    .nullable(),
+});
+export function FactRetirementPreparation({
+  actor,
+  source,
+  onPrepare,
+  onClear,
+}: {
+  actor: SimulationActor;
+  source: 'fact' | 'candidate';
+  onPrepare: (value: FactRetirementInput) => void;
+  onClear: () => void;
+}) {
+  const client = useQueryClient();
+  const [input, setInput] = useState(''),
+    [id, setId] = useState(''),
+    [target, setTarget] = useState(''),
+    [policy, setPolicy] = useState(''),
+    [cursor, setCursor] = useState<string | null>(null),
+    [history, setHistory] = useState<(string | null)[]>([]),
+    [visible, setVisible] = useState(true),
+    [error, setError] = useState('');
   useEffect(() => {
-    if (error) alert.current?.focus();
-  }, [error]);
-  const chosen = hosts?.items.find((item) => item.hostDigest === target);
-  const selectedPolicy = active.find((item) => item.retentionPolicyId === policy);
+    const hide = () => {
+      setVisible(false);
+      setInput('');
+      setId('');
+      setTarget('');
+      setPolicy('');
+      setCursor(null);
+      setHistory([]);
+      void client.cancelQueries({ queryKey: ['fact-retirement-preparation'] });
+      client.removeQueries({ queryKey: ['fact-retirement-preparation'] });
+    };
+    const focus = () => setVisible(true);
+    const visibility = () => {
+      if (document.visibilityState !== 'visible') hide();
+    };
+    window.addEventListener('blur', hide);
+    window.addEventListener('focus', focus);
+    document.addEventListener('visibilitychange', visibility);
+    return () => {
+      window.removeEventListener('blur', hide);
+      window.removeEventListener('focus', focus);
+      document.removeEventListener('visibilitychange', visibility);
+      void client.cancelQueries({ queryKey: ['fact-retirement-preparation'] });
+      client.removeQueries({ queryKey: ['fact-retirement-preparation'] });
+    };
+  }, [client]);
+  const hosts = useQuery({
+    queryKey: ['fact-retirement-preparation', ...Object.values(actor), source, id],
+    enabled: visible && !!id,
+    retry: false,
+    gcTime: 0,
+    refetchOnWindowFocus: false,
+    queryFn: async ({ signal }) => {
+      const query = source === 'fact' ? 'factRetirementRecordId' : 'candidateRetirementRecordId';
+      const response = await fetch(
+        `/api/v1/ui/evidence-workbench?${new URLSearchParams({ [query]: id })}`,
+        { cache: 'no-store', signal },
+      );
+      const value = hostsResponse.parse(response.ok ? await response.json() : undefined);
+      if (
+        value.actor.participantId !== actor.participantId ||
+        value.actor.privacyDomainId !== actor.privacyDomainId ||
+        value.evidenceId !== `urn:openpc:resource:${id}` ||
+        value.hosts.items.some(
+          (item) => item.store !== (source === 'fact' ? 'openpc_facts' : 'openpc_candidate_index'),
+        )
+      )
+        throw Error('Target scope changed');
+      await verifySessionActor(actor, 'PARTICIPANT', signal);
+      return value.hosts.items;
+    },
+  });
+  const policies = useQuery({
+    queryKey: ['fact-retirement-preparation', ...Object.values(actor), 'policies', cursor],
+    enabled: visible && !!id,
+    retry: false,
+    gcTime: 0,
+    refetchOnWindowFocus: false,
+    queryFn: async ({ signal }) => {
+      const query = new URLSearchParams();
+      if (cursor) query.set('retentionCursor', cursor);
+      const response = await fetch(`/api/v1/ui/evidence-workbench?${query}`, {
+        cache: 'no-store',
+        signal,
+      });
+      const value = policiesResponse.parse(response.ok ? await response.json() : undefined);
+      if (
+        value.actor.participantId !== actor.participantId ||
+        value.actor.privacyDomainId !== actor.privacyDomainId ||
+        value.retentionPoliciesUnavailable ||
+        !value.retentionPolicies ||
+        value.retentionPolicies.items.some(
+          (item) => item.participantId !== `urn:openpc:participant:${actor.participantId}`,
+        )
+      )
+        throw Error('Policy scope changed');
+      await verifySessionActor(actor, 'PARTICIPANT', signal);
+      return value.retentionPolicies;
+    },
+  });
+  const active = (policies.data?.items ?? []).filter(
+    (item) =>
+      item.state === 'ACTIVE' &&
+      item.dataClass === (source === 'fact' ? 'ADMITTED_FACT' : 'CANDIDATE_PROJECTION') &&
+      item.deletionMode === (source === 'fact' ? 'ROW_DELETE' : 'PROJECTION_DELETE'),
+  );
+  if (!visible)
+    return (
+      <Text className="mt-5 text-sm text-[var(--ui-muted)]">
+        Evidence is hidden while this window is inactive.
+      </Text>
+    );
   return (
-    <section
-      className="space-y-3 rounded border border-[color:var(--border)] p-4"
-      aria-labelledby={`${id}-heading`}
-    >
-      <h2 id={`${id}-heading`} className="text-xl font-semibold">
-        Prepare {label} payload retirement
-      </h2>
-      <p className="break-all">Evidence: {evidenceId}</p>
-      <p>
-        Choose an installed {label} store and an active {label} retention policy. The next review
-        binds the exact source and its archive. Current native conditions are checked at admission
-        and execution. Source custody, identity and lineage stay retained.
-      </p>
-      {error ? (
-        <p ref={alert} tabIndex={-1} role="alert">
-          {error}
-        </p>
-      ) : null}
-      {!hosts && !error ? <p role="status">Loading installed targets.</p> : null}
-      {hosts?.items.length === 0 ? (
-        <p>No installed {label} retirement target is available for this record and context.</p>
-      ) : null}
-      <label className="block">
-        Installed {label} target
-        <select
-          className={field}
-          value={target}
-          disabled={!hosts || prepared}
-          onChange={(event) => setTarget(event.target.value)}
-        >
-          <option value="">Choose a target</option>
-          {hosts?.items.map((host) => (
-            <option key={host.hostDigest} value={host.hostDigest}>
-              {host.targetId} · {host.store}
-            </option>
-          ))}
-        </select>
-      </label>
-      <label className="block">
-        Active {label} retention policy
-        <select
-          className={field}
-          value={policy}
-          disabled={prepared}
-          onChange={(event) => setPolicy(event.target.value)}
-        >
-          <option value="">Choose a policy</option>
-          {active.map((item) => (
-            <option key={item.retentionPolicyId} value={item.retentionPolicyId}>
-              {item.policyVersion} · {item.retentionPolicyId}
-            </option>
-          ))}
-        </select>
-      </label>
-      {!active.length ? (
-        <p>
-          No active {deletionMode} policy for {dataClass} is present on the loaded retention-policy
-          page. Load the required page below or govern a {label} retention policy first.
-        </p>
-      ) : null}
-      {selectedPolicy ? (
-        <p>
-          Retention: {selectedPolicy.retentionPeriodMs} ms; grace: {selectedPolicy.localGraceMs} ms;
-          required archive acknowledgements: {selectedPolicy.sinkQuorum}.
-        </p>
-      ) : null}
-      <button
-        className={button}
-        disabled={!chosen || !selectedPolicy || prepared}
-        onClick={() => {
-          if (!chosen || !selectedPolicy) return;
-          setPrepared(true);
-          onPrepare({
-            evidenceId,
-            hostDigest: chosen.hostDigest,
-            retentionPolicyId: selectedPolicy.retentionPolicyId,
-          });
+    <Box className="mt-5 max-w-[900px]">
+      <Text className="text-sm text-[var(--ui-muted)]">
+        Choose the exact evidence record, installed target and active retention policy. The owner
+        resolves the archived source; approval and physical retirement are separate.
+      </Text>
+      <form
+        onSubmit={(event) => {
+          event.preventDefault();
+          onClear();
+          const value = input.trim().replace(/^urn:openpc:resource:/u, '');
+          if (!z.uuidv7().safeParse(value).success) {
+            setError('Enter a valid evidence ID.');
+            return;
+          }
+          setId(value);
+          setTarget('');
+          setPolicy('');
+          setCursor(null);
+          setHistory([]);
+          setError('');
         }}
       >
-        Review this {label} retirement
-      </button>
-      {prepared ? (
-        <p role="status">
-          The governed request form below is prepared with this record, target and policy.
-        </p>
-      ) : null}
-    </section>
+        <FloatingInput
+          label="Evidence ID"
+          required
+          value={input}
+          onChange={(event) => {
+            onClear();
+            setInput(event.target.value);
+            setId('');
+            setTarget('');
+            setPolicy('');
+          }}
+        />
+        {error && (
+          <Text role="alert" className="text-sm text-[var(--ui-error)]">
+            {error}
+          </Text>
+        )}
+        <Flex className="justify-end">
+          <Button type="submit" className="cursor-pointer">
+            Find targets and policies
+          </Button>
+        </Flex>
+      </form>
+      {id && (
+        <>
+          <div className="grid gap-x-4 md:grid-cols-2">
+            <div className="my-4">
+              <FloatingChakraSelect
+                label="Installed target"
+                required
+                placeholder={hosts.isFetching ? 'Loading targets…' : 'Choose a target'}
+                value={target}
+                options={(hosts.data ?? []).map((item) => ({
+                  value: item.hostDigest,
+                  label: `${item.targetId} · ${item.store}`,
+                }))}
+                onChange={(value) => {
+                  onClear();
+                  setTarget(value);
+                }}
+              />
+            </div>
+            <div className="my-4">
+              <FloatingChakraSelect
+                label="Active retention policy"
+                required
+                placeholder={policies.isFetching ? 'Loading policies…' : 'Choose a policy'}
+                value={policy}
+                options={active.map((item) => ({
+                  value: item.retentionPolicyId,
+                  label: `${item.policyVersion} · ${item.retentionPolicyId}`,
+                }))}
+                onChange={(value) => {
+                  onClear();
+                  setPolicy(value);
+                }}
+              />
+            </div>
+          </div>
+          {(hosts.isError || policies.isError) && (
+            <Text role="alert" className="text-sm text-[var(--ui-error)]">
+              Targets or retention policies could not be confirmed in this workspace.
+            </Text>
+          )}
+          {!policies.isFetching && !active.length && !policies.isError && (
+            <Text className="text-sm text-[var(--ui-muted)]">
+              No matching active policy on this page. Browse the next page or govern the required
+              policy first.
+            </Text>
+          )}
+          <Flex className="mt-3 flex-wrap justify-end gap-2">
+            <Button
+              disabled={!history.length || policies.isFetching}
+              onClick={() => {
+                onClear();
+                setCursor(history[history.length - 1] ?? null);
+                setHistory(history.slice(0, -1));
+                setPolicy('');
+              }}
+            >
+              Previous policies
+            </Button>
+            <Button
+              disabled={!policies.data?.nextCursor || policies.isFetching}
+              onClick={() => {
+                onClear();
+                if (policies.data?.nextCursor) {
+                  setHistory([...history, cursor]);
+                  setCursor(policies.data.nextCursor);
+                  setPolicy('');
+                }
+              }}
+            >
+              Next policies
+            </Button>
+            <Button
+              className="primary cursor-pointer"
+              disabled={
+                !target ||
+                !policy ||
+                hosts.isFetching ||
+                policies.isFetching ||
+                hosts.isError ||
+                policies.isError ||
+                !hosts.data?.some((item) => item.hostDigest === target) ||
+                !active.some((item) => item.retentionPolicyId === policy)
+              }
+              onClick={() =>
+                onPrepare({
+                  evidenceId: `urn:openpc:resource:${id}`,
+                  hostDigest: target,
+                  retentionPolicyId: policy,
+                })
+              }
+            >
+              Review retirement
+            </Button>
+          </Flex>
+        </>
+      )}
+    </Box>
   );
 }

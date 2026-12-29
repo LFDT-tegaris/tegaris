@@ -6,6 +6,7 @@ const governedOperations = governedReceiptOperationIds.map((id) => `'${id}'`).jo
 const stepUpOperations = stepUpOnlyConfigurationOperations.map((id) => `'${id}'`).join(',');
 import { identityRuntimeCoseBindingSql } from './identity-runtime-cose-binding.mjs';
 import { moduleReceiptGuardSql } from './module-receipt-guards.mjs';
+import { runtimeCeilingGuardsSql } from './runtime-ceiling-guards.mjs';
 import { businessTransitionProfiles } from '../../../../packages/security-kernel/src/business-transition/profiles.generated.ts';
 import { businessTransitionCoseContext } from '../../../../packages/security-kernel/src/business-transition/generated.ts';
 import { businessTransitionCoseContextV2 } from '../../../../packages/security-kernel/src/business-transition/generated-v2.ts';
@@ -18,6 +19,7 @@ export const businessReceiptGuardsSql = `
 ${identityRuntimeCoseBindingSql}
 ${governedReceiptGuardsSql}
 ${moduleReceiptGuardSql}
+${runtimeCeilingGuardsSql}
 ${workItemReceiptGuardsSql}
 CREATE OR REPLACE FUNCTION openpc.guard_business_profile_admission()
 RETURNS trigger LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $$
@@ -88,7 +90,7 @@ BEGIN
     (receipt_version=1 AND jsonb_array_length(actual->'21')<>1) OR
     (receipt_version=2 AND jsonb_array_length(actual->'21') NOT BETWEEN 0 AND 1) THEN
   RAISE EXCEPTION 'DATA-6021-RECEIPT-PROFILE-CARDINALITY'; END IF;
- IF NEW.catalog_operation_id IN ('MOD-OP-REGISTER','MOD-OP-INSTALL','MOD-OP-ENABLE','MOD-OP-DISABLE') THEN
+ IF NEW.catalog_operation_id IN ('MOD-OP-REGISTER','MOD-OP-INSTALL','MOD-OP-ENABLE','MOD-OP-DISABLE','MOD-OP-UPGRADE') THEN
   PERFORM openpc.check_module_admission_receipt(NEW);
  ELSIF NEW.catalog_operation_id IN (${governedOperations}) THEN
   PERFORM openpc.check_governed_configuration_receipt(NEW);
@@ -130,6 +132,9 @@ BEGIN
 
  IF NEW.aggregate_type='evidence-hold' THEN
   PERFORM openpc.assert_evidence_hold_receipt(NEW);
+ END IF;
+ IF NEW.aggregate_type='runtime-ceiling' THEN
+  PERFORM openpc.check_runtime_ceiling_receipt(NEW);
  END IF;
  IF NEW.aggregate_type='evidence-deletion' THEN
   PERFORM openpc.assert_evidence_deletion_receipt(NEW);

@@ -26,8 +26,8 @@ const result = z.strictObject({
   expiresAtMs: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
 });
 
-/** Adapter to the shared Rust decoder and intent model. Canonical bytes stay
- * opaque here to preserve the full uint64 range. */
+/** Transport adapter to the shared Rust decoder/intent owner. Canonical C17
+ * bytes remain opaque here, including its full-range uint64 integer fields. */
 export function deploymentIntentCore(
   command: 'PREPARE_DEPLOYMENT_INTENT' | 'READ_DEPLOYMENT_INTENT',
   value: unknown,

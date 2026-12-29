@@ -4,7 +4,7 @@ import {
   recoveryActor,
   recoveryReview,
   type RecoveryMutation,
-} from '../../../../lib/recovery-workflow';
+} from '../../../../lib/workbench-shared/lib/recovery-workflow';
 import { digest, digestSchema, timestampSchema, uuidSchema } from './local-governance-api';
 import {
   openBffPayload,

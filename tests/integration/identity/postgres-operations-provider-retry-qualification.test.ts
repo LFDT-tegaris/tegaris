@@ -1,4 +1,5 @@
 import { generateKeyPairSync } from 'node:crypto';
+import { join } from 'node:path';
 import { readFile, stat } from 'node:fs/promises';
 import { Pool, type PoolClient } from 'pg';
 import { expect, it } from 'vitest';
@@ -48,7 +49,7 @@ import {
   installInitialOperationsEnvironment,
   stageInitialOperationsGeneration,
 } from '../../../scripts/operations/installation-generation-store.mjs';
-import { readPublicOperationsSources } from '../../../scripts/operations/read-public-installation-sources.mjs';
+import { authenticateOperationsSources } from '../../../scripts/operations/installation-source-authentication.mjs';
 import { sha256 } from '../../../services/control-api/src/configuration/digest.js';
 const id = localOperationId;
 const adminUrl = process.env.OPENPC_I02_ADMIN_DATABASE_URL;
@@ -753,12 +754,21 @@ integration(
         "insert into control.privacy_domain(privacy_domain_id,participant_id,domain_name,placement_profile,residency_profile,state) values($1,$2,'Async trust','PARTICIPANT_LOCAL','LOCAL','ACTIVE')",
         [scope.privacyDomainId, scope.participantId],
       );
-      const sourceAuthentication = (
-        await readPublicOperationsSources({
-          sourceProfile: 'PUBLIC_OPERATIONS_SOURCE_V1',
-          profile: 'local',
-        })
-      ).custody;
+      const packageRoot = process.env.OPENPC_C17_PACKAGE_ROOT;
+      const sourceAuthentication = authenticateOperationsSources({
+        receiptBytes: await readFile(
+          join(
+            packageRoot ? join(packageRoot, '..') : 'config/source-authentication',
+            'OPENPC_C17_DELIVERY_RECEIPT.json',
+          ),
+        ),
+        manifestBytes: await readFile(
+          join(packageRoot ?? 'config/source-authentication', 'PACKAGE_MANIFEST.json'),
+        ),
+        schemaBytes: staged.sources.schemaBytes,
+        profileBytes: staged.sources.profileBytes,
+        profile: 'local',
+      }).custody;
       const installationScope = {
         participantId: scope.participantId,
         privacyDomainId: scope.privacyDomainId,

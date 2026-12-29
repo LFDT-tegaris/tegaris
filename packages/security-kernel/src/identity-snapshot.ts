@@ -3,7 +3,9 @@ import { decodeCbor, encodeCbor, MAX_UINT64, type CborValue } from './canonical-
 import {
   encodeIdentityRuntimeActorProjection,
   signIdentityRuntimeProfile,
+  signIdentityRuntimeProfileEs256,
   verifyIdentityRuntimeProfile,
+  verifyIdentityRuntimeProfileEs256,
   type IdentityRuntimeActorProjection,
 } from './identity-runtime.js';
 
@@ -295,6 +297,41 @@ export function signIdentityRuntimeAuthorityProfileCoseSign1Ed25519(
   return {
     payload,
     coseSign1: signIdentityRuntimeProfile(3010, privateKey, publicKey, payload),
+    semanticDigest: identitySemanticDigest(3010, payload),
+  };
+}
+
+export function signIdentityRuntimeSnapshotManifestCoseSign1Es256(
+  privateKey: Buffer,
+  publicKey: Buffer,
+  payload: Buffer,
+): Buffer {
+  manifestPayload(payload);
+  return signIdentityRuntimeProfileEs256(3004, privateKey, publicKey, payload);
+}
+
+export function verifyIdentityRuntimeSnapshotManifestCoseSign1Es256(
+  publicKey: Buffer,
+  payload: Buffer,
+  cose: Buffer,
+): boolean {
+  try {
+    manifestPayload(payload);
+    return verifyIdentityRuntimeProfileEs256(3004, publicKey, payload, cose);
+  } catch {
+    return false;
+  }
+}
+
+export function signIdentityRuntimeAuthorityProfileCoseSign1Es256(
+  privateKey: Buffer,
+  publicKey: Buffer,
+  input: IdentityRuntimeAuthorityProfile,
+): { payload: Buffer; coseSign1: Buffer; semanticDigest: Buffer } {
+  const payload = encodeIdentityRuntimeAuthorityProfile(input);
+  return {
+    payload,
+    coseSign1: signIdentityRuntimeProfileEs256(3010, privateKey, publicKey, payload),
     semanticDigest: identitySemanticDigest(3010, payload),
   };
 }

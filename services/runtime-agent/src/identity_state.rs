@@ -13,13 +13,16 @@ use openpc_pds::{
     ValidatedInvocationAuthorization, VerifiedActorProjection, VerifiedIdentitySnapshot,
 };
 use pc_policy_core::{
-    identity_context::RuntimeTargetProfileBinding, identity_permissions::WorkloadPermissions,
-    invocation_capability::InvocationCapability,
+    identity_permissions::WorkloadPermissions, invocation_capability::InvocationCapability,
 };
 use pc_runtime_types::{Digest, RuntimeError, RuntimeResult};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod cigl;
+mod human;
+mod ptv;
+pub(crate) use human::HumanAuthorityQuery;
+pub use human::{HumanWalletAuthentication, InstalledHuman};
 
 use pc_policy_core::identity_context::tuple_digest;
 pub use pc_policy_core::identity_context::{RuntimeIdentityContext, workload_actor_key_digest};
@@ -30,24 +33,26 @@ struct Workload {
     permissions: WorkloadPermissions,
     credentials: WorkloadCredentials,
     wallets: WalletAssociations,
-    target_profile: Option<RuntimeTargetProfileBinding>,
 }
 pub struct InstalledWorkloadIdentities {
     context: RuntimeIdentityContext,
     profile_digest: [u8; 32],
     snapshot: VerifiedIdentitySnapshot,
     workloads: BTreeMap<String, Workload>,
+    humans: BTreeMap<String, InstalledHuman>,
 }
-pub struct WorkloadAuthorization {
+pub struct RuntimeAuthorization {
     pub(crate) participant_epoch: Option<u64>,
     pub authorization: ValidatedInvocationAuthorization,
-    pub identity: IdentityAssertionBindings,
+    pub identity: openpc_pds::ActorIdentityBindings,
     pub valid_until_ns: u64,
     wallet: Option<WalletAssociation>,
     authorized_at_ns: u64,
     groups: BTreeSet<String>,
 }
-impl WorkloadAuthorization {
+/// Source compatibility for existing workload-only consumers.
+pub type WorkloadAuthorization = RuntimeAuthorization;
+impl RuntimeAuthorization {
     /// Epoch from the authenticated complete Participant snapshot. Adapter
     /// contexts bind this authority; absent legacy epochs fail closed.
     pub fn participant_authority_epoch(&self) -> RuntimeResult<u64> {
@@ -106,16 +111,43 @@ impl InstalledWorkloadIdentities {
         context: RuntimeIdentityContext,
         profile: &RuntimeAuthorityProfile,
     ) -> RuntimeResult<Self> {
+        Self::admit_with_profiles(snapshot, artifacts, context, profile, &[])
+    }
+
+    pub(crate) fn admit_with_profiles(
+        snapshot: VerifiedIdentitySnapshot,
+        artifacts: &BTreeMap<Digest, Vec<u8>>,
+        context: RuntimeIdentityContext,
+        profile: &RuntimeAuthorityProfile,
+        profiles: &[RuntimeAuthorityProfile],
+    ) -> RuntimeResult<Self> {
         if context.participant_id.is_empty()
             || context.privacy_domain_id.is_empty()
             || context.target_runtime_id.is_empty()
-            || profile.profile_id() != "pc.identity.r1.workload-mtls"
+            || profile.profile_id() != pc_policy_core::identity_profiles::WORKLOAD_PROFILE_ID
             || profile.profile_version() != 1
         {
             return Err(RuntimeError::InvalidAuthorization);
         }
         let mut workloads = BTreeMap::new();
+        let mut humans = BTreeMap::new();
         for (actor_index, projection) in snapshot.actors().enumerate() {
+            if projection.actor_kind() == 0 {
+                let human = human::admit(
+                    projection,
+                    artifacts,
+                    &context,
+                    profiles,
+                    snapshot.expires_at_ns(),
+                )?;
+                if humans
+                    .insert(human.identity_subject_id().into(), human)
+                    .is_some()
+                {
+                    return Err(RuntimeError::InvalidInput);
+                }
+                continue;
+            }
             if projection.actor_kind() != 1
                 || *projection.participant_context_digest() != context.participant_context_digest()
             {
@@ -149,15 +181,7 @@ impl InstalledWorkloadIdentities {
             if roles.contains_key("credentials") {
                 role_keys.push("credentials");
             }
-            if roles.contains_key("runtime_target_profile") {
-                role_keys.push("runtime_target_profile");
-            }
             source::keys(roles, &role_keys)?;
-            let target_profile = roles
-                .get("runtime_target_profile")
-                .filter(|value| !value.is_null())
-                .map(|value| RuntimeTargetProfileBinding::from_projection(value, &context))
-                .transpose()?;
             // The vector's participant component is a publication revision, not
             // the control-store authority epoch. Preserve the actual signed root.
             let participant_epoch = roles
@@ -237,7 +261,6 @@ impl InstalledWorkloadIdentities {
                         permissions,
                         credentials,
                         wallets,
-                        target_profile,
                     },
                 )
                 .is_some()
@@ -250,7 +273,27 @@ impl InstalledWorkloadIdentities {
             profile_digest: *profile.profile_semantic_digest(),
             snapshot,
             workloads,
+            humans,
         })
+    }
+
+    pub(crate) fn explorer_humans(
+        &self,
+        now_ns: u64,
+    ) -> RuntimeResult<impl Iterator<Item = &InstalledHuman>> {
+        if now_ns >= self.snapshot.expires_at_ns() {
+            return Err(RuntimeError::ExpiredAuthorization);
+        }
+        Ok(self.humans.values())
+    }
+
+    pub fn human(&self, identity_subject: &str, now_ns: u64) -> RuntimeResult<&InstalledHuman> {
+        if now_ns >= self.snapshot.expires_at_ns() {
+            return Err(RuntimeError::ExpiredAuthorization);
+        }
+        self.humans
+            .get(identity_subject)
+            .ok_or(RuntimeError::InvalidAuthorization)
     }
 
     pub fn authorize(
@@ -282,26 +325,14 @@ impl InstalledWorkloadIdentities {
         request: &RuntimeInvocationAuthorityRequest<'_>,
         now_ns: u64,
     ) -> RuntimeResult<WorkloadAuthorization> {
-        let profile = self
-            .workload_for_peer(peer, now_ns)?
-            .target_profile
-            .as_ref();
-        self.authorize_permission(peer, now_ns, |p| match profile {
-            Some(profile) => p.permits_runtime_for_profile(
+        self.authorize_permission(peer, now_ns, |p| {
+            p.permits_runtime(
                 &self.context.privacy_domain_id,
                 request.capability,
                 request.resource_id,
                 request.risk_class,
                 now_ns,
-                profile,
-            ),
-            None => p.permits_runtime(
-                &self.context.privacy_domain_id,
-                request.capability,
-                request.resource_id,
-                request.risk_class,
-                now_ns,
-            ),
+            )
         })
     }
 
@@ -317,21 +348,6 @@ impl InstalledWorkloadIdentities {
         self.workload_for_peer(peer, now_ns)?
             .wallets
             .for_transaction(transaction)
-    }
-
-    /// A supplied call sender must belong to the currently authenticated
-    /// workload. Matching a wallet is a constraint, never a capability grant.
-    pub(crate) fn validate_call_sender(
-        &self,
-        peer: &WorkloadPeer,
-        chain_id: u64,
-        sender: &[u8; 20],
-        now_ns: u64,
-    ) -> RuntimeResult<()> {
-        self.workload_for_peer(peer, now_ns)?
-            .wallets
-            .for_account(chain_id, sender)?;
-        Ok(())
     }
 
     /// Submission requires both the exact recovered wallet association and an
@@ -367,6 +383,7 @@ impl InstalledWorkloadIdentities {
         Ok(WorkloadAuthorization {
             participant_epoch: actor.participant_epoch,
             authorization: ValidatedInvocationAuthorization::try_new(InvocationAuthorization {
+                actor_subject: None,
                 participant_id: self.context.participant_id.clone(),
                 privacy_domain_id: self.context.privacy_domain_id.clone(),
                 workload_id: peer.workload_id().into(),
@@ -375,7 +392,9 @@ impl InstalledWorkloadIdentities {
                 approval: None,
                 webauthn: None,
             })?,
-            identity: self.identity_for_peer(peer, now_ns)?.0,
+            identity: openpc_pds::ActorIdentityBindings::Workload(
+                self.identity_for_peer(peer, now_ns)?.0,
+            ),
             valid_until_ns,
             wallet: None,
             authorized_at_ns: now_ns,

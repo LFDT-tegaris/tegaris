@@ -1,4 +1,12 @@
 import { currentPlatformEnvelopeSql } from './current-platform-envelope.js';
+import {
+  initialPlatformSuperAdminSelectionSql,
+  initialPlatformSuperAdminTargetSql,
+} from './initial-platform-super-admin-sql.js';
+import {
+  initialParticipantSuperAdminSelectionSql,
+  initialParticipantSuperAdminTargetSql,
+} from './initial-participant-super-admin-sql.js';
 
 type PolicyAuthoritySqlParameters = readonly [
   string,
@@ -16,17 +24,39 @@ type PolicyAuthoritySqlParameters = readonly [
 
 /** Only owning query builders supply SQL expressions. Caller values remain
  * PostgreSQL parameters; no request field is substituted as SQL. */
-export function bindPolicyAuthoritySelectionSql(parameters: PolicyAuthoritySqlParameters): string {
-  return policyAuthoritySelectionSql.replace(
-    /\$(\d+)/gu,
-    (_, index: string) => parameters[Number(index) - 1]!,
-  );
+export function bindPolicyAuthoritySelectionSql(
+  parameters: PolicyAuthoritySqlParameters,
+  registeredParticipantRead = false,
+): string {
+  return (
+    registeredParticipantRead ? participantPolicyAuthoritySelectionSql : policyAuthoritySelectionSql
+  ).replace(/\$(\d+)/gu, (_, index: string) => parameters[Number(index) - 1]!);
 }
 
 /** Shared live authority selector. Parameters are server-owned, never caller SQL.
  * The lateral envelope lookup evaluates its existing guards only after the
  * assignment selects that exact envelope. OFFSET 0 preserves this boundary. */
-export const policyAuthoritySelectionSql = `with recursive authority_chain as (
+function buildPolicyAuthoritySelectionSql(
+  allowInitialPlatformClass: boolean,
+  allowInitialParticipantClass = false,
+): string {
+  const platformClass = allowInitialPlatformClass ? initialPlatformSuperAdminSelectionSql : 'false';
+  const participantClass = allowInitialParticipantClass
+    ? initialParticipantSuperAdminSelectionSql
+    : 'false';
+  const participantTarget = allowInitialParticipantClass
+    ? initialParticipantSuperAdminTargetSql('$4')
+    : 'false';
+  const participantBusinessTarget = allowInitialParticipantClass
+    ? initialParticipantSuperAdminTargetSql('$11')
+    : 'false';
+  const platformTarget = allowInitialPlatformClass
+    ? initialPlatformSuperAdminTargetSql('$4')
+    : 'false';
+  const platformBusinessTarget = allowInitialPlatformClass
+    ? initialPlatformSuperAdminTargetSql('$11')
+    : 'false';
+  return `with recursive authority_chain as (
            select assignment.assignment_id,null::uuid current_delegation_id,
                   assignment.principal_id terminal_principal_id,
                   assignment.delegation_epoch current_delegation_epoch,
@@ -38,15 +68,17 @@ export const policyAuthoritySelectionSql = `with recursive authority_chain as (
               -- Zero-depth foreign roots can never reach the final caller predicate.
               and (assignment.principal_id=$5 or assignment.onward_delegation_depth>0)
               and assignment.valid_during @> clock_timestamp()
-              and $3=any(assignment.action_intent_ids)
-              and openpc.assignment_role_permits(assignment.participant_id,assignment.role_id,$3)
+              and ($3=any(assignment.action_intent_ids) or ${platformClass} or ${participantClass})
+              and (openpc.assignment_role_permits(assignment.participant_id,assignment.role_id,$3) or ${participantClass})
               and openpc.assignment_group_permits(assignment.participant_id,assignment.authority_group_id,assignment.principal_id,assignment.valid_during)
               and $2::text=any(assignment.privacy_domain_ids)
-              and openpc.administration_resource_permits(assignment.resource_ids,$4,$3,$1,$5,$6,assignment.authority_envelope_id)
+              and (openpc.administration_resource_permits(assignment.resource_ids,$4,$3,$1,$5,$6,assignment.authority_envelope_id)
+                or ${platformTarget} or ${participantTarget})
               and ($10::text is null or (assignment.maker_checker_required
-                and $10=any(assignment.action_intent_ids)
-                and openpc.assignment_role_permits(assignment.participant_id,assignment.role_id,$10)
-                and ($11=any(assignment.resource_ids) or '*'=any(assignment.resource_ids))))
+                and ($10=any(assignment.action_intent_ids) or ${platformClass} or ${participantClass})
+                and (openpc.assignment_role_permits(assignment.participant_id,assignment.role_id,$10) or ${participantClass})
+                and (openpc.administration_resource_permits(assignment.resource_ids,$11,$10,$1,$5,$6,assignment.authority_envelope_id)
+                  or ${platformBusinessTarget} or ${participantBusinessTarget})))
            union all
            select chain.assignment_id,delegation.delegation_id,
                   delegation.delegate_principal_id,delegation.delegation_epoch,
@@ -95,14 +127,16 @@ export const policyAuthoritySelectionSql = `with recursive authority_chain as (
             and envelope.state='ACTIVE' and ${currentPlatformEnvelopeSql('envelope', false, true)}
             and envelope.valid_from<=clock_timestamp()
             and (envelope.valid_until is null or envelope.valid_until>clock_timestamp())
-            and $3=any(envelope.action_intent_ids)
+            and ($3=any(envelope.action_intent_ids) or ${platformClass} or ${participantClass})
             and $2::text=any(envelope.privacy_domain_ids)
-            and openpc.administration_resource_permits(envelope.resource_ids,$4,$3,$1,$5,$6,envelope.authority_envelope_id)
+            and (openpc.administration_resource_permits(envelope.resource_ids,$4,$3,$1,$5,$6,envelope.authority_envelope_id)
+              or ${platformTarget} or ${participantTarget})
             and ($10::text is null or (envelope.maker_checker_required
               and (envelope.principal_id=$5 or (envelope.representation='TYPED_V1' and envelope.principal_id is null))
               and assignment.principal_id=$5
-              and $10=any(envelope.action_intent_ids)
-              and ($11=any(envelope.resource_ids) or '*'=any(envelope.resource_ids))))
+              and ($10=any(envelope.action_intent_ids) or ${platformClass} or ${participantClass})
+              and (openpc.administration_resource_permits(envelope.resource_ids,$11,$10,$1,$5,$6,envelope.authority_envelope_id)
+                or ${platformBusinessTarget} or ${participantBusinessTarget})))
            offset 0) envelope on true
            join control.participant participant on participant.participant_id=$1
             and participant.state='ACTIVE'
@@ -125,4 +159,15 @@ export const policyAuthoritySelectionSql = `with recursive authority_chain as (
             and (not $7 or case when session.step_up_mfa_challenge_id is null
               then session.step_up_verified_at>=clock_timestamp()-interval '5 minutes'
               else openpc.session_step_up_valid_until(session.participant_id,session.session_id,session.principal_id)>clock_timestamp()
-              end)`;
+              end)
+          order by assignment.assignment_id,envelope.authority_envelope_id`;
+}
+
+/** Ordinary consumers never select class authority from a caller-supplied flag. */
+export const policyAuthoritySelectionSql = buildPolicyAuthoritySelectionSql(false);
+
+/** Only Identity uses this after resolving the exact Platform operation scope. */
+export const platformPolicyAuthoritySelectionSql = buildPolicyAuthoritySelectionSql(true);
+
+/** Identity alone uses this after resolving a registered Participant operation. */
+export const participantPolicyAuthoritySelectionSql = buildPolicyAuthoritySelectionSql(false, true);

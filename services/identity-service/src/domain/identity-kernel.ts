@@ -1,3 +1,21 @@
+import { readSessionStepUpExpiry } from '../db/session-reads.js';
+import {
+  retireStepUpChallenges,
+  insertStepUpChallenge,
+  retireUnusedStepUpAssertion,
+} from '../db/step-up-challenge-writes.js';
+import {
+  configuredDurationMs,
+  runtimeTestTtlPolicy,
+} from '../../../../packages/security-kernel/src/test-ttl-policy.js';
+import { insertSession } from '../db/session-writes.js';
+import type { SessionRow } from '../db/session-row.js';
+import { canSelectParticipantContext } from './participant-context-eligibility.js';
+import {
+  invitationCatalogueCandidates,
+  type InvitationCatalogueQuery,
+} from './invitation-catalogue.js';
+import { createInitialSelfEnrollmentEvidence } from './initial-webauthn-provenance.js';
 import { localQaDurationMultiplier } from '../../../../packages/security-kernel/src/local-qa-duration-profile.js';
 import {
   prepareDiscoveryCertificateIssuance,
@@ -41,6 +59,8 @@ import {
   type BootstrapSessionScope,
 } from './bootstrap-acceptance.js';
 import type { WebAuthnRegistrationAdapter } from './webauthn-registration.js';
+import { findOidcLoginBindings, oidcLoginIdentityDigest } from './oidc-login-contexts.js';
+import { eligibleOidcLoginContext } from './oidc-login-eligibility.js';
 import {
   appendAuthenticationOccurrence,
   appendWorkloadAuthenticationOccurrence,
@@ -67,6 +87,7 @@ import {
   readWorkloadCertificate,
   resolveWorkloadProposal,
   readWorkloadProposal,
+  readWorkloadProposalSummary,
 } from './workload-lifecycle-readback.js';
 import {
   createWalletBinding,
@@ -122,7 +143,11 @@ import {
 } from './human-identity.js';
 
 import { identityGovernanceOperations } from '../contracts/principal-operations.js';
-import { resolveInvitationProposal, readInvitationProposal } from './invitation-proposals.js';
+import {
+  resolveInvitationProposal,
+  readInvitationProposal,
+  readInvitationProposalSummary,
+} from './invitation-proposals.js';
 import {
   invitationAction,
   invitationOperationIds,
@@ -130,9 +155,17 @@ import {
 } from '../contracts/invitation-operations.js';
 import {
   readParticipantInvitation,
+  readParticipantInvitationSummary,
   mutateParticipantInvitation,
 } from './participant-invitations.js';
 import { captureInvitationAuthority } from './invitation-authority.js';
+import {
+  onboardingActions,
+  onboardingErrors,
+} from '../../../../packages/security-kernel/src/onboarding-identifiers.js';
+import { assertRoleGrantBounds } from './role-grant-bounds.js';
+import { verifyCurrentInitialParticipantAuthority } from './initial-participant-authority-verifier.js';
+import { readInvitationRoleSnapshot } from './participant-role-snapshot.js';
 import {
   beginInvitationProof,
   invitationProofContext,
@@ -151,7 +184,11 @@ import {
   resolveDirectoryMember,
   readDirectoryMember,
 } from './directory-connectors.js';
-import { resolveDirectoryProposal, readDirectoryProposal } from './directory-proposals.js';
+import {
+  resolveDirectoryProposal,
+  readDirectoryProposal,
+  readDirectoryProposalSummary,
+} from './directory-proposals.js';
 import {
   directoryReconciliationContext,
   directoryReconciliationFence,
@@ -168,24 +205,15 @@ export { IdentityKernelError } from './identity-errors.js';
 import {
   activatePrincipal,
   readPrincipal,
+  readPrincipalSummary,
   readPrincipalProposal,
+  readPrincipalProposalSummary,
   resolvePrincipalProposal,
   type PrincipalRecord,
   type PrincipalReadback,
 } from './principal-lifecycle.js';
 export type { PrincipalRecord } from './principal-lifecycle.js';
 import { canonicalAuthorizationDigestBytes } from '../contracts/authorization.js';
-import {
-  createGovernedInitialEnrollmentAssertion,
-  selectGovernedInitialEnrollmentAccount,
-  type GovernedInitialEnrollmentProfile,
-  type GovernedInitialEnrollmentEvidence,
-} from './governed-initial-enrollment.js';
-import {
-  readGovernedInitialEnrollmentResult,
-  saveGovernedInitialEnrollmentResult,
-} from '../db/governed-initial-enrollment-result.js';
-import { readGovernedInitialEnrollmentSource } from '../db/governed-initial-enrollment-source.js';
 import { runScopedTransaction, ScopedTransactionSecurityError } from '../db/scoped-transaction.js';
 import { approvalAuthorityDependencies } from '../db/approval-authority-fence.js';
 import {
@@ -200,6 +228,14 @@ import { principalInvalidationFence } from '../db/principal-invalidation-fence.j
 import { saveHardwareAuthenticator } from '../db/hardware-authenticator-store.js';
 import type { HardwareAttestation } from './hardware-attestation.js';
 import { membershipRemovalFence, removeMembership } from './membership-removal.js';
+import {
+  isProtectedAdministrator,
+  isProtectedAdministratorRole,
+} from './protected-administrators.js';
+import { selectSessionEntryAuthority } from './session-entry-authority.js';
+import { hasParticipantWorkbenchAccess } from './participant-workbench-access.js';
+import { assertInitialAdministratorEnrollment } from './initial-administrator-enrollment.js';
+import { localParticipantSessionPolicy } from './participant-session-policy.js';
 import { readRecovery } from './recovery-readback.js';
 import {
   currentRecoveryEpochs,
@@ -290,6 +326,7 @@ export interface SessionSnapshot {
   readonly idleExpiresAt: Date;
   readonly absoluteExpiresAt: Date;
   readonly stepUpVerifiedAt?: Date;
+  readonly stepUpValidUntil?: Date;
 }
 
 export interface StepUpProof {
@@ -303,7 +340,7 @@ export interface StepUpProof {
 }
 
 export interface StepUpChallenge {
-  readonly durationProfile?: 'LOCAL_QA_10X';
+  readonly durationProfile?: 'LOCAL_QA_10X' | 'LOCAL_TEST';
   readonly expiresAt?: string;
   readonly challenge: string;
   readonly credentialIds: readonly string[];
@@ -348,10 +385,61 @@ export interface IdentityRuntimeAssertionVerifier {
     evidenceCbor: Buffer,
     coseSign1: Buffer,
   ): Promise<{ readonly signerKeyDigest: Buffer } | undefined>;
+  verifyInitialParticipantAuthority?(payload: Buffer, signature: Buffer): Promise<boolean>;
+  verifyParticipantAdministrationRoot?(
+    value: import('./participant-administration-root.js').ParticipantAdministrationRoot,
+    signature: Buffer,
+  ): Promise<boolean>;
+  verifyParticipantRoleGrant?(
+    value: import('./participant-role-grant.js').ParticipantRoleGrant,
+    signature: Buffer,
+  ): Promise<boolean>;
+  verifyParticipantInvitationRoleGrantV2?(
+    value: import('./participant-invitation-role-grant-v2.js').ParticipantInvitationRoleGrantV2,
+    signature: Buffer,
+  ): Promise<boolean>;
+  verifyParticipantRoleAssignmentAuthority?(
+    value: import('./participant-role-assignment-authority.js').ParticipantRoleAssignmentAuthority,
+    signature: Buffer,
+  ): Promise<boolean>;
+  verifyParticipantRoleAssignmentAuthorityV2?(
+    value: import('./participant-role-assignment-authority-v2.js').ParticipantRoleAssignmentAuthorityV2,
+    signature: Buffer,
+  ): Promise<boolean>;
 }
 
 export interface IdentityRuntimeEvidenceSigner extends IdentityRuntimeAssertionVerifier {
   signCanonicalAssertion(evidenceCbor: Buffer): Promise<{
+    readonly coseSign1: Buffer;
+    readonly evidenceCbor: Buffer;
+    readonly evidenceDigest: Buffer;
+    readonly signerKeyDigest: Buffer;
+  }>;
+  signInitialParticipantAuthority?(payload: Buffer): Promise<{
+    readonly coseSign1: Buffer;
+    readonly evidenceCbor: Buffer;
+    readonly evidenceDigest: Buffer;
+    readonly signerKeyDigest: Buffer;
+  }>;
+  signParticipantAdministrationRoot?(
+    value: import('./participant-administration-root.js').ParticipantAdministrationRoot,
+  ): Promise<{
+    readonly coseSign1: Buffer;
+    readonly evidenceCbor: Buffer;
+    readonly evidenceDigest: Buffer;
+    readonly signerKeyDigest: Buffer;
+  }>;
+  signParticipantRoleGrant?(
+    value: import('./participant-role-grant.js').ParticipantRoleGrant,
+  ): Promise<{
+    readonly coseSign1: Buffer;
+    readonly evidenceCbor: Buffer;
+    readonly evidenceDigest: Buffer;
+    readonly signerKeyDigest: Buffer;
+  }>;
+  signParticipantInvitationRoleGrantV2?(
+    value: import('./participant-invitation-role-grant-v2.js').ParticipantInvitationRoleGrantV2,
+  ): Promise<{
     readonly coseSign1: Buffer;
     readonly evidenceCbor: Buffer;
     readonly evidenceDigest: Buffer;
@@ -464,34 +552,6 @@ export interface RecoveryRequest {
   readonly actionIntentId: string;
 }
 
-interface SessionRow {
-  duration_profile?: 'C17' | 'LOCAL_QA' | 'LOCAL_QA_10X';
-  idle_timeout_ms?: number | string;
-  absolute_timeout_ms?: number | string;
-  session_id: string;
-  participant_id: string;
-  principal_id: string;
-  context_mode: SessionSnapshot['contextMode'];
-  privacy_domain_id: string | null;
-  context_epoch: string;
-  state: SessionSnapshot['state'];
-  opaque_token_digest: Buffer;
-  authority_epoch: string;
-  participant_epoch: string;
-  delegation_epoch: string;
-  session_epoch: string;
-  refresh_family_id: string;
-  refresh_used: boolean;
-  row_version: string;
-  csrf_secret: Buffer;
-  issued_at: Date;
-  last_seen_at: Date;
-  idle_expires_at: Date;
-  absolute_expires_at: Date;
-  step_up_verified_at: Date | null;
-  step_up_mfa_challenge_id?: string | null;
-}
-
 interface SessionMutationReplayRow {
   action_intent_digest: Buffer;
   created_at: Date;
@@ -545,7 +605,7 @@ export interface SessionMutationContext {
 
 export interface SessionMutationContextInput {
   readonly sessionToken: string;
-  readonly privacyDomainId?: string;
+  readonly privacyDomainId: string;
   readonly actionIntentId: 'ACT-IDENTITY_CREATE_SESSION-V1' | 'ACT-IDENTITY_DELETE_SESSION-V1';
   readonly catalogOperationId: 'ID-OP-SESSION-REFRESH' | 'ID-OP-SESSION-REVOKE';
   readonly idempotencyKey: string;
@@ -646,7 +706,10 @@ function nextEpoch(epoch: string): string {
   return (BigInt(epoch) + 1n).toString();
 }
 
-function parseSessionToken(token: string): { participantId: string; sessionId: string } {
+function parseSessionToken(token: string): {
+  participantId: string;
+  sessionId: string;
+} {
   const [participantId, sessionId, extra] = token.split('.');
   if (
     participantId === undefined ||
@@ -690,7 +753,8 @@ type MutationOperation<T> = (
 ) => Promise<T>;
 
 export interface SessionTimeouts {
-  readonly durationProfile?: 'C17' | 'LOCAL_QA' | 'LOCAL_QA_10X';
+  readonly durationProfile?: 'C17' | 'LOCAL_QA' | 'LOCAL_QA_10X' | 'LOCAL_TEST';
+  readonly durationPolicyDigest?: string;
   readonly idleMs: number;
   readonly absoluteMs: number;
 }
@@ -716,27 +780,75 @@ export class PostgresIdentityRepository {
     private readonly platformRecoveryLocalQaEnabled = false,
     private readonly platformRecoveryLifetimes: RecoveryLifetimeSettings = defaultRecoveryLifetimes,
     private readonly discoveryIssuancePolicy: DiscoveryCertificateIssuancePolicy = defaultDiscoveryCertificateIssuancePolicy,
-    private readonly governedInitialEnrollmentProfile?: GovernedInitialEnrollmentProfile,
   ) {}
 
-  private selectGovernedEnrollmentAccount(
-    participantId: string,
-    principalId: string,
-    origin: string,
-  ) {
-    const profile = this.governedInitialEnrollmentProfile;
-    if (!profile || !profile.accounts.some((account) => account.principalId === principalId))
-      return undefined;
-    const account = selectGovernedInitialEnrollmentAccount({
-      profile,
-      localQaEnabled: this.platformRecoveryLocalQaEnabled,
-      participantId,
-      principalId,
-      origin,
-      now: this.clock.now(),
-    });
-    if (!account) throw new IdentityKernelError('PC-IDENTITY-1002');
-    return account;
+  async verifyInitialParticipantAuthority(payload: Buffer, signature: Buffer): Promise<boolean> {
+    return (
+      (await this.identityRuntimeVerifier?.verifyInitialParticipantAuthority?.(
+        payload,
+        signature,
+      )) === true
+    );
+  }
+
+  async verifyParticipantAdministrationRoot(
+    value: import('./participant-administration-root.js').ParticipantAdministrationRoot,
+    signature: Buffer,
+  ): Promise<boolean> {
+    return (
+      (await this.identityRuntimeVerifier?.verifyParticipantAdministrationRoot?.(
+        value,
+        signature,
+      )) === true
+    );
+  }
+
+  async verifyParticipantRoleGrant(
+    value: import('./participant-role-grant.js').ParticipantRoleGrant,
+    signature: Buffer,
+  ): Promise<boolean> {
+    return (
+      (await this.identityRuntimeVerifier?.verifyParticipantRoleGrant?.(value, signature)) === true
+    );
+  }
+  async verifyParticipantInvitationRoleGrantV2(
+    value: import('./participant-invitation-role-grant-v2.js').ParticipantInvitationRoleGrantV2,
+    signature: Buffer,
+  ): Promise<boolean> {
+    return (
+      (await this.identityRuntimeVerifier?.verifyParticipantInvitationRoleGrantV2?.(
+        value,
+        signature,
+      )) === true
+    );
+  }
+  async verifyParticipantRoleAssignmentAuthority(
+    value: import('./participant-role-assignment-authority.js').ParticipantRoleAssignmentAuthority,
+    signature: Buffer,
+  ): Promise<boolean> {
+    return (
+      (await this.identityRuntimeVerifier?.verifyParticipantRoleAssignmentAuthority?.(
+        value,
+        signature,
+      )) === true
+    );
+  }
+  async verifyParticipantRoleAssignmentAuthorityV2(
+    value: import('./participant-role-assignment-authority-v2.js').ParticipantRoleAssignmentAuthorityV2,
+    signature: Buffer,
+  ): Promise<boolean> {
+    return (
+      (await this.identityRuntimeVerifier?.verifyParticipantRoleAssignmentAuthorityV2?.(
+        value,
+        signature,
+      )) === true
+    );
+  }
+  async verifyCanonicalAssertion(payload: Buffer, signature: Buffer): Promise<boolean> {
+    return (
+      (await this.identityRuntimeVerifier?.verifyCanonicalAssertion(payload, signature)) !==
+      undefined
+    );
   }
 
   async platformRecoveryCommand(
@@ -1046,6 +1158,25 @@ export class PostgresIdentityRepository {
     );
   }
 
+  async directoryProposalSummary(
+    actor: AuthenticatedIdentityActor,
+    resourceId: string,
+    authority: BoundAuthority,
+    digest: string,
+    approvalRequestId: string,
+  ) {
+    return this.identityScopedRead(actor, resourceId, authority, (client) =>
+      readDirectoryProposalSummary(
+        client,
+        actor.participantId,
+        authority.privacyDomainId,
+        resourceId,
+        digest,
+        approvalRequestId,
+      ),
+    );
+  }
+
   async mutateDirectoryConnector(
     actor: AuthenticatedIdentityActor,
     candidate: DirectoryConnectorCandidate,
@@ -1110,6 +1241,65 @@ export class PostgresIdentityRepository {
       ),
     );
   }
+  async invitationSummary(
+    actor: AuthenticatedIdentityActor,
+    invitationId: string,
+    authority: BoundAuthority,
+  ) {
+    return this.identityScopedRead(actor, invitationId, authority, (client) =>
+      readParticipantInvitationSummary(
+        client,
+        actor.participantId,
+        authority.privacyDomainId,
+        invitationId,
+      ),
+    );
+  }
+
+  async invitationSummaries(
+    actor: AuthenticatedIdentityActor,
+    selected: readonly { resourceId: string; authority: BoundAuthority }[],
+  ) {
+    return this.identityScopedBatchRead(actor, selected, (client, resourceId, privacyDomainId) =>
+      readParticipantInvitationSummary(client, actor.participantId, privacyDomainId, resourceId),
+    );
+  }
+
+  async invitationProposalSummary(
+    actor: AuthenticatedIdentityActor,
+    invitationId: string,
+    authority: BoundAuthority,
+    digest: string,
+    approvalRequestId: string,
+  ) {
+    return this.identityScopedRead(actor, invitationId, authority, (client) =>
+      readInvitationProposalSummary(
+        client,
+        actor.participantId,
+        authority.privacyDomainId,
+        invitationId,
+        digest,
+        approvalRequestId,
+      ),
+    );
+  }
+
+  async invitationRoleSnapshot(
+    actor: AuthenticatedIdentityActor,
+    roleId: string,
+    authority: BoundAuthority,
+  ) {
+    return this.identityScopedRead(actor, roleId, authority, async (client) => {
+      if (await isProtectedAdministratorRole(client, actor.participantId, roleId))
+        throw new IdentityKernelError(onboardingErrors.unavailableAuthority);
+      return readInvitationRoleSnapshot(
+        client,
+        actor.participantId,
+        authority.privacyDomainId,
+        roleId,
+      );
+    });
+  }
 
   async mutateInvitation(
     actor: AuthenticatedIdentityActor,
@@ -1117,10 +1307,7 @@ export class PostgresIdentityRepository {
     roleAuthority?: BoundAuthority,
   ) {
     const change = candidate.change;
-    if (
-      change.mutation !== 'REVOKE' &&
-      (!roleAuthority || roleAuthority.principalId !== actor.principalId)
-    )
+    if (roleAuthority && roleAuthority.principalId !== actor.principalId)
       throw new IdentityKernelError('PC-IDENTITY-1005');
     return this.mutationTx(
       actor,
@@ -1143,12 +1330,32 @@ export class PostgresIdentityRepository {
                 )
               ).roleIntent.roleId;
         if (
+          change.mutation !== 'REVOKE' &&
+          roleId &&
+          (await isProtectedAdministratorRole(client, actor.participantId, roleId))
+        )
+          throw new IdentityKernelError(onboardingErrors.unavailableAuthority);
+        if (
           roleAuthority &&
           (roleAuthority.resourceId !== roleId ||
             roleAuthority.privacyDomainId !== privacyDomainId ||
             roleAuthority.sessionId !== parseSessionToken(actor.sessionToken).sessionId)
         )
           throw new IdentityKernelError('PC-IDENTITY-1005');
+        let roleGrantAuthorities: readonly BoundAuthority[] | undefined;
+        if (change.mutation !== 'REVOKE' && roleId) {
+          if (!candidate.roleSnapshot || !roleAuthority)
+            throw new IdentityKernelError('PC-IDENTITY-1005');
+          roleGrantAuthorities = await assertRoleGrantBounds(
+            client,
+            actor.participantId,
+            issuanceContext.makerAuthority,
+            candidate.roleSnapshot,
+            this,
+          );
+        } else if (change.mutation !== 'REVOKE' && (candidate.roleSnapshot || roleAuthority)) {
+          throw new IdentityKernelError('PC-IDENTITY-1005');
+        }
         return mutateParticipantInvitation(
           client,
           actor.participantId,
@@ -1158,13 +1365,21 @@ export class PostgresIdentityRepository {
           operationId,
           change.mutation === 'REVOKE'
             ? undefined
-            : await captureInvitationAuthority(client, actor.participantId, {
-                ...issuanceContext,
-                roleAuthority: roleAuthority!,
-                approvalRequestId: actor.mutationAuthorization!.approvalRequestId!,
-                candidateDigest: actor.mutationAuthorization!.candidateDigest,
-                operationId,
-              }),
+            : await captureInvitationAuthority(
+                client,
+                actor.participantId,
+                {
+                  ...issuanceContext,
+                  roleAuthority,
+                  ...(candidate.roleSnapshot?.permissionOperationIds && roleGrantAuthorities
+                    ? { roleGrantAuthorities }
+                    : {}),
+                  approvalRequestId: actor.mutationAuthorization!.approvalRequestId!,
+                  candidateDigest: actor.mutationAuthorization!.candidateDigest,
+                  operationId,
+                },
+                this,
+              ),
         );
       },
       async () => ({
@@ -1177,6 +1392,7 @@ export class PostgresIdentityRepository {
   async beginOidc(
     configuration: OidcClientConfiguration,
     selectedParticipantId?: string,
+    expectedIdentityDigest?: string,
   ): Promise<OidcAuthorizationStart> {
     return this.systemTx('ACT-IDENTITY_CREATE_OIDC_AUTHORIZATION-V1', (client) =>
       persistOidcAuthorization(
@@ -1185,19 +1401,23 @@ export class PostgresIdentityRepository {
         this.clock.now(),
         'SESSION',
         selectedParticipantId,
+        expectedIdentityDigest,
       ),
     );
   }
 
   beginInvitationProof(
-    scope: InvitationScope & { readonly tokenVersion: string; readonly token: string },
+    scope: InvitationScope & {
+      readonly tokenVersion: string;
+      readonly token: string;
+    },
     configuration: OidcClientConfiguration,
   ) {
     return this.scopedPrivacyTx(
       scope.participantId,
       scope.privacyDomainId,
       'ACT-PARTICIPANT_CREATE_MEMBER-V1',
-      (client) => beginInvitationProof(client, scope, configuration, this.clock.now()),
+      (client) => beginInvitationProof(client, scope, configuration, this.clock.now(), this),
     );
   }
 
@@ -1210,7 +1430,7 @@ export class PostgresIdentityRepository {
       request.participantId,
       request.privacyDomainId,
       'ACT-PARTICIPANT_CREATE_MEMBER-V1',
-      (client) => invitationProofContext(client, request, custody, configuration),
+      (client) => invitationProofContext(client, request, custody, configuration, this),
     );
   }
 
@@ -1234,6 +1454,7 @@ export class PostgresIdentityRepository {
           custody,
           identity,
           signer as IdentityRuntimeEvidenceSigner,
+          this,
         );
         if (completed.signed)
           await this.appendDirectSignedOutbox(
@@ -1285,34 +1506,31 @@ export class PostgresIdentityRepository {
       const familyId = uuidV7();
       const absoluteExpiresAt = new Date(now.getTime() + this.sessionTimeouts.absoluteMs);
       const idleExpiresAt = new Date(now.getTime() + this.sessionTimeouts.idleMs);
-      const inserted = await client.query<SessionRow>(
-        `insert into control.session
-         (session_id,participant_id,principal_id,context_mode,privacy_domain_id,
-          opaque_token_digest,state,authority_epoch,participant_epoch,
-          delegation_epoch,session_epoch,refresh_family_id,refresh_token_digest,refresh_used,csrf_secret,
-          issued_at,last_seen_at,idle_expires_at,absolute_expires_at,client_fingerprint_digest,step_up_verified_at,duration_profile,idle_timeout_ms,absolute_timeout_ms)
-         values ($1,$2,$3,'PARTICIPANT',$4,$5,'ACTIVE',$6,$7,$8,1,$9,$10,false,$11,
-                 $12,$12,$13,$14,$15,$16,'${this.sessionTimeouts.durationProfile ?? 'C17'}',${this.sessionTimeouts.idleMs},${this.sessionTimeouts.absoluteMs})
-         returning *,authority_epoch::text,participant_epoch::text,session_epoch::text`,
-        [
-          sessionId,
-          participantId,
-          principalId,
-          epochs.root_privacy_domain_id,
-          digest(`${participantId}.${sessionId}`),
-          epochs.principal_epoch,
-          epochs.authority_epoch,
-          epochs.delegation_epoch,
-          familyId,
-          digest(randomToken()),
-          randomBytes(32),
-          now,
-          idleExpiresAt,
-          absoluteExpiresAt,
-          digest('local-development-adapter'),
-          freshStepUp ? now : null,
-        ],
-      );
+      const inserted = await insertSession(client, {
+        sessionId,
+        participantId,
+        principalId,
+        contextMode: 'PARTICIPANT',
+        privacyDomainId: epochs.root_privacy_domain_id,
+        opaqueTokenDigest: digest(`${participantId}.${sessionId}`),
+        authorityEpoch: epochs.principal_epoch,
+        participantEpoch: epochs.authority_epoch,
+        delegationEpoch: epochs.delegation_epoch,
+        sessionEpoch: '1',
+        refreshFamilyId: familyId,
+        refreshTokenDigest: digest(randomToken()),
+        csrfSecret: randomBytes(32),
+        issuedAt: now,
+        lastSeenAt: now,
+        idleExpiresAt,
+        absoluteExpiresAt,
+        clientFingerprintDigest: digest('local-development-adapter'),
+        stepUpVerifiedAt: freshStepUp ? now : null,
+        durationProfile: this.sessionTimeouts.durationProfile ?? 'C17',
+        idleTimeoutMs: this.sessionTimeouts.idleMs,
+        absoluteTimeoutMs: this.sessionTimeouts.absoluteMs,
+        durationPolicyDigest: this.sessionTimeouts.durationPolicyDigest,
+      });
       return sessionFromRow(one(inserted.rows));
     });
   }
@@ -1331,6 +1549,62 @@ export class PostgresIdentityRepository {
       return row === undefined || !matchesOidcCustody(row, custody)
         ? undefined
         : oidcExchangeFromRow(row, custody);
+    });
+  }
+
+  async discoverOidcLoginContexts(
+    transactionId: string,
+    custody: OidcTransactionCustody,
+    state: string,
+    identity: VerifiedOidcIdentity,
+  ) {
+    const bindings = await this.systemTx('ACT-IDENTITY_CREATE_SESSION-V1', (client) =>
+      findOidcLoginBindings(client, transactionId, custody, state, identity, this.clock.now()),
+    );
+    const contexts: {
+      participantId: string;
+      principalId: string;
+      label: string;
+      kind: 'PLATFORM' | 'PARTICIPANT';
+    }[] = [];
+    for (const binding of bindings) {
+      const context = await this.scopedTx(
+        binding.participantId,
+        'ACT-IDENTITY_CREATE_SESSION-V1',
+        async (client, operationId) =>
+          eligibleOidcLoginContext(client, this, { ...binding, operationId }),
+      );
+      if (context)
+        contexts.push({
+          ...binding,
+          label: context.displayName,
+          kind: context.kind,
+        });
+    }
+    return contexts;
+  }
+
+  async consumeOidcContextDiscovery(
+    transactionId: string,
+    custody: OidcTransactionCustody,
+    state: string,
+    identity: VerifiedOidcIdentity,
+  ) {
+    return this.systemTx('ACT-IDENTITY_CREATE_SESSION-V1', async (client) => {
+      await findOidcLoginBindings(
+        client,
+        transactionId,
+        custody,
+        state,
+        identity,
+        this.clock.now(),
+      );
+      const result = await client.query(
+        `update control.oidc_transaction set consumed_at=clock_timestamp()
+         where transaction_id=$1 and purpose='SESSION' and consumed_at is null`,
+        [transactionId],
+      );
+      if (result.rowCount !== 1) throw new IdentityKernelError('PC-AUTH-0002');
     });
   }
 
@@ -1381,6 +1655,11 @@ export class PostgresIdentityRepository {
           oidc.issuer !== callback.issuer ||
           oidc.client_id !== callback.audience ||
           oidc.client_id !== callback.authorizedParty ||
+          (oidc.expected_identity_digest !== null &&
+            !sameBuffer(
+              oidc.expected_identity_digest,
+              Buffer.from(oidcLoginIdentityDigest(callback).slice(7), 'hex'),
+            )) ||
           callback.issuedAt > now ||
           callback.expiresAt <= now
         ) {
@@ -1388,7 +1667,10 @@ export class PostgresIdentityRepository {
         }
         // Provider claims identify an external account. Internal IDs are only
         // context hints and must match the durable Identity-owned binding.
-        const bindings = await client.query<{ principal_id: string; credential_id: string }>(
+        const bindings = await client.query<{
+          principal_id: string;
+          credential_id: string;
+        }>(
           `select principal_id,credential_id from control.credential
             where participant_id=$1 and kind='OIDC_SUBJECT' and issuer=$2 and subject=$3
               and audience=$4 and state='ACTIVE' and credential_epoch>0
@@ -1406,6 +1688,26 @@ export class PostgresIdentityRepository {
           callback.authenticatedAt,
           now,
         );
+        const recovery = await client.query<{ permitted: boolean }>(
+          `select exists(select 1 from control.recovery_principal
+             where participant_id=$1 and principal_id=$2 and state='ACTIVE')
+             or exists(select 1 from control.recovery_challenge
+               where participant_id=$1 and principal_id=$2 and outcome='COMPLETED'
+                 and replacement_required and replacement_credential_id is null) as permitted`,
+          [callback.participantId, principalId],
+        );
+        if (!recovery.rows[0]?.permitted) {
+          const eligible = await eligibleOidcLoginContext(client, this, {
+            participantId: callback.participantId,
+            principalId,
+            operationId,
+          });
+          if (!eligible) throw new IdentityKernelError(onboardingErrors.invalidAuthentication);
+          await client.query(
+            `select openpc.set_request_context('PARTICIPANT',$1,null,$2,$3,false),openpc.assert_request_context(false)`,
+            [callback.participantId, operationId, onboardingActions.createSession],
+          );
+        }
         const authority = await client.query<{
           authority_epoch: string;
           delegation_epoch: string;
@@ -1431,30 +1733,36 @@ export class PostgresIdentityRepository {
         const idleExpiresAt = new Date(
           Math.min(now.getTime() + this.sessionTimeouts.idleMs, absoluteExpiresAt.getTime()),
         );
-        const inserted = await client.query<SessionRow>(
-          `insert into control.session
-           (session_id,participant_id,principal_id,opaque_token_digest,state,authority_epoch,participant_epoch,
-            delegation_epoch,session_epoch,refresh_family_id,refresh_token_digest,refresh_used,csrf_secret,
-            issued_at,last_seen_at,idle_expires_at,absolute_expires_at,client_fingerprint_digest,duration_profile,idle_timeout_ms,absolute_timeout_ms)
-           values ($1,$2,$3,$4,'ACTIVE',$5,$6,$7,1,$8,$9,false,$10,$11,$11,$12,$13,$14,'${this.sessionTimeouts.durationProfile ?? 'C17'}',${this.sessionTimeouts.idleMs},${this.sessionTimeouts.absoluteMs})
-           returning *,authority_epoch::text,participant_epoch::text,session_epoch::text`,
-          [
-            sessionId,
-            callback.participantId,
-            principalId,
-            digest(`${callback.participantId}.${sessionId}`),
-            epochs.principal_epoch,
-            epochs.authority_epoch,
-            epochs.delegation_epoch,
-            familyId,
-            digest(randomToken()),
-            randomBytes(32),
-            now,
-            idleExpiresAt,
-            absoluteExpiresAt,
-            digest('server-controlled'),
-          ],
-        );
+        const inserted = await insertSession(client, {
+          sessionId,
+          participantId: callback.participantId,
+          principalId,
+          contextMode: 'PLATFORM',
+          privacyDomainId: null,
+          opaqueTokenDigest: digest(`${callback.participantId}.${sessionId}`),
+          authorityEpoch: epochs.principal_epoch,
+          participantEpoch: epochs.authority_epoch,
+          delegationEpoch: epochs.delegation_epoch,
+          sessionEpoch: '1',
+          refreshFamilyId: familyId,
+          refreshTokenDigest: digest(randomToken()),
+          csrfSecret: randomBytes(32),
+          issuedAt: now,
+          lastSeenAt: now,
+          idleExpiresAt,
+          absoluteExpiresAt,
+          clientFingerprintDigest: digest('server-controlled'),
+          oidcAuthenticatedAt:
+            callback.authenticatedAt &&
+            Number.isFinite(callback.authenticatedAt.getTime()) &&
+            callback.authenticatedAt <= now
+              ? callback.authenticatedAt
+              : null,
+          durationProfile: this.sessionTimeouts.durationProfile ?? 'C17',
+          idleTimeoutMs: this.sessionTimeouts.idleMs,
+          absoluteTimeoutMs: this.sessionTimeouts.absoluteMs,
+          durationPolicyDigest: this.sessionTimeouts.durationPolicyDigest,
+        });
         await appendAuthenticationOccurrence(client, {
           sessionId,
           operationId,
@@ -1477,9 +1785,11 @@ export class PostgresIdentityRepository {
     sessionToken: string,
     rpId: string,
     origin: string,
-    hardwareAttestation = false,
+    initialPrivacyDomainId?: string,
   ): Promise<InitialWebAuthnEnrollment> {
     const { participantId, sessionId } = parseSessionToken(sessionToken);
+    const verifier = this.identityRuntimeVerifier;
+    if (!verifier) throw new IdentityKernelError(onboardingErrors.unavailableAuthority);
     return this.scopedTx(
       participantId,
       'ACT-IDENTITY_UPDATE_STEP_UP-V1',
@@ -1491,11 +1801,7 @@ export class PostgresIdentityRepository {
           session.principal_id,
           sessionId,
           session.authority_epoch,
-          this.governedInitialEnrollmentProfile?.accounts.find(
-            (account) =>
-              account.participantId === participantId &&
-              account.principalId === session.principal_id,
-          )?.privacyDomainId,
+          initialPrivacyDomainId,
         );
         session = await this.activeSession(client, participantId, sessionId, true);
         if (session.context_mode !== 'PLATFORM' || session.step_up_verified_at !== null) {
@@ -1511,26 +1817,28 @@ export class PostgresIdentityRepository {
           ).rows,
           'PC-AUTH-0006',
         );
-        const governedAccount = this.selectGovernedEnrollmentAccount(
-          participantId,
-          session.principal_id,
-          origin,
-        );
-        if (governedAccount?.kind === 'EXECUTOR' && !hardwareAttestation)
-          throw new IdentityKernelError('PC-IDENTITY-1002');
-        if (governedAccount) {
-          await client.query(
-            `select openpc.set_request_context('PARTICIPANT',$1,$2,$3,
-              'ACT-IDENTITY_UPDATE_STEP_UP-V1',true),openpc.assert_request_context(true)`,
-            [participantId, governedAccount.privacyDomainId, operationId],
-          );
-        }
-        await initialEnrollmentRecovery(
+        const recovery = await initialEnrollmentRecovery(
           client,
           participantId,
           session.principal_id,
           session.authority_epoch,
         );
+        if (recovery && initialPrivacyDomainId) throw new IdentityKernelError('PC-AUTH-0006');
+        if (!recovery) {
+          if (!initialPrivacyDomainId) throw new IdentityKernelError('PC-AUTH-0006');
+          await client.query(
+            `select openpc.set_request_context('PARTICIPANT',$1,$2,$3,$4,true),openpc.assert_request_context(true)`,
+            [participantId, initialPrivacyDomainId, operationId, 'ACT-IDENTITY_UPDATE_STEP_UP-V1'],
+          );
+          await assertInitialAdministratorEnrollment(client, this, verifier, {
+            participantId,
+            privacyDomainId: initialPrivacyDomainId,
+            principalId: session.principal_id,
+            sessionId,
+            oidcAuthenticatedAt: session.oidc_authenticated_at,
+            now: this.clock.now(),
+          });
+        }
 
         await client.query(
           `update control.webauthn_enrollment
@@ -1542,10 +1850,13 @@ export class PostgresIdentityRepository {
         );
         const enrollmentId = uuidV7();
         const challenge = randomToken();
-        const expiresAt = new Date(this.clock.now().getTime() + OIDC_TRANSACTION_MS);
+        const expiresAt = new Date(
+          this.clock.now().getTime() +
+            configuredDurationMs('webauthnChallengeMs', OIDC_TRANSACTION_MS),
+        );
         await client.query(
           `insert into control.webauthn_enrollment
-          (enrollment_id,participant_id,principal_id,session_id,challenge_digest,rp_id,origin,expires_at,governed_initial_profile_digest)
+          (enrollment_id,participant_id,principal_id,session_id,challenge_digest,rp_id,origin,expires_at,initial_privacy_domain_id)
          values ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
           [
             enrollmentId,
@@ -1556,31 +1867,9 @@ export class PostgresIdentityRepository {
             rpId,
             origin,
             expiresAt,
-            governedAccount
-              ? canonicalAuthorizationDigestBytes(this.governedInitialEnrollmentProfile)
-              : null,
+            initialPrivacyDomainId ?? null,
           ],
         );
-        if (governedAccount) {
-          if (!this.identityRuntimeVerifier) throw new IdentityKernelError('PC-IDENTITY-1004');
-          await client.query(
-            `select openpc.set_request_context('PARTICIPANT',$1,$2,$3,
-            'ACT-IDENTITY_UPDATE_STEP_UP-V1',true),openpc.assert_request_context(true)`,
-            [participantId, governedAccount.privacyDomainId, operationId],
-          );
-          await readGovernedInitialEnrollmentSource(
-            client,
-            {
-              account: governedAccount,
-              sessionId,
-              enrollmentId,
-              profileDigest: `sha256:${canonicalAuthorizationDigestBytes(this.governedInitialEnrollmentProfile).toString('hex')}`,
-              origin,
-              rpId,
-            },
-            this.identityRuntimeVerifier,
-          );
-        }
         return {
           enrollmentId,
           challenge,
@@ -1597,54 +1886,23 @@ export class PostgresIdentityRepository {
 
   async webAuthnEnrollmentReadback(sessionToken: string, enrollmentId: string) {
     const { participantId, sessionId } = parseSessionToken(sessionToken);
-    return this.scopedTx(
-      participantId,
-      'ACT-IDENTITY_UPDATE_STEP_UP-V1',
-      async (client, operationId) => {
-        let session = await this.activeSession(client, participantId, sessionId, false);
-        await lockAuthorityFence(client, participantId, {
-          participant: [{ id: participantId }],
-          privacy_domain: session.privacy_domain_id ? [{ id: session.privacy_domain_id }] : [],
-          principal: [{ id: session.principal_id }],
-          session: [{ id: sessionId }],
-        });
-        session = await this.activeSession(client, participantId, sessionId, false);
-        const readback = await readWebAuthnEnrollment(
-          client,
-          participantId,
-          session.principal_id,
-          session.authority_epoch,
-          enrollmentId,
-        );
-        if (readback.state === 'COMPLETED') {
-          const bound = await client.query<{ privacy_domain_id: string }>(
-            `select participant.root_privacy_domain_id::text privacy_domain_id
-           from control.webauthn_enrollment enrollment
-           join control.participant participant using(participant_id)
-           where enrollment.participant_id=$1 and enrollment.principal_id=$2 and enrollment.enrollment_id=$3
-             and enrollment.governed_initial_profile_digest is not null`,
-            [participantId, session.principal_id, enrollmentId],
-          );
-          if (bound.rowCount !== 0) {
-            if (bound.rowCount !== 1 || !this.identityRuntimeVerifier)
-              throw new IdentityKernelError('PC-IDENTITY-1004');
-            await client.query(
-              `select openpc.set_request_context('PARTICIPANT',$1,$2,$3,
-              'ACT-IDENTITY_UPDATE_STEP_UP-V1',true),openpc.assert_request_context(true)`,
-              [participantId, bound.rows[0]!.privacy_domain_id, operationId],
-            );
-            await readGovernedInitialEnrollmentResult(
-              client,
-              participantId,
-              session.principal_id,
-              enrollmentId,
-              this.identityRuntimeVerifier,
-            );
-          }
-        }
-        return readback;
-      },
-    );
+    return this.scopedTx(participantId, 'ACT-IDENTITY_UPDATE_STEP_UP-V1', async (client) => {
+      let session = await this.activeSession(client, participantId, sessionId, false);
+      await lockAuthorityFence(client, participantId, {
+        participant: [{ id: participantId }],
+        privacy_domain: session.privacy_domain_id ? [{ id: session.privacy_domain_id }] : [],
+        principal: [{ id: session.principal_id }],
+        session: [{ id: sessionId }],
+      });
+      session = await this.activeSession(client, participantId, sessionId, false);
+      return readWebAuthnEnrollment(
+        client,
+        participantId,
+        session.principal_id,
+        session.authority_epoch,
+        enrollmentId,
+      );
+    });
   }
 
   async initialWebAuthnEnrollmentContext(
@@ -1694,17 +1952,21 @@ export class PostgresIdentityRepository {
       'ACT-IDENTITY_UPDATE_STEP_UP-V1',
       async (client, operationId) => {
         let session = await this.activeSession(client, participantId, sessionId, false);
+        const observedEnrollment = await client.query<{ initial_privacy_domain_id: string | null }>(
+          `select initial_privacy_domain_id from control.webauthn_enrollment
+           where participant_id=$1 and principal_id=$2 and session_id=$3 and enrollment_id=$4`,
+          [participantId, session.principal_id, sessionId, enrollmentId],
+        );
+        if (observedEnrollment.rowCount !== 1) throw new IdentityKernelError('PC-AUTH-0006');
+        const initialPrivacyDomainId =
+          observedEnrollment.rows[0]!.initial_privacy_domain_id ?? undefined;
         await fenceInitialEnrollment(
           client,
           participantId,
           session.principal_id,
           sessionId,
           session.authority_epoch,
-          this.governedInitialEnrollmentProfile?.accounts.find(
-            (account) =>
-              account.participantId === participantId &&
-              account.principalId === session.principal_id,
-          )?.privacyDomainId,
+          initialPrivacyDomainId,
         );
         session = await this.activeSession(client, participantId, sessionId, true);
         if (session.context_mode !== 'PLATFORM' || session.step_up_verified_at !== null) {
@@ -1712,8 +1974,14 @@ export class PostgresIdentityRepository {
         }
         const enrollment = one(
           (
-            await client.query<{ challenge_digest: Buffer; origin: string; rp_id: string }>(
-              `select challenge_digest,origin,rp_id from control.webauthn_enrollment
+            await client.query<{
+              challenge_digest: Buffer;
+              origin: string;
+              rp_id: string;
+              expires_at: Date;
+              initial_privacy_domain_id: string | null;
+            }>(
+              `select challenge_digest,origin,rp_id,expires_at,initial_privacy_domain_id from control.webauthn_enrollment
               where participant_id=$1 and principal_id=$2 and session_id=$3 and enrollment_id=$4
                 and replaced_credential_id is null
                 and consumed_at is null and expires_at>clock_timestamp() for update`,
@@ -1728,6 +1996,12 @@ export class PostgresIdentityRepository {
           session.principal_id,
           session.authority_epoch,
         );
+        if (
+          (enrollment.initial_privacy_domain_id ?? undefined) !== initialPrivacyDomainId ||
+          (recovery && initialPrivacyDomainId) ||
+          (!recovery && !initialPrivacyDomainId)
+        )
+          throw new IdentityKernelError('PC-AUTH-0006');
         if (!digest(registration.publicKeySpkiDer).equals(registration.publicKeyDigest)) {
           throw new IdentityKernelError('PC-AUTH-0006');
         }
@@ -1741,44 +2015,57 @@ export class PostgresIdentityRepository {
           ).rows,
           'PC-IDENTITY-1004',
         );
-        const enrollmentPrivacyDomainId = recovery?.privacyDomainId ?? root.root_privacy_domain_id;
+        const enrollmentPrivacyDomainId =
+          initialPrivacyDomainId ?? recovery?.privacyDomainId ?? root.root_privacy_domain_id;
         await client.query(
           `select openpc.set_request_context('PARTICIPANT',$1,$2,$3,
                   'ACT-IDENTITY_UPDATE_STEP_UP-V1',true),openpc.assert_request_context(true)`,
           [participantId, enrollmentPrivacyDomainId, operationId],
         );
 
-        const governedAccount =
-          recovery === undefined
-            ? this.selectGovernedEnrollmentAccount(
-                participantId,
-                session.principal_id,
-                enrollment.origin,
-              )
-            : undefined;
-        if (
-          governedAccount &&
-          (governedAccount.privacyDomainId !== enrollmentPrivacyDomainId ||
-            (governedAccount.kind === 'EXECUTOR' && registration.hardwareAttestation === undefined))
-        )
+        const authorityRows = (
+          await client.query<{
+            assignment_id: string;
+            assignment_row_version: string;
+            authority_envelope_id: string;
+            envelope_epoch: string;
+            participant_epoch: string;
+            principal_epoch: string;
+          }>(
+            `select a.assignment_id,a.row_version::text assignment_row_version,
+                    ae.authority_envelope_id,ae.authority_epoch::text envelope_epoch,
+                    p.authority_epoch::text participant_epoch,pr.authority_epoch::text principal_epoch
+               from control.assignment a
+               join control.authority_envelope ae on ae.participant_id=a.participant_id
+                and ae.authority_envelope_id=a.authority_envelope_id and ae.state='ACTIVE'
+                and ${currentPlatformEnvelopeSql('ae')}
+                and ae.valid_from<=clock_timestamp()
+                and (ae.valid_until is null or ae.valid_until>clock_timestamp())
+                and 'ACT-IDENTITY_UPDATE_STEP_UP-V1'=any(ae.action_intent_ids) and $3::text=any(ae.privacy_domain_ids)
+               join control.participant p on p.participant_id=a.participant_id and p.state='ACTIVE'
+               join control.principal pr on pr.participant_id=a.participant_id
+                and pr.principal_id=a.principal_id and pr.state='ACTIVE'
+              where a.participant_id=$1 and a.principal_id=$2 and a.state='ACTIVE'
+                and a.valid_during @> clock_timestamp()
+                and 'ACT-IDENTITY_UPDATE_STEP_UP-V1'=any(a.action_intent_ids)
+                and $3::text=any(a.privacy_domain_ids)
+              order by a.assignment_id limit 1`,
+            [participantId, session.principal_id, enrollmentPrivacyDomainId],
+          )
+        ).rows;
+        const authority = initialPrivacyDomainId ? undefined : authorityRows[0];
+        const provenanceDigest = initialPrivacyDomainId
+          ? await assertInitialAdministratorEnrollment(client, this, signer, {
+              participantId,
+              privacyDomainId: initialPrivacyDomainId,
+              principalId: session.principal_id,
+              sessionId,
+              oidcAuthenticatedAt: session.oidc_authenticated_at,
+              now: this.clock.now(),
+            })
+          : undefined;
+        if (authority === undefined && provenanceDigest === undefined)
           throw new IdentityKernelError('PC-IDENTITY-1002');
-        const governedProfile = governedAccount
-          ? this.governedInitialEnrollmentProfile!
-          : undefined;
-        const governedSource = governedAccount
-          ? await readGovernedInitialEnrollmentSource(
-              client,
-              {
-                account: governedAccount,
-                sessionId,
-                enrollmentId,
-                profileDigest: `sha256:${canonicalAuthorizationDigestBytes(governedProfile).toString('hex')}`,
-                origin: enrollment.origin,
-                rpId: enrollment.rp_id,
-              },
-              signer,
-            )
-          : undefined;
 
         const credentialId = uuidV7();
         await client.query(
@@ -1831,137 +2118,74 @@ export class PostgresIdentityRepository {
           [participantId, sessionId],
         );
 
-        let evidenceCbor: Buffer;
-        let governedResult: GovernedInitialEnrollmentEvidence | undefined;
-        if (governedSource && governedAccount && governedProfile) {
-          const committedAt = this.clock.now();
-          // Recheck the finite operator selection after source/signature reads.
-          if (
-            !selectGovernedInitialEnrollmentAccount({
-              profile: governedProfile,
-              localQaEnabled: this.platformRecoveryLocalQaEnabled,
-              participantId,
-              principalId: session.principal_id,
-              origin: enrollment.origin,
-              now: committedAt,
-            })
-          )
-            throw new IdentityKernelError('PC-IDENTITY-1002');
-          governedResult = {
-            schema: 'pc.identity.governed-initial-enrollment-result',
-            schemaVersion: 1,
-            purpose: 'FIRST_AUTHENTICATOR_ONLY',
-            permissionEffect: 'NONE',
-            operationId,
-            account: governedAccount,
-            profileDigest: `sha256:${canonicalAuthorizationDigestBytes(governedProfile).toString('hex')}`,
-            sessionId,
-            sessionEpoch: session.session_epoch,
-            sessionIssuedAt: session.issued_at.toISOString(),
-            sessionValidUntil: new Date(
-              Math.min(session.idle_expires_at.getTime(), session.absolute_expires_at.getTime()),
-            ).toISOString(),
-            authenticationOccurrenceId: governedSource.authenticationOccurrenceId,
-            authenticationReceiptDigest: governedSource.authenticationReceiptDigest,
-            oidcCredentialId: governedSource.oidcCredentialId,
-            oidcCredentialEpoch: governedSource.oidcCredentialEpoch,
-            activationEvidenceDigest: governedSource.activationEvidenceDigest,
-            acceptanceEvidenceDigest: governedSource.acceptanceEvidenceDigest,
-            makerVerificationEvidenceDigest: governedSource.makerVerificationEvidenceDigest,
-            enrollmentId,
-            enrollmentCreatedAt: governedSource.enrollmentCreatedAt.toISOString(),
-            enrollmentValidUntil: governedSource.enrollmentValidUntil.toISOString(),
-            rpId: enrollment.rp_id,
-            origin: enrollment.origin,
-            authenticatorCredentialId: credentialId,
-            authenticatorPublicKeyDigest: `sha256:${registration.publicKeyDigest.toString('hex')}`,
-            attestationDigest: `sha256:${registration.attestationDigest.toString('hex')}`,
-            hardwareAttestation: registration.hardwareAttestation ? 'VERIFIED' : 'NOT_REQUIRED',
-            committedAt: committedAt.toISOString(),
-            validUntil: new Date(
-              Math.min(
-                committedAt.getTime() + 60_000,
-                governedSource.enrollmentValidUntil.getTime(),
-                session.idle_expires_at.getTime(),
-                session.absolute_expires_at.getTime(),
-                Date.parse(governedProfile.validUntil),
-              ),
-            ).toISOString(),
-          };
-          evidenceCbor = createGovernedInitialEnrollmentAssertion(governedResult);
-        } else {
-          const authority = one(
-            (
-              await client.query<{
-                assignment_id: string;
-                assignment_row_version: string;
-                authority_envelope_id: string;
-                envelope_epoch: string;
-                participant_epoch: string;
-                principal_epoch: string;
-              }>(
-                `select a.assignment_id,a.row_version::text assignment_row_version,
-                    ae.authority_envelope_id,ae.authority_epoch::text envelope_epoch,
-                    p.authority_epoch::text participant_epoch,pr.authority_epoch::text principal_epoch
-               from control.assignment a
-               join control.authority_envelope ae on ae.participant_id=a.participant_id
-                and ae.authority_envelope_id=a.authority_envelope_id and ae.state='ACTIVE'
-                and ${currentPlatformEnvelopeSql('ae')}
-                and ae.valid_from<=clock_timestamp()
-                and (ae.valid_until is null or ae.valid_until>clock_timestamp())
-                and 'ACT-IDENTITY_UPDATE_STEP_UP-V1'=any(ae.action_intent_ids) and $3::text=any(ae.privacy_domain_ids)
-               join control.participant p on p.participant_id=a.participant_id and p.state='ACTIVE'
-               join control.principal pr on pr.participant_id=a.participant_id
-                and pr.principal_id=a.principal_id and pr.state='ACTIVE'
-              where a.participant_id=$1 and a.principal_id=$2 and a.state='ACTIVE'
-                and a.valid_during @> clock_timestamp()
-                and 'ACT-IDENTITY_UPDATE_STEP_UP-V1'=any(a.action_intent_ids)
-                and $3::text=any(a.privacy_domain_ids)
-              order by a.assignment_id limit 1`,
-                [participantId, session.principal_id, enrollmentPrivacyDomainId],
-              )
-            ).rows,
-            'PC-IDENTITY-1002',
-          );
-          const candidateDigest = `sha256:${stableDigest({
-            enrollmentId,
-            credentialId,
-            principalId: session.principal_id,
-            participantId,
-            externalCredentialId: registration.externalCredentialId,
-            publicKeyDigest: `sha256:${registration.publicKeyDigest.toString('hex')}`,
-            attestationDigest: `sha256:${registration.attestationDigest.toString('hex')}`,
-            ...(recovery === undefined ? {} : { recoveryId: recovery.recoveryId }),
-          }).toString('hex')}`;
-          evidenceCbor = createIdentityRuntimeAuthorizationAssertion(
-            operationId,
-            {
-              participantId,
-              principalId: session.principal_id,
-              sessionId,
-              sessionEpoch: session.session_epoch,
-              sessionIssuedAt: session.issued_at,
-              sessionIdleExpiresAt: session.idle_expires_at,
-              sessionAbsoluteExpiresAt: session.absolute_expires_at,
-              participantEpoch: authority.participant_epoch,
-              principalEpoch: authority.principal_epoch,
-              assignmentId: authority.assignment_id,
-              assignmentRowVersion: authority.assignment_row_version,
-              authorityEnvelopeId: authority.authority_envelope_id,
-              authorityEpoch: authority.envelope_epoch,
-              delegationEpoch: session.delegation_epoch,
-              actionIntentId: 'ACT-IDENTITY_UPDATE_STEP_UP-V1',
-              catalogOperationId: 'ID-OP-WEBAUTHN-REGISTER',
-              resourceId: credentialId,
-              candidateDigest,
-              sessionToken,
-            },
-            this.clock.now(),
-          );
-        }
+        const candidateDigest = `sha256:${stableDigest({
+          enrollmentId,
+          credentialId,
+          principalId: session.principal_id,
+          participantId,
+          externalCredentialId: registration.externalCredentialId,
+          publicKeyDigest: `sha256:${registration.publicKeyDigest.toString('hex')}`,
+          attestationDigest: `sha256:${registration.attestationDigest.toString('hex')}`,
+          ...(recovery === undefined ? {} : { recoveryId: recovery.recoveryId }),
+        }).toString('hex')}`;
+        const evidenceCbor =
+          authority === undefined
+            ? createInitialSelfEnrollmentEvidence({
+                operationId,
+                participantId,
+                principalId: session.principal_id,
+                participantEpoch: session.participant_epoch,
+                principalEpoch: session.authority_epoch,
+                sessionId,
+                sessionEpoch: session.session_epoch,
+                sessionTokenDigest: `sha256:${digest(sessionToken).toString('hex')}`,
+                enrollmentId,
+                credentialId,
+                candidateDigest,
+                provenanceDigest: provenanceDigest!,
+                issuedAt: this.clock.now(),
+                validUntil: new Date(
+                  Math.min(
+                    enrollment.expires_at.getTime(),
+                    session.idle_expires_at.getTime(),
+                    session.absolute_expires_at.getTime(),
+                  ),
+                ),
+              })
+            : createIdentityRuntimeAuthorizationAssertion(
+                operationId,
+                {
+                  participantId,
+                  principalId: session.principal_id,
+                  sessionId,
+                  sessionEpoch: session.session_epoch,
+                  sessionIssuedAt: session.issued_at,
+                  sessionIdleExpiresAt: session.idle_expires_at,
+                  sessionAbsoluteExpiresAt: session.absolute_expires_at,
+                  participantEpoch: authority.participant_epoch,
+                  principalEpoch: authority.principal_epoch,
+                  assignmentId: authority.assignment_id,
+                  assignmentRowVersion: authority.assignment_row_version,
+                  authorityEnvelopeId: authority.authority_envelope_id,
+                  authorityEpoch: authority.envelope_epoch,
+                  delegationEpoch: session.delegation_epoch,
+                  actionIntentId: 'ACT-IDENTITY_UPDATE_STEP_UP-V1',
+                  catalogOperationId: 'ID-OP-WEBAUTHN-REGISTER',
+                  resourceId: credentialId,
+                  candidateDigest,
+                  sessionToken,
+                },
+                this.clock.now(),
+              );
         const signed = await (signer as IdentityRuntimeEvidenceSigner).signCanonicalAssertion(
           evidenceCbor,
         );
+        if (
+          !signed.evidenceCbor.equals(evidenceCbor) ||
+          !digest(evidenceCbor).equals(signed.evidenceDigest) ||
+          !(await signer.verifyCanonicalAssertion(evidenceCbor, signed.coseSign1))
+        )
+          throw new IdentityKernelError('PC-IDENTITY-1004');
         const sequence = one(
           (
             await client.query<{ last_sequence: string }>(
@@ -1976,36 +2200,23 @@ export class PostgresIdentityRepository {
             )
           ).rows,
         ).last_sequence;
-        const eventId = uuidV7();
         await client.query(
           `insert into control.outbox_event
           (participant_id,privacy_domain_id,event_id,event_type,aggregate_type,aggregate_id,
            aggregate_sequence,payload_cbor,payload_digest,cose_sign1,occurred_at)
-         values ($1,$2,$3,$9,
+         values ($1,$2,$3,'openpc.identity.webauthn.initial-enrollment.completed.v1',
                  'credential',$4,$5,$6,$7,$8,clock_timestamp())`,
           [
             participantId,
             enrollmentPrivacyDomainId,
-            eventId,
+            uuidV7(),
             credentialId,
             sequence,
             signed.evidenceCbor,
             signed.evidenceDigest,
             signed.coseSign1,
-            governedSource
-              ? 'openpc.identity.webauthn.governed-initial-enrollment.completed.v1'
-              : 'openpc.identity.webauthn.initial-enrollment.completed.v1',
           ],
         );
-        if (governedResult) {
-          await saveGovernedInitialEnrollmentResult(
-            client,
-            governedResult,
-            eventId,
-            signed,
-            signer,
-          );
-        }
         return {
           credentialId,
           externalCredentialId: registration.externalCredentialId,
@@ -2065,7 +2276,10 @@ export class PostgresIdentityRepository {
       );
       const enrollmentId = uuidV7();
       const challenge = randomToken();
-      const expiresAt = new Date(this.clock.now().getTime() + OIDC_TRANSACTION_MS);
+      const expiresAt = new Date(
+        this.clock.now().getTime() +
+          configuredDurationMs('webauthnChallengeMs', OIDC_TRANSACTION_MS),
+      );
       await client.query(
         `insert into control.webauthn_enrollment
           (enrollment_id,participant_id,principal_id,session_id,challenge_digest,rp_id,origin,
@@ -2250,29 +2464,78 @@ export class PostgresIdentityRepository {
     );
   }
 
-  async sessionSnapshot(sessionToken: string): Promise<SessionSnapshot> {
+  async sessionSnapshot(
+    sessionToken: string,
+    options?: { readonly recordActivity?: boolean },
+  ): Promise<SessionSnapshot> {
+    const recordActivity = options?.recordActivity !== false;
     const { participantId, sessionId } = parseSessionToken(sessionToken);
-    return this.scopedTx(participantId, 'ACT-POLICY_READ_EFFECTIVE_ACCESS-V1', async (client) => {
-      const current = await this.activeSession(client, participantId, sessionId, true);
-      const now = this.clock.now();
-      const idleTimeoutMs = Number(current.idle_timeout_ms ?? IDLE_TIMEOUT_MS);
-      const elapsedMs = now.getTime() - current.last_seen_at.getTime();
-      // A burst of authenticated reads shares the stored heartbeat. Validation
-      // and locking still run on every read; only the timestamp write is coalesced.
-      if (elapsedMs >= 0 && elapsedMs < Math.min(1_000, idleTimeoutMs / 10)) {
-        return sessionFromRow(current);
-      }
-      const idleExpiresAt = new Date(
-        Math.min(now.getTime() + idleTimeoutMs, current.absolute_expires_at.getTime()),
-      );
-      const updated = await client.query<SessionRow>(
-        `update control.session set last_seen_at=$3,idle_expires_at=$4,updated_at=clock_timestamp()
+    const snapshot = await this.scopedTx(
+      participantId,
+      'ACT-POLICY_READ_EFFECTIVE_ACCESS-V1',
+      async (client) => {
+        const current = await this.activeSession(client, participantId, sessionId, recordActivity);
+        const now = this.clock.now();
+        const idleExpiresAt = new Date(
+          Math.min(
+            now.getTime() + Number(current.idle_timeout_ms ?? IDLE_TIMEOUT_MS),
+            current.absolute_expires_at.getTime(),
+          ),
+        );
+        const updated = recordActivity
+          ? await client.query<SessionRow>(
+              `update control.session set last_seen_at=$3,idle_expires_at=$4,updated_at=clock_timestamp()
          where participant_id=$1 and session_id=$2
          returning *,authority_epoch::text,participant_epoch::text,session_epoch::text`,
-        [participantId, sessionId, now, idleExpiresAt],
+              [participantId, sessionId, now, idleExpiresAt],
+            )
+          : { rows: [current] };
+        const row = one(updated.rows, 'PC-AUTH-0003');
+        return {
+          ...sessionFromRow(row),
+          stepUpValidUntil: await readSessionStepUpExpiry(
+            client,
+            participantId,
+            sessionId,
+            row.principal_id,
+          ),
+        };
+      },
+    );
+    if (snapshot.contextMode === 'PARTICIPANT' && snapshot.privacyDomainId) {
+      await runScopedTransaction(
+        this.pool,
+        {
+          participantId,
+          privacyDomainId: snapshot.privacyDomainId,
+          actionIntentId: onboardingActions.readEffectiveAccess,
+        },
+        uuidV7,
+        async (client) => {
+          const current = await this.activeSession(client, participantId, sessionId, false);
+          if (
+            current.context_epoch !== snapshot.contextEpoch ||
+            current.principal_id !== snapshot.principalId
+          )
+            throw new IdentityKernelError(onboardingErrors.invalidSession);
+          const recovery = await client.query(
+            `select 1 from control.recovery_principal where participant_id=$1 and privacy_domain_id=$2
+               and principal_id=$3 and state='ACTIVE'`,
+            [participantId, snapshot.privacyDomainId, snapshot.principalId],
+          );
+          if (
+            recovery.rowCount === 0 &&
+            !(await hasParticipantWorkbenchAccess(client, this, {
+              participantId,
+              privacyDomainId: snapshot.privacyDomainId!,
+              principalId: snapshot.principalId,
+            }))
+          )
+            throw new IdentityKernelError(onboardingErrors.invalidSession);
+        },
       );
-      return sessionFromRow(one(updated.rows, 'PC-AUTH-0003'));
-    });
+    }
+    return snapshot;
   }
 
   async selectParticipantContext(
@@ -2294,104 +2557,82 @@ export class PostgresIdentityRepository {
                   'ACT-IDENTITY_CREATE_SESSION-V1',true),openpc.assert_request_context(true)`,
           [participantId, selection.privacyDomainId, operationId],
         );
-        const session = await this.activeSession(client, participantId, sessionId, true);
+        let session = await this.activeSession(client, participantId, sessionId, false);
+        const principal = await client.query<{ kind: string }>(
+          "select kind::text from control.principal where participant_id=$1 and principal_id=$2 and state='ACTIVE'",
+          [participantId, session.principal_id],
+        );
+        if (principal.rowCount !== 1 || !canSelectParticipantContext(principal.rows[0]!.kind))
+          throw new IdentityKernelError(onboardingErrors.invalidAuthentication);
         const now = this.clock.now();
-        // Context rotation retains its original five-minute admission and
-        // never transfers a source-bound QA proof to the new session.
-        await this.assertPinnedStepUpCurrent(client, session);
-        if (
-          session.step_up_verified_at === null ||
-          session.step_up_verified_at.getTime() < now.getTime() - STEP_UP_MAX_AGE_MS
-        ) {
-          throw new IdentityKernelError('PC-AUTH-0005');
-        }
-        const context = one(
-          (
-            await client.query<{
-              representation: string;
-              assignment_id: string;
-              assignment_row_version: string;
-              authority_envelope_id: string;
-              envelope_epoch: string;
-              participant_epoch: string;
-              principal_epoch: string;
-              delegation_epoch: string;
-            }>(
-              `select ae.representation,a.assignment_id,a.row_version::text assignment_row_version,
-                      ae.authority_envelope_id,ae.authority_epoch::text envelope_epoch,
-                      participant.authority_epoch::text participant_epoch,
-                      principal.authority_epoch::text principal_epoch,
-                      coalesce((select max(candidate.delegation_epoch)
-                        from control.assignment candidate
-                       where candidate.participant_id=$1 and candidate.principal_id=$3
-                         and candidate.state='ACTIVE'
-                         and candidate.valid_during @> clock_timestamp()),0)::text delegation_epoch
-                 from control.privacy_domain privacy
-                 join control.participant participant
-                   on participant.participant_id=privacy.participant_id and participant.state='ACTIVE'
-                 join control.principal principal
-                   on principal.participant_id=privacy.participant_id
-                  and principal.principal_id=$3 and principal.state='ACTIVE'
-                 join control.assignment a
-                   on a.participant_id=privacy.participant_id and a.principal_id=principal.principal_id
-                  and a.state='ACTIVE' and a.valid_during @> clock_timestamp()
-                  and $2::text=any(a.privacy_domain_ids)
-                  and 'ACT-POLICY_READ_EFFECTIVE_ACCESS-V1'=any(a.action_intent_ids)
-                 join control.authority_envelope ae
-                   on ae.participant_id=a.participant_id
-                  and ae.authority_envelope_id=a.authority_envelope_id and ae.state='ACTIVE'
-                and ${currentPlatformEnvelopeSql('ae', false, true)}
-                  and ae.valid_from<=clock_timestamp()
-                  and (ae.valid_until is null or ae.valid_until>clock_timestamp())
-                  and $2::text=any(ae.privacy_domain_ids)
-                  and 'ACT-POLICY_READ_EFFECTIVE_ACCESS-V1'=any(ae.action_intent_ids)
-                  and (ae.representation<>'RECOVERY_V1' or (
-                    openpc.administration_resource_permits(a.resource_ids,$3::text,'ACT-POLICY_READ_EFFECTIVE_ACCESS-V1',$1,$3,$4,a.authority_envelope_id)
-                    and openpc.administration_resource_permits(ae.resource_ids,$3::text,'ACT-POLICY_READ_EFFECTIVE_ACCESS-V1',$1,$3,$4,ae.authority_envelope_id)))
-                where privacy.participant_id=$1 and privacy.privacy_domain_id=$2::uuid
-                  and privacy.state='ACTIVE'
-                order by a.assignment_id limit 1`,
-              [participantId, selection.privacyDomainId, session.principal_id, sessionId],
-            )
-          ).rows,
-          'PC-AUTH-0003',
-        );
-        if (context.representation === 'RECOVERY_V1')
-          await fenceBoundAuthorities(
-            client,
+        const context = await selectSessionEntryAuthority(
+          client,
+          this,
+          {
             participantId,
-            [
-              {
-                principalId: session.principal_id,
-                participantEpoch: context.participant_epoch,
-                principalEpoch: context.principal_epoch,
-                assignmentId: context.assignment_id,
-                assignmentRowVersion: context.assignment_row_version,
-                authorityEnvelopeId: context.authority_envelope_id,
-                authorityEpoch: context.envelope_epoch,
-                delegationEpoch: context.delegation_epoch,
-                privacyDomainId: selection.privacyDomainId,
-                actionIntentId: 'ACT-POLICY_READ_EFFECTIVE_ACCESS-V1',
-                resourceId: session.principal_id,
-                sessionId,
-                sessionEpoch: session.session_epoch,
-              },
-            ],
-            { session: [{ id: sessionId, write: true }] },
-          );
-        const credential = one(
-          (
-            await client.query<{ credential_id: string }>(
-              `select credential_id from control.credential
-                where participant_id=$1 and principal_id=$2 and kind='WEBAUTHN' and state='ACTIVE'
-                  and valid_from<=clock_timestamp()
-                  and (valid_until is null or valid_until>clock_timestamp())
-                order by credential_id limit 1 for share`,
-              [participantId, session.principal_id],
-            )
-          ).rows,
-          'PC-AUTH-0005',
+            privacyDomainId: selection.privacyDomainId,
+            principalId: session.principal_id,
+            sessionId,
+          },
+          async (candidate) => {
+            const action =
+              candidate.representation === 'RECOVERY_V1'
+                ? onboardingActions.readEffectiveAccess
+                : onboardingActions.createSession;
+            await localParticipantSessionPolicy(action)?.(
+              client,
+              participantId,
+              candidate.authority_envelope_id,
+            );
+          },
         );
+        const entryAction =
+          context.representation === 'RECOVERY_V1'
+            ? onboardingActions.readEffectiveAccess
+            : onboardingActions.createSession;
+        await fenceBoundAuthorities(
+          client,
+          participantId,
+          [
+            {
+              principalId: session.principal_id,
+              participantEpoch: context.participant_epoch,
+              principalEpoch: context.principal_epoch,
+              assignmentId: context.assignment_id,
+              assignmentRowVersion: context.assignment_row_version,
+              authorityEnvelopeId: context.authority_envelope_id,
+              authorityEpoch: context.envelope_epoch,
+              delegationEpoch: context.delegation_epoch,
+              privacyDomainId: selection.privacyDomainId,
+              actionIntentId: entryAction,
+              resourceId:
+                context.representation === 'RECOVERY_V1' ? session.principal_id : participantId,
+              sessionId,
+              sessionEpoch: session.session_epoch,
+            },
+          ],
+          { session: [{ id: sessionId, write: true }] },
+        );
+        session = await this.activeSession(client, participantId, sessionId, true);
+        await verifyCurrentInitialParticipantAuthority(client, this, {
+          participantId,
+          principalId: session.principal_id,
+          envelopeId: context.authority_envelope_id,
+          assignmentId: context.assignment_id,
+        });
+        await localParticipantSessionPolicy(entryAction)?.(
+          client,
+          participantId,
+          context.authority_envelope_id,
+        );
+        if (context.representation === 'RECOVERY_V1') {
+          await this.assertPinnedStepUpCurrent(client, session);
+          if (
+            session.step_up_verified_at === null ||
+            session.step_up_verified_at.getTime() < now.getTime() - STEP_UP_MAX_AGE_MS
+          )
+            throw new IdentityKernelError('PC-AUTH-0005');
+        }
         await client.query(
           `update control.session set state='REVOKED',refresh_used=true,
                   revoked_at=$3,revoked_reason='context-rotation',row_version=row_version+1,
@@ -2405,36 +2646,31 @@ export class PostgresIdentityRepository {
         const idleExpiresAt = new Date(now.getTime() + this.sessionTimeouts.idleMs);
         const inserted = one(
           (
-            await client.query<SessionRow>(
-              `insert into control.session
-                (session_id,participant_id,principal_id,context_mode,privacy_domain_id,context_epoch,
-                 opaque_token_digest,state,authority_epoch,participant_epoch,delegation_epoch,session_epoch,
-                 refresh_family_id,refresh_token_digest,refresh_used,csrf_secret,issued_at,last_seen_at,
-                 idle_expires_at,absolute_expires_at,step_up_verified_at,client_fingerprint_digest,duration_profile,idle_timeout_ms,absolute_timeout_ms)
-               values ($1,$2,$3,'PARTICIPANT',$4,$5,$6,'ACTIVE',$7,$8,$9,$10,$11,$12,false,$13,
-                       $14,$14,$15,$16,$14,$17,'${this.sessionTimeouts.durationProfile ?? 'C17'}',${this.sessionTimeouts.idleMs},${this.sessionTimeouts.absoluteMs})
-               returning *,authority_epoch::text,participant_epoch::text,session_epoch::text,
-                         context_epoch::text`,
-              [
-                nextSessionId,
-                participantId,
-                session.principal_id,
-                selection.privacyDomainId,
-                nextEpoch(session.context_epoch),
-                digest(`${participantId}.${nextSessionId}`),
-                context.principal_epoch,
-                context.participant_epoch,
-                context.delegation_epoch,
-                nextEpoch(session.session_epoch),
-                nextFamilyId,
-                digest(randomToken()),
-                randomBytes(32),
-                now,
-                idleExpiresAt,
-                absoluteExpiresAt,
-                digest('server-controlled-context-selection'),
-              ],
-            )
+            await insertSession(client, {
+              sessionId: nextSessionId,
+              participantId,
+              principalId: session.principal_id,
+              contextMode: 'PARTICIPANT',
+              privacyDomainId: selection.privacyDomainId,
+              contextEpoch: nextEpoch(session.context_epoch),
+              opaqueTokenDigest: digest(`${participantId}.${nextSessionId}`),
+              authorityEpoch: context.principal_epoch,
+              participantEpoch: context.participant_epoch,
+              delegationEpoch: context.delegation_epoch,
+              sessionEpoch: nextEpoch(session.session_epoch),
+              refreshFamilyId: nextFamilyId,
+              refreshTokenDigest: digest(randomToken()),
+              csrfSecret: randomBytes(32),
+              issuedAt: now,
+              lastSeenAt: now,
+              idleExpiresAt,
+              absoluteExpiresAt,
+              clientFingerprintDigest: digest('server-controlled-context-selection'),
+              durationProfile: this.sessionTimeouts.durationProfile ?? 'C17',
+              idleTimeoutMs: this.sessionTimeouts.idleMs,
+              absoluteTimeoutMs: this.sessionTimeouts.absoluteMs,
+              durationPolicyDigest: this.sessionTimeouts.durationPolicyDigest,
+            })
           ).rows,
           'PC-AUTH-0003',
         );
@@ -2444,7 +2680,6 @@ export class PostgresIdentityRepository {
           participantId,
           privacyDomainId: selection.privacyDomainId,
           contextEpoch: inserted.context_epoch,
-          signerCredentialId: credential.credential_id,
         }).toString('hex')}`;
         const evidenceCbor = createIdentityRuntimeAuthorizationAssertion(
           operationId,
@@ -2525,36 +2760,31 @@ export class PostgresIdentityRepository {
             current.absolute_expires_at.getTime(),
           ),
         );
-        const inserted = await client.query<SessionRow>(
-          `insert into control.session
-         (session_id,participant_id,principal_id,context_mode,privacy_domain_id,context_epoch,
-          opaque_token_digest,state,authority_epoch,participant_epoch,
-          delegation_epoch,session_epoch,refresh_family_id,refresh_token_digest,refresh_used,csrf_secret,
-          issued_at,last_seen_at,idle_expires_at,absolute_expires_at,client_fingerprint_digest,duration_profile,idle_timeout_ms,absolute_timeout_ms)
-         values ($1,$2,$3,$4,$5,$6,$7,'ACTIVE',$8,$9,$10,$11,$12,$13,false,$14,$15,$16,$17,$18,$19,'${current.duration_profile ?? 'C17'}',${current.idle_timeout_ms ?? IDLE_TIMEOUT_MS},${current.absolute_timeout_ms ?? ABSOLUTE_TIMEOUT_MS})
-         returning *,authority_epoch::text,participant_epoch::text,session_epoch::text`,
-          [
-            newSessionId,
-            participantId,
-            current.principal_id,
-            current.context_mode,
-            current.privacy_domain_id,
-            current.context_epoch,
-            digest(`${participantId}.${newSessionId}`),
-            current.authority_epoch,
-            current.participant_epoch,
-            current.delegation_epoch,
-            nextEpoch(current.session_epoch),
-            current.refresh_family_id,
-            digest(randomToken()),
-            randomBytes(32),
-            current.issued_at,
-            now,
-            idleExpiresAt,
-            current.absolute_expires_at,
-            digest('server-controlled'),
-          ],
-        );
+        const inserted = await insertSession(client, {
+          sessionId: newSessionId,
+          participantId,
+          principalId: current.principal_id,
+          contextMode: current.context_mode,
+          privacyDomainId: current.privacy_domain_id,
+          contextEpoch: current.context_epoch,
+          opaqueTokenDigest: digest(`${participantId}.${newSessionId}`),
+          authorityEpoch: current.authority_epoch,
+          participantEpoch: current.participant_epoch,
+          delegationEpoch: current.delegation_epoch,
+          sessionEpoch: nextEpoch(current.session_epoch),
+          refreshFamilyId: current.refresh_family_id,
+          refreshTokenDigest: digest(randomToken()),
+          csrfSecret: randomBytes(32),
+          issuedAt: current.issued_at,
+          lastSeenAt: now,
+          idleExpiresAt,
+          absoluteExpiresAt: current.absolute_expires_at,
+          clientFingerprintDigest: digest('server-controlled'),
+          durationProfile: current.duration_profile ?? 'C17',
+          idleTimeoutMs: Number(current.idle_timeout_ms ?? IDLE_TIMEOUT_MS),
+          absoluteTimeoutMs: Number(current.absolute_timeout_ms ?? ABSOLUTE_TIMEOUT_MS),
+          durationPolicyDigest: current.duration_policy_digest,
+        });
         return sessionFromRow(one(inserted.rows));
       },
     );
@@ -2596,33 +2826,16 @@ export class PostgresIdentityRepository {
         input.catalogOperationId === 'ID-OP-SESSION-REVOKE');
     if (
       !validPair ||
-      (input.privacyDomainId !== undefined && !UUID_V7_PATTERN.test(input.privacyDomainId)) ||
+      !UUID_V7_PATTERN.test(input.privacyDomainId) ||
       input.idempotencyKey.length < 16 ||
       input.idempotencyKey.length > 128 ||
       !/^sha256:[0-9a-f]{64}$/u.test(input.candidateDigest)
     ) {
       throw new IdentityKernelError('PC-IDENTITY-1009');
     }
-    // A committed replay uses its original revoked session. Resolve only its
-    // routing scope here; the existing command/replay checks still authenticate it.
-    const privacyDomainId =
-      input.privacyDomainId ??
-      (await this.scopedTx(participantId, input.actionIntentId, async (client) => {
-        const selected = await client.query<{ privacy_domain_id: string | null }>(
-          `select coalesce(session.privacy_domain_id,participant.root_privacy_domain_id)::text privacy_domain_id
-             from control.session session
-             join control.participant participant on participant.participant_id=session.participant_id
-            where session.participant_id=$1 and session.session_id=$2 and session.opaque_token_digest=$3`,
-          [participantId, sessionId, digest(input.sessionToken)],
-        );
-        const value = one(selected.rows, 'PC-AUTH-0003').privacy_domain_id;
-        if (value === null || !UUID_V7_PATTERN.test(value))
-          throw new IdentityKernelError('PC-AUTH-0003');
-        return value;
-      }));
     return this.scopedPrivacyTx(
       participantId,
-      privacyDomainId,
+      input.privacyDomainId,
       input.actionIntentId,
       async (client) => {
         const sessionResult = await client.query<SessionRow>(
@@ -2643,16 +2856,13 @@ export class PostgresIdentityRepository {
           return {
             participantId,
             principalId: session.principal_id,
-            privacyDomainId,
+            privacyDomainId: input.privacyDomainId,
             expectedRevision: session.row_version,
             actionIntentDigest: `sha256:${actionIntentDigest.toString('hex')}`,
             replay: false,
           };
         }
-        const replay = await this.committedSessionMutationReplayRow(client, {
-          ...input,
-          privacyDomainId,
-        });
+        const replay = await this.committedSessionMutationReplayRow(client, input);
         if (replay.revoked_at <= new Date(now.getTime() - SESSION_MUTATION_REPLAY_GRACE_MS)) {
           throw new IdentityKernelError('PC-AUTH-0003');
         }
@@ -2663,7 +2873,7 @@ export class PostgresIdentityRepository {
         return {
           participantId,
           principalId: replay.principal_id,
-          privacyDomainId,
+          privacyDomainId: input.privacyDomainId,
           expectedRevision: replay.expected_aggregate_version,
           actionIntentDigest: `sha256:${replay.action_intent_digest.toString('hex')}`,
           replay: true,
@@ -2834,6 +3044,36 @@ export class PostgresIdentityRepository {
     );
   }
 
+  async reconcileStepUpAssertion(
+    actor: AuthenticatedIdentityActor,
+    input: {
+      actionIntentId: string;
+      resourceId: string;
+      resourceDigest: string;
+      challengeDigest: string;
+      rpIdHash: string;
+    },
+  ) {
+    const { participantId, sessionId } = parseSessionToken(actor.sessionToken);
+    this.owns(actor, participantId);
+    return this.scopedTx(participantId, input.actionIntentId, async (client) => {
+      const session = await this.activeSession(client, participantId, sessionId, true);
+      if (session.principal_id !== actor.principalId) throw new IdentityKernelError('PC-AUTH-0006');
+      const retired = await retireUnusedStepUpAssertion(client, {
+        participantId,
+        sessionId,
+        principalId: actor.principalId,
+        actionIntentId: input.actionIntentId,
+        resourceId: input.resourceId,
+        resourceDigest: Buffer.from(input.resourceDigest.slice(7), 'hex'),
+        challengeDigest: Buffer.from(input.challengeDigest.slice(7), 'hex'),
+        rpIdHash: Buffer.from(input.rpIdHash.slice(7), 'hex'),
+      });
+      if (!retired) throw new IdentityKernelError('PC-AUTH-0006');
+      return { status: 'retired_unused' as const };
+    });
+  }
+
   async issueStepUpAssertionChallenge(
     sessionToken: string,
     actionIntentId: string,
@@ -2854,50 +3094,46 @@ export class PostgresIdentityRepository {
       );
       if (credentials.rowCount === 0) throw new IdentityKernelError('PC-AUTH-0006');
 
-      await client.query(
-        `update control.mfa_challenge set expires_at=clock_timestamp(),row_version=row_version+1
-          where participant_id=$1 and session_id=$2 and principal_id=$3 and action_intent_id=$4
-            and resource_digest=$5 and consumed_at is null and used_at is null
-            and expires_at>clock_timestamp()`,
-        [
-          participantId,
-          sessionId,
-          session.principal_id,
-          actionIntentId,
-          Buffer.from(resourceDigest.slice(7), 'hex'),
-        ],
-      );
+      const challengeScope = {
+        participantId,
+        sessionId,
+        principalId: session.principal_id,
+        actionIntentId,
+        resourceDigest: Buffer.from(resourceDigest.slice(7), 'hex'),
+      };
+      await retireStepUpChallenges(client, challengeScope);
       const qaChallenge =
         session.duration_profile === 'LOCAL_QA_10X' &&
         localQaDurationMultiplier(process.env) === 10;
-      const challengeExpiresAt = new Date(
-        Math.min(
-          this.clock.now().getTime() + (qaChallenge ? 3_000_000 : 300_000),
-          session.idle_expires_at.getTime(),
-          session.absolute_expires_at.getTime(),
-        ),
+      const testPolicy =
+        session.duration_profile === 'LOCAL_TEST' ? runtimeTestTtlPolicy() : undefined;
+      const now = this.clock.now().getTime();
+      const answerMs =
+        testPolicy?.durations.webauthnChallengeMs ?? (qaChallenge ? 3_000_000 : 300_000);
+      const proofMaxAgeMs =
+        testPolicy?.durations.stepUpFreshnessMs ?? (qaChallenge ? 3_000_000 : 300_000);
+      const sessionDeadline = Math.min(
+        session.idle_expires_at.getTime(),
+        session.absolute_expires_at.getTime(),
       );
+      const answerExpiresAt = new Date(Math.min(now + answerMs, sessionDeadline));
+      const expiresAt = testPolicy
+        ? new Date(Math.min(now + answerMs + proofMaxAgeMs, sessionDeadline))
+        : answerExpiresAt;
       const challenge = randomToken();
-      await client.query(
-        `insert into control.mfa_challenge
-         (participant_id,session_id,principal_id,action_intent_id,resource_digest,challenge_digest,rp_id_hash,expires_at,resource_id,verified_proof_max_age_ms)
-         values ($1,$2,$3,$4,$5,$6,$7,$9,$8,$10)`,
-        [
-          participantId,
-          sessionId,
-          session.principal_id,
-          actionIntentId,
-          Buffer.from(resourceDigest.slice(7), 'hex'),
-          digest(challenge),
-          Buffer.from(rpIdHash.slice(7), 'hex'),
-          resourceId ?? null,
-          challengeExpiresAt,
-          qaChallenge ? 3_000_000 : 300_000,
-        ],
-      );
+      await insertStepUpChallenge(client, {
+        ...challengeScope,
+        challengeDigest: digest(challenge),
+        rpIdHash: Buffer.from(rpIdHash.slice(7), 'hex'),
+        resourceId,
+        expiresAt,
+        proofMaxAgeMs,
+        ...(testPolicy ? { answerExpiresAt, durationPolicyDigest: testPolicy.digest } : {}),
+      });
       return {
         challenge,
-        expiresAt: challengeExpiresAt.toISOString(),
+        expiresAt: answerExpiresAt.toISOString(),
+        ...(testPolicy ? { durationProfile: testPolicy.profile } : {}),
         ...(qaChallenge ? { durationProfile: 'LOCAL_QA_10X' as const } : {}),
         credentialIds: credentials.rows.map((credential) => credential.credential_id),
       };
@@ -2938,7 +3174,8 @@ export class PostgresIdentityRepository {
            where participant_id=$1 and session_id=$2 and principal_id=$3 and action_intent_id=$4
            and resource_digest=$5 and challenge_digest=$6 and rp_id_hash=$7
            and resource_id is not distinct from $8::text
-           and consumed_at is null and expires_at>clock_timestamp() for update`,
+           and consumed_at is null and expires_at>clock_timestamp()
+           and coalesce(answer_expires_at,expires_at)>clock_timestamp() for update`,
           [
             participantId,
             sessionId,
@@ -2990,13 +3227,16 @@ export class PostgresIdentityRepository {
         // verification transaction. A JS Date round trip loses that binding.
         const verification = one(
           (
-            await client.query<{ challenge_count: number; session_count: number }>(
+            await client.query<{
+              challenge_count: number;
+              session_count: number;
+            }>(
               `with consumed as (
                  update control.mfa_challenge set consumed_at=clock_timestamp(),row_version=row_version+1,
                    signer_credential_id=$4,signer_credential_epoch=$5
                  where participant_id=$1 and session_id=$2 and mfa_challenge_id=$3
                    and principal_id=$6 and consumed_at is null and used_at is null
-                   and expires_at>clock_timestamp()
+                   and expires_at>clock_timestamp() and coalesce(answer_expires_at,expires_at)>clock_timestamp()
                  returning mfa_challenge_id,principal_id,consumed_at
                ), receiving as (
                  update control.session session set state='ACTIVE',step_up_verified_at=consumed.consumed_at,
@@ -3034,7 +3274,9 @@ export class PostgresIdentityRepository {
         });
         return { challengeId };
       },
-      async () => ({ credential: [{ id: assertion.credentialId, write: true }] }),
+      async () => ({
+        credential: [{ id: assertion.credentialId, write: true }],
+      }),
       assertion,
     );
   }
@@ -3177,6 +3419,67 @@ export class PostgresIdentityRepository {
     );
   }
 
+  async principalSummary(
+    actor: AuthenticatedIdentityActor,
+    principalId: string,
+    authority: BoundAuthority,
+  ) {
+    return this.identityScopedRead(actor, principalId, authority, (client) =>
+      readPrincipalSummary(client, actor.participantId, principalId),
+    );
+  }
+
+  async principalSummaries(
+    actor: AuthenticatedIdentityActor,
+    selected: readonly { principalId: string; authority: BoundAuthority }[],
+  ) {
+    return this.identityScopedBatchRead(
+      actor,
+      selected.map(({ principalId, authority }) => ({ resourceId: principalId, authority })),
+      async (client, principalId) => ({
+        effect: await readPrincipalSummary(client, actor.participantId, principalId),
+      }),
+    );
+  }
+
+  private async identityScopedBatchRead<T>(
+    actor: AuthenticatedIdentityActor,
+    selected: readonly { resourceId: string; authority: BoundAuthority }[],
+    read: (client: PoolClient, resourceId: string, privacyDomainId: string) => Promise<T>,
+  ): Promise<T[]> {
+    if (!selected.length) return [];
+    const session = parseSessionToken(actor.sessionToken);
+    const privacyDomainId = selected[0]!.authority.privacyDomainId;
+    if (
+      session.participantId !== actor.participantId ||
+      selected.some(
+        ({ resourceId, authority }) =>
+          authority.principalId !== actor.principalId ||
+          authority.sessionId !== session.sessionId ||
+          authority.privacyDomainId !== privacyDomainId ||
+          authority.actionIntentId !== 'ACT-PARTICIPANTS_READ_RESOURCE-V1' ||
+          authority.resourceId !== resourceId,
+      )
+    )
+      throw new IdentityKernelError('PC-IDENTITY-1008');
+    return this.scopedPrivacyTx(
+      actor.participantId,
+      privacyDomainId,
+      'ACT-PARTICIPANTS_READ_RESOURCE-V1',
+      async (client) => {
+        await fenceBoundAuthorities(
+          client,
+          actor.participantId,
+          selected.map(({ authority }) => authority),
+        );
+        const result: T[] = [];
+        for (const { resourceId } of selected)
+          result.push(await read(client, resourceId, privacyDomainId));
+        return result;
+      },
+    );
+  }
+
   async resolveIdentitySubjectMembership(
     actor: AuthenticatedIdentityActor,
     privacyDomainId: string,
@@ -3229,6 +3532,23 @@ export class PostgresIdentityRepository {
   ) {
     return this.identityScopedRead(actor, principalId, authority, (client) =>
       readPrincipalProposal(
+        client,
+        actor.participantId,
+        authority.privacyDomainId,
+        principalId,
+        candidateDigest,
+      ),
+    );
+  }
+
+  async principalProposalSummary(
+    actor: AuthenticatedIdentityActor,
+    principalId: string,
+    authority: BoundAuthority,
+    candidateDigest: string,
+  ) {
+    return this.identityScopedRead(actor, principalId, authority, (client) =>
+      readPrincipalProposalSummary(
         client,
         actor.participantId,
         authority.privacyDomainId,
@@ -3315,7 +3635,10 @@ export class PostgresIdentityRepository {
     authority: BoundAuthority,
     candidateDigest: string,
     binding: RecoveryProposalBinding,
-    preapproval?: { readonly recoveryId: string; readonly enrollmentId: string },
+    preapproval?: {
+      readonly recoveryId: string;
+      readonly enrollmentId: string;
+    },
   ) {
     return this.identityScopedRead(actor, resourceId, authority, (client) =>
       readWorkloadProposal(
@@ -3340,6 +3663,25 @@ export class PostgresIdentityRepository {
     );
   }
 
+  async workloadProposalSummary(
+    actor: AuthenticatedIdentityActor,
+    resourceId: string,
+    authority: BoundAuthority,
+    candidateDigest: string,
+    approvalRequestId: string,
+  ) {
+    return this.identityScopedRead(actor, resourceId, authority, (client) =>
+      readWorkloadProposalSummary(
+        client,
+        actor.participantId,
+        authority.privacyDomainId,
+        resourceId,
+        candidateDigest,
+        approvalRequestId,
+      ),
+    );
+  }
+
   async walletBinding(
     actor: AuthenticatedIdentityActor,
     walletBindingId: string,
@@ -3347,6 +3689,41 @@ export class PostgresIdentityRepository {
   ) {
     return this.identityScopedRead(actor, walletBindingId, authority, (client) =>
       readWalletBinding(client, actor.participantId, authority.privacyDomainId, walletBindingId),
+    );
+  }
+
+  async explorerWalletWorkbench<T>(
+    actor: AuthenticatedIdentityActor,
+    authority: BoundAuthority,
+    operation: (client: PoolClient) => Promise<T>,
+    requiresFreshStepUp = false,
+  ) {
+    const session = parseSessionToken(actor.sessionToken);
+    if (
+      authority.principalId !== actor.principalId ||
+      authority.sessionId !== session.sessionId ||
+      session.participantId !== actor.participantId ||
+      !['ACT-PARTICIPANTS_READ_RESOURCE-V1', 'ACT-PARTICIPANTS_READ_COLLECTION-V1'].includes(
+        authority.actionIntentId,
+      )
+    ) {
+      throw new IdentityKernelError('PC-IDENTITY-1008');
+    }
+    return this.scopedPrivacyTx(
+      actor.participantId,
+      authority.privacyDomainId,
+      requiresFreshStepUp ? 'ACT-PARTICIPANTS_UPDATE_RESOURCE-V1' : authority.actionIntentId,
+      async (client) => {
+        await fenceBoundAuthorities(client, actor.participantId, [authority]);
+        if (requiresFreshStepUp) {
+          const stepUp = await client.query<{ current: boolean }>(
+            `select openpc.session_step_up_valid_until($1,$2,$3) > clock_timestamp() as current`,
+            [actor.participantId, authority.sessionId, actor.principalId],
+          );
+          if (stepUp.rows[0]?.current !== true) throw new IdentityKernelError('PC-IDENTITY-1005');
+        }
+        return operation(client);
+      },
     );
   }
 
@@ -3456,6 +3833,28 @@ export class PostgresIdentityRepository {
     );
   }
 
+  invitationCatalogueCandidates(
+    actor: AuthenticatedIdentityActor,
+    authority: BoundAuthority,
+    query: InvitationCatalogueQuery,
+  ) {
+    return this.identityScopedRead(
+      actor,
+      actor.participantId,
+      authority,
+      (client) =>
+        invitationCatalogueCandidates(
+          client,
+          actor.participantId,
+          actor.principalId,
+          authority.privacyDomainId,
+          authority.sessionId,
+          query,
+        ),
+      onboardingActions.readParticipants,
+    );
+  }
+
   principalCatalogueCandidates(
     actor: AuthenticatedIdentityActor,
     authority: BoundAuthority,
@@ -3471,6 +3870,7 @@ export class PostgresIdentityRepository {
           actor.participantId,
           actor.principalId,
           authority.privacyDomainId,
+          authority.sessionId,
           query,
         ),
       'ACT-PARTICIPANTS_READ_COLLECTION-V1',
@@ -3545,6 +3945,8 @@ export class PostgresIdentityRepository {
       { principalId, state: 'SUSPENDED' },
       async (client) => {
         if (actor.principalId === principalId) throw new IdentityKernelError('PC-IDENTITY-1005');
+        if (await isProtectedAdministrator(client, actor.participantId, principalId))
+          throw new IdentityKernelError(onboardingErrors.unavailableAuthority);
         const result = await client.query<{
           principal_id: string;
           participant_id: string;
@@ -3572,6 +3974,19 @@ export class PostgresIdentityRepository {
   }
 
   validateWorkloadCredential(input: WorkloadCredentialInput): void {
+    this.validateWorkloadCertificate(input);
+    if (
+      !/^(?:0|[1-9][0-9]*)$/u.test(input.participantEpoch) ||
+      !/^(?:0|[1-9][0-9]*)$/u.test(input.workloadEpoch) ||
+      BigInt(input.participantEpoch) > 18_446_744_073_709_551_615n ||
+      BigInt(input.workloadEpoch) > 18_446_744_073_709_551_615n
+    )
+      throw new IdentityKernelError('PC-IDENTITY-1006');
+  }
+
+  private validateWorkloadCertificate(
+    input: Omit<WorkloadCredentialInput, 'participantEpoch' | 'workloadEpoch'>,
+  ): void {
     const workloadUuid = input.workloadId.split(':').at(-1) ?? '';
     const expectedSan = `urn:openpc:participant:${input.participantId}:workload:${workloadUuid}`;
     const lifetime = input.notAfter.getTime() - input.notBefore.getTime();
@@ -3581,8 +3996,6 @@ export class PostgresIdentityRepository {
       !/^sha256:[0-9a-f]{64}$/u.test(input.keyId) ||
       !Buffer.isBuffer(input.certificateFingerprint) ||
       input.certificateFingerprint.length !== 32 ||
-      !/^(?:0|[1-9][0-9]*)$/u.test(input.participantEpoch) ||
-      !/^(?:0|[1-9][0-9]*)$/u.test(input.workloadEpoch) ||
       !Number.isFinite(input.notBefore.getTime()) ||
       !Number.isFinite(input.notAfter.getTime()) ||
       lifetime <= 0 ||
@@ -3591,20 +4004,49 @@ export class PostgresIdentityRepository {
       input.notAfter <= this.clock.now() ||
       !input.issuerTrusted ||
       !input.keyTrusted ||
-      input.revoked ||
-      BigInt(input.participantEpoch) > 18_446_744_073_709_551_615n ||
-      BigInt(input.workloadEpoch) > 18_446_744_073_709_551_615n
+      input.revoked
     ) {
       throw new IdentityKernelError('PC-IDENTITY-1006');
     }
   }
 
-  async authenticateWorkload(
+  authenticateWorkload(
     input: WorkloadCredentialInput,
     runtimeContext?: RuntimePublicationContext,
     transport?: PresentedCertificate,
   ): Promise<AuthenticatedWorkloadIdentity> {
-    this.validateWorkloadCredential(input);
+    return this.#authenticateWorkload(input, runtimeContext, transport);
+  }
+
+  authenticatePresentedWorkload(
+    transport: PresentedCertificate,
+    runtimeContext?: RuntimePublicationContext,
+  ): Promise<AuthenticatedWorkloadIdentity> {
+    return this.#authenticateWorkload(
+      {
+        ...transport,
+        tlsVersion: 'TLS1.3',
+        issuerTrusted: true,
+        keyTrusted: true,
+        revoked: false,
+      },
+      runtimeContext,
+      transport,
+    );
+  }
+
+  async #authenticateWorkload(
+    input:
+      WorkloadCredentialInput | Omit<WorkloadCredentialInput, 'participantEpoch' | 'workloadEpoch'>,
+    runtimeContext: RuntimePublicationContext | undefined,
+    transport: PresentedCertificate | undefined,
+  ): Promise<AuthenticatedWorkloadIdentity> {
+    const expectedEpochs = 'participantEpoch' in input ? input : undefined;
+    if (expectedEpochs) this.validateWorkloadCredential(expectedEpochs);
+    else {
+      if (transport === undefined) throw new IdentityKernelError('PC-IDENTITY-1006');
+      this.validateWorkloadCertificate(input);
+    }
     const transportProof =
       transport === undefined
         ? undefined
@@ -3623,17 +4065,37 @@ export class PostgresIdentityRepository {
         // Resolve identities only, then lock in the shared authority order and
         // revalidate all credential facts. A prior TLS lookup grants no lease
         // across a concurrent credential replacement or principal suspension.
-        const dependency = one(
-          (
-            await client.query<{ credential_id: string; principal_id: string }>(
-              `select credential_id,principal_id from control.credential
-                where participant_id=$1 and kind='WORKLOAD_MTLS'
-                  and subject=$2 and audience=$3 and state='ACTIVE'`,
-              [input.participantId, input.uriSan, input.workloadId],
-            )
-          ).rows,
-          'PC-IDENTITY-1006',
-        );
+        // Retained ACTIVE-but-expired leaves can share subject/key after a
+        // rotation. Select the exact transport-bound certificate before locking;
+        // the locked UPDATE still rechecks its epoch, lifetime and all parents.
+        const dependencyMatches = (
+          await client.query<{ credential_id: string; principal_id: string }>(
+            `select credential_id,principal_id from control.credential
+              where participant_id=$1 and kind='WORKLOAD_MTLS'
+                and subject=$2 and audience=$3 and state='ACTIVE'
+                and secret_fingerprint=$4 and public_key_digest=$5 limit 2`,
+            [
+              input.participantId,
+              input.uriSan,
+              input.workloadId,
+              input.certificateFingerprint,
+              Buffer.from(input.keyId.slice(7), 'hex'),
+            ],
+          )
+        ).rows;
+        if (dependencyMatches.length !== 1) {
+          process.stderr.write(
+            JSON.stringify({
+              boundary: 'runtime_workload_authentication',
+              stage: 'presented_certificate_selection',
+              operationId,
+              classification: dependencyMatches.length === 0 ? 'NO_MATCH' : 'AMBIGUOUS',
+              disposition: 'DENIED',
+            }) + '\n',
+          );
+          throw new IdentityKernelError('PC-IDENTITY-1006');
+        }
+        const dependency = dependencyMatches[0]!;
         await lockAuthorityFence(client, input.participantId, {
           participant: [{ id: input.participantId, write: runtimeContext !== undefined }],
           principal: [{ id: dependency.principal_id }],
@@ -3657,13 +4119,13 @@ export class PostgresIdentityRepository {
              from control.participant participant,control.principal principal
             where credential.participant_id=$1 and credential.kind='WORKLOAD_MTLS'
               and credential.state='ACTIVE' and credential.subject=$2 and credential.audience=$3
-              and credential.public_key_digest=$4 and credential.credential_epoch=$5
+              and credential.public_key_digest=$4 and ($5::numeric is null or credential.credential_epoch=$5)
               and credential.secret_fingerprint=$9 and credential.credential_id=$10
               and credential.principal_id=$11
               and credential.valid_from=$6 and credential.valid_until=$7
               and credential.valid_from<=clock_timestamp() and credential.valid_until>clock_timestamp()
               and participant.participant_id=credential.participant_id and participant.state='ACTIVE'
-              and participant.authority_epoch=$8
+              and ($8::numeric is null or participant.authority_epoch=$8)
               and principal.participant_id=credential.participant_id
               and principal.principal_id=credential.principal_id
               and principal.kind='WORKLOAD' and principal.state='ACTIVE'
@@ -3678,10 +4140,10 @@ export class PostgresIdentityRepository {
             input.uriSan,
             input.workloadId,
             Buffer.from(input.keyId.slice(7), 'hex'),
-            input.workloadEpoch,
+            expectedEpochs?.workloadEpoch ?? null,
             input.notBefore,
             input.notAfter,
-            input.participantEpoch,
+            expectedEpochs?.participantEpoch ?? null,
             input.certificateFingerprint,
             dependency.credential_id,
             dependency.principal_id,
@@ -3711,7 +4173,10 @@ export class PostgresIdentityRepository {
         const runtime = await this.runtimeSnapshotPublisher!.publishForAuthenticatedWorkload(
           client,
           runtimeContext,
-          { ...identity, certificateFingerprint: input.certificateFingerprint },
+          {
+            ...identity,
+            certificateFingerprint: input.certificateFingerprint,
+          },
         );
         return { ...identity, runtime };
       },
@@ -3921,6 +4386,13 @@ export class PostgresIdentityRepository {
         'PC-IDENTITY-1006',
       );
       await this.activePrincipal(client, actor.participantId, current.principal_id, 'WORKLOAD');
+      if (!actor.platform) {
+        const readiness = await client.query<{ ready: boolean }>(
+          'select openpc.runtime_credential_rotation_ready($1::uuid) as ready',
+          [replacedCredentialId],
+        );
+        if (readiness.rows[0]?.ready !== true) throw new IdentityKernelError('PC-IDENTITY-1006');
+      }
       return {
         participantId: actor.participantId,
         replacedCredentialId,
@@ -5050,7 +5522,10 @@ export class PostgresIdentityRepository {
       const approval = requirements.maker_checker_required
         ? await approvalAuthorityDependencies(
             client,
-            { participantId: actor.participantId, privacyDomainId: proof.privacyDomainId },
+            {
+              participantId: actor.participantId,
+              privacyDomainId: proof.privacyDomainId,
+            },
             proof.approvalRequestId ?? '',
             true,
           )
@@ -5176,7 +5651,10 @@ export class PostgresIdentityRepository {
       if (requirements.maker_checker_required) {
         await approvalAuthorityDependencies(
           client,
-          { participantId: actor.participantId, privacyDomainId: proof.privacyDomainId },
+          {
+            participantId: actor.participantId,
+            privacyDomainId: proof.privacyDomainId,
+          },
           proof.approvalRequestId ?? '',
           true,
         );
@@ -5330,12 +5808,14 @@ export class PostgresIdentityRepository {
                   and ca.assignment_id=ad.approver_assignment_id and ca.principal_id=checker.principal_id
                   and ca.state='ACTIVE' and ca.valid_during @> clock_timestamp()
                   and $4=any(ca.action_intent_ids) and $2::uuid::text=any(ca.privacy_domain_ids)
-                  and ($5::text=any(ca.resource_ids) or '*'=any(ca.resource_ids))
+                  and openpc.administration_resource_permits(ca.resource_ids,$5::text,$4,$1::uuid,$9::uuid,ad.approver_session_id,ca.authority_envelope_id)
                  join control.authority_envelope ce on ce.participant_id=ar.participant_id
                   and ce.authority_envelope_id=ad.approver_authority_envelope_id
                   and ce.authority_envelope_id=ca.authority_envelope_id and ce.state='ACTIVE'
                   and ce.authority_epoch=ad.approver_envelope_epoch
                   and ce.valid_from<=clock_timestamp() and (ce.valid_until is null or ce.valid_until>clock_timestamp())
+                  and $4=any(ce.action_intent_ids) and $2::uuid::text=any(ce.privacy_domain_ids)
+                  and openpc.administration_resource_permits(ce.resource_ids,$5::text,$4,$1::uuid,$9::uuid,ad.approver_session_id,ce.authority_envelope_id)
                 where ar.participant_id=$1::uuid and ar.privacy_domain_id=$2::uuid
                   and ar.approval_request_id=$3::uuid
                   and ar.action_intent_id=$4 and ar.subject_digest=$6
@@ -5404,7 +5884,10 @@ export class PostgresIdentityRepository {
       } else if (proof.evidenceKind === 'USER_WEBAUTHN') {
         const signer = one(
           (
-            await client.query<{ public_key_digest: Buffer; public_key_spki_der: Buffer }>(
+            await client.query<{
+              public_key_digest: Buffer;
+              public_key_spki_der: Buffer;
+            }>(
               `select c.public_key_digest,c.public_key_spki_der from control.credential c
                 join control.principal p on p.participant_id=c.participant_id and p.principal_id=c.principal_id
                where c.participant_id=$1 and c.credential_id=$2 and c.principal_id=$3
@@ -5840,8 +6323,14 @@ export class PostgresIdentityRepository {
       if (signerVersion !== undefined) return signerVersion;
     }
     const lookup: Readonly<Record<string, { readonly table: string; readonly id: string }>> = {
-      'directory-connector': { table: 'directory_connector', id: 'connector_id' },
-      'participant-invitation': { table: 'participant_invitation', id: 'invitation_id' },
+      'directory-connector': {
+        table: 'directory_connector',
+        id: 'connector_id',
+      },
+      'participant-invitation': {
+        table: 'participant_invitation',
+        id: 'invitation_id',
+      },
       'principal': { table: 'principal', id: 'principal_id' },
       'workload-credential': { table: 'credential', id: 'credential_id' },
       'wallet-binding': { table: 'wallet_binding', id: 'wallet_binding_id' },
@@ -6009,6 +6498,42 @@ const unavailableRepository = new Proxy({} as PostgresIdentityRepository, {
 
 /** Thin service coordinator; it never owns process-local identity state. */
 export class IdentityKernel {
+  verifyInitialParticipantAuthority(payload: Buffer, signature: Buffer): Promise<boolean> {
+    return this.repository.verifyInitialParticipantAuthority(payload, signature);
+  }
+  verifyParticipantAdministrationRoot(
+    value: import('./participant-administration-root.js').ParticipantAdministrationRoot,
+    signature: Buffer,
+  ): Promise<boolean> {
+    return this.repository.verifyParticipantAdministrationRoot(value, signature);
+  }
+  verifyParticipantRoleGrant(
+    value: import('./participant-role-grant.js').ParticipantRoleGrant,
+    signature: Buffer,
+  ): Promise<boolean> {
+    return this.repository.verifyParticipantRoleGrant(value, signature);
+  }
+  verifyParticipantInvitationRoleGrantV2(
+    value: import('./participant-invitation-role-grant-v2.js').ParticipantInvitationRoleGrantV2,
+    signature: Buffer,
+  ): Promise<boolean> {
+    return this.repository.verifyParticipantInvitationRoleGrantV2(value, signature);
+  }
+  verifyParticipantRoleAssignmentAuthority(
+    value: import('./participant-role-assignment-authority.js').ParticipantRoleAssignmentAuthority,
+    signature: Buffer,
+  ): Promise<boolean> {
+    return this.repository.verifyParticipantRoleAssignmentAuthority(value, signature);
+  }
+  verifyParticipantRoleAssignmentAuthorityV2(
+    value: import('./participant-role-assignment-authority-v2.js').ParticipantRoleAssignmentAuthorityV2,
+    signature: Buffer,
+  ): Promise<boolean> {
+    return this.repository.verifyParticipantRoleAssignmentAuthorityV2(value, signature);
+  }
+  verifyCanonicalAssertion(payload: Buffer, signature: Buffer): Promise<boolean> {
+    return this.repository.verifyCanonicalAssertion(payload, signature);
+  }
   platformRecoveryCommand(
     actor: AuthenticatedIdentityActor,
     privacyDomainId: string,
@@ -6087,12 +6612,48 @@ export class IdentityKernel {
     return this.repository.invitationProposal(actor, invitationId, authority, digest, binding);
   }
 
+  invitationProposalSummary(
+    actor: AuthenticatedIdentityActor,
+    invitationId: string,
+    authority: BoundAuthority,
+    digest: string,
+    approvalRequestId: string,
+  ) {
+    return this.repository.invitationProposalSummary(
+      actor,
+      invitationId,
+      authority,
+      digest,
+      approvalRequestId,
+    );
+  }
+
   invitationReadback(
     actor: AuthenticatedIdentityActor,
     invitationId: string,
     authority: BoundAuthority,
   ) {
     return this.repository.invitationReadback(actor, invitationId, authority);
+  }
+  invitationSummary(
+    actor: AuthenticatedIdentityActor,
+    invitationId: string,
+    authority: BoundAuthority,
+  ) {
+    return this.repository.invitationSummary(actor, invitationId, authority);
+  }
+  invitationSummaries(
+    actor: AuthenticatedIdentityActor,
+    selected: readonly { resourceId: string; authority: BoundAuthority }[],
+  ) {
+    return this.repository.invitationSummaries(actor, selected);
+  }
+  invitationRoleSnapshot(
+    actor: AuthenticatedIdentityActor,
+    roleId: string,
+    authority: BoundAuthority,
+  ) {
+    return this.repository.invitationRoleSnapshot(actor, roleId, authority);
   }
   mutateInvitation(
     actor: AuthenticatedIdentityActor,
@@ -6189,6 +6750,21 @@ export class IdentityKernel {
   ) {
     return this.repository.directoryProposal(actor, connectorId, authority, digest, binding);
   }
+  directoryProposalSummary(
+    actor: AuthenticatedIdentityActor,
+    resourceId: string,
+    authority: BoundAuthority,
+    digest: string,
+    approvalRequestId: string,
+  ) {
+    return this.repository.directoryProposalSummary(
+      actor,
+      resourceId,
+      authority,
+      digest,
+      approvalRequestId,
+    );
+  }
   mutateDirectoryConnector(
     actor: AuthenticatedIdentityActor,
     candidate: DirectoryConnectorCandidate,
@@ -6196,11 +6772,18 @@ export class IdentityKernel {
     return this.repository.mutateDirectoryConnector(actor, candidate);
   }
 
-  beginOidc(configuration: OidcClientConfiguration, selectedParticipantId?: string) {
-    return this.repository.beginOidc(configuration, selectedParticipantId);
+  beginOidc(
+    configuration: OidcClientConfiguration,
+    selectedParticipantId?: string,
+    expectedIdentityDigest?: string,
+  ) {
+    return this.repository.beginOidc(configuration, selectedParticipantId, expectedIdentityDigest);
   }
   beginInvitationProof(
-    scope: InvitationScope & { readonly tokenVersion: string; readonly token: string },
+    scope: InvitationScope & {
+      readonly tokenVersion: string;
+      readonly token: string;
+    },
     configuration: OidcClientConfiguration,
   ) {
     return this.repository.beginInvitationProof(scope, configuration);
@@ -6225,6 +6808,22 @@ export class IdentityKernel {
   oidcExchangeContext(transactionId: string, custody: OidcTransactionCustody) {
     return this.repository.oidcExchangeContext(transactionId, custody);
   }
+  discoverOidcLoginContexts(
+    transactionId: string,
+    custody: OidcTransactionCustody,
+    state: string,
+    identity: VerifiedOidcIdentity,
+  ) {
+    return this.repository.discoverOidcLoginContexts(transactionId, custody, state, identity);
+  }
+  consumeOidcContextDiscovery(
+    transactionId: string,
+    custody: OidcTransactionCustody,
+    state: string,
+    identity: VerifiedOidcIdentity,
+  ) {
+    return this.repository.consumeOidcContextDiscovery(transactionId, custody, state, identity);
+  }
   completeOidc(transactionId: string, custody: OidcTransactionCustody, callback: OidcCallback) {
     return this.repository.completeOidc(transactionId, custody, callback);
   }
@@ -6232,16 +6831,14 @@ export class IdentityKernel {
     sessionToken: string,
     rpId: string,
     origin: string,
-    hardwareAttestation?: boolean,
+    privacyDomainId?: string,
   ) {
-    return hardwareAttestation === undefined
-      ? this.repository.beginInitialWebAuthnEnrollment(sessionToken, rpId, origin)
-      : this.repository.beginInitialWebAuthnEnrollment(
-          sessionToken,
-          rpId,
-          origin,
-          hardwareAttestation,
-        );
+    return this.repository.beginInitialWebAuthnEnrollment(
+      sessionToken,
+      rpId,
+      origin,
+      privacyDomainId,
+    );
   }
   initialWebAuthnEnrollmentContext(sessionToken: string, enrollmentId: string) {
     return this.repository.initialWebAuthnEnrollmentContext(sessionToken, enrollmentId);
@@ -6289,8 +6886,8 @@ export class IdentityKernel {
       registration,
     );
   }
-  sessionSnapshot(sessionToken: string) {
-    return this.repository.sessionSnapshot(sessionToken);
+  sessionSnapshot(sessionToken: string, options?: { readonly recordActivity?: boolean }) {
+    return this.repository.sessionSnapshot(sessionToken, options);
   }
   selectParticipantContext(sessionToken: string, selection: SessionContextSelection) {
     return this.repository.selectParticipantContext(sessionToken, selection);
@@ -6326,6 +6923,12 @@ export class IdentityKernel {
     rpIdHash: string,
   ) {
     return this.repository.issueStepUpChallenge(actor, actionIntentId, resourceDigest, rpIdHash);
+  }
+  reconcileStepUpAssertion(
+    actor: AuthenticatedIdentityActor,
+    input: Parameters<PostgresIdentityRepository['reconcileStepUpAssertion']>[1],
+  ) {
+    return this.repository.reconcileStepUpAssertion(actor, input);
   }
   issueStepUpAssertionChallenge(
     sessionToken: string,
@@ -6369,6 +6972,27 @@ export class IdentityKernel {
     authority: BoundAuthority,
   ) {
     return this.repository.principalReadback(actor, principalId, authority);
+  }
+  principalProposalSummary(
+    actor: AuthenticatedIdentityActor,
+    principalId: string,
+    authority: BoundAuthority,
+    candidateDigest: string,
+  ) {
+    return this.repository.principalProposalSummary(actor, principalId, authority, candidateDigest);
+  }
+  principalSummary(
+    actor: AuthenticatedIdentityActor,
+    principalId: string,
+    authority: BoundAuthority,
+  ) {
+    return this.repository.principalSummary(actor, principalId, authority);
+  }
+  principalSummaries(
+    actor: AuthenticatedIdentityActor,
+    selected: readonly { principalId: string; authority: BoundAuthority }[],
+  ) {
+    return this.repository.principalSummaries(actor, selected);
   }
   resolvePrincipalProposalResource(
     actor: AuthenticatedIdentityActor,
@@ -6470,6 +7094,13 @@ export class IdentityKernel {
   removeMembership(actor: AuthenticatedIdentityActor, principalId: string) {
     return this.repository.removeMembership(actor, principalId);
   }
+  invitationCatalogueCandidates(
+    actor: AuthenticatedIdentityActor,
+    authority: BoundAuthority,
+    query: InvitationCatalogueQuery,
+  ) {
+    return this.repository.invitationCatalogueCandidates(actor, authority, query);
+  }
   principalCatalogueCandidates(
     actor: AuthenticatedIdentityActor,
     authority: BoundAuthority,
@@ -6489,6 +7120,12 @@ export class IdentityKernel {
     transport?: PresentedCertificate,
   ) {
     return this.repository.authenticateWorkload(input, runtimeContext, transport);
+  }
+  authenticatePresentedWorkload(
+    transport: PresentedCertificate,
+    runtimeContext?: RuntimePublicationContext,
+  ) {
+    return this.repository.authenticatePresentedWorkload(transport, runtimeContext);
   }
   issueWorkload(actor: AuthenticatedIdentityActor, credential: WorkloadRecord) {
     return this.repository.issueWorkload(actor, credential);
@@ -6532,6 +7169,20 @@ export class IdentityKernel {
   ) {
     return this.repository.walletBinding(actor, walletBindingId, authority);
   }
+  explorerWalletWorkbench<T>(
+    actor: AuthenticatedIdentityActor,
+    authority: BoundAuthority,
+    operation: (client: PoolClient) => Promise<T>,
+    requiresFreshStepUp = false,
+  ) {
+    return this.repository.explorerWalletWorkbench(
+      actor,
+      authority,
+      operation,
+      requiresFreshStepUp,
+    );
+  }
+
   createWalletBinding(actor: AuthenticatedIdentityActor, input: WalletBindingCreation) {
     return this.repository.createWalletBinding(actor, input);
   }
@@ -6557,7 +7208,10 @@ export class IdentityKernel {
     authority: BoundAuthority,
     candidateDigest: string,
     binding: RecoveryProposalBinding,
-    preapproval?: { readonly recoveryId: string; readonly enrollmentId: string },
+    preapproval?: {
+      readonly recoveryId: string;
+      readonly enrollmentId: string;
+    },
   ) {
     return this.repository.workloadProposal(
       actor,
@@ -6570,6 +7224,21 @@ export class IdentityKernel {
   }
   workloadCredential(actor: AuthenticatedIdentityActor, credentialId: string) {
     return this.repository.workloadCredential(actor, credentialId);
+  }
+  workloadProposalSummary(
+    actor: AuthenticatedIdentityActor,
+    resourceId: string,
+    authority: BoundAuthority,
+    candidateDigest: string,
+    approvalRequestId: string,
+  ) {
+    return this.repository.workloadProposalSummary(
+      actor,
+      resourceId,
+      authority,
+      candidateDigest,
+      approvalRequestId,
+    );
   }
   revokeWorkload(actor: AuthenticatedIdentityActor, credentialId: string) {
     return this.repository.revokeWorkload(actor, credentialId);

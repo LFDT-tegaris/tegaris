@@ -10,7 +10,7 @@ import {
   invitationProposal,
   invitationReadback,
   invitationReview,
-} from '../../../../lib/invitation-workflow';
+} from '../../../../lib/workbench-shared/lib/invitation-workflow';
 import { actorBinding } from './local-recovery-model';
 import {
   approval,
@@ -21,6 +21,7 @@ import {
   csrf,
   digest,
   isResponse,
+  logOwnerFailure,
   ownerFailure,
   ownerJson,
   participantAction,
@@ -268,8 +269,10 @@ export async function mutateInvitationWorkbench(request: NextRequest) {
     detail.catalogOperationId !== invitationOperation(value.candidate) ||
     detail.expectedRevision !== value.expectedRevision ||
     digest(detail.candidate) !== digest(value.candidate)
-  )
+  ) {
+    process.stderr.write('OPENPC_INVITATION_COMMIT_FAILURE|stage=proposal-mismatch\n');
     return safeProblem('PC-DATA-6007', request);
+  }
   if (input.command === 'SUBMIT') {
     if (Date.parse(value.expiresAt) <= Date.now()) return safeProblem('PC-DATA-6007', request);
     const token = await csrf(runtime, session, approvalCreateAction.id);
@@ -320,8 +323,12 @@ export async function mutateInvitationWorkbench(request: NextRequest) {
     current.makerSubjectRef !== `urn:openpc:resource:${actor.principalId}` ||
     current.checkerSubjectRef !== `urn:openpc:resource:${value.checkerPrincipalId}` ||
     detail.approval?.reason !== value.reason
-  )
+  ) {
+    process.stderr.write(
+      `OPENPC_INVITATION_COMMIT_FAILURE|stage=approval-mismatch|state=${current.state}|reason_match=${detail.approval?.reason === value.reason}\n`,
+    );
     return safeProblem('PC-DATA-6007', request);
+  }
   async function reconcile(after: z.infer<typeof invitationProposal>) {
     if (after.state !== 'CONSUMED' || !after.operationId) return undefined;
     const record = await readback(runtime!, session!, value.resourceId, request);
@@ -363,6 +370,10 @@ export async function mutateInvitationWorkbench(request: NextRequest) {
     const committed = await reconcile(after);
     if (committed) return committed;
   }
+  process.stderr.write(
+    `OPENPC_INVITATION_COMMIT_FAILURE|stage=owner-mutation|upstream_status=${response?.status ?? 0}\n`,
+  );
+  await logOwnerFailure('invitation-commit', response);
   return ownerFailure(response, request);
 }
 export async function readInvitationWorkbench(request: NextRequest) {
@@ -374,13 +385,20 @@ export async function readInvitationWorkbench(request: NextRequest) {
   const query = z
     .strictObject({
       invitationId: z.uuidv7().optional(),
+      detailApprovalId: z.uuid().optional(),
       lane: z.enum(['maker', 'checker']).default('checker'),
+      limit: z.coerce.number().int().min(1).max(50).default(50),
+      read: z.enum(['context', 'summary']).optional(),
       cursor: z.string().max(8192).optional(),
     })
     .safeParse(Object.fromEntries(request.nextUrl.searchParams));
   if (
     !query.success ||
-    [...request.nextUrl.searchParams].length !== new Set(request.nextUrl.searchParams.keys()).size
+    [...request.nextUrl.searchParams].length !==
+      new Set(request.nextUrl.searchParams.keys()).size ||
+    (query.success &&
+      query.data.read === 'summary' &&
+      (query.data.invitationId !== undefined || query.data.detailApprovalId !== undefined))
   )
     return safeProblem('PC-DATA-6004', request);
   if (query.data.invitationId) {
@@ -389,26 +407,115 @@ export async function readInvitationWorkbench(request: NextRequest) {
       ? record
       : NextResponse.json({ actor, ...record }, { headers: noStore });
   }
+  if (query.data.read === 'context' && !query.data.detailApprovalId)
+    return NextResponse.json({ actor, approvals: [], nextCursor: null }, { headers: noStore });
   const params = new URLSearchParams({
-    limit: '50',
+    family: 'invitation',
+    limit: String(query.data.limit),
     sort: '-updatedAt',
     filter: `${query.data.lane === 'maker' ? 'makerSubjectRef' : 'checkerSubjectRef'}:eq:urn:openpc:resource:${actor.principalId}`,
     ...(query.data.cursor ? { cursor: query.data.cursor } : {}),
   });
-  const page = await ownerJson(
-    await fetch(`${runtime.publicApiUrl}/api/v1/approval-requests?${params}`, {
-      cache: 'no-store',
-      headers: publicHeaders(runtime, session),
-    }).catch(() => undefined),
-    approvalPageSchema,
-    request,
-  );
+  const selected = query.data.detailApprovalId
+    ? await approval(runtime, session, query.data.detailApprovalId, request)
+    : undefined;
+  if (isResponse(selected)) return selected;
+  const page = selected
+    ? { items: [selected], nextCursor: null }
+    : await ownerJson(
+        await fetch(`${runtime.publicApiUrl}/api/v1/approval-requests?${params}`, {
+          cache: 'no-store',
+          headers: publicHeaders(runtime, session),
+        }).catch(() => undefined),
+        approvalPageSchema,
+        request,
+      );
   if (isResponse(page)) return page;
+  if (query.data.read === 'summary') {
+    if (
+      page.items.some(
+        (item) =>
+          (query.data.lane === 'maker' ? item.makerSubjectRef : item.checkerSubjectRef) !==
+          `urn:openpc:resource:${actor.principalId}`,
+      )
+    )
+      return safeProblem('PC-INTEGRATION-5001', request);
+    const params = new URLSearchParams({
+      digests: page.items.map((item) => item.candidateDigest).join(','),
+      approvalRequestIds: page.items.map((item) => item.approvalRequestId.slice(-36)).join(','),
+    });
+    const schema = z.strictObject({
+      items: z
+        .array(
+          z.strictObject({
+            candidateDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/u),
+            approvalRequestId: z.uuid(),
+            makerPrincipalId: z.uuid(),
+            mutation: z.enum(['CREATE', 'RESEND', 'REVOKE']),
+            label: z.string().min(1).max(160).nullable(),
+            state: z.string(),
+          }),
+        )
+        .max(50),
+    });
+    const result = page.items.length
+      ? await readOwner(
+          runtime,
+          session,
+          `invitation-proposal-summaries?${params}`,
+          schema,
+          request,
+        )
+      : { items: [] };
+    if (isResponse(result)) return result;
+    const summaries = new Map(result.items.map((item) => [item.approvalRequestId, item]));
+    if (
+      summaries.size !== result.items.length ||
+      result.items.some(
+        (summary) =>
+          !page.items.some(
+            (item) =>
+              item.approvalRequestId.slice(-36) === summary.approvalRequestId &&
+              item.candidateDigest === summary.candidateDigest &&
+              item.makerSubjectRef === `urn:openpc:resource:${summary.makerPrincipalId}`,
+          ),
+      )
+    )
+      return safeProblem('PC-INTEGRATION-5001', request);
+    const current = await authenticated(request, runtime);
+    if (!current || digest(actorBinding(current)) !== digest(actor))
+      return safeProblem('PC-AUTH-0005', request);
+    return NextResponse.json(
+      {
+        actor,
+        approvals: page.items.flatMap((item) => {
+          const summary = summaries.get(item.approvalRequestId.slice(-36));
+          return summary
+            ? [
+                {
+                  approvalRequestId: item.approvalRequestId,
+                  candidateDigest: item.candidateDigest,
+                  state: item.state,
+                  summary: {
+                    candidateDigest: summary.candidateDigest,
+                    mutation: summary.mutation,
+                    label: summary.label,
+                  },
+                },
+              ]
+            : [];
+        }),
+        nextCursor: page.nextCursor,
+      },
+      { headers: noStore },
+    );
+  }
   const approvals = [];
   for (const item of page.items) {
     if (
+      !query.data.detailApprovalId &&
       (query.data.lane === 'maker' ? item.makerSubjectRef : item.checkerSubjectRef) !==
-      `urn:openpc:resource:${actor.principalId}`
+        `urn:openpc:resource:${actor.principalId}`
     )
       return safeProblem('PC-INTEGRATION-5001', request);
     const detail = await proposal(
@@ -419,6 +526,7 @@ export async function readInvitationWorkbench(request: NextRequest) {
       request,
     );
     if (isResponse(detail)) {
+      if (query.data.detailApprovalId) return detail;
       if ([403, 404].includes(detail.status)) continue;
       return detail;
     }
@@ -441,5 +549,7 @@ export async function readInvitationWorkbench(request: NextRequest) {
       },
     });
   }
+  if (query.data.detailApprovalId)
+    return NextResponse.json({ actor, approval: approvals[0] }, { headers: noStore });
   return NextResponse.json({ actor, approvals, nextCursor: page.nextCursor }, { headers: noStore });
 }

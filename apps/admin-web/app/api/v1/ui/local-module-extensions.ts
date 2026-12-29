@@ -7,7 +7,7 @@ import {
   moduleExtensionEventName,
   moduleExtensionObservationOf,
   sameModuleExtensionObservation,
-} from '../../../../lib/module-extensions';
+} from '../../../../lib/workbench-shared/lib/module-extensions';
 import {
   authenticated,
   localRuntimeConfig,

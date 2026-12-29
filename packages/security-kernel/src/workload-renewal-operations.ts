@@ -1,5 +1,5 @@
-/** Renewal-policy operations. Existing Identity catalog operations for manual
- * issue, rotate and revoke retain their human authority requirements. */
+/** Post-C17 renewal extension. The frozen Identity catalog and manual issue,
+ * rotate and revoke keep their original human authority requirements. */
 export const workloadRenewalPolicyOperations = Object.freeze(
   (
     [

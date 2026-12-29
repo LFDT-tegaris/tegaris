@@ -2,7 +2,8 @@
 //! successful pinned TLS exchange can construct the input to Control admission.
 use base64ct::{Base64, Encoding};
 use openpc_multi_rpc::provider_connection::{
-    DestinationPolicy, EndpointDescriptor, LocalTlsMaterial, ProviderConnection, Resolution,
+    ConnectionError, DestinationPolicy, EndpointDescriptor, LocalTlsMaterial, ProviderConnection,
+    Resolution,
 };
 use openpc_pds::{IdentityAssertionEvidence, IdentityAssertionVerifier};
 use pc_policy_core::identity_context::RuntimeIdentityContext;
@@ -14,6 +15,7 @@ use uuid::Uuid;
 
 mod current;
 mod snapshot;
+mod snapshot_queries;
 #[cfg(test)]
 mod tests;
 pub use current::FactWorkloadAdmission;
@@ -49,12 +51,23 @@ impl FactIdentityTrust {
             return Err(WorkloadAuthorityError::Authority);
         }
         Ok(Self {
-            verifier: IdentityAssertionVerifier::new(public_keys_spki_der, 60_000)
-                .map_err(|_| WorkloadAuthorityError::Authority)?,
+            verifier: IdentityAssertionVerifier::new(
+                public_keys_spki_der,
+                pc_runtime_types::workload_assertion_lifetime::milliseconds()
+                    .map_err(|_| WorkloadAuthorityError::Authority)?,
+            )
+            .map_err(|_| WorkloadAuthorityError::Authority)?,
             profile_digest,
             signer_id,
         })
     }
+}
+
+#[derive(Debug)]
+pub(crate) enum PeerAuthenticationError {
+    Deadline,
+    Unavailable,
+    Rejected,
 }
 
 pub struct FactWorkloadAuthenticator {
@@ -89,17 +102,31 @@ impl FactWorkloadAuthenticator {
 
     /// Identity-only check for opening a candidate-store session. This does not
     /// grant a Fact action, authorize a secret recipient, or publish a runtime.
-    pub(crate) async fn authenticate_peer(&self, participant: Uuid) -> Result<()> {
+    pub(crate) async fn authenticate_peer(
+        &self,
+        participant: Uuid,
+    ) -> std::result::Result<(), PeerAuthenticationError> {
         let bytes = self
             .connection
-            .post_json(b"{}".to_vec(), Instant::now() + Duration::from_secs(5))
+            .post_json_with_service_unavailable(
+                b"{}".to_vec(),
+                Instant::now() + Duration::from_secs(5),
+            )
             .await
-            .map_err(|_| WorkloadAuthorityError::Authentication)?;
+            .map_err(|error| match error {
+                ConnectionError::DeadlineExceeded => PeerAuthenticationError::Deadline,
+                ConnectionError::ServiceUnavailable | ConnectionError::Unavailable => {
+                    PeerAuthenticationError::Unavailable
+                }
+                _ => PeerAuthenticationError::Rejected,
+            })?;
         let reply: AuthenticationReply =
-            serde_json::from_slice(&bytes).map_err(|_| WorkloadAuthorityError::Authentication)?;
-        reply.validate_peer(participant)?;
+            serde_json::from_slice(&bytes).map_err(|_| PeerAuthenticationError::Rejected)?;
+        reply
+            .validate_peer(participant)
+            .map_err(|_| PeerAuthenticationError::Rejected)?;
         if reply.runtime.is_some() {
-            return Err(WorkloadAuthorityError::Authentication);
+            return Err(PeerAuthenticationError::Rejected);
         }
         Ok(())
     }
@@ -175,6 +202,22 @@ pub struct AuthenticatedFactWorkload {
     key_digest: [u8; 32],
     certificate_digest: [u8; 32],
     assertion: IdentityAssertionEvidence,
+}
+
+impl AuthenticatedFactWorkload {
+    /// Original certificate horizon, not the short assertion's deadline.
+    pub(crate) fn credential_valid_until_ms(&self) -> Result<u64> {
+        let value = time::OffsetDateTime::parse(
+            &self.reply.not_after,
+            &time::format_description::well_known::Rfc3339,
+        )
+        .map_err(|_| WorkloadAuthorityError::Authentication)?;
+        u64::try_from(value.unix_timestamp_nanos() / 1_000_000)
+            .map_err(|_| WorkloadAuthorityError::Authentication)
+    }
+    pub(crate) fn workload_id(&self) -> &str {
+        &self.reply.workload_id
+    }
 }
 
 #[derive(Deserialize)]

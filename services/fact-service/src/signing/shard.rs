@@ -145,16 +145,13 @@ impl FactShardManifest {
             return Err(FactSigningError::Verification);
         }
         let relationship = identity.fact_schema_id == pc_facts_core::RELATIONSHIP_FACT_SCHEMA_ID;
-        let schema_id = if relationship {
-            pc_facts_core::RELATIONSHIP_SHARD_SCHEMA_ID
-        } else {
-            FACT_SHARD_MANIFEST_SCHEMA_ID
-        };
+        let family = pc_facts_core::FactFamily::of(&identity.typed_subject);
+        let schema_id = family.shard_schema();
         let schema = fact_schema_identity(schema_id).expect("registered shard schema");
         Ok(Self {
             schema_id,
-            schema_version: FACT_SCHEMA_VERSION_V1.into(),
-            schema_digest: digest_text(pc_facts_core::record_schema_digest(relationship)),
+            schema_version: family.schema_version().into(),
+            schema_digest: digest_text(family.schema_digest()),
             purpose: schema.purpose_separator.into(),
             shard_id: format!("urn:openpc:fact-shard:{generation}"),
             participant_id,
@@ -260,11 +257,9 @@ impl FactShardManifest {
         let value: Self =
             ciborium::de::from_reader(bytes).map_err(|_| FactSigningError::InvalidCose)?;
         let relationship = value.fact_schema_id == pc_facts_core::RELATIONSHIP_FACT_SCHEMA_ID;
-        let schema_id = if relationship {
-            pc_facts_core::RELATIONSHIP_SHARD_SCHEMA_ID
-        } else {
-            FACT_SHARD_MANIFEST_SCHEMA_ID
-        };
+        let family = pc_facts_core::FactFamily::from_record(value.fact_schema_id)
+            .ok_or(FactSigningError::Verification)?;
+        let schema_id = family.shard_schema();
         let schema = fact_schema_identity(schema_id).expect("registered shard schema");
         let digest_valid = |v: &str| {
             v.strip_prefix("sha256:").is_some_and(|v| {
@@ -288,8 +283,8 @@ impl FactShardManifest {
             || !value.valid_blocks()
             || crate::state_value::canonical(&value)? != bytes
             || value.schema_id != schema_id
-            || value.schema_version != FACT_SCHEMA_VERSION_V1
-            || value.schema_digest != digest_text(pc_facts_core::record_schema_digest(relationship))
+            || value.schema_version != family.schema_version()
+            || value.schema_digest != digest_text(family.schema_digest())
             || value.purpose != schema.purpose_separator
             || value.signing_key_id != record_key_id(key)?
             || value.media_type != MANIFEST_MEDIA_TYPE

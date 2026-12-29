@@ -1,21 +1,6 @@
 // Platform rows are installed explicitly by the trust/bootstrap owner. Application
 // roles cannot create, mutate, or infer this root. Lock order is all Participant
 // fences, then Platform rows; root epoch changes must not acquire child locks.
-/** Preserve the Root row policy without expanding envelope RLS into every
- * surrounding authority query. Invoker rights and envelope RLS remain intact. */
-export const platformContextReadSql = `
-CREATE OR REPLACE FUNCTION openpc.platform_context_scoped_read_current(p_root uuid,p_owner uuid)
-RETURNS boolean LANGUAGE plpgsql STABLE SECURITY INVOKER SET search_path=pg_catalog,control SET row_security=on AS $$
-BEGIN
- IF current_user='openpc_control_owner' AND openpc.matches_participant(p_owner) THEN RETURN true; END IF;
- RETURN EXISTS(SELECT 1 FROM control.authority_envelope envelope
-  WHERE envelope.platform_context_id=p_root AND openpc.matches_participant(envelope.participant_id));
-END $$;
-REVOKE ALL ON FUNCTION openpc.platform_context_scoped_read_current(uuid,uuid) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION openpc.platform_context_scoped_read_current(uuid,uuid)
- TO openpc_control_owner,openpc_control_runtime,openpc_control_platform_runtime,openpc_control_reader,openpc_control_worker;
-`;
-
 export const platformContextGuardsSql = `
 -- Root custody is a transaction fence, not permission to update the root.
 -- Keep application UPDATE rights absent; the owner retains the lock under RLS.

@@ -1,5 +1,5 @@
-//! Local transport for the existing signed RuntimeActivationAck. Only the
-//! serving target publishes; Fleet verifies exact generation and fresh time.
+//! Only the serving target publishes a signed RuntimeActivationAck.
+//! Fleet checks the capsule digest, generation and age of the acknowledgement.
 use openpc_runtime_agent::{RuntimeActivationAck, RuntimeAgent, RuntimeWireVerifier};
 use pc_runtime_types::{Digest, RuntimeError, RuntimeResult};
 use std::{
@@ -104,9 +104,11 @@ mod tests {
 
     #[test]
     fn observed_ack_requires_exact_target_generation_signer_and_fresh_time() {
-        let root = std::env::var_os("OPENPC_TEST_TMP_ROOT")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("Agents/tmp")
             .join(format!("runtime-observation-{}", uuid::Uuid::now_v7()));
         fs::create_dir(&root).unwrap();
         let signer = RuntimeWireSigner::from_secret_bytes([53; 32]).unwrap();

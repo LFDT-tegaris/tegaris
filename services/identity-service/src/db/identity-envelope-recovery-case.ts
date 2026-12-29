@@ -12,6 +12,7 @@ import {
 } from '../domain/platform-recovery-lifetimes.js';
 import { readIdentityEnvelopeRecoverySource } from './identity-envelope-recovery-source.js';
 import { readRecoveryCeremonyProofs } from './platform-recovery-case.js';
+import { identityEnvelopeIssuerReplacementReviewFields } from '../domain/identity-envelope-recovery-evidence.js';
 import type { PlatformRecoveryCeremonyContext } from './platform-recovery-proof.js';
 
 /** Reserves one exact server-generated rotation and creation operation only.
@@ -100,6 +101,7 @@ export async function createIdentityEnvelopeRecoveryCase(
   );
   return {
     intent,
+    ...identityEnvelopeIssuerReplacementReviewFields(source.enrollment),
     intentDigest,
     state: 'DRAFT' as const,
     authority: 'NONE' as const,

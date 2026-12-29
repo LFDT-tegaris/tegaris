@@ -2,6 +2,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{RuntimeError, RuntimeResult};
 
+pub(crate) fn validate_evidence_thresholds(high: u8, critical: u8) -> RuntimeResult<()> {
+    if !(50..=98).contains(&high) || !(51..=99).contains(&critical) || high >= critical {
+        return Err(RuntimeError::InvalidInput);
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeConfiguration {
@@ -22,10 +29,11 @@ pub struct RuntimeConfiguration {
 
 impl RuntimeConfiguration {
     pub fn validate(&self) -> RuntimeResult<()> {
-        if !(50..=98).contains(&self.evidence_high_watermark)
-            || !(51..=99).contains(&self.evidence_critical_watermark)
-            || self.evidence_high_watermark >= self.evidence_critical_watermark
-            || self.evidence_export_retry_limit > 1000
+        validate_evidence_thresholds(
+            self.evidence_high_watermark,
+            self.evidence_critical_watermark,
+        )?;
+        if self.evidence_export_retry_limit > 1000
             || self.evidence_local_spool_capacity == 0
             || !(5_000..=3_600_000).contains(&self.provider_health_observation_window_ms)
             || !self.provider_quarantine_on_fingerprint_drift

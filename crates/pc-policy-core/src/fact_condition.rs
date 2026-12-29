@@ -1,5 +1,5 @@
-//! Additional conditions intersect existing permission; they never select an
-//! allow rule or acquire observations on the protected request path.
+//! Fact conditions can only narrow a permission. They never select an allow
+//! rule or fetch observations while handling a protected request.
 use crate::semantics::{FactReference, validate_fact_references};
 use pc_runtime_types::{Digest, RuntimeError, RuntimeResult};
 use serde::{Deserialize, Serialize};

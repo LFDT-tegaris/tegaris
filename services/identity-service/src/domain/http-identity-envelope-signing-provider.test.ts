@@ -19,7 +19,7 @@ import {
   envelopeFixtureId as id,
 } from '../../../../packages/security-kernel/src/identity-envelope/fixture.js';
 import { runtimeSnapshotTlsFixture } from '../../../../tests/integration/identity/runtime-snapshot-tls-fixture.js';
-import { createFixtureSigningProvider } from '../../../../tests/integration/local-runtime/signing-provider-fixture.js';
+import { createFixtureSigningProvider } from '../../../../deploy/local/providers/signing-provider-fixture.js';
 import { createHttpIdentityEnvelopeSigningProvider } from './http-identity-envelope-signing-provider.js';
 import {
   identityEnvelopeProviderRequestSchema,

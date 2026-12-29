@@ -610,8 +610,7 @@ export async function withNotificationQualificationRun<T>(
     ctx = await qualificationContext(c, s),
     pins = await assertQualificationActor(c, s, peer, 'executor');
   await lock(c, `notification-qualification-run:${s.runId}`, true);
-  // Actual live native executor bracket is installed only by the peer adapter.
-  // The check intentionally stays closed before canonical supplies that owner.
+  // The peer must bind this selector and capability to the current transaction.
   await requireQualificationNativeExecution(c, s, 'QUALIFICATION_RUN');
   const original = await readNotificationQualificationOriginal(c, s),
     dispatch = recordValue(original, 'DISPATCH');

@@ -617,61 +617,6 @@ integration(
         values ($1,'PRINCIPAL',$2,clock_timestamp(),'TEST_GRANTOR_REVOKED',2,$3,$4)`,
         [participantId, grantorId, sha(id()), principalId],
       );
-      const publishedState = () =>
-        scoped(
-          async (client) =>
-            (
-              await client.query(
-                `select s.snapshot_id,s.manifest_digest,s.issued_at_ns,s.expires_at_ns,
-                      h.snapshot_id as head_snapshot_id
-               from control.identity_runtime_snapshot s
-               join control.identity_runtime_snapshot_head h
-                 on h.target_runtime_id=s.target_runtime_id
-                and h.participant_id=s.participant_id
-                and h.privacy_domain_id=s.privacy_domain_id
-               where s.target_runtime_id=$1 order by s.snapshot_id`,
-                [targetRuntimeId],
-              )
-            ).rows,
-        );
-      // A failed publication must leave the committed revocation intact and
-      // preserve the previous head and its expiry. The live workload still
-      // supplies an audience for the restrictive replacement snapshot.
-      const beforeSignerFailure = await publishedState();
-      let manifestSigningAttempts = 0;
-      const unavailableSnapshotSigner = {
-        ...crypto,
-        async signCanonicalSnapshotManifest(): Promise<never> {
-          manifestSigningAttempts += 1;
-          throw new Error('test snapshot signer unavailable');
-        },
-      };
-      expect(
-        await publisher(unavailableSnapshotSigner).refreshPublishedTargets(
-          runtime,
-          participantId,
-          privacyDomainId,
-        ),
-      ).toEqual({ attempted: 1, failed: 1 });
-      expect(manifestSigningAttempts).toBe(1);
-      expect(await publishedState()).toEqual(beforeSignerFailure);
-      expect(
-        (
-          await admin.query(
-            `select target_id from control.revocation
-             where participant_id=$1 and target_type='PRINCIPAL' and target_id=$2`,
-            [participantId, grantorId],
-          )
-        ).rows,
-      ).toEqual([{ target_id: grantorId }]);
-      expect(
-        await publisher().refreshPublishedTargets(runtime, participantId, privacyDomainId),
-      ).toEqual({ attempted: 1, failed: 0 });
-      const afterSignerRecovery = await publishedState();
-      expect(afterSignerRecovery).toHaveLength(beforeSignerFailure.length + 1);
-      expect(afterSignerRecovery[0].head_snapshot_id).not.toBe(
-        beforeSignerFailure[0].head_snapshot_id,
-      );
       const ancestorRevoked = await resumed.authenticateWorkload(input, context);
       expect(ancestorRevoked.runtime!.snapshotId).not.toBe(regranted.runtime!.snapshotId);
       if (outputPath !== undefined) {
@@ -738,13 +683,19 @@ integration(
           { mode: 0o600 },
         );
       }
-      // Revoking the last live credential removes the snapshot audience.
-      // Refresh must fail before signing and cannot renew the retained head.
-      const beforeCredentialRevocation = await publishedState();
+      // Revocation commits independently. Refresh can publish the restrictive
+      // vector without authenticating the now-revoked credential or minting a
+      // replacement assertion; unavailable signing cannot undo revocation.
       await admin.query(`update control.credential set state='REVOKED' where credential_id=$1`, [
         credentialId,
       ]);
       await expect(resumed.authenticateWorkload(input, context)).rejects.toThrow();
+      const unavailableSnapshotSigner = {
+        ...crypto,
+        async signCanonicalSnapshotManifest(): Promise<never> {
+          throw new Error('test snapshot signer unavailable');
+        },
+      };
       expect(
         await publisher(unavailableSnapshotSigner).refreshPublishedTargets(
           runtime,
@@ -752,8 +703,6 @@ integration(
           privacyDomainId,
         ),
       ).toEqual({ attempted: 1, failed: 1 });
-      expect(manifestSigningAttempts).toBe(1);
-      expect(await publishedState()).toEqual(beforeCredentialRevocation);
       expect(
         (
           await admin.query(`select state from control.credential where credential_id=$1`, [
@@ -761,6 +710,16 @@ integration(
           ])
         ).rows,
       ).toEqual([{ state: 'REVOKED' }]);
+      expect(
+        await publisher().refreshPublishedTargets(runtime, participantId, privacyDomainId),
+      ).toEqual({ attempted: 1, failed: 0 });
+      const refreshedHead = await scoped((client) =>
+        client.query(
+          `select snapshot_id from control.identity_runtime_snapshot_head where target_runtime_id=$1`,
+          [targetRuntimeId],
+        ),
+      );
+      expect(refreshedHead.rows[0].snapshot_id).not.toBe(regranted.runtime!.snapshotId);
       expect(
         await publisher().refreshPublishedTargets(runtime, participantId, foreignPrivacyId),
       ).toEqual({ attempted: 0, failed: 0 });

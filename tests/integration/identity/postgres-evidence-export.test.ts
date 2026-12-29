@@ -1,3 +1,4 @@
+import { migrationSourceUrl } from '../../fixtures/installation/migration-sources.js';
 import { assertExportCompletionPreparationCases } from './export-completion-preparation-cases.js';
 import { assertNotificationSourceReadbackCases } from './notification-source-readback-cases.js';
 import { lockEvidenceLifecycle } from '../../../services/control-api/src/evidence/lifecycle-fence.js';
@@ -249,7 +250,7 @@ integration(
       // A later Identity upgrade runs after Control's grants already exist.
       // Exercise that populated order before the worker's real checkpoint and
       // export guards call the shared encoder; clean-install order hid this bug.
-      const migrations = new URL('../../../migrations/postgres/identity/', import.meta.url);
+      const migrations = migrationSourceUrl('identity/');
       const latestMigration = (await readdir(migrations))
         .filter((name) => name.endsWith('.sql'))
         .sort()

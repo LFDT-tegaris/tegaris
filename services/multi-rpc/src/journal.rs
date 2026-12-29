@@ -8,7 +8,18 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
+#[path = "journal/ptv.rs"]
+mod ptv;
+#[path = "journal/ptv_candidate.rs"]
+mod ptv_candidate;
+#[path = "journal/ptv_delivery.rs"]
+mod ptv_delivery;
+pub use ptv::{PtvMinedAnchor, PtvPreparedProjection, PtvSignedTransactionReference};
+pub use ptv_candidate::{PtvCandidatePin, VerifiedPtvJournalCandidate};
+pub use ptv_delivery::PtvAdmissionReceiptEvidence;
 
+#[path = "journal_no_start.rs"]
+mod no_start;
 #[path = "sender_boundary.rs"]
 mod sender_boundary;
 pub use sender_boundary::SenderBoundary;
@@ -129,6 +140,10 @@ struct JournalRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     submission_admission: Option<SubmissionAdmission>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    ptv_publication: Option<crate::submission_ptv::PtvPublicationIntent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ptv_delivery: Option<ptv_delivery::PtvDeliveryAcknowledgement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     sender_boundary: Option<SenderBoundary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     observation: Option<observation::ObservationEvidence>,
@@ -182,12 +197,70 @@ pub struct WriteJournal {
     file: File,
     frames: Vec<JournalFrame>,
     latest_by_command: BTreeMap<String, JournalRecord>,
+    no_start_closures: BTreeMap<String, no_start::ClosureFrame>,
+    physical_sequence: u64,
+    physical_head: String,
     lease_id: Uuid,
     issued_prepared: BTreeSet<String>,
     poisoned: bool,
 }
 
 impl WriteJournal {
+    /// Validate a retained snapshot without acquiring the live owner lease or
+    /// performing the recovery writes of `open`.
+    pub fn inspect_submission_snapshot(
+        path: impl AsRef<Path>,
+        target_id: &str,
+        transaction_hash: &str,
+    ) -> Result<Option<serde_json::Value>, JournalError> {
+        let file = File::open(path)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_JOURNAL_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_JOURNAL_BYTES {
+            return Err(JournalError::Oversized);
+        }
+        let decoded = no_start::decode_physical(&bytes)?;
+        if decoded.latest.values().any(|record| {
+            record.submission_admission.as_ref()
+                .is_none_or(|admission| admission.target_runtime_id != target_id)
+        }) || decoded.closures.values().any(|frame| frame.binding().target_runtime_id != target_id) {
+            return Err(JournalError::IdentityMismatch);
+        }
+        let mut matching = decoded.frames.iter().filter(|frame| {
+            frame.record.request_or_transaction_hash == transaction_hash
+        });
+        let (Some(prepared), Some(failed), None) =
+            (matching.next(), matching.next(), matching.next())
+        else {
+            return Ok(None);
+        };
+        let (prepared, failed) = (&prepared.record, &failed.record);
+        let (Some(boundary), Some(identity), Some(reason)) = (
+            &failed.sender_boundary,
+            &failed.signed_identity,
+            &failed.no_bytes_sent_evidence_digest,
+        ) else {
+            return Ok(None);
+        };
+        if prepared.state != JournalState::Prepared || failed.state != JournalState::FailedPreStart
+            || prepared.command_id != failed.command_id || prepared.attempt_id != failed.attempt_id
+            || failed.method != "eth_sendRawTransaction" || !boundary.terminal
+            || boundary.automatic_attempt_started
+        {
+            return Ok(None);
+        }
+        let signer: String = identity.signer.iter().map(|byte| format!("{byte:02x}")).collect();
+        Ok(Some(serde_json::json!({
+            "operationId": format!("urn:openpc:operation:{}", failed.command_id),
+            "attemptId": failed.attempt_id,
+            "signer": format!("0x{signer}"),
+            "chainId": identity.chain_id.to_string(),
+            "nonce": identity.nonce.to_string(),
+            "evidenceDigest": format!("sha256:{}", boundary.digest()?),
+            "reasonDigest": reason,
+        })))
+    }
+
     pub fn create_new(path: impl AsRef<Path>) -> Result<Self, JournalError> {
         let path = path.as_ref().to_path_buf();
         let parent = path.parent().ok_or(JournalError::Integrity)?;
@@ -205,6 +278,9 @@ impl WriteJournal {
             file,
             frames: Vec::new(),
             latest_by_command: BTreeMap::new(),
+            no_start_closures: BTreeMap::new(),
+            physical_sequence: 0,
+            physical_head: GENESIS_DIGEST.into(),
             lease_id: Uuid::now_v7(),
             issued_prepared: BTreeSet::new(),
             poisoned: false,
@@ -220,13 +296,15 @@ impl WriteJournal {
         }
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
-        let frames = decode_frames(&bytes)?;
-        let latest_by_command = validate_frames(&frames)?;
+        let decoded = no_start::decode_physical(&bytes)?;
         let mut journal = Self {
             path,
             file,
-            frames,
-            latest_by_command,
+            frames: decoded.frames,
+            latest_by_command: decoded.latest,
+            no_start_closures: decoded.closures,
+            physical_sequence: decoded.sequence,
+            physical_head: decoded.head,
             lease_id: Uuid::now_v7(),
             issued_prepared: BTreeSet::new(),
             poisoned: false,
@@ -317,7 +395,9 @@ impl WriteJournal {
     ) -> Result<PreparedCommand, JournalError> {
         self.ensure_healthy()?;
         validate_command(&command)?;
-        if self.latest_by_command.contains_key(&command.command_id) {
+        if self.no_start_barrier(&command.command_id, &command.request_or_transaction_hash)
+            || self.latest_by_command.contains_key(&command.command_id)
+        {
             return Err(JournalError::DuplicateCommand);
         }
         validate_capability_reservation(&self.latest_by_command, submission_admission.as_ref())?;
@@ -337,6 +417,14 @@ impl WriteJournal {
         )?;
         record.signed_identity = signed_identity;
         record.submission_admission = submission_admission;
+        record.ptv_publication = record
+            .submission_admission
+            .as_ref()
+            .map(|admission| {
+                crate::submission_ptv::PtvPublicationIntent::for_prepared(&command, admission)
+            })
+            .transpose()?
+            .flatten();
         record.fee_identity = fee_identity;
         record.replacement = replacement;
         replacement::validate_new(&self.latest_by_command, &record)?;
@@ -425,6 +513,7 @@ impl WriteJournal {
         )?;
         record.signed_identity = prior.signed_identity;
         record.submission_admission = prior.submission_admission;
+        record.ptv_publication = prior.ptv_publication;
         record.fee_identity = prior.fee_identity;
         record.replacement = prior.replacement;
         self.append_record(record)?;
@@ -570,12 +659,17 @@ impl WriteJournal {
     }
 
     pub fn validate_submission_target(&self, target_id: &str) -> Result<(), JournalError> {
-        if self.latest_by_command.values().any(|record| {
-            record
-                .submission_admission
-                .as_ref()
-                .is_none_or(|a| a.target_runtime_id != target_id)
-        }) {
+        if self
+            .no_start_closures
+            .values()
+            .any(|frame| frame.binding().target_runtime_id != target_id)
+            || self.latest_by_command.values().any(|record| {
+                record
+                    .submission_admission
+                    .as_ref()
+                    .is_none_or(|a| a.target_runtime_id != target_id)
+            })
+        {
             return Err(JournalError::IdentityMismatch);
         }
         Ok(())
@@ -828,7 +922,7 @@ impl WriteJournal {
     }
 
     pub fn frame_count(&self) -> usize {
-        self.frames.len()
+        usize::try_from(self.physical_sequence).expect("bounded physical journal size")
     }
 
     // The physical journal sequence orders changes across commands. Skip old
@@ -836,7 +930,7 @@ impl WriteJournal {
     fn current_heads_after(&self, after: u64) -> impl Iterator<Item = &JournalFrame> {
         self.frames
             .iter()
-            .skip(usize::try_from(after).unwrap_or(usize::MAX))
+            .filter(move |frame| frame.sequence > after)
             .take(256)
             .filter(|frame| {
                 self.latest_by_command.get(&frame.record.command_id) == Some(&frame.record)
@@ -865,10 +959,7 @@ impl WriteJournal {
                 return Ok((frame.sequence, Some(result)));
             }
         }
-        Ok((
-            after.saturating_add(256).min(self.frames.len() as u64),
-            None,
-        ))
+        Ok((after.saturating_add(256).min(self.physical_sequence), None))
     }
 
     /// Owner-scoped immutable deployment documents. A verified STARTED frame
@@ -953,7 +1044,10 @@ impl WriteJournal {
 
     fn validate_prepared_handle(&self, prepared: &PreparedCommand) -> Result<(), JournalError> {
         self.ensure_healthy()?;
-        if prepared.lease_id != self.lease_id
+        if self.no_start_barrier(
+            &prepared.command.command_id,
+            &prepared.command.request_or_transaction_hash,
+        ) || prepared.lease_id != self.lease_id
             || !self.issued_prepared.contains(&prepared.command.command_id)
         {
             return Err(JournalError::IdentityMismatch);
@@ -1080,6 +1174,8 @@ impl WriteJournal {
             fee_identity: prior.fee_identity.clone(),
             replacement: prior.replacement.clone(),
             submission_admission: prior.submission_admission.clone(),
+            ptv_publication: prior.ptv_publication.clone(),
+            ptv_delivery: prior.ptv_delivery.clone(),
             sender_boundary: None,
             observation,
         };
@@ -1099,10 +1195,7 @@ impl WriteJournal {
     fn append_record(&mut self, record: JournalRecord) -> Result<(), JournalError> {
         self.ensure_healthy()?;
         let sequence = self.next_sequence();
-        let predecessor_digest = self.frames.last().map_or_else(
-            || GENESIS_DIGEST.to_owned(),
-            |frame| frame.record_digest.clone(),
-        );
+        let predecessor_digest = self.physical_head.clone();
         let digest_bytes = serde_json::to_vec(&DigestMaterial {
             domain: DOMAIN,
             version: VERSION,
@@ -1139,25 +1232,31 @@ impl WriteJournal {
         {
             return Err(JournalError::Oversized);
         }
-        let length = u32::try_from(encoded.len()).map_err(|_| JournalError::Oversized)?;
-        // After the first write, any error may leave a durable prefix or a
-        // complete frame absent from memory. Only reopen/validation may recover.
-        self.poisoned = true;
-        self.file.write_all(&length.to_be_bytes())?;
-        self.file.write_all(&encoded)?;
-        self.file.flush()?;
-        self.file.sync_all()?;
-        sync_directory(self.path.parent().ok_or(JournalError::Integrity)?)?;
+        self.persist_physical_frame(&encoded)?;
         self.latest_by_command
             .insert(frame.record.command_id.clone(), frame.record.clone());
+        self.physical_sequence = frame.sequence;
+        self.physical_head.clone_from(&frame.record_digest);
         self.frames.push(frame);
         self.poisoned = false;
         Ok(())
     }
 
+    fn persist_physical_frame(&mut self, encoded: &[u8]) -> Result<(), JournalError> {
+        let length = u32::try_from(encoded.len()).map_err(|_| JournalError::Oversized)?;
+        // After the first write, any error may leave a durable prefix or a
+        // complete frame absent from memory. Only reopen/validation may recover.
+        self.poisoned = true;
+        self.file.write_all(&length.to_be_bytes())?;
+        self.file.write_all(encoded)?;
+        self.file.flush()?;
+        self.file.sync_all()?;
+        sync_directory(self.path.parent().ok_or(JournalError::Integrity)?)?;
+        Ok(())
+    }
+
     fn next_sequence(&self) -> u64 {
-        u64::try_from(self.frames.len())
-            .expect("journal frame count fits u64")
+        self.physical_sequence
             .checked_add(1)
             .expect("journal sequence does not overflow")
     }
@@ -1224,6 +1323,8 @@ fn record_from_command(
         fee_identity: None,
         replacement: None,
         submission_admission: None,
+        ptv_publication: None,
+        ptv_delivery: None,
         sender_boundary: None,
         observation: None,
     })
@@ -1394,6 +1495,7 @@ fn validate_transition(
     }
 }
 
+#[cfg(test)]
 fn decode_frames(bytes: &[u8]) -> Result<Vec<JournalFrame>, JournalError> {
     let mut frames = Vec::new();
     let mut offset = 0usize;
@@ -1421,6 +1523,7 @@ fn decode_frames(bytes: &[u8]) -> Result<Vec<JournalFrame>, JournalError> {
     Ok(frames)
 }
 
+#[cfg(test)]
 fn validate_frames(
     frames: &[JournalFrame],
 ) -> Result<BTreeMap<String, JournalRecord>, JournalError> {
@@ -1455,67 +1558,90 @@ fn validate_frames(
         if expected_digest != frame.record_digest {
             return Err(JournalError::Integrity);
         }
-        if let Some(admission) = &frame.record.submission_admission {
-            admission.validate(&command_from_record(&frame.record))?;
-            if frame.record.signed_identity.is_none() {
-                return Err(JournalError::IdentityMismatch);
-            }
-        }
-        if let Some(prior) = latest.get(&frame.record.command_id) {
-            if prior.command_created_at != frame.record.command_created_at
-                || prior.request_or_transaction_hash != frame.record.request_or_transaction_hash
-                || prior.method != frame.record.method
-                || prior.immutable_request_digest != frame.record.immutable_request_digest
-                || prior.submitted_bytes_digest != frame.record.submitted_bytes_digest
-                || prior.anchor_digest != frame.record.anchor_digest
-                || prior.signed_identity != frame.record.signed_identity
-                || prior.fee_identity != frame.record.fee_identity
-                || prior.replacement != frame.record.replacement
-                || prior.submission_admission != frame.record.submission_admission
-                || prior.event.participantid != frame.record.event.participantid
-                || prior.event.privacydomainid != frame.record.event.privacydomainid
-            {
-                return Err(JournalError::IdentityMismatch);
-            }
-            validate_transition(
-                prior,
-                frame.record.state,
-                frame.record.no_bytes_sent_evidence_digest.as_deref(),
-                replacement::related(&latest, &frame.record.command_id),
-            )?;
-            if frame.record.state != JournalState::Prepared
-                && (prior.provider_profile_digest != frame.record.provider_profile_digest
-                    || prior.provider_instance_id != frame.record.provider_instance_id
-                    || prior.attempt_id != frame.record.attempt_id)
-            {
-                return Err(JournalError::IdentityMismatch);
-            }
-        } else {
-            if frame.record.state != JournalState::Prepared {
-                return Err(JournalError::ForbiddenTransition);
-            }
-            replacement::validate_new(&latest, &frame.record)?;
-            validate_capability_reservation(&latest, frame.record.submission_admission.as_ref())?;
-            validate_exact_submission(
-                &latest,
-                frame.record.signed_identity.as_ref(),
-                frame.record.submission_admission.as_ref(),
-            )?;
-        }
-        sender_boundary::validate(
-            &frame.record,
-            latest.get(&frame.record.command_id),
-            replacement::related(&latest, &frame.record.command_id),
-        )?;
-        observation::validate_record(
-            &frame.record,
-            latest.get(&frame.record.command_id),
-            replacement::related(&latest, &frame.record.command_id),
-        )?;
-        latest.insert(frame.record.command_id.clone(), frame.record.clone());
+        validate_record(&mut latest, &frame.record)?;
         predecessor.clone_from(&frame.record_digest);
     }
     Ok(latest)
+}
+
+fn validate_record(
+    latest: &mut BTreeMap<String, JournalRecord>,
+    record: &JournalRecord,
+) -> Result<(), JournalError> {
+    if ptv_delivery::validate_ack_transition(latest, record)? {
+        latest.insert(record.command_id.clone(), record.clone());
+        return Ok(());
+    }
+    if let Some(admission) = &record.submission_admission {
+        admission.validate(&command_from_record(record))?;
+        let expected = crate::submission_ptv::PtvPublicationIntent::for_prepared(
+            &command_from_record(record),
+            admission,
+        )?;
+        if record.ptv_publication != expected {
+            return Err(JournalError::IdentityMismatch);
+        }
+        if record.signed_identity.is_none() {
+            return Err(JournalError::IdentityMismatch);
+        }
+    } else if record.ptv_publication.is_some() {
+        return Err(JournalError::IdentityMismatch);
+    }
+    if let Some(prior) = latest.get(&record.command_id) {
+        if prior.command_created_at != record.command_created_at
+            || prior.request_or_transaction_hash != record.request_or_transaction_hash
+            || prior.method != record.method
+            || prior.immutable_request_digest != record.immutable_request_digest
+            || prior.submitted_bytes_digest != record.submitted_bytes_digest
+            || prior.anchor_digest != record.anchor_digest
+            || prior.signed_identity != record.signed_identity
+            || prior.fee_identity != record.fee_identity
+            || prior.replacement != record.replacement
+            || prior.submission_admission != record.submission_admission
+            || prior.ptv_publication != record.ptv_publication
+            || prior.ptv_delivery != record.ptv_delivery
+            || prior.event.participantid != record.event.participantid
+            || prior.event.privacydomainid != record.event.privacydomainid
+        {
+            return Err(JournalError::IdentityMismatch);
+        }
+        validate_transition(
+            prior,
+            record.state,
+            record.no_bytes_sent_evidence_digest.as_deref(),
+            replacement::related(latest, &record.command_id),
+        )?;
+        if record.state != JournalState::Prepared
+            && (prior.provider_profile_digest != record.provider_profile_digest
+                || prior.provider_instance_id != record.provider_instance_id
+                || prior.attempt_id != record.attempt_id)
+        {
+            return Err(JournalError::IdentityMismatch);
+        }
+    } else {
+        if record.state != JournalState::Prepared || record.ptv_delivery.is_some() {
+            return Err(JournalError::ForbiddenTransition);
+        }
+        replacement::validate_new(latest, record)?;
+        validate_capability_reservation(latest, record.submission_admission.as_ref())?;
+        validate_exact_submission(
+            latest,
+            record.signed_identity.as_ref(),
+            record.submission_admission.as_ref(),
+        )?;
+    }
+    sender_boundary::validate(
+        record,
+        latest.get(&record.command_id),
+        replacement::related(latest, &record.command_id),
+    )?;
+    observation::validate_record(
+        record,
+        latest.get(&record.command_id),
+        replacement::related(latest, &record.command_id),
+    )?;
+    latest.insert(record.command_id.clone(), record.clone());
+    Ok(())
 }
 
 fn validate_exact_submission(
@@ -1640,6 +1766,7 @@ mod tests {
             risk_class: Some("LOW".into()),
             preflight_witness_digest: None,
             cigl_post_mine: None,
+            constructor_cigl: None,
             chain: None,
             workload_peer_binding_digest: Some(pc_runtime_types::Digest::of(
                 "verified original peer",
@@ -2065,7 +2192,7 @@ mod tests {
             |a| a.selector = Some([0; 4]),
             |a| a.wallet_binding_epoch = 0,
             |a| a.valid_until_ms = a.admitted_at_ms,
-            |a| a.valid_until_ms = a.admitted_at_ms + 10001,
+            |a| a.valid_until_ms = a.admitted_at_ms + 50_001,
             |a| a.capsule_digest = pc_runtime_types::Digest::of([]),
         ] {
             let mut bad = admission.clone();
@@ -2076,6 +2203,18 @@ mod tests {
                     .is_err()
             );
             assert_eq!(journal.frame_count(), 0);
+        }
+        for budget_ms in [49_999, 50_000] {
+            let boundary_path = temp_path("owned-submission-budget-boundary");
+            let mut boundary_journal = WriteJournal::create_new(&boundary_path).unwrap();
+            let mut bounded = admission.clone();
+            bounded.valid_until_ms = bounded.admitted_at_ms + budget_ms;
+            boundary_journal
+                .prepare_submission(command.clone(), &transaction, bounded)
+                .unwrap();
+            assert_eq!(boundary_journal.frame_count(), 1);
+            drop(boundary_journal);
+            std::fs::remove_dir_all(boundary_path.parent().unwrap()).unwrap();
         }
         let prepared = journal
             .prepare_submission(command.clone(), &transaction, admission.clone())

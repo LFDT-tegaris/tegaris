@@ -4,6 +4,7 @@ import type { Pool } from 'pg';
 import type { IdentityRuntimeVerifier } from '../../../identity-service/src/domain/identity-runtime-crypto.js';
 
 import type { ConfigurationAuthorizer } from './authorization.js';
+import { registerPlatformContractCatalogueRoutes } from './platform-contract-catalogue/http.js';
 import { registerResourceRoutes } from './resource-http.js';
 import { registerEvidenceRoutes } from '../evidence/http.js';
 import { registerNotificationEndpointRoutes } from '../notifications/endpoint-http.js';
@@ -16,7 +17,7 @@ export interface ConfigurationApiOptions {
     import('../evidence/store-retirement-admission.js').StoreRetirementAdmissionAuthority
   >;
   readonly factArtifacts?: import('./fact-artifacts.js').FactArtifactsClient;
-  readonly moduleReleaseVerifier?: import('../../../module-registry/src/db/module-release-store.js').ModuleReleaseVerifier;
+  readonly moduleReleaseVerifier?: import('../../../module-registry/src/db/module-release-store.js').RetainedModuleReleaseVerifier;
   readonly pool: Pool;
   readonly authorizer: ConfigurationAuthorizer;
   readonly identityRuntimeVerifier?: IdentityRuntimeVerifier;
@@ -29,6 +30,7 @@ export function registerConfigurationRoutes(
   options: ConfigurationApiOptions,
 ): void {
   registerResourceRoutes(app, options);
+  registerPlatformContractCatalogueRoutes(app, options);
   registerEvidenceRoutes(app, options);
   registerNotificationEndpointRoutes(app, options, options.notificationEndpointVerification);
 }

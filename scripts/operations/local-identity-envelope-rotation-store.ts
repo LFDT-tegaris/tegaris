@@ -29,12 +29,12 @@ import {
 import {
   createEnvelopeFixtureStore,
   type FixtureEnvelopeSigningConfiguration,
-} from '../../tests/integration/local-runtime/signing-provider-envelope-store.js';
+} from '../../deploy/local/providers/signing-provider-envelope-store.js';
 import {
   durableWrite,
   optionalJson,
   FixtureProviderDenied,
-} from '../../tests/integration/local-runtime/signing-provider-fixture-store.js';
+} from '../../deploy/local/providers/signing-provider-fixture-store.js';
 
 interface KeyRecord {
   descriptor: IdentityEnvelopeRotationDescriptor;

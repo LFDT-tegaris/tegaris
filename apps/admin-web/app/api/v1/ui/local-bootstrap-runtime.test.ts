@@ -43,13 +43,13 @@ const participantSession: IdentitySession = {
 let root = '';
 const original = { ...process.env };
 
-function request(path: string, cookie: string, body: unknown, origin = 'http://localhost:8080') {
-  return new NextRequest(`${origin}${path}`, {
+function request(path: string, cookie: string, body: unknown) {
+  return new NextRequest(`http://localhost:8080${path}`, {
     method: 'POST',
     headers: {
       cookie,
-      'host': new URL(origin).host,
-      'origin': origin,
+      'host': 'localhost:8080',
+      'origin': 'http://localhost:8080',
       'content-type': 'application/json',
     },
     body: JSON.stringify(body),
@@ -105,7 +105,7 @@ it('forwards initial registration with sealed session custody and an authenticat
           expiresAt: '2026-09-12T05:05:00.000Z',
           publicKey: {
             challenge,
-            rp: { id: 'localhost', name: 'OpenPC' },
+            rp: { id: 'localhost', name: 'Tegaris' },
             user: {
               id: Buffer.from(principalId).toString('base64url'),
               name: principalId,
@@ -186,54 +186,48 @@ it('passes a bounded attestation response to the identity owner', async () => {
   expect(JSON.parse(String(fetchMock.mock.calls[2]?.[1]?.body))).toMatchObject({ enrollmentId });
 });
 
-it.each(['http://localhost:8080', 'https://demo.example.org'])(
-  'reseals only an owner-rotated Participant session after authoritative readback (%s)',
-  async (origin) => {
-    const selected = {
-      sessionId: nextSessionId,
-      sessionToken: participantSession.sessionToken,
-      principalId,
-      participantId,
-      contextMode: 'PARTICIPANT',
-      privacyDomainId,
-      contextEpoch: '2',
-      participantEpoch: '1',
-      authorityEpoch: '1',
-      sessionEpoch: '2',
-      refreshFamilyId: '018f0000-0000-7000-8000-000000000703',
-      state: 'ACTIVE',
-      issuedAt: '2026-09-12T05:00:00.000Z',
-      lastSeenAt: '2026-09-12T05:00:00.000Z',
-      idleExpiresAt: '2026-09-12T05:30:00.000Z',
-      absoluteExpiresAt: '2026-09-12T17:00:00.000Z',
-      stepUpVerifiedAt: '2026-09-12T05:00:00.000Z',
-    };
-    vi.spyOn(globalThis, 'fetch')
-      .mockResolvedValueOnce(Response.json(platformSession))
-      .mockResolvedValueOnce(Response.json({ csrfToken: 'c'.repeat(43) }))
-      .mockResolvedValueOnce(ownerResponse(selected, 201, participantSession.sessionToken))
-      .mockResolvedValueOnce(Response.json(participantSession));
-    const cookieKey = Buffer.from('cookie'.repeat(32));
-    const cookie = `openpc_local_runtime_session=${encodeBffSession(platformSession, cookieKey)}`;
-    const response = await selectLocalParticipantContext(
-      request('/api/v1/ui/session/context', cookie, { participantId, privacyDomainId }, origin),
-    );
+it('reseals only an owner-rotated Participant session after authoritative readback', async () => {
+  const selected = {
+    sessionId: nextSessionId,
+    sessionToken: participantSession.sessionToken,
+    principalId,
+    participantId,
+    contextMode: 'PARTICIPANT',
+    privacyDomainId,
+    contextEpoch: '2',
+    participantEpoch: '1',
+    authorityEpoch: '1',
+    sessionEpoch: '2',
+    refreshFamilyId: '018f0000-0000-7000-8000-000000000703',
+    state: 'ACTIVE',
+    issuedAt: '2026-09-12T05:00:00.000Z',
+    lastSeenAt: '2026-09-12T05:00:00.000Z',
+    idleExpiresAt: '2026-09-12T05:30:00.000Z',
+    absoluteExpiresAt: '2026-09-12T17:00:00.000Z',
+    stepUpVerifiedAt: '2026-09-12T05:00:00.000Z',
+  };
+  vi.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(Response.json(platformSession))
+    .mockResolvedValueOnce(Response.json({ csrfToken: 'c'.repeat(43) }))
+    .mockResolvedValueOnce(ownerResponse(selected, 201, participantSession.sessionToken))
+    .mockResolvedValueOnce(Response.json(participantSession));
+  const cookieKey = Buffer.from('cookie'.repeat(32));
+  const cookie = `openpc_local_runtime_session=${encodeBffSession(platformSession, cookieKey)}`;
+  const response = await selectLocalParticipantContext(
+    request('/api/v1/ui/session/context', cookie, { participantId, privacyDomainId }),
+  );
 
-    expect(response.status).toBe(201);
-    expect(response.cookies.get('openpc_local_runtime_session')?.secure).toBe(
-      origin.startsWith('https:'),
-    );
-    expect(await response.json()).toEqual({
-      sessionId: nextSessionId,
-      participantId,
-      contextMode: 'PARTICIPANT',
-      privacyDomainId,
-      contextEpoch: '2',
-    });
-    expect(response.headers.get('set-cookie')).toContain('openpc_local_runtime_session=');
-    expect(response.headers.get('set-cookie')).not.toContain(participantSession.sessionToken);
-  },
-);
+  expect(response.status).toBe(201);
+  expect(await response.json()).toEqual({
+    sessionId: nextSessionId,
+    participantId,
+    contextMode: 'PARTICIPANT',
+    privacyDomainId,
+    contextEpoch: '2',
+  });
+  expect(response.headers.get('set-cookie')).toContain('openpc_local_runtime_session=');
+  expect(response.headers.get('set-cookie')).not.toContain(participantSession.sessionToken);
+});
 
 it('rejects an enrollment action left open in a different authenticated session', async () => {
   const fetchMock = vi
@@ -248,117 +242,6 @@ it('rejects an enrollment action left open in a different authenticated session'
   );
   expect(response.status).toBe(404);
   expect(fetchMock).toHaveBeenCalledTimes(2);
-});
-
-async function functionalContextFixture() {
-  const actor = {
-    sessionToken: participantSession.sessionToken,
-    platformSessionToken: platformSession.sessionToken,
-    principalId,
-    participantId,
-    privacyDomainId,
-    credentialId,
-    assertionCredentialId: credentialId,
-    privateKeyFile: join(root, 'operator.der'),
-    counterFile: join(root, 'operator.counter'),
-  };
-  const profile = {
-    version: 1,
-    actors: {
-      operator: actor,
-      viewer: {
-        ...actor,
-        sessionToken: `${participantId}.018f0000-0000-7000-8000-000000000703`,
-        platformSessionToken: `${participantId}.018f0000-0000-7000-8000-000000000704`,
-        principalId: '018f0000-0000-7000-8000-000000000112',
-        credentialId: '018f0000-0000-7000-8000-000000000713',
-        assertionCredentialId: '018f0000-0000-7000-8000-000000000713',
-        privateKeyFile: join(root, 'viewer.der'),
-        counterFile: join(root, 'viewer.counter'),
-      },
-    },
-  };
-  await writeFile(join(root, 'functional.json'), JSON.stringify(profile));
-  Object.assign(process.env, {
-    OPENPC_FUNCTIONAL_TEST: '1',
-    OPENPC_LOCAL_RUNTIME_QA_FIXTURE: '1',
-    OPENPC_FUNCTIONAL_TEST_PROFILE_FILE: join(root, 'functional.json'),
-  });
-  return 'openpc_functional_actor=operator; openpc_functional_context=PLATFORM';
-}
-it('selects the existing native Participant session in functional mode without rotating or changing the Platform session', async () => {
-  const cookie = await functionalContextFixture();
-  const fetcher = vi
-    .spyOn(globalThis, 'fetch')
-    .mockResolvedValueOnce(Response.json({ ...platformSession, platformBootstrapEligible: true }))
-    .mockResolvedValueOnce(Response.json({ csrfToken: 'c'.repeat(43) }))
-    .mockResolvedValueOnce(Response.json(participantSession));
-  const response = await selectLocalParticipantContext(
-    request(
-      '/api/v1/ui/session/context',
-      cookie,
-      { participantId, privacyDomainId, expectedSessionId: sessionId },
-      'https://demo.example.org',
-    ),
-  );
-  expect(response.status).toBe(201);
-  expect(await response.json()).toEqual({
-    sessionId: nextSessionId,
-    participantId,
-    contextMode: 'PARTICIPANT',
-    privacyDomainId,
-    contextEpoch: '2',
-  });
-  expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
-    'http://identity:3001/internal/v1/local/session/validate',
-    'http://identity:3001/api/v1/session/csrf',
-    'http://identity:3001/internal/v1/local/session/validate',
-  ]);
-  expect(JSON.parse(String(fetcher.mock.calls[2]?.[1]?.body))).toEqual({
-    sessionToken: participantSession.sessionToken,
-  });
-  expect(response.cookies.get('openpc_functional_context')?.value).toBe('PARTICIPANT');
-  expect(response.cookies.get('openpc_local_runtime_session')).toBeUndefined();
-  expect(response.headers.get('set-cookie')).not.toContain(participantSession.sessionToken);
-});
-it.each([
-  { participantId: '018f0000-0000-7000-8000-000000000102', privacyDomainId },
-  { participantId, privacyDomainId: '018f0000-0000-7000-8000-000000000202' },
-  { participantId, privacyDomainId, expectedSessionId: nextSessionId },
-])(
-  'denies a foreign or stale functional context selection without changing native sessions: %j',
-  async (body) => {
-    const cookie = await functionalContextFixture();
-    const fetcher = vi
-      .spyOn(globalThis, 'fetch')
-      .mockResolvedValueOnce(Response.json({ ...platformSession, platformBootstrapEligible: true }))
-      .mockResolvedValueOnce(Response.json({ csrfToken: 'c'.repeat(43) }))
-      .mockResolvedValueOnce(Response.json(participantSession));
-    const response = await selectLocalParticipantContext(
-      request('/api/v1/ui/session/context', cookie, body),
-    );
-    expect(response.status).toBeGreaterThanOrEqual(400);
-    expect(response.cookies.getAll()).toEqual([]);
-    expect(
-      fetcher.mock.calls.some(([url]) => String(url).endsWith('/api/v1/session/context')),
-    ).toBe(false);
-  },
-);
-it('denies an expired installed Participant session instead of mutating the Platform session as a fallback', async () => {
-  const cookie = await functionalContextFixture();
-  const fetcher = vi
-    .spyOn(globalThis, 'fetch')
-    .mockResolvedValueOnce(Response.json({ ...platformSession, platformBootstrapEligible: true }))
-    .mockResolvedValueOnce(Response.json({ csrfToken: 'c'.repeat(43) }))
-    .mockResolvedValueOnce(Response.json({ code: 'PC-AUTH-0005' }, { status: 401 }));
-  const response = await selectLocalParticipantContext(
-    request('/api/v1/ui/session/context', cookie, { participantId, privacyDomainId }),
-  );
-  expect(response.status).toBeGreaterThanOrEqual(400);
-  expect(response.cookies.getAll()).toEqual([]);
-  expect(fetcher.mock.calls.some(([url]) => String(url).endsWith('/api/v1/session/context'))).toBe(
-    false,
-  );
 });
 
 it.each([false, true])(

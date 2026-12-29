@@ -4,9 +4,11 @@ use ciborium::value::Value;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+#[cfg(test)]
+use crate::FACT_ADMISSION_CANDIDATE_SCHEMA_ID;
 use crate::{
-    FACT_ADMISSION_CANDIDATE_SCHEMA_ID, FACT_BRIDGE_SCHEMA_DIGEST_V1, FACT_RECORD_SCHEMA_ID,
-    FACT_SCHEMA_VERSION_V1, fact_schema_identity,
+    FACT_BRIDGE_SCHEMA_DIGEST_V1, FACT_RECORD_SCHEMA_ID, FACT_SCHEMA_VERSION_V1,
+    fact_schema_identity,
 };
 
 const MAX_CANONICAL_PAYLOAD_BYTES: usize = 1_048_576;
@@ -66,7 +68,7 @@ pub struct ValidatedAdmission {
     provenance_digest: [u8; 32],
     canonical_fact_digest: [u8; 32],
     canonical_record: Option<Vec<u8>>,
-    relationship: bool,
+    family: crate::FactFamily,
 }
 
 impl ValidatedAdmission {
@@ -133,17 +135,17 @@ impl ValidatedAdmission {
 
     #[must_use]
     pub const fn schema_id(&self) -> u32 {
-        crate::record_schema(self.relationship)
+        self.family.record_schema()
     }
 
     #[must_use]
     pub const fn schema_version(&self) -> &'static str {
-        FACT_SCHEMA_VERSION_V1
+        self.family.schema_version()
     }
 
     #[must_use]
-    pub const fn schema_digest(&self) -> &[u8; 32] {
-        crate::record_schema_digest(self.relationship)
+    pub fn schema_digest(&self) -> &[u8; 32] {
+        self.family.schema_digest()
     }
 
     #[must_use]
@@ -197,7 +199,7 @@ impl ValidatedAdmission {
         if let Some(record) = &self.canonical_record {
             return Ok(record.clone());
         }
-        if self.relationship {
+        if self.family != crate::FactFamily::Common {
             return Err(AdmissionError::SchemaOrEncoding);
         }
         encode_pc_cbor(Value::Map(vec![
@@ -368,17 +370,14 @@ pub fn validate_admission(
         return Err(AdmissionError::Authority);
     }
 
-    let relationship = candidate.schema_id == crate::RELATIONSHIP_CANDIDATE_SCHEMA_ID;
-    let expected_id = if relationship {
-        crate::RELATIONSHIP_CANDIDATE_SCHEMA_ID
-    } else {
-        FACT_ADMISSION_CANDIDATE_SCHEMA_ID
-    };
+    let family = crate::FactFamily::from_candidate(candidate.schema_id)
+        .ok_or(AdmissionError::SchemaOrEncoding)?;
+    let expected_id = family.candidate_schema();
     let expected_schema = fact_schema_identity(expected_id)
         .expect("frozen FactAdmissionCandidateV1 schema identity exists");
     if candidate.schema_id != expected_schema.numeric_schema_id
-        || candidate.schema_version != FACT_SCHEMA_VERSION_V1
-        || candidate.schema_digest != *crate::record_schema_digest(relationship)
+        || candidate.schema_version != family.schema_version()
+        || candidate.schema_digest != *family.schema_digest()
         || candidate.schema_purpose != expected_schema.purpose_separator
         || candidate.candidate_id.is_empty()
         || candidate.canonical_payload.is_empty()
@@ -450,7 +449,7 @@ pub fn validate_admission(
             candidate.sequence,
         ),
         canonical_record: None,
-        relationship,
+        family,
     })
 }
 

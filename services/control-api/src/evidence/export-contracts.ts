@@ -9,7 +9,7 @@ const action = z.strictObject({
   reason: z.string().min(1).max(1024),
 });
 
-/** Typed query-digest, range and redaction request. */
+/** Typed producer for C17's query digest/range/redaction request. */
 export const evidenceExportRange = z
   .strictObject({
     streamId: evidenceScope.shape.streamId,

@@ -1,3 +1,4 @@
+import { newReviewLifetime, reviewIsCurrent, reviewLifetimeFields } from './review-lifetime';
 import { createHash } from 'node:crypto';
 
 import { NextResponse, type NextRequest } from 'next/server';
@@ -18,9 +19,9 @@ import {
   type LocalConfig,
 } from './local-runtime';
 
+const collectionPageSize = 25;
 const digestSchema = z.string().regex(/^sha256:[0-9a-f]{64}$/u);
 const uuidSchema = z.uuid();
-const reviewMaximumAgeMs = 30 * 60 * 1000;
 const stagePreviewCommand = z.strictObject({
   command: z.literal('PREVIEW_OCCURRENCE'),
   releaseId: z.uuidv7(),
@@ -31,6 +32,7 @@ const stagePreviewCommand = z.strictObject({
 const stageReviewSchema = z.strictObject({
   version: z.literal(1),
   issuedAt: z.number().int().nonnegative(),
+  ...reviewLifetimeFields,
   sessionId: uuidSchema,
   principalId: uuidSchema,
   contextEpoch: z.string().regex(/^[1-9][0-9]*$/u),
@@ -113,6 +115,7 @@ const reviewSchema = z
   .object({
     version: z.literal(1),
     issuedAt: z.number().int().nonnegative(),
+    ...reviewLifetimeFields,
     sessionId: uuidSchema,
     principalId: uuidSchema,
     checkerPrincipalId: uuidSchema,
@@ -296,8 +299,7 @@ function openReview(token: string, runtime: LocalConfig, session: IdentitySessio
   );
   if (
     !parsed.success ||
-    parsed.data.issuedAt > Date.now() ||
-    Date.now() - parsed.data.issuedAt >= reviewMaximumAgeMs ||
+    !reviewIsCurrent(parsed.data) ||
     parsed.data.sessionId !== session.sessionId ||
     parsed.data.principalId !== session.principalId ||
     parsed.data.contextEpoch !== session.contextEpoch
@@ -337,6 +339,94 @@ export async function readPolicyReleaseWorkbench(request: NextRequest) {
   if (!runtime) return undefined;
   const session = await authenticated(request, runtime);
   if (!session || !contextAdmitted(session)) return safeProblem('PC-AUTH-0005', request);
+  const versionId = request.nextUrl.searchParams.get('policyVersionId');
+  if (versionId !== null) {
+    if (request.nextUrl.searchParams.size !== 1 || !uuidSchema.safeParse(versionId).success)
+      return safeProblem('PC-DATA-6004', request);
+    const reference = `urn:openpc:policy-version:${versionId}`;
+    const version = await readOwner(
+      runtime,
+      session,
+      `/api/v1/policy-versions/${reference}`,
+      policyVersionSchema,
+      request,
+    );
+    if (isResponse(version)) return version;
+    if (version.policyVersionId !== reference) return safeProblem('PC-INTEGRATION-5001', request);
+    return NextResponse.json({ version }, { headers: noStoreHeaders });
+  }
+  const collection = request.nextUrl.searchParams.get('collection');
+  if (collection !== null) {
+    const parsed = z
+      .strictObject({
+        collection: z.enum(['approvals', 'releases', 'activations']),
+        cursor: z.string().min(1).max(2048).optional(),
+        limit: z.coerce.number().int().min(1).max(collectionPageSize).optional(),
+      })
+      .safeParse(Object.fromEntries(request.nextUrl.searchParams));
+    if (
+      !parsed.success ||
+      new Set(request.nextUrl.searchParams.keys()).size !== [...request.nextUrl.searchParams].length
+    )
+      return safeProblem('PC-DATA-6004', request);
+    const endpoints = {
+      approvals: 'approval-requests',
+      releases: 'release-bundles',
+      activations: 'activation-occurrences',
+    };
+    const parameters = new URLSearchParams({
+      limit: String(parsed.data.limit ?? collectionPageSize),
+    });
+    if (parsed.data.collection === 'approvals')
+      parameters.set('filter', 'actionIntentId:eq:ACT-POLICY_APPROVE_REQUEST-V1');
+    if (parsed.data.cursor) parameters.set('cursor', parsed.data.cursor);
+    const result = await readOwner(
+      runtime,
+      session,
+      `/api/v1/${endpoints[parsed.data.collection]}?${parameters}`,
+      z
+        .object({
+          items: z.array(z.record(z.string(), z.unknown())).max(collectionPageSize),
+          nextCursor: z.string().nullable(),
+          completeness: z.enum(['COMPLETE', 'UNKNOWN']),
+          authorizedEmpty: z.boolean(),
+        })
+        .passthrough(),
+      request,
+    );
+    if (isResponse(result)) return result;
+    if (
+      result.items.length > (parsed.data.limit ?? collectionPageSize) ||
+      (parsed.data.collection === 'releases' &&
+        result.items.some(
+          (item) => item.participantId !== `urn:openpc:participant:${session.participantId}`,
+        ))
+    )
+      return safeProblem('PC-INTEGRATION-5001', request);
+    return NextResponse.json(
+      {
+        actor: {
+          sessionId: session.sessionId,
+          principalId: session.principalId,
+          participantId: session.participantId,
+          privacyDomainId: session.privacyDomainId,
+          contextEpoch: session.contextEpoch,
+        },
+        ...result,
+      },
+      { headers: noStoreHeaders },
+    );
+  }
+  const includeLifecycle = request.nextUrl.searchParams.get('lifecycle') === 'true';
+  if (
+    request.nextUrl.searchParams.has('lifecycle') &&
+    (!includeLifecycle ||
+      !request.nextUrl.searchParams.has('releaseId') ||
+      [...request.nextUrl.searchParams.keys()].some(
+        (key) => !['releaseId', 'lifecycle'].includes(key),
+      ))
+  )
+    return safeProblem('PC-DATA-6004', request);
   const approvalId = request.nextUrl.searchParams.get('approvalId');
   const releaseId = request.nextUrl.searchParams.get('releaseId');
   const occurrenceId = request.nextUrl.searchParams.get('occurrenceId');
@@ -376,6 +466,70 @@ export async function readPolicyReleaseWorkbench(request: NextRequest) {
       )
     : undefined;
   if (isResponse(occurrence)) return occurrence;
+  let lifecycle:
+    | {
+        releaseBundleId: string;
+        approval?: z.infer<typeof approvalSchema>;
+        occurrence?: z.infer<typeof occurrenceSchema>;
+      }
+    | undefined;
+  if (includeLifecycle && release && releaseId) {
+    const refs = await readOwner(
+      runtime,
+      session,
+      `/api/v1/release-bundles/${release.releaseBundleId}/lifecycle`,
+      z.strictObject({
+        releaseBundleId: z.string(),
+        approvalRequestId: z.string().nullable(),
+        latestActivationOccurrenceId: z.string().nullable(),
+      }),
+      request,
+    );
+    if (isResponse(refs)) return refs;
+    const resourceRef = /^urn:openpc:resource:[0-9a-f-]{36}$/u;
+    if (
+      refs.releaseBundleId !== release.releaseBundleId ||
+      [refs.approvalRequestId, refs.latestActivationOccurrenceId].some(
+        (ref) => ref !== null && !resourceRef.test(ref),
+      )
+    )
+      return safeProblem('PC-INTEGRATION-5001', request);
+    const linkedApproval = refs.approvalRequestId
+      ? await readOwner(
+          runtime,
+          session,
+          `/api/v1/approval-requests/${refs.approvalRequestId}`,
+          approvalSchema,
+          request,
+        )
+      : undefined;
+    const linkedOccurrence = refs.latestActivationOccurrenceId
+      ? await readOwner(
+          runtime,
+          session,
+          `/api/v1/activation-occurrences/${refs.latestActivationOccurrenceId}`,
+          occurrenceSchema,
+          request,
+        )
+      : undefined;
+    for (const result of [linkedApproval, linkedOccurrence]) {
+      if (isResponse(result) && ![401, 403, 404].includes(result.status)) return result;
+    }
+    const readableApproval = isResponse(linkedApproval) ? undefined : linkedApproval;
+    const readableOccurrence = isResponse(linkedOccurrence) ? undefined : linkedOccurrence;
+    if (
+      (readableApproval && readableApproval.approvalRequestId !== refs.approvalRequestId) ||
+      (readableOccurrence &&
+        (readableOccurrence.activationOccurrenceId !== refs.latestActivationOccurrenceId ||
+          readableOccurrence.releaseBundleId !== release.releaseBundleId))
+    )
+      return safeProblem('PC-INTEGRATION-5001', request);
+    lifecycle = {
+      releaseBundleId: release.releaseBundleId,
+      ...(readableApproval ? { approval: readableApproval } : {}),
+      ...(readableOccurrence ? { occurrence: readableOccurrence } : {}),
+    };
+  }
   return NextResponse.json(
     {
       actor: {
@@ -386,6 +540,7 @@ export async function readPolicyReleaseWorkbench(request: NextRequest) {
         privacyDomainId: session.privacyDomainId,
         contextEpoch: session.contextEpoch,
       },
+      ...(lifecycle ? { lifecycle } : {}),
       ...(approval ? { approval } : {}),
       ...(release ? { release } : {}),
       ...(occurrence ? { occurrence } : {}),
@@ -482,7 +637,7 @@ export async function mutatePolicyReleaseWorkbench(request: NextRequest) {
       return safeProblem('PC-DATA-6007', request);
     const sealed = stageReviewSchema.parse({
       version: 1,
-      issuedAt: Date.now(),
+      ...newReviewLifetime(),
       sessionId: session.sessionId,
       principalId: session.principalId,
       contextEpoch: session.contextEpoch,
@@ -521,8 +676,7 @@ export async function mutatePolicyReleaseWorkbench(request: NextRequest) {
     );
     if (
       !parsedStage.success ||
-      parsedStage.data.issuedAt > Date.now() ||
-      Date.now() - parsedStage.data.issuedAt >= reviewMaximumAgeMs ||
+      !reviewIsCurrent(parsedStage.data) ||
       parsedStage.data.sessionId !== session.sessionId ||
       parsedStage.data.principalId !== session.principalId ||
       parsedStage.data.contextEpoch !== session.contextEpoch ||
@@ -541,6 +695,7 @@ export async function mutatePolicyReleaseWorkbench(request: NextRequest) {
         matchedTargetCount: value.preview.matchedTargetCount,
         totalTargetCount: value.preview.totalTargetCount,
         activationPreviewDigest: value.preview.activationPreviewDigest,
+        reviewedPreview: value.preview,
         resourceReservationId: value.resourceReservationId,
         reason: value.reason,
       },
@@ -576,7 +731,7 @@ export async function mutatePolicyReleaseWorkbench(request: NextRequest) {
       return safeProblem('PC-DATA-6007', request);
     const review = reviewSchema.parse({
       version: 1,
-      issuedAt: Date.now(),
+      ...newReviewLifetime(),
       sessionId: session.sessionId,
       principalId: session.principalId,
       checkerPrincipalId,
@@ -647,6 +802,7 @@ export async function mutatePolicyReleaseWorkbench(request: NextRequest) {
         matchedTargetCount: source.matchedTargetCount,
         totalTargetCount: source.totalTargetCount,
         activationPreviewDigest: source.activationPreviewDigest,
+        reviewedPreview: source,
         reason: review.reason,
       },
     });

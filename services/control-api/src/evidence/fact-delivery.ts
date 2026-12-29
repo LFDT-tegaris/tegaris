@@ -1,3 +1,4 @@
+import { factTypes } from '@openpc/security-kernel';
 import type { PoolClient } from 'pg';
 import { sha256 } from '../configuration/digest.js';
 import { bindFactAdmissionDelivery, type FactAdmissionDelivery } from './fact-delivery-contract.js';
@@ -73,7 +74,7 @@ export async function retainFactAdmissionDelivery(
   }
   // An earlier out-of-order effect may become contiguous on a later worker pass.
   // Readback acknowledges only through this cursor, never merely an inbox row.
-  for (const kind of ['CONTRACT_STATE_CALL', 'RELATIONSHIP', 'EXTERNAL_DECISION']) {
+  for (const kind of factTypes) {
     const scopeType = [scope.participantId, scope.privacyDomainId, kind];
     await client.query(
       `insert into control.evidence_fact_admission_cursor(participant_id,privacy_domain_id,fact_type)

@@ -524,8 +524,8 @@ mod tests {
         value.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
-    struct IdentityCredentialVector;
-    impl Serialize for IdentityCredentialVector {
+    struct C17IdentityCredentialVector;
+    impl Serialize for C17IdentityCredentialVector {
         fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
             let mut map = serializer.serialize_map(Some(9))?;
             map.serialize_entry(&1_u32, "openpc:identity-credential:v1")?;
@@ -566,14 +566,14 @@ mod tests {
     }
 
     #[test]
-    fn exact_numeric_schema_vector_matches() {
-        let bytes = pc_cbor_1(&IdentityCredentialVector);
+    fn exact_c17_numeric_schema_vector_matches() {
+        let bytes = pc_cbor_1(&C17IdentityCredentialVector);
         assert_eq!(
             encode_hex(&bytes),
             "a901781d6f70656e70633a6964656e746974792d63726564656e7469616c3a7631021957e50365312e302e300458202bcee470e17149e2d5cc67bbc2e5f14b368723181b47d7ebd3f4535e294b111105783b75726e3a6f70656e70633a7061727469636970616e743a30313866316532642d336334622d376136392d386162632d30313233343536373839616206783975726e3a6f70656e70633a7072696e636970616c3a30313866316532642d336334622d376136392d386162632d31313233343536373839616207613708781b323032362d30382d32345430303a30303a30302e3030303030305a09781b323032362d30382d32345430303a30353a30302e3030303030305a"
         );
         assert_eq!(
-            encode_hex(&pc_cbor_1_digest(&IdentityCredentialVector)),
+            encode_hex(&pc_cbor_1_digest(&C17IdentityCredentialVector)),
             "fa9834eb305287cef4489713cb503816f84179db7a3a1fab20f347fa29f986be"
         );
     }

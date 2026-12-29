@@ -274,7 +274,6 @@ export async function withNotificationDeliveryMaterialContext<T>(
   }
 }
 
-/** Leased production entry; original API remains available to existing owners. */
 export function withNotificationDeliveryMaterialContextLeased<T>(
   lease: unknown,
   pool: Pool,

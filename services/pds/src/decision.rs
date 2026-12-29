@@ -22,7 +22,10 @@ use crate::{
 #[derive(Clone, Debug, Serialize)]
 pub struct EvaluationInput {
     pub request: RuntimeRequest,
-    pub identity_assertion: IdentityAssertionEvidence,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity_assertion: Option<IdentityAssertionEvidence>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wallet_request: Option<crate::WalletRpcRequestEvidence>,
 }
 
 struct RuntimeOwner {
@@ -117,6 +120,36 @@ impl PolicyDecisionService {
         state_owner: Option<&dyn LocalDecisionOwner>,
         clock: &dyn Fn() -> RuntimeResult<u64>,
     ) -> RuntimeResult<RuntimeDecision> {
+        self.evaluate_authenticated_with_clock(input, state_owner, None, clock)
+    }
+
+    /// Only an opaque, replay-admitted connection can supply socket identity.
+    /// Every command still acquires a fresh current owner decision lease.
+    pub fn evaluate_socket_for(
+        &self,
+        input: &EvaluationInput,
+        owner: &dyn LocalDecisionOwner,
+        socket: &pc_policy_core::wallet_rpc::socket_authentication::AuthenticatedWalletSocket,
+    ) -> RuntimeResult<RuntimeDecision> {
+        if input.identity_assertion.is_some()
+            || input.wallet_request.is_some()
+            || input.request.transport != pc_runtime_types::Transport::WebSocket
+            || !pc_policy_core::event_stream::is_event_method(&input.request.method)
+        {
+            return Err(RuntimeError::InvalidAuthorization);
+        }
+        self.evaluate_authenticated_with_clock(input, Some(owner), Some(socket), &wall_clock)
+    }
+
+    fn evaluate_authenticated_with_clock(
+        &self,
+        input: &EvaluationInput,
+        state_owner: Option<&dyn LocalDecisionOwner>,
+        socket: Option<
+            &pc_policy_core::wallet_rpc::socket_authentication::AuthenticatedWalletSocket,
+        >,
+        clock: &dyn Fn() -> RuntimeResult<u64>,
+    ) -> RuntimeResult<RuntimeDecision> {
         let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
         let decision_id = format!("local-decision-{sequence:016x}");
         let input_digest = Digest::of(canonical_bytes(input)?);
@@ -146,7 +179,17 @@ impl PolicyDecisionService {
             return Ok(unbound(RuntimeError::RuntimeUnavailable));
         }
         let decision_id = state.decision_id.clone();
-        let input_digest = Digest::of(canonical_bytes(&(input, &state))?);
+        let input_digest = if let Some(socket) = socket {
+            Digest::of(canonical_bytes(&(
+                input,
+                &state,
+                socket.socket_id(),
+                socket.upgrade_digest(),
+                socket.evidence_digest(),
+            ))?)
+        } else {
+            Digest::of(canonical_bytes(&(input, &state))?)
+        };
         let denial = |error| {
             denied(
                 &decision_id,
@@ -157,19 +200,45 @@ impl PolicyDecisionService {
             )
         };
         let now_ms = clock()?;
-        let verified =
-            match owner
-                .identity_verifier
-                .verify(&input.identity_assertion, &state.identity, now_ms)
-            {
-                Ok(verified) => verified,
-                Err(_) => {
-                    return Ok(commit_or_withhold(
-                        lease.as_mut(),
-                        denial(RuntimeError::InvalidAuthorization),
-                    ));
+        let authentication_expiry = if let Some(socket) = socket {
+            match &state.identity {
+                crate::ActorIdentityBindings::HumanWallet(expected) => owner
+                    .identity_verifier
+                    .verify_human_wallet_socket(socket, &state, expected, now_ms),
+                _ => Err(RuntimeError::InvalidAuthorization),
+            }
+        } else {
+            match (
+                &input.identity_assertion,
+                &input.wallet_request,
+                &state.identity,
+            ) {
+                (Some(assertion), None, crate::ActorIdentityBindings::Workload(expected)) => owner
+                    .identity_verifier
+                    .verify(assertion, expected, now_ms)
+                    .map(|v| v.expires_at_ms()),
+                (None, Some(evidence), crate::ActorIdentityBindings::HumanWallet(expected)) => {
+                    lease
+                        .wallet_request_context()
+                        .and_then(|context| context.ok_or(RuntimeError::InvalidAuthorization))
+                        .and_then(|context| {
+                            owner.identity_verifier.verify_human_wallet_request(
+                                evidence, &state, expected, &context, now_ms,
+                            )
+                        })
                 }
-            };
+                _ => Err(RuntimeError::InvalidAuthorization),
+            }
+        };
+        let authentication_expiry = match authentication_expiry {
+            Ok(expiry) => expiry,
+            Err(_) => {
+                return Ok(commit_or_withhold(
+                    lease.as_mut(),
+                    denial(RuntimeError::InvalidAuthorization),
+                ));
+            }
+        };
         if let Err(error) = validate_state(input, &state, now_ms) {
             return Ok(commit_or_withhold(lease.as_mut(), denial(error)));
         }
@@ -181,7 +250,7 @@ impl PolicyDecisionService {
         let expires_at_ms = input
             .request
             .deadline_at_ms
-            .min(verified.expires_at_ms())
+            .min(authentication_expiry)
             .min(state.valid_until_ms)
             .min(issued_at_ms.saturating_add(self.maximum_capability_lifetime_ms));
         if issued_at_ms < now_ms || expires_at_ms <= issued_at_ms {
@@ -216,7 +285,7 @@ impl PolicyDecisionService {
         let decision = RuntimeDecision {
             decision_id,
             effect: DecisionEffect::AllowForward,
-            pc_code: "PC-RUNTIME-0000".into(),
+            pc_code: pc_runtime_types::RUNTIME_SUCCESS_CODE.into(),
             active_generation_digest: bindings.active_generation_digest.clone(),
             decision_input_digest: input_digest,
             decision_digest,
@@ -275,8 +344,20 @@ fn validate_state(
     if state.emergency_deny
         || authorization.approval.is_some()
         || authorization.webauthn.is_some()
-        || state.identity.actor_kind != 1
-        || state.identity.sender_binding_kind != 2
+        || match &state.identity {
+            crate::ActorIdentityBindings::Workload(identity) => {
+                identity.actor_kind != 1
+                    || identity.sender_binding_kind != 2
+                    || matches!(
+                        &authorization.actor_subject,
+                        Some(pc_runtime_types::ActorSubject::Human { .. })
+                    )
+            }
+            crate::ActorIdentityBindings::HumanWallet(identity) => {
+                !matches!(&authorization.actor_subject,
+                Some(pc_runtime_types::ActorSubject::Human{identity_subject_id}) if identity_subject_id==&identity.identity_subject_id)
+            }
+        }
         || bindings.participant_id != authorization.participant_id
         || bindings.privacy_domain_id != authorization.privacy_domain_id
         || bindings.workload_id != authorization.workload_id

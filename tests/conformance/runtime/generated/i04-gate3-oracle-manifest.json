@@ -1,0 +1,14 @@
+{
+  "schemaVersion": "1.0",
+  "stage": "I04",
+  "gate": "IMPLEMENTATION_OBLIGATIONS",
+  "rowCount": 377,
+  "orderedCatalogSha256": "0d2edce3fc9f41a0f5d931646428aa4d7f44bce6dec27760c400435fd296b157",
+  "sources": {
+    "bindings": "7b3792b07a35274ec6c448295ddbd3a72ee942c43dd162d6054457bf2440615b",
+    "cases": "4236545214c853716f7de2166c462534c4cb4f0789a3062fb7450816b5a5e871",
+    "scenarios": "379cb2f8826895d47015ebfbc48e452502017365404c05055f438156a41c7567",
+    "profiles": "4ddda561f53cd3b407349fe838b11145fafbdbe2de51270518e0b50aef2784bb"
+  },
+  "interpretation": "DENOMINATOR_AUTHENTICATION_ONLY; concrete executable owner tests are separately required"
+}

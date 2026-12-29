@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
-import { createNotificationQualificationCases } from '../../tests/integration/local-runtime/notification-qualification-cases.mjs';
+import { createNotificationQualificationCases } from '../../tests/integration/runtime-fixtures/notification-qualification-cases.mjs';
 /** @type {readonly import('../../services/control-api/src/configuration/operations/notification-qualification-contract.js').QualificationCase[]} */
 const cases = [
   'POSITIVE',

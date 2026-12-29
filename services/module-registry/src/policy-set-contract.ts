@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { policySetDraftOperation } from '@openpc/security-kernel';
 import {
   digestSchema,
   resourceUrnSchema,
@@ -17,7 +18,7 @@ export const createPolicySetSchema = z.strictObject({
     .max(160)
     .refine((name) => name.trim().length > 0),
   activeVersionDigest: digestSchema.nullable(),
-  actionIntentId: z.literal('ACT-POLICY_SETS_CREATE_RESOURCE-V1'),
+  actionIntentId: z.literal(policySetDraftOperation.actionIntentId),
   actionIntentDigest: digestSchema,
   reason: z.string().min(1).max(1024),
 });

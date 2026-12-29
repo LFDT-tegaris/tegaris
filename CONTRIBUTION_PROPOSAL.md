@@ -1,6 +1,6 @@
 # Contribution priorities
 
-Tegaris Application Layer Privacy brings identity, contract permissions, disclosure rules and policy review to applications on shared EVM networks. The initial contribution is being prepared in [LFDT-tegaris/tegaris](https://github.com/LFDT-tegaris/tegaris).
+Tegaris Application Layer Privacy brings identity, contract permissions, disclosure rules and policy review to applications on shared EVM networks. The public project is hosted in [LFDT-tegaris/tegaris](https://github.com/LFDT-tegaris/tegaris).
 
 We propose developing the code and its documentation together in one repository. This keeps interface changes, tests and examples in the same review. The [approved Lab proposal](https://lf-decentralized-trust-labs.github.io/labs/approved/tegaris.html) describes the project scope.
 

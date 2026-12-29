@@ -1,4 +1,7 @@
 import type { Pool, PoolClient } from 'pg';
+import { setTimeout as delay } from 'node:timers/promises';
+import { onboardingErrors } from '../../../../packages/security-kernel/src/onboarding-identifiers.js';
+import { IdentityKernelError } from '../domain/identity-errors.js';
 
 export class ScopedTransactionSecurityError extends Error {}
 
@@ -7,12 +10,25 @@ export interface ScopedTransactionContext {
   readonly privacyDomainId?: string;
   readonly actionIntentId: string;
   readonly isolation?: 'SERIALIZABLE';
+  /** Opt in only for database-only work whose original intent is retained. */
+  readonly retryAbortedSerialization?: true;
 }
 
 export type ScopedTransactionOperation<T> = (client: PoolClient, operationId: string) => Promise<T>;
 
 function securityFailure(): ScopedTransactionSecurityError {
   return new ScopedTransactionSecurityError('scoped transaction security invariant failed');
+}
+
+class ConfirmedScopedConcurrencyAbort extends Error {}
+
+function concurrencyAbort(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    (error.code === '40001' || error.code === '40P01')
+  );
 }
 
 export async function runScopedTransaction<T>(
@@ -24,9 +40,37 @@ export async function runScopedTransaction<T>(
   if (context.participantId === undefined && context.privacyDomainId !== undefined) {
     throw securityFailure();
   }
+  const operationId = operationIdFactory();
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await runScopedTransactionAttempt(pool, context, operationId, operation);
+    } catch (error) {
+      if (!(error instanceof ConfirmedScopedConcurrencyAbort)) throw error;
+      if (attempt === 2) throw new IdentityKernelError(onboardingErrors.staleAuthority);
+      process.stdout.write(
+        JSON.stringify({
+          boundary: 'scoped_candidate_retry',
+          actionIntentId: context.actionIntentId,
+          nextAttempt: attempt + 2,
+          disposition: 'CONFIRMED_DATABASE_ROLLBACK',
+        }) + '\n',
+      );
+    }
+    await delay(25 * 2 ** attempt);
+  }
+}
+
+async function runScopedTransactionAttempt<T>(
+  pool: Pool,
+  context: ScopedTransactionContext,
+  operationId: string,
+  operation: ScopedTransactionOperation<T>,
+): Promise<T> {
   const client = await pool.connect();
+  let began = false,
+    committed = false,
+    discardClient = false;
   try {
-    const operationId = operationIdFactory();
     await client.query('discard all');
     const checkout = await client.query<{ clean: boolean }>(
       `select nullif(current_setting('openpc.context_mode',true),'') is null
@@ -41,6 +85,7 @@ export async function runScopedTransaction<T>(
     await client.query(
       context.isolation === 'SERIALIZABLE' ? 'begin isolation level serializable' : 'begin',
     );
+    began = true;
     await client.query('set local row_security=on');
     if (context.participantId !== undefined) {
       const privacyDomainId = context.privacyDomainId ?? null;
@@ -105,13 +150,29 @@ export async function runScopedTransaction<T>(
 
     const value = await operation(client, operationId);
     await client.query('commit');
+    committed = true;
     await client.query('discard all');
     return value;
   } catch (error) {
-    await client.query('rollback').catch(() => undefined);
-    await client.query('discard all').catch(() => undefined);
+    const rolledBack = await client.query('rollback').then(
+      () => true,
+      () => false,
+    );
+    const cleaned = await client.query('discard all').then(
+      () => true,
+      () => false,
+    );
+    discardClient = !rolledBack || !cleaned;
+    if (
+      context.retryAbortedSerialization &&
+      began &&
+      !committed &&
+      rolledBack &&
+      concurrencyAbort(error)
+    )
+      throw new ConfirmedScopedConcurrencyAbort();
     throw error;
   } finally {
-    client.release();
+    client.release(discardClient);
   }
 }

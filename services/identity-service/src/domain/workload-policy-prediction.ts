@@ -5,6 +5,7 @@ import {
   readRuntimeAuthorityGraph,
   sourceDigest,
   type SourceValue,
+  type WorkloadAuthoritySource,
 } from './runtime-authority-graph.js';
 
 /** Recheck the author in the same locked transaction. Calling the HTTP session
@@ -34,7 +35,10 @@ export async function readWorkloadPolicyPrediction(
   evaluatedAtMs: number,
 ) {
   const graph = await readRuntimeAuthorityGraph(client, participantId, privacyDomainId);
-  const actors = graph.actors.filter((actor) => actor.workloadId === workloadId);
+  const actors = graph.actors.filter(
+    (actor): actor is WorkloadAuthoritySource =>
+      actor.kind === 'WORKLOAD' && actor.workloadId === workloadId,
+  );
   if (actors.length !== 1) throw new Error('Workload prediction subject unavailable');
   const actor = actors[0]!;
   const record = (value: SourceValue) => {

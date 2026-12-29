@@ -1,21 +1,10 @@
-# Release scope
+# Source releases
 
-The source and documentation are published in this repository. The first versioned source release is planned as **v0.9.0** and has not yet been tagged. Its [release notes](v0.9.0.md) define the release scope, known issues and validation status.
+The [v0.10.0 release notes](v0.10.0.md) describe the proposed source prerelease, installation steps and known limitations. Check the tag, archive name and checksums together before installing.
 
-The initial source contribution is a development baseline for application-layer privacy and policy administration.
+The [v0.9.0 preparation notes](v0.9.0.md) document the earlier public baseline. That version was never tagged. Keep its installer and receipts with any existing database.
 
-The code covers identity and access administration, contract configuration, policy lifecycle, governed RPC interfaces, runtime coordination and supporting console workflows. The availability of a module does not establish that every integration or deployment configuration is qualified.
-
-## Current limitations
-
-- The initial release is intended for isolated development and integration testing.
-- Event-backed visibility and some integration scenarios are still being validated.
-- Production key custody and operational deployment require separate qualification.
-- Interfaces may change while the project develops.
-
-Each tagged release should identify its source revision, supported setup, completed validation, known issues and upgrade instructions. Binary distributions should include dependency notices, an SBOM and build provenance.
-
-The [roadmap](../../ROADMAP.md) describes the next areas of work.
+See the [release process](../../RELEASE.md), [change log](../../CHANGELOG.md), [compatibility assessment](compatibility.md) and [project licenses](../../LICENSING.md). Public distribution requires clearance from the appropriate rights holders and maintainers.
 
 ## Plan an integration
 
@@ -32,15 +21,9 @@ Assign an application engineer, an identity or security owner, and an operations
 | Operations                         | Define monitoring, backups, restore procedures, capacity, incident ownership and maintenance windows for the selected topology. Retain observed results from the [operations guide](../operations/README.md).                                                                               |
 | Release and change control         | Review the exact release contents, dependency notices, known issues, compatibility and upgrade instructions. Use the maintainer's [release procedure](../../RELEASE.md) to understand the expected release evidence.                                                                        |
 
-Keep a test record for each scenario: actor and context, preconditions, input, expected result, observed result, operation or resource identifiers, failure/recovery outcome and source revision. Record an unexecuted scenario as open. A successful sign-in, component test or one integration path does not replace the other agreed criteria.
+For each scenario, record the actor and context, preconditions, input, expected result, observed result, operation or resource identifiers, failure/recovery outcome and source revision. Record an unexecuted scenario as open. A successful sign-in, component test or one integration path does not replace the other agreed criteria.
 
 Share synthetic reproductions and redacted results with the project. Keep account files, private keys, customer records and institutional infrastructure details in the institution's approved systems.
-
-## Development environment
-
-Use isolated Linux development environments, synthetic identities and test data. Inspect architecture and privacy assumptions, reproduce selected workflows and contribute corrections. Keep the source and documentation revision aligned.
-
-The local development environment starts with synthetic identity data. Institutional onboarding, production key custody and enterprise identity-provider integration require separate validation. For a hosted development environment, plan certificate renewal, capacity and operational ownership before inviting users.
 
 ## Qualification still required
 
@@ -50,7 +33,7 @@ Performance and availability claims need measured workloads, hardware and failur
 
 ## Version and compatibility policy
 
-Version v0.9.0 identifies the first public source release. Mark its GitHub release as a prerelease. A 0.x version does not establish a stable public API; review the release notes before every upgrade. Package versions, API versions, database revisions and runtime policy versions are separate identities and may evolve differently. Existing component versions are not renumbered solely to match the repository release tag.
+A 0.x version does not guarantee a stable public API. Package versions, API versions, database revisions and runtime policy versions identify separate things. Select the right contract version for each client and the migration ledger for the actual installation.
 
 An apparently additive API change can still affect consumers if it changes requiredness, enum handling, authorization or result semantics. Migration and rollback limits must be recorded explicitly. Do not downgrade a deployment across incompatible applied state merely because an older image is available.
 
@@ -60,4 +43,4 @@ Record the exact revision, topology, scenario, expected result and observed outc
 
 ## Upgrade scope
 
-The initial public release provides no supported upgrade path from pre-release installations. Subsequent release notes must identify supported published baselines and the migration, compatibility and recovery evidence for each upgrade path.
+Use a separate empty installation for v0.10.0. The [compact installer](../../migrations/postgres/compact-v1/README.md) and the older migration history have different assumptions. Keep the original deployment, signed records and recovery material available. Review [the specific conflicts](compatibility.md) before considering data transfer.

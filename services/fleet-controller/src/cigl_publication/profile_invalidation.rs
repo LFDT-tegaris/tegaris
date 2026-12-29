@@ -3,13 +3,23 @@
 //! A recorded real local effect is also protected while convergence is pending;
 //! queued work without an immutable activation observation remains insufficient.
 use super::{profile_activation::Selection, reviewed_profile::source_snapshot};
-use pc_policy_core::cigl::profile::{
-    ConfiguredMethodProfile,
-    publication::{MethodSourceVersion, grant_sources_digest},
+use pc_policy_core::cigl::{
+    grants::restrict_stale_grants,
+    profile::{
+        ConfiguredMethodProfile,
+        publication::{MethodSourceVersion, grant_sources_digest},
+    },
 };
 use pc_runtime_types::{Digest, RuntimeError, RuntimeResult};
 use serde_json::Value;
 use sqlx::{Postgres, Row, Transaction};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub enum SourceRestriction {
+    Current,
+    ScopedGrants(BTreeSet<String>),
+    Generation,
+}
 
 pub async fn generation_is_invalidated(
     tx: &mut Transaction<'_, Postgres>,
@@ -17,6 +27,20 @@ pub async fn generation_is_invalidated(
     generation_id: &str,
     capsule_digest: &Digest,
 ) -> RuntimeResult<bool> {
+    Ok(!matches!(
+        generation_restriction(tx, target_id, generation_id, capsule_digest, None, false).await?,
+        SourceRestriction::Current
+    ))
+}
+
+pub async fn generation_restriction(
+    tx: &mut Transaction<'_, Postgres>,
+    target_id: &str,
+    generation_id: &str,
+    capsule_digest: &Digest,
+    installed: Option<&BTreeMap<String, ConfiguredMethodProfile>>,
+    scoped_writes: bool,
+) -> RuntimeResult<SourceRestriction> {
     lock_sources(tx).await?;
     // The first observed activation has no predecessor. Preserve that exact
     // absence during reconciliation; NULL equality must not strand its effect.
@@ -40,7 +64,9 @@ pub async fn generation_is_invalidated(
        and work.work_kind='RUNTIME_ACTIVATION' and work.execution_started_at is not null
       where target.runtime_target_id=$1::text::uuid and generation.runtime_configuration_generation_id=$2::text::uuid
        and ((generation.state='ACTIVE' and work.state='COMPLETED'
-             and target.active_generation_digest=$3 and work.result_receipt_digest=observation.activation_receipt_digest)
+             and (target.active_generation_digest=$3 or openpc.runtime_data_refresh_descendant_current(
+              target.participant_id,target.privacy_domain_id,target.runtime_target_id,work.configuration_work_id,$3))
+             and work.result_receipt_digest=observation.activation_receipt_digest)
          or (generation.state='ACTIVATING' and work.state in ('LEASED','RECONCILING')
              and target.active_generation_digest is not distinct from work.predecessor_digest))
        and target.participant_id=openpc.current_participant_id() and target.privacy_domain_id=openpc.current_privacy_domain_id()
@@ -52,7 +78,7 @@ pub async fn generation_is_invalidated(
         .try_get::<Option<Value>, _>("cigl_profile_selection")
         .map_err(|_| RuntimeError::InvalidInput)?
     else {
-        return Ok(false);
+        return Ok(SourceRestriction::Current);
     };
     let participant: String = row
         .try_get("participant")
@@ -60,7 +86,15 @@ pub async fn generation_is_invalidated(
     let privacy: String = row
         .try_get("privacy")
         .map_err(|_| RuntimeError::InvalidInput)?;
-    Ok(!selection_is_current(tx, &participant, &privacy, selection).await?)
+    selection_restriction(
+        tx,
+        &participant,
+        &privacy,
+        selection,
+        installed.map(|profiles| (capsule_digest, profiles)),
+        scoped_writes,
+    )
+    .await
 }
 
 /// Keep Participant, grant and registration lock ordering consistent with the
@@ -82,12 +116,27 @@ pub async fn lock_sources(tx: &mut Transaction<'_, Postgres>) -> RuntimeResult<(
     Ok(())
 }
 
+#[cfg(test)]
 pub(in crate::cigl_publication) async fn selection_is_current(
     tx: &mut Transaction<'_, Postgres>,
     participant: &str,
     privacy: &str,
     selection: Value,
 ) -> RuntimeResult<bool> {
+    Ok(matches!(
+        selection_restriction(tx, participant, privacy, selection, None, false).await?,
+        SourceRestriction::Current
+    ))
+}
+
+async fn selection_restriction(
+    tx: &mut Transaction<'_, Postgres>,
+    participant: &str,
+    privacy: &str,
+    selection: Value,
+    installed: Option<(&Digest, &BTreeMap<String, ConfiguredMethodProfile>)>,
+    scoped_writes: bool,
+) -> RuntimeResult<SourceRestriction> {
     lock_sources(tx).await?;
     let selection: Selection =
         serde_json::from_value(selection).map_err(|_| RuntimeError::InvalidInput)?;
@@ -97,9 +146,10 @@ pub(in crate::cigl_publication) async fn selection_is_current(
     let current: bool = sqlx::query_scalar("select exists(select 1 from control.participant where participant_id=$1::text::uuid and state='ACTIVE' and archived_at is null and authority_epoch::text=$2)")
         .bind(participant).bind(&selection.participant_epoch).fetch_one(&mut **tx).await.map_err(|_| RuntimeError::RuntimeUnavailable)?;
     if !current {
-        return Ok(false);
+        return Ok(SourceRestriction::Generation);
     }
     let mut last = "";
+    let mut restrictions = None::<BTreeSet<String>>;
     for selected in &selection.profiles {
         if selected.profile_id.as_str() <= last {
             return Err(RuntimeError::InvalidInput);
@@ -117,11 +167,11 @@ pub(in crate::cigl_publication) async fn selection_is_current(
             .bind(&selected.profile_digest).bind(&selected.compilation_artifact_digest)
             .fetch_optional(&mut **tx).await.map_err(|_| RuntimeError::RuntimeUnavailable)?;
         let Some(bytes) = bytes else {
-            return Ok(false);
+            return Ok(SourceRestriction::Generation);
         };
         if format!("sha256:{}", Digest::of(&bytes).as_str()) != selected.compilation_artifact_digest
         {
-            return Ok(false);
+            return Ok(SourceRestriction::Generation);
         }
         let configured = ConfiguredMethodProfile::from_cbor(&bytes)?;
         if configured.definition.profile_id != id
@@ -131,7 +181,7 @@ pub(in crate::cigl_publication) async fn selection_is_current(
             || format!("sha256:{}", configured.definition.digest()?.as_str())
                 != selected.profile_digest
         {
-            return Ok(false);
+            return Ok(SourceRestriction::Generation);
         }
         let rows=sqlx::query(r#"select contract_method_policy_id::text method_id,runtime_binding_id::text binding_id,
           method_revision::text,binding_revision::text from control.cigl_profile_method_source
@@ -162,7 +212,7 @@ pub(in crate::cigl_publication) async fn selection_is_current(
             match source_snapshot::load_retained(tx, &configured.definition, methods).await {
                 Ok(current) => current,
                 Err(RuntimeError::GenerationMismatch | RuntimeError::InvalidDigest) => {
-                    return Ok(false);
+                    return Ok(SourceRestriction::Generation);
                 }
                 Err(error) => return Err(error),
             };
@@ -171,10 +221,24 @@ pub(in crate::cigl_publication) async fn selection_is_current(
             grant_sources_digest(&current.versions)?.as_str()
         ) != selected.grant_sources_digest
         {
-            return Ok(false);
+            let Some((base, installed)) = installed else {
+                return Ok(SourceRestriction::Generation);
+            };
+            let Some(profile) = installed.get(id) else {
+                return Ok(SourceRestriction::Generation);
+            };
+            if profile.definition != configured.definition {
+                return Ok(SourceRestriction::Generation);
+            }
+            let Some(keys) =
+                restrict_stale_grants(base, &profile.grants.grants, &current.grants, scoped_writes)?
+            else {
+                return Ok(SourceRestriction::Generation);
+            };
+            restrictions.get_or_insert_with(BTreeSet::new).extend(keys);
         }
     }
-    Ok(true)
+    Ok(restrictions.map_or(SourceRestriction::Current, SourceRestriction::ScopedGrants))
 }
 
 #[cfg(test)]

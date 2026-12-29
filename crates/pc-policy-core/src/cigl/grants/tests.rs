@@ -19,7 +19,7 @@ impl CurrentInteractionSubjects for Subjects {
     }
     fn matches(&self, subject: &GrantSubject) -> RuntimeResult<bool> {
         Ok(match subject {
-            GrantSubject::Role { id } => id == "role",
+            GrantSubject::Role { id } => matches!(id.as_str(), "role" | "other-role"),
             GrantSubject::User { id } => id == "user",
             GrantSubject::Group { id } => id == "group",
             GrantSubject::Workload { id } => id == "workload",
@@ -116,6 +116,165 @@ fn every_required_frame_needs_allow_and_deny_wins_in_every_order() {
         Err(RuntimeError::Denied)
     ));
 }
+#[test]
+fn human_read_keeps_one_role_across_frames_and_checks_denies_for_other_roles() {
+    let digest = Digest::of("profile");
+    let scope = GrantScope {
+        profile_id: "profile",
+        profile_revision: 1,
+        profile_digest: &digest,
+        participant_id: "participant",
+        privacy_domain_id: "privacy",
+        surface: InteractionSurface::EthCall,
+    };
+    let subjects = Subjects {
+        authenticated: true,
+    };
+    let role_grant = |id, binding, role: &str, effect| InteractionGrant {
+        surface: InteractionSurface::EthCall,
+        ..grant(id, binding, GrantSubject::Role { id: role.into() }, effect)
+    };
+    let mut grants = set(vec![
+        role_grant("first-allow", "first", "role", GrantEffect::Allow),
+        role_grant("second-other", "second", "other-role", GrantEffect::Allow),
+    ]);
+    let mut common = BTreeSet::from(["role".into(), "other-role".into()]);
+    grants
+        .match_read_role(require("first"), &scope, &subjects, 15, &mut common)
+        .unwrap();
+    assert_eq!(common, BTreeSet::from(["role".into()]));
+    assert!(matches!(
+        grants.match_read_role(require("second"), &scope, &subjects, 15, &mut common),
+        Err(RuntimeError::Denied)
+    ));
+    grants.grants.push(role_grant(
+        "second-shared",
+        "second",
+        "role",
+        GrantEffect::Allow,
+    ));
+    grants
+        .match_read_role(require("second"), &scope, &subjects, 15, &mut common)
+        .unwrap();
+    grants.grants.push(role_grant(
+        "second-deny",
+        "second",
+        "other-role",
+        GrantEffect::Deny,
+    ));
+    assert!(matches!(
+        grants.match_read_role(require("second"), &scope, &subjects, 15, &mut common),
+        Err(RuntimeError::Denied)
+    ));
+}
+#[test]
+fn signed_read_restrictions_keep_independent_roles_and_frames() {
+    let base = Digest::of("base");
+    let profile = Digest::of("profile");
+    let scope = GrantScope {
+        profile_id: "profile",
+        profile_revision: 1,
+        profile_digest: &profile,
+        participant_id: "participant",
+        privacy_domain_id: "privacy",
+        surface: InteractionSurface::EthCall,
+    };
+    let subjects = Subjects {
+        authenticated: true,
+    };
+    let allow = |id, binding, role: &str| InteractionGrant {
+        surface: InteractionSurface::EthCall,
+        ..grant(
+            id,
+            binding,
+            GrantSubject::Role { id: role.into() },
+            GrantEffect::Allow,
+        )
+    };
+    let grants = set(vec![
+        allow("leaf-first", "leaf", "role"),
+        allow("leaf-other", "leaf", "other-role"),
+        allow("control-first", "control", "role"),
+        allow("entry-first", "entry", "role"),
+        allow("middle-first", "middle", "role"),
+    ]);
+    let mut current = grants.grants[1..].to_vec();
+    let keys = restrict_stale_grants(&base, &grants.grants, &current, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        keys,
+        BTreeSet::from([read_restriction_key(&base, "leaf", [1; 4], Some("leaf-first")).unwrap()])
+    );
+    let evaluate = |binding: &str,
+                    roles: &mut BTreeSet<String>,
+                    base_activation: &Digest,
+                    deny_keys: &BTreeSet<String>| {
+        grants.match_restricted_interactions(
+            &[require(binding)],
+            &scope,
+            &subjects,
+            15,
+            Some(roles),
+            Some(&GrantRestrictions {
+                base_activation,
+                deny_keys,
+            }),
+        )
+    };
+    let mut first = BTreeSet::from(["role".to_owned()]);
+    assert!(matches!(
+        evaluate("leaf", &mut first, &base, &keys),
+        Err(RuntimeError::Denied)
+    ));
+    assert!(evaluate("control", &mut first, &base, &keys).is_ok());
+    let mut other = BTreeSet::from(["other-role".to_owned()]);
+    assert!(evaluate("leaf", &mut other, &base, &keys).is_ok());
+    let retained_path = [require("entry"), require("middle")];
+    let path_with_leaf = [require("entry"), require("middle"), require("leaf")];
+    let restriction = GrantRestrictions {
+        base_activation: &base,
+        deny_keys: &keys,
+    };
+    assert!(
+        grants
+            .match_restricted_interactions(
+                &retained_path,
+                &scope,
+                &subjects,
+                15,
+                Some(&mut first),
+                Some(&restriction),
+            )
+            .is_ok()
+    );
+    assert!(matches!(
+        grants.match_restricted_interactions(
+            &path_with_leaf,
+            &scope,
+            &subjects,
+            15,
+            Some(&mut first),
+            Some(&restriction),
+        ),
+        Err(RuntimeError::Denied)
+    ));
+    let successor = Digest::of("new approved base");
+    assert!(evaluate("leaf", &mut first, &successor, &keys).is_ok());
+    current.push(InteractionGrant {
+        effect: GrantEffect::Deny,
+        ..allow("leaf-deny", "leaf", "role")
+    });
+    let keys = restrict_stale_grants(&base, &grants.grants, &current, false)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        evaluate("leaf", &mut other, &base, &keys),
+        Err(RuntimeError::Denied)
+    ));
+    assert!(evaluate("control", &mut first, &base, &keys).is_ok());
+}
+
 #[test]
 fn disabled_wrong_surface_and_cross_principal_rows_cannot_authorize() {
     let allow = grant(

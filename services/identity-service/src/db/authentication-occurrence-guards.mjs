@@ -95,7 +95,7 @@ REVOKE ALL ON control.authentication_occurrence FROM openpc_control_runtime,open
 GRANT INSERT ON control.authentication_occurrence TO openpc_control_runtime,openpc_control_platform_runtime;
 -- The owning schema's protected/preservation RLS policies admit only exact
 -- source actions. Keep their table grant through later Identity-only upgrades.
-GRANT SELECT ON control.authentication_occurrence TO openpc_control_runtime,openpc_control_platform_runtime,openpc_control_worker,openpc_control_reader;
+GRANT SELECT ON control.authentication_occurrence TO openpc_control_runtime,openpc_control_worker,openpc_control_reader;
 GRANT EXECUTE ON FUNCTION openpc.authentication_occurrence_receipt(uuid,uuid,uuid,uuid,uuid,uuid,text,uuid,uuid,text,bytea,timestamptz),openpc.check_authentication_occurrence()
  TO openpc_control_runtime,openpc_control_platform_runtime;
 `;

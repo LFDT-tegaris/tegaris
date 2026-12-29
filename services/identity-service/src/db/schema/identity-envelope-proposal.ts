@@ -1,8 +1,5 @@
 import { sql } from 'drizzle-orm';
-import {
-  platformRecoveryPendingExpiryEffectPolicy,
-  platformRecoveryUneffectedEffectPolicy,
-} from './platform-recovery-source.js';
+import { platformRecoveryPendingExpiryEffectPolicy } from './platform-recovery-source.js';
 import {
   check,
   foreignKey,
@@ -117,13 +114,6 @@ export const identityEnvelopeProposals = control
       and (${t.state}='APPROVED')=(${t.submissionCheckerAuthority} is not null))`,
       ),
       participantIsolationPolicy(t.participantId),
-      platformRecoveryUneffectedEffectPolicy(
-        t.participantId,
-        t.privacyDomainId,
-        sql`${t.envelopeId}::text=uneffected_administrator->>'envelopeId'`,
-        sql`openpc.matches_participant(${t.participantId}) and openpc.matches_privacy(${t.privacyDomainId})`,
-        'identity_envelope_proposal',
-      ),
       platformRecoveryPendingExpiryEffectPolicy(
         t.participantId,
         t.privacyDomainId,

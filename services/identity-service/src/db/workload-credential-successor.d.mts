@@ -8,3 +8,4 @@ export function workloadCredentialSuccessorSql(binding: {
   operationId?: string;
 }): string;
 export const workloadCredentialContinuationReadSql: string;
+export const workloadCredentialContinuationScopeSql: string;

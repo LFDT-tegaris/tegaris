@@ -1,4 +1,3 @@
-import { tmpdir } from 'node:os';
 import { mkdtemp, writeFile, symlink, link, chmod, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { execFile } from 'node:child_process';
@@ -12,7 +11,7 @@ import {
   readQualificationObserverFile,
 } from './qualification-observer-client.js';
 const roots: string[] = [];
-const scratch = process.env.OPENPC_TEST_TMP_ROOT ?? tmpdir();
+const scratch = join(import.meta.dirname, '../../../../../Agents/tmp');
 afterEach(async () => {
   for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
 });

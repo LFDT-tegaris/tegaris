@@ -41,11 +41,9 @@ impl TargetDispositionStore {
     /// disposition, verifier key, source identity, or asserted no-effect result.
     pub async fn verify_original_restore_custody(
         &self,
-        peer: &crate::TargetIdentity,
-        capsule: &RuntimeCapsule,
-        signed_token: &[u8],
-        signed_receipt: &[u8],
+        original: &OriginalTargetActivation<'_>,
     ) -> Result<VerifiedRestoreCustody> {
+        let OriginalTargetActivation { peer, capsule, .. } = *original;
         let current = self
             .current_for_installed_peer(peer)
             .await?
@@ -86,42 +84,186 @@ impl TargetDispositionStore {
         verifier
             .verify_acknowledgement(&acknowledgement, &withdrawal)
             .map_err(|_| unavailable())?;
-        let runtime_target_key = self
+        let proof = self
+            .verify_restore_activation(original, &claims.source)
+            .await?;
+        Ok(VerifiedRestoreCustody {
+            withdrawal,
+            capsule: capsule.clone(),
+            token: proof.token,
+            receipt: proof.receipt,
+            token_digest: proof.token_digest,
+            receipt_digest: proof.receipt_digest,
+        })
+    }
+}
+
+pub(super) struct VerifiedActivationProof {
+    token: RuntimeActivationToken,
+    receipt: TargetActivationReceipt,
+    pub(super) token_digest: Digest,
+    pub(super) receipt_digest: Digest,
+}
+impl TargetDispositionStore {
+    pub(super) async fn verify_activation_proof_binding(
+        &self,
+        original: &OriginalTargetActivation<'_>,
+        source: &pc_runtime_types::target_disposition::TargetDispositionSource,
+        proof: &serde_json::Value,
+    ) -> Result<()> {
+        let custody = self.verify_restore_activation(original, source).await?;
+        if proof
+            .get("originalTokenDigest")
+            .and_then(serde_json::Value::as_str)
+            != Some(custody.token_digest.as_str())
+            || proof
+                .get("originalReceiptDigest")
+                .and_then(serde_json::Value::as_str)
+                != Some(custody.receipt_digest.as_str())
+        {
+            return Err(unavailable());
+        }
+        Ok(())
+    }
+
+    /// Authenticate historical policy ancestry separately from the live data
+    /// descendant. Neither result alone authorizes a Restore.
+    pub(super) async fn verify_restore_activation(
+        &self,
+        original: &OriginalTargetActivation<'_>,
+        source: &pc_runtime_types::target_disposition::TargetDispositionSource,
+    ) -> Result<VerifiedActivationProof> {
+        self.verify_restore_activation_at(original, source, false)
+            .await
+    }
+    /// Historical delivery/ACK lookup only. The result cannot admit, issue,
+    /// satisfy ReadCurrent or establish present serving readiness.
+    pub(super) async fn verify_restore_history(
+        &self,
+        original: &OriginalTargetActivation<'_>,
+        source: &pc_runtime_types::target_disposition::TargetDispositionSource,
+    ) -> Result<VerifiedActivationProof> {
+        self.verify_restore_activation_at(original, source, true)
+            .await
+    }
+    async fn verify_restore_activation_at(
+        &self,
+        original: &OriginalTargetActivation<'_>,
+        source: &pc_runtime_types::target_disposition::TargetDispositionSource,
+        historical: bool,
+    ) -> Result<VerifiedActivationProof> {
+        let OriginalTargetActivation {
+            peer,
+            capsule,
+            signed_token,
+            signed_receipt,
+            policy_lineage: lineage,
+            ..
+        } = *original;
+        let key = self
             .runtime_target_keys
             .lock()
             .map_err(|_| unavailable())?
             .get(&peer.target_id)
             .cloned()
             .ok_or_else(unavailable)?;
-        let token = self
+        let verifier =
+            RuntimeWireVerifier::from_public_key_bytes(&key).map_err(|_| unavailable())?;
+        let current_token = self
             .runtime_control
             .verify_activation_token(signed_token)
             .map_err(|_| unavailable())?;
-        let receipt = RuntimeWireVerifier::from_public_key_bytes(&runtime_target_key)
-            .and_then(|v| v.verify_receipt(signed_receipt))
+        let current_receipt = verifier
+            .verify_receipt(signed_receipt)
             .map_err(|_| unavailable())?;
-        let now_ns = u64::try_from(
+        let now = u64::try_from(
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_err(|_| unavailable())?
                 .as_nanos(),
         )
         .map_err(|_| unavailable())?;
+        if current_receipt.observed_at_ns > now {
+            return Err(unavailable());
+        }
+        let validation_time = if historical {
+            current_receipt.observed_at_ns
+        } else {
+            now
+        };
+        let Some(lineage) = lineage else {
+            require_original_custody(
+                capsule,
+                &current_token,
+                &current_receipt,
+                source,
+                &peer.target_id,
+                validation_time,
+            )?;
+            return Ok(VerifiedActivationProof {
+                token: current_token,
+                receipt: current_receipt,
+                token_digest: Digest::of(signed_token),
+                receipt_digest: Digest::of(signed_receipt),
+            });
+        };
+        let (base, token) = lineage
+            .verify_historical_base(&self.runtime_control, capsule)
+            .map_err(|_| unavailable())?;
+        // Verify current signed activation independently; its identity is a data
+        // descendant, not a replacement for the immutable policy source.
+        let mut current_source = source.clone();
+        current_source.capsule_digest = capsule.digest().map_err(|_| unavailable())?;
+        current_source.runtime_configuration_generation_id = capsule.capsule_id.clone();
+        current_source.predecessor_capsule_digest = capsule.previous_capsule_digest.clone();
+        current_source.xds_version_digest = current_token.xds_version_digest.clone();
         require_original_custody(
             capsule,
+            &current_token,
+            &current_receipt,
+            &current_source,
+            &peer.target_id,
+            validation_time,
+        )?;
+        let mut tx = self.pool.begin().await.map_err(database_error)?;
+        self.context(&mut tx).await?;
+        let receipt_hex: String = sqlx::query_scalar("select o.activation_receipt->>'activationReceiptCoseHex' from control.runtime_activation_observation o join control.configuration_work w on w.configuration_work_id=o.configuration_work_id and w.participant_id=o.participant_id and w.privacy_domain_id=o.privacy_domain_id where w.participant_id=openpc.current_participant_id() and w.privacy_domain_id=openpc.current_privacy_domain_id() and w.runtime_target_id=$1::text::uuid and w.configuration_work_id=$2::text::uuid and w.operation_id=$3::text::uuid and w.execution_attempt_id=$4::text::uuid and w.state='COMPLETED' and o.capsule_digest=$5 and o.activation_receipt_digest=w.result_receipt_digest")
+            .bind(&peer.target_id).bind(&source.original_work_id).bind(&source.original_operation_id)
+            .bind(&source.original_execution_attempt_id).bind(format!("sha256:{}",source.capsule_digest.as_str()))
+            .fetch_one(&mut *tx).await.map_err(database_error)?;
+        tx.rollback().await.map_err(database_error)?;
+        if receipt_hex.is_empty()
+            || receipt_hex.len() > 131072
+            || receipt_hex.len() % 2 != 0
+            || !receipt_hex.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(unavailable());
+        }
+        let receipt_bytes: Vec<u8> = (0..receipt_hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&receipt_hex[i..i + 2], 16).map_err(|_| unavailable()))
+            .collect::<Result<Vec<_>>>()?;
+        let receipt = verifier
+            .verify_receipt(&receipt_bytes)
+            .map_err(|_| unavailable())?;
+        if receipt.observed_at_ns > now {
+            return Err(unavailable());
+        }
+        // Historical validity is checked at the genuine signed observation.
+        // Present serving still requires the current descendant and SQL sources.
+        require_original_custody(
+            &base,
             &token,
             &receipt,
-            &claims.source,
+            source,
             &peer.target_id,
-            now_ns,
+            receipt.observed_at_ns,
         )?;
-        Ok(VerifiedRestoreCustody {
-            withdrawal,
-            capsule: capsule.clone(),
+        Ok(VerifiedActivationProof {
             token,
             receipt,
-            token_digest: Digest::of(signed_token),
-            receipt_digest: Digest::of(signed_receipt),
+            token_digest: Digest::of(lineage.base_activation_token()),
+            receipt_digest: Digest::of(&receipt_bytes),
         })
     }
 }

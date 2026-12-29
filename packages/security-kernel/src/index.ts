@@ -9,19 +9,22 @@ export * from './identity-envelope/platform-scope.js';
 export * from './identity-envelope/platform-scope-successor.js';
 export * from './identity-envelope/platform-scope-expiry-recovery.js';
 export { identityEnvelopeContext } from './identity-envelope/generated.js';
-export * from './workload-signing-handover/admission-authorization.js';
 
 export {
   decodeIdentityRuntimeActorProjection,
   encodeIdentityRuntimeActorProjection,
   signIdentityRuntimeActorProjectionCoseSign1Ed25519,
   verifyIdentityRuntimeActorProjectionCoseSign1Ed25519,
+  signIdentityRuntimeActorProjectionCoseSign1Es256,
+  verifyIdentityRuntimeActorProjectionCoseSign1Es256,
   type IdentityRuntimeActorProjection,
   decodeIdentityAuthContextAssertionPayload,
   encodeIdentityAuthContextAssertionPayload,
   identityAuthContextAssertionCoseContext,
   signIdentityAuthContextAssertionCoseSign1Ed25519,
   verifyIdentityAuthContextAssertionCoseSign1Ed25519,
+  signIdentityAuthContextAssertionCoseSign1Es256,
+  verifyIdentityAuthContextAssertionCoseSign1Es256,
   type IdentityAuthContextAssertionPayload,
 } from './identity-runtime.js';
 
@@ -503,9 +506,19 @@ export {
   configurationMutationOperations,
   configurationMutationOperation,
   configurationMutationForAction,
+  policySetDraftOperation,
   type ConfigurationMutationOperation,
   type ConfigurationMutationOperationId,
 } from './configuration-operations.js';
+export {
+  administrativeOperation,
+  administrativeOperations,
+  participantAdministrativeReads,
+  participantAdministrativeReadActions,
+  policyLifecycleModuleId,
+  type AdministrativeOperation,
+} from './administrative-operations.js';
+export { contractReadActions } from './contract-read-actions.js';
 export * from './business-transition/signing-trust.js';
 export { evidenceKeyId, signReceiptCose, verifyReceiptCose } from './business-transition/cose.js';
 export { encodeReceiptStructure, decodeReceiptStructure } from './business-transition/payload.js';
@@ -538,6 +551,11 @@ export {
 export { controlMutationForAction } from './control-mutation-operations.js';
 export { participantMutationOperations } from './participant-mutation-operations.js';
 export { identityMutationOperations } from './identity-mutation-operations.js';
+export {
+  participantAdministrationPermissions,
+  participantRoleOperationsMatchActions,
+  resolveParticipantAdministrationPermissions,
+} from './participant-administration-permissions.js';
 export { signingRoleProfiles, type SigningRole } from './signing-roles.js';
 export {
   admittedReceiptSchemaVersion,
@@ -548,6 +566,7 @@ export {
 
 export {
   moduleRegistrationOperation,
+  moduleSuccessorOperation,
   moduleLifecycleOperations,
   moduleMutationOperation,
   type ModuleMutationOperationId,
@@ -565,6 +584,9 @@ export {
   signIdentityRuntimeSnapshotManifestCoseSign1Ed25519,
   verifyIdentityRuntimeSnapshotManifestCoseSign1Ed25519,
   signIdentityRuntimeAuthorityProfileCoseSign1Ed25519,
+  signIdentityRuntimeSnapshotManifestCoseSign1Es256,
+  verifyIdentityRuntimeSnapshotManifestCoseSign1Es256,
+  signIdentityRuntimeAuthorityProfileCoseSign1Es256,
   type IdentityAuthorityEntry,
   type IdentityAuthorityVector,
   type IdentityRuntimeAuthorityProfile,
@@ -572,6 +594,7 @@ export {
   type IdentitySnapshotInput,
   type EncodedIdentitySnapshot,
 } from './identity-snapshot.js';
+export * from './runtime-identity-profiles.js';
 export {
   runtimeInvocationCapabilities,
   type RuntimeInvocationCapability,
@@ -630,7 +653,18 @@ export * from './operations-configuration/secret-resolution.js';
 
 export * from './notification-gateway/completion-worker-contract.js';
 export * from './workload-renewal-operations.js';
+export * from './policy-lifecycle-operations.js';
+export * from './policy-activation-recovery-operation.js';
 export * from './workload-renewal/types.js';
 export * from './workload-renewal/codec.js';
 export * from './workload-renewal/cose.js';
 export * from './workload-renewal/signing-trust.js';
+export { factTypes, type FactType } from './fact-types.js';
+
+export {
+  participantEnvelopeContext,
+  participantEnvelopeSigningProfile,
+  participantEnvelopeSigningProfileJson,
+  participantEnvelopeSigningProfileDigest,
+} from './identity-envelope/participant-generated.js';
+export * from './approval-review.js';

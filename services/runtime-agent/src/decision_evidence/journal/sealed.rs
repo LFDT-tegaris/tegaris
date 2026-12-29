@@ -17,7 +17,7 @@ pub struct EvidenceSpoolBinding {
     pub key_id: String,
 }
 impl EvidenceSpoolBinding {
-    pub(super) fn validate(&self) -> RuntimeResult<()> {
+    pub(crate) fn validate(&self) -> RuntimeResult<()> {
         for value in [&self.participant_id, &self.privacy_domain_id] {
             if uuid::Uuid::parse_str(value).is_err() {
                 return Err(RuntimeError::InvalidInput);
@@ -82,7 +82,7 @@ struct Payload<T> {
 
 const VERSION: &str = "OPENPC_RPC_DECISION_SPOOL_V1";
 pub(super) const MAX_RECORDS: usize = 4096;
-const MAX_RECORD_BYTES: usize = 16 * 1024;
+pub(super) const MAX_RECORD_BYTES: usize = 16 * 1024;
 
 impl SealedChain {
     pub fn empty(binding: EvidenceSpoolBinding) -> Self {
@@ -156,13 +156,30 @@ impl SealedRecord {
         record: &T,
         key: &aead::LessSafeKey,
     ) -> RuntimeResult<Self> {
+        Self::seal_at(chain, id, record, key, chain.records.len() as u64 + 1,
+            chain.records.last().map(Self::digest).transpose()?)
+    }
+
+    /// Segmentation changes physical placement, never source sequence or the
+    /// predecessor binding authenticated in each original encrypted record.
+    pub(super) fn seal_at<T: Serialize>(
+        chain: &SealedChain,
+        id: &str,
+        record: &T,
+        key: &aead::LessSafeKey,
+        sequence: u64,
+        previous_segment_digest: Option<Digest>,
+    ) -> RuntimeResult<Self> {
         if chain.records.len() >= MAX_RECORDS {
             return Err(RuntimeError::EvidenceCapacity);
+        }
+        if sequence == 0 || (sequence == 1) != previous_segment_digest.is_none() {
+            return Err(RuntimeError::InvalidDigest);
         }
         let record_digest = Digest::of(canonical_bytes(record)?);
         let receipt = EvidenceAdmissionReceipt {
             spool_id: chain.binding.spool_id.clone(),
-            sequence: chain.records.len() as u64 + 1,
+            sequence,
             segment_id: uuid::Uuid::now_v7().to_string(),
             record_id: id.into(),
             record_digest: record_digest.clone(),
@@ -172,7 +189,6 @@ impl SealedRecord {
                 .as_nanos()
                 .to_string(),
         };
-        let previous_segment_digest = chain.records.last().map(Self::digest).transpose()?;
         let plaintext = canonical_bytes(&Payload {
             record,
             footer: record_digest,
@@ -221,7 +237,7 @@ impl SealedRecord {
     }
 }
 impl Ciphertext {
-    fn seal(key: &aead::LessSafeKey, aad: &[u8], plaintext: &[u8]) -> RuntimeResult<Self> {
+    pub(super) fn seal(key: &aead::LessSafeKey, aad: &[u8], plaintext: &[u8]) -> RuntimeResult<Self> {
         let mut nonce = [0; 12];
         SystemRandom::new()
             .fill(&mut nonce)
@@ -239,7 +255,11 @@ impl Ciphertext {
         })
     }
     fn open(&self, key: &aead::LessSafeKey, aad: &[u8]) -> RuntimeResult<Vec<u8>> {
-        if self.ciphertext_and_tag.len() > MAX_RECORD_BYTES + 16 {
+        self.open_bounded(key, aad, MAX_RECORD_BYTES)
+    }
+
+    pub(super) fn open_bounded(&self, key: &aead::LessSafeKey, aad: &[u8], maximum: usize) -> RuntimeResult<Vec<u8>> {
+        if maximum > 4 * 1024 * 1024 || self.ciphertext_and_tag.len() > maximum + 16 {
             return Err(RuntimeError::EvidenceCapacity);
         }
         let nonce = aead::Nonce::try_assume_unique_for_key(&self.nonce)

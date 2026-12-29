@@ -1,6 +1,6 @@
 # Architecture and trust boundaries
 
-Tegaris places identity, authorization, policy evaluation and disclosure controls around configured application interfaces to shared EVM networks. Administration services manage their configuration and lifecycle; runtime components apply them to application requests.
+Tegaris places identity, authorization, policy evaluation and disclosure controls around configured application interfaces to shared EVM networks. Administration services manage their configuration and lifecycle. Runtime components apply them to application requests.
 
 Tegaris does not change blockchain consensus or encrypt otherwise public chain data. An actor with unrestricted node access can observe what that node exposes. Network and access controls outside Tegaris are therefore part of the deployment boundary.
 
@@ -61,7 +61,7 @@ Changes requiring step-up authentication or independent approval retain those re
 
 ## Durable state and recovery
 
-Durable state includes identity and authority records, configuration revisions, approval requests, releases, runtime observations and operation outcomes. Consistency requirements differ by subsystem; a backup of one database alone does not establish whole-environment recovery.
+Durable state includes identity and authority records, configuration revisions, approval requests, releases, runtime observations and operation outcomes. Consistency requirements differ by subsystem. A backup of one database alone does not establish whole-environment recovery.
 
 After an uncertain write, preserve the original intent, idempotency key and operation reference required by the interface. Read the existing outcome before submitting another change. A new key can create a new business operation rather than recover the first one.
 
@@ -81,19 +81,40 @@ Recovery must preserve the relationship between stored state, signing material, 
 
 These are deployment-specific decisions. The repository cannot establish the adequacy of an institution's surrounding network, custody or operating controls.
 
+## Administration
+
+1. [Admin Web](../apps/admin-web/) presents the active administrative context. Its server routes handle browser sessions and forward requests to service owners.
+2. [Identity](../services/identity-service/) maintains principals and scoped grants. The [Participant service](../services/participant-service/) manages Participant workflows. The [module registry](../services/module-registry/) manages module and policy state.
+3. Administrators select a deployed contract, allocate its methods and authorize the user through a role. At each review the checker compares the proposed scope with the intended change.
+4. The [Control API](../services/control-api/) records configuration work. [Fleet](../services/fleet-controller/) coordinates delivery to the target. Confirm the installed generation and receipt before treating a change as effective.
+
+## Request path
+
+A client sends the request to the protected endpoint. [Runtime](../services/runtime-agent/)
+checks the authenticated caller against the installed policy and applicable
+authority. [Multi-RPC](../services/multi-rpc/) handles provider calls. A nested
+call can require a trace and additional grants for downstream methods.
+A direct upstream response cannot prove that Runtime authorized the request.
+
+For a signed submission, record its transaction hash and reconcile the
+receipt before attempting another submission. [Fact](../services/fact-service/)
+and the [indexer adapter](../services/indexer-adapter/) supply chain evidence
+used by disclosure workflows. The [privacy model](security/privacy-model.md)
+explains why knowing a transaction hash is insufficient to read it.
+
 ## Source ownership map
 
-| Directory                         | Main use                                                          |
-| --------------------------------- | ----------------------------------------------------------------- |
-| `apps/admin-web`                  | Console components and backend-for-frontend integration           |
-| `services`                        | Application services and Rust runtime components                  |
-| `crates`                          | Shared Rust domain and protocol libraries                         |
-| `packages`                        | Shared TypeScript contracts, security utilities and UI support    |
-| `schemas`, `proto`                | HTTP, event and service contracts                                 |
-| `generated`                       | Generated contract projections                                    |
-| `migrations`                      | Database evolution owned by each subsystem                        |
-| `deploy`, `containers`, `scripts` | Packaging, deployment examples and operational tools              |
-| `tests`                           | Contract, integration, privacy, recovery and browser verification |
+| Directory                         | Main use                                                       |
+| --------------------------------- | -------------------------------------------------------------- |
+| `apps/admin-web`                  | Console components and backend-for-frontend integration        |
+| `services`                        | Application services and Rust runtime components               |
+| `crates`                          | Shared Rust domain and protocol libraries                      |
+| `packages`                        | Shared TypeScript contracts, security utilities and UI support |
+| `schemas`, `proto`                | HTTP, event and service contracts                              |
+| `generated`                       | Generated contract projections                                 |
+| `migrations`                      | Compact schema for fresh installations                         |
+| `deploy`, `containers`, `scripts` | Packaging, deployment examples and operational tools           |
+| `tests`                           | Test sources with separate fixture requirements                |
 
 Identify the authoritative owner and affected consumers before changing a console form. See [development](development/README.md) and [testing](development/testing.md).
 

@@ -1,3 +1,4 @@
+import { migrationSources } from '../../fixtures/installation/migration-sources.js';
 import { inScope } from '../../../services/module-registry/src/db/public-approval-store.js';
 import { requireModuleDisablePredicates } from '../../../services/module-registry/src/db/module-disable-fence.js';
 import { moduleDisableReplacementDigest } from '../../../services/module-registry/src/module-command-contract.js';
@@ -306,8 +307,8 @@ async function assertI03FaultOwnership(descriptor: I03FaultDescriptor, admin: Po
     'database URLs do not match the only published port',
   );
   const binds = [
-    [path.join(repositoryRoot, 'migrations'), '/migrations'],
-    [path.join(repositoryRoot, 'deploy/compose/local/migrate.sh'), '/openpc-migrate.sh'],
+    [path.dirname(migrationSources()), '/migrations'],
+    [path.join(repositoryRoot, 'tests/fixtures/installation/migrate.sh'), '/openpc-migrate.sh'],
   ];
   faultPrerequisite(
     host.Binds.length === 2 &&
@@ -2085,7 +2086,7 @@ suite.sequential('I03 PostgreSQL 18.6 non-bypass policy activation', () => {
     for (const [index, source] of manifests.entries()) {
       const manifest = structuredClone(source);
       // A deliberately small, signed component graph. Never a release candidate
-      // for installation or acceptance of the full dependency graph.
+      // for installation or acceptance of the full C17 graph.
       manifest.dependencies =
         index === 0
           ? []

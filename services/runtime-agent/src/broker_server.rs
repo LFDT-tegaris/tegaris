@@ -2,6 +2,9 @@
 //! The only request-carried authorization is a one-use opaque handoff token;
 //! every route, provider and capability binding is retained in the local store.
 
+use crate::broker_handoff::protocol::{
+    DISPATCH_PATH, HANDOFF_HEADER, MAX_HANDOFF_BODY_BYTES, SOCKET_PATH,
+};
 use crate::{broker_handoff::BrokerHandoffStore, ipc::OwnedUnixListener};
 use axum::body::{Body, to_bytes};
 use http::{Method, Request, Response, StatusCode, header};
@@ -9,9 +12,8 @@ use hyper::{body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
 use pc_runtime_types::{RuntimeError, RuntimeResult};
 use std::{future::Future, sync::Arc};
-
-const DISPATCH_PATH: &str = "/openpc/broker/v1/dispatch";
-const HANDOFF_HEADER: &str = "x-openpc-runtime-capability";
+mod websocket;
+const MAX_BROKER_CONNECTIONS: usize = 32;
 
 pub trait BrokerServerEvidence: Send + Sync {
     /// A rejected kernel peer has no admitted request/decision ID. Persist only
@@ -26,11 +28,13 @@ pub async fn serve_broker(
     body_limit: usize,
     shutdown: impl Future<Output = ()> + Send,
 ) -> RuntimeResult<()> {
-    if body_limit == 0 || body_limit > 4 * 1024 * 1024 {
+    if body_limit == 0 || body_limit > MAX_HANDOFF_BODY_BYTES {
         return Err(RuntimeError::InvalidInput);
     }
     tokio::pin!(shutdown);
     let mut connections = tokio::task::JoinSet::new();
+    let (socket_jobs, mut queued_sockets) =
+        tokio::sync::mpsc::channel::<websocket::SocketJob>(MAX_BROKER_CONNECTIONS);
     let mut expiry = tokio::time::interval(std::time::Duration::from_secs(1));
     loop {
         let accepted = tokio::select! {
@@ -39,7 +43,12 @@ pub async fn serve_broker(
                 while connections.join_next().await.is_some() {}
                 return Ok(());
             },
-            result = listener.accept(), if connections.len() < 32 => Some(result),
+            result = listener.accept(), if connections.len() < MAX_BROKER_CONNECTIONS => Some(result),
+            Some(job) = queued_sockets.recv(), if connections.len() < MAX_BROKER_CONNECTIONS => {
+                let evidence = Arc::clone(&evidence);
+                connections.spawn(async move { if let Err(error) = job.await { let _ = evidence.record_transport_denial(&error); } });
+                None
+            },
             _ = connections.join_next(), if !connections.is_empty() => None,
             _ = expiry.tick() => {
                 store.reap_expired(crate::target_state::wall_clock_ns()? / 1_000_000)?;
@@ -58,16 +67,24 @@ pub async fn serve_broker(
             }
         };
         let store = Arc::clone(&store);
+        let socket_jobs = socket_jobs.clone();
         connections.spawn(async move {
             let service = service_fn(move |request| {
                 let store = Arc::clone(&store);
+                let socket_jobs = socket_jobs.clone();
                 async move {
-                    Ok::<_, std::convert::Infallible>(handle(store, request, body_limit).await)
+                    Ok::<_, std::convert::Infallible>(
+                        handle(store, request, body_limit, socket_jobs).await,
+                    )
                 }
             });
             let _ = http1::Builder::new()
-                .keep_alive(false)
+                // Hyper otherwise replaces the authenticated 101 response's
+                // Connection: upgrade with Connection: close. Ordinary HTTP
+                // responses retain their one-request lifetime below.
+                .keep_alive(true)
                 .serve_connection(TokioIo::new(stream), service)
+                .with_upgrades()
                 .await;
         });
     }
@@ -77,7 +94,14 @@ async fn handle(
     store: Arc<BrokerHandoffStore>,
     request: Request<Incoming>,
     body_limit: usize,
+    socket_jobs: tokio::sync::mpsc::Sender<websocket::SocketJob>,
 ) -> Response<Body> {
+    if request.uri().path() == SOCKET_PATH {
+        return match websocket::upgrade(&store, request, body_limit, &socket_jobs) {
+            Ok(response) => response,
+            Err(_) => response(StatusCode::FORBIDDEN, Body::empty()),
+        };
+    }
     let result = async {
         if request.method() != Method::POST || request.uri().path() != DISPATCH_PATH {
             return Err(RuntimeError::InvalidInput);
@@ -110,8 +134,30 @@ async fn handle(
     .await;
     match result {
         Ok(body) => response(StatusCode::OK, Body::from(body)),
+        Err(
+            error @ (RuntimeError::ReadProviderUnavailable
+            | RuntimeError::ReadRateLimited
+            | RuntimeError::ReadReorg
+            | RuntimeError::BudgetExhausted
+            | RuntimeError::ResponseWithheld
+            | RuntimeError::RuntimeUnavailable
+            | RuntimeError::Denied
+            | RuntimeError::ExpiredAuthorization
+            | RuntimeError::InvalidDigest
+            | RuntimeError::EvidenceCapacity),
+        ) => {
+            let mut reply = response(StatusCode::SERVICE_UNAVAILABLE, Body::empty());
+            reply.headers_mut().insert(
+                "x-openpc-broker-failure",
+                header::HeaderValue::from_static(error.pc_code()),
+            );
+            reply
+        }
         Err(RuntimeError::InvalidInput | RuntimeError::InvalidAuthorization) => {
             response(StatusCode::FORBIDDEN, Body::empty())
+        }
+        Err(RuntimeError::GenerationMismatch | RuntimeError::XdsQuarantined) => {
+            response(StatusCode::PRECONDITION_FAILED, Body::empty())
         }
         Err(_) => response(StatusCode::SERVICE_UNAVAILABLE, Body::empty()),
     }
@@ -120,6 +166,10 @@ async fn handle(
 fn response(status: StatusCode, body: Body) -> Response<Body> {
     let mut response = Response::new(body);
     *response.status_mut() = status;
+    response.headers_mut().insert(
+        header::CONNECTION,
+        header::HeaderValue::from_static("close"),
+    );
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         header::HeaderValue::from_static("application/json"),
@@ -158,9 +208,11 @@ mod tests {
 
     #[tokio::test]
     async fn actual_private_http_socket_rejects_request_without_handoff() {
-        let root = std::env::var_os("OPENPC_TEST_TMP_ROOT")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .join("Agents/tmp")
             .join(format!("broker-http-{}", std::process::id()));
         if root.exists() {
             fs::remove_dir_all(&root).unwrap();

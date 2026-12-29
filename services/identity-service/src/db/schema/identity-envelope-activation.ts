@@ -1,4 +1,3 @@
-import { platformRecoveryPendingExpiryEffectPolicy } from './platform-recovery-source.js';
 import { sql } from 'drizzle-orm';
 import {
   check,
@@ -141,12 +140,6 @@ export const identityEnvelopeActivations = control
             and ${t.observation} is not null and jsonb_typeof(${t.observation})='object'
             and ${t.coseSign1} is not null and octet_length(${t.coseSign1}) between 1 and 66560
             and (${t.state}='COMMITTED')=(${t.committedAt} is not null))`,
-      ),
-      platformRecoveryPendingExpiryEffectPolicy(
-        t.participantId,
-        t.privacyDomainId,
-        sql`(source.document#>>'{source,pendingExpiry,schemaVersion}'='2' or source.document#>>'{source,activatedHandoff,schemaVersion}'='1')
-          and ${t.envelopeId}::text=partial_effect->>'envelopeId'`,
       ),
       participantIsolationPolicy(t.participantId),
       privacyDomainIsolationPolicy(t.participantId, t.privacyDomainId),

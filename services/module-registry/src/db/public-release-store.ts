@@ -424,6 +424,10 @@ export async function publishPublicReleaseBundle(
               evidence.cose_sign1 as "coseSign1",
               evidence.webauthn_assertion_binding_digest as "assertionBindingDigest"
          from control.mfa_challenge challenge
+         join control.session proof_session
+           on proof_session.participant_id=challenge.participant_id
+          and proof_session.session_id=challenge.session_id
+          and proof_session.principal_id=challenge.principal_id
          join control.mutation_evidence evidence
            on evidence.participant_id=challenge.participant_id
           and evidence.privacy_domain_id=$2 and evidence.principal_id=challenge.principal_id
@@ -441,7 +445,11 @@ export async function publishPublicReleaseBundle(
         where challenge.participant_id=$1 and challenge.session_id=$3
           and challenge.principal_id=$4 and challenge.action_intent_id=$5
           and challenge.resource_digest=$6 and challenge.consumed_at is not null
-          and challenge.consumed_at>=clock_timestamp()-interval '5 minutes'
+          and challenge.consumed_at+challenge.verified_proof_max_age_ms*interval '1 millisecond'>clock_timestamp()
+          and (proof_session.step_up_mfa_challenge_id is null
+            or (proof_session.step_up_mfa_challenge_id=challenge.mfa_challenge_id
+              and openpc.session_step_up_valid_until(challenge.participant_id,
+                challenge.session_id,challenge.principal_id)>clock_timestamp()))
           and challenge.expires_at>clock_timestamp()
           and (challenge.used_at is null or challenge.used_operation_id=$7)
           and evidence.bound_participant_epoch=$8 and evidence.bound_principal_epoch=$9

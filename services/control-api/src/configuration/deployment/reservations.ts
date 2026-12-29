@@ -1,4 +1,5 @@
 import type { PoolClient } from 'pg';
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
 
 import { canonicalJson } from '../digest.js';
@@ -63,7 +64,7 @@ const bindingSchema = z
   );
 
 export type DeploymentReservationBinding = z.infer<typeof bindingSchema>;
-export type DeploymentReservationState = 'RESERVED' | 'HANDOFF' | 'EXPIRED';
+export type DeploymentReservationState = 'RESERVED' | 'HANDOFF' | 'EXPIRED' | 'CLOSED_NO_START';
 export interface DeploymentReservation {
   readonly binding: DeploymentReservationBinding;
   readonly state: DeploymentReservationState;
@@ -219,11 +220,16 @@ export async function reserveDeploymentAddress(
 export async function handoffDeploymentAddress(
   client: PoolClient,
   input: DeploymentReservationBinding,
+  seal?: (handoffAt: string) => { readonly signedBytes: Buffer; readonly bodySourceDigest: string },
 ): Promise<{ reservation: DeploymentReservation; transitioned: boolean }> {
   const binding = parseDeploymentReservationBinding(input);
   const existing = await readExact(client, binding, true);
   if (!existing) throw new DeploymentReservationError('UNAVAILABLE');
   if (existing.state !== 'RESERVED') return { reservation: existing, transitioned: false };
+  // This adapter cannot mint native authority. Its internal owner must provide
+  // a synchronously signed original; no network or asynchronous callback is
+  // allowed under custody locks. Legacy HANDOFF readback stays unchanged.
+  if (!seal) throw new DeploymentReservationError('UNAVAILABLE');
   const updated = await client.query<Row>(
     `update control.deployment_address_reservation set state='HANDOFF'
     where attempt_id=$1 and participant_id=$2 and privacy_domain_id=$3 and state='RESERVED' and expires_at>clock_timestamp()
@@ -231,7 +237,28 @@ export async function handoffDeploymentAddress(
     [binding.attemptId, binding.participantId, binding.privacyDomainId],
   );
   if (!updated.rows[0]) throw new DeploymentReservationError('UNAVAILABLE');
-  return { reservation: record(updated.rows[0]), transitioned: true };
+  const reservation = record(updated.rows[0]);
+  const envelope = seal(reservation.handoffAt!);
+  if (
+    !Buffer.isBuffer(envelope.signedBytes) ||
+    envelope.signedBytes.length < 1 ||
+    envelope.signedBytes.length > 8192 ||
+    !digest.safeParse(envelope.bodySourceDigest).success
+  )
+    throw new DeploymentReservationError('INVALID_BINDING');
+  await client.query(
+    `insert into control.deployment_handoff_envelope(attempt_id,command_id,participant_id,privacy_domain_id,signed_bytes,envelope_digest,body_source_digest) values($1,$2,$3,$4,$5,$6,$7)`,
+    [
+      binding.attemptId,
+      binding.commandId,
+      binding.participantId,
+      binding.privacyDomainId,
+      envelope.signedBytes,
+      `sha256:${createHash('sha256').update(envelope.signedBytes).digest('hex')}`,
+      envelope.bodySourceDigest,
+    ],
+  );
+  return { reservation, transitioned: true };
 }
 
 /** Only reservations never handed off may time out. Unknown send outcomes,

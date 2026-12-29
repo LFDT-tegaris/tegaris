@@ -27,7 +27,7 @@ Describe observable results rather than implementation activity. For example, a 
 
 For authorization or disclosure changes, include an allowed actor, a denied actor and an actor from another organization. State which information and effects must remain unavailable. For persistence changes, include populated state and interruption/restart behavior.
 
-Use this table in a proposal when it helps reviewers:
+Use this table in a proposal when it helps reviewers.
 
 | Scenario             | Preconditions/input                   | Expected result                    | Forbidden effect                     | Evidence                        |
 | -------------------- | ------------------------------------- | ---------------------------------- | ------------------------------------ | ------------------------------- |
@@ -44,18 +44,18 @@ For a bank-facing integration, document the boundary with institutional identity
 
 ## Changes to signed formats
 
-Identify the owning definition before changing a receipt, profile or signing context. Record its schema identifier, version, purpose, definition digest, producer, verifier and generated registry entries in the proposal. Use synthetic examples; keep deployment keys and private operating records out of the discussion.
+Identify the owning definition before changing a receipt, profile or signing context. Record its schema identifier, version, purpose, definition digest, producer, verifier and generated registry entries in the proposal. Use synthetic examples. Keep deployment keys and private operating records out of the discussion.
 
 The [control definition digest](../../packages/security-kernel/src/business-transition/definition.ts) covers the full definition except its top-level `definitionDigest` and `signature` fields. This includes descriptive authority rules. The [profile generators](../../packages/security-kernel/scripts/generate-business-transition.mjs) compare the derived identity with the registered allocation and reject conflicting or stale definitions. Rewording such a definition is a compatibility change even if its field layout is unchanged.
 
 | Proposed edit                                              | Compatibility question                                                   | Required treatment                                                                                                |
 | ---------------------------------------------------------- | ------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------- |
-| Console label or explanatory guide                         | Is the text outside the signed object and its canonical preimage?        | Preserve stored identifiers and signed bytes; check the affected presentation.                                    |
+| Console label or explanatory guide                         | Is the text outside the signed object and its canonical preimage?        | Preserve stored identifiers and signed bytes. Check the affected presentation.                                    |
 | Field, authority rule, purpose or other definition content | Does the definition digest or signature context change?                  | Propose a new version or transition through the owning contract process.                                          |
-| Generated profile or registry                              | Does it match its owning definition and allocated version?               | Regenerate through the existing owner and check the result; do not edit generated digests to suppress a conflict. |
+| Generated profile or registry                              | Does it match its owning definition and allocated version?               | Regenerate through the existing owner and check the result. Do not edit generated digests to suppress a conflict. |
 | Previously signed record or applied migration              | Would the edit change historical identity or an already consumed effect? | Preserve the original and design an explicit compatible forward transition.                                       |
 
-A signed-format proposal should cover these cases:
+A signed-format proposal should cover these cases.
 
 1. The producer and verifier agree on the canonical definition, payload types, purpose and additional authenticated data. Include each affected language implementation.
 2. Existing records retain their original bytes, digest, signer reference and supported historical verification path after upgrade or restart.
@@ -64,17 +64,16 @@ A signed-format proposal should cover these cases:
 5. Historical integrity does not grant current authority. Expired, revoked or replaced authority still blocks a new operation where required.
 6. Installation, rollout and rollback preserve both the old verification material and the new version's explicit admission requirements.
 
-Run the owning generation check before broader tests. For the security-kernel definitions, the supported project wrapper is:
+After [installing workspace dependencies](../../CONTRIBUTING.md), check the security kernel definitions from the repository root.
 
 ```sh
-bash scripts/maintenance/run-project.sh -- \
-  pnpm --filter @openpc/security-kernel run generate:check
+pnpm --filter @openpc/security-kernel run generate:check
 ```
 
 This checks definition-to-generated-output consistency. It does not establish issuer trust, authorization, current validity, an executed business effect or complete release qualification. Follow the [testing guide](testing.md) for the affected runtime, database, cross-language and browser checks.
 
 ## Decision record
 
-When the discussion reaches a decision, record the accepted scope, alternatives rejected and their reasons, unresolved conditions, implementation owner, reviewers and required validation. Use ordinary project terms; omit private planning history and internal dispatch records.
+When the discussion reaches a decision, record the accepted scope, alternatives rejected and their reasons, unresolved conditions, implementation owner, reviewers and required validation. Use ordinary project terms. Omit private planning history and internal dispatch records.
 
 If implementation changes the authority model or public contract, return that change to review. A prior approval of a different design is not approval of the revised behavior. Link the eventual release notes so readers can distinguish an accepted proposal from a shipped capability.

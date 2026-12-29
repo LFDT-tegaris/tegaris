@@ -1,3 +1,4 @@
+import { moduleInventoryLimit } from '../domain/module-release-limits.js';
 import type { Pool, PoolClient } from 'pg';
 import { z } from 'zod';
 import { sha256 } from '../../../control-api/src/configuration/digest.js';
@@ -14,7 +15,7 @@ import { ContractError } from '../domain/errors.js';
 import { validatePolicySemantics } from '../domain/policy-semantics.js';
 import { resolveDependencies } from '../domain/dependency-resolver.js';
 import { readVerifiedModuleLifecycleSnapshot } from './module-lifecycle-snapshot.js';
-import type { ModuleReleaseVerifier } from './module-release-store.js';
+import type { RetainedModuleReleaseVerifier } from './module-release-store.js';
 import { assertActionIntent, type PublicApprovalScope } from './public-approval-store.js';
 // @ts-expect-error The existing migration owner is JavaScript-only; its export is checked below.
 import { policyGenerationFenceSql as policyFenceDeclaration } from './policy-generation-fence.mjs';
@@ -663,16 +664,16 @@ export async function observeModuleLifecycleReferences(
   client: Pick<PoolClient, 'query'>,
   scope: Pick<PublicApprovalScope, 'participantId' | 'privacyDomainId'>,
   request: ModuleLifecyclePreflightRequest,
-  verify: ModuleReleaseVerifier,
+  verify: RetainedModuleReleaseVerifier,
   assertCurrent: () => void = () => undefined,
 ): Promise<ModuleLifecyclePreflightObservation> {
   assertCurrent();
   const inventory = await client.query<{ id: string; state: string }>(
     `select module_installation_id::text id,state from control.module_installation
-     where participant_id=$1 and privacy_domain_id=$2 order by module_installation_id limit 34`,
-    [scope.participantId, scope.privacyDomainId],
+     where participant_id=$1 and privacy_domain_id=$2 order by module_installation_id limit $3`,
+    [scope.participantId, scope.privacyDomainId, moduleInventoryLimit + 1],
   );
-  if (inventory.rows.length > 33) throw new ContractError('PC-MODULE-7003');
+  if (inventory.rows.length > moduleInventoryLimit) throw new ContractError('PC-MODULE-7003');
   const modules = await readVerifiedModuleLifecycleSnapshot(
     client,
     scope.participantId,
@@ -937,7 +938,7 @@ export async function withModuleLifecyclePreflight(
   pool: Pool,
   scope: PublicApprovalScope,
   input: ModuleLifecyclePreflightRequest,
-  verify: ModuleReleaseVerifier,
+  verify: RetainedModuleReleaseVerifier,
   inspect: (
     observation: ModuleLifecyclePreflightObservation,
     revalidate: () => Promise<void>,

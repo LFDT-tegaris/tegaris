@@ -1,3 +1,4 @@
+import { migrationSources } from '../../fixtures/installation/migration-sources.js';
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
@@ -55,7 +56,10 @@ interface ExternalArchive {
   counts: { puts: number; holds: number; gets: number; lists: number };
   close(): Promise<void>;
 }
-const fixtureUrl = new URL('../local-runtime/evidence-remote-archive-fixture.mjs', import.meta.url);
+const fixtureUrl = new URL(
+  '../runtime-fixtures/evidence-remote-archive-fixture.mjs',
+  import.meta.url,
+);
 const { startRemoteArchiveFixture } = (await import(fixtureUrl.href)) as {
   startRemoteArchiveFixture(options: {
     root: string;
@@ -144,8 +148,8 @@ async function migrationCommand() {
     HostPort: database.port,
   });
   for (const [destination, source] of [
-    ['/migrations/postgres', join(repository, 'migrations/postgres')],
-    ['/local/migrate.sh', join(repository, 'deploy/compose/local/migrate.sh')],
+    ['/migrations/postgres', migrationSources()],
+    ['/local/migrate.sh', join(repository, 'tests/fixtures/installation/migrate.sh')],
     ['/run/secrets', join(root, 'secrets')],
   ] as const) {
     expect(inspected.mounts).toContainEqual(
@@ -248,7 +252,8 @@ async function isolatedCounts(worker: Pool, context: Scope, owner: string) {
   }
 }
 
-// Governed local state must survive the additive remote migrations without gaining
+// C17 DATA MIGRATION_RETENTION_RECOVERY / SEM-052–061, 138/139. Governed old
+// local state must survive the additive remote migrations without gaining
 // remote assurance or resurrecting an independently deleted ciphertext copy.
 integration(
   'upgrades populated 0081 local proof custody through 0086 and recovers new remote custody',
@@ -487,9 +492,7 @@ integration(
         upgrades,
       );
       for (const migration of upgrades) {
-        const bytes = await readFile(
-          join(repository, 'migrations/postgres/control-api', migration),
-        );
+        const bytes = await readFile(join(migrationSources(), 'control-api', migration));
         expect(ledger.find((row) => row.path.endsWith(`/${migration}`))?.sha256).toBe(
           sha256(bytes).slice(7),
         );

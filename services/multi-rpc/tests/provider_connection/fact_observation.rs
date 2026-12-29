@@ -6,7 +6,6 @@ use serde_json::{Value, json};
 #[derive(Clone, Copy, Debug)]
 enum Behavior {
     Exact,
-    AvalancheHeader,
     Late,
     WrongChain,
     WrongGenesis,
@@ -53,7 +52,7 @@ async fn provider(certs: &Certificates, behavior: Behavior) -> Provider {
                 else {
                     assert!(matches!(number,"0xa"|"0xb"));
                     let index=header_reads.fetch_add(1,Ordering::SeqCst);
-                    let mut header=if matches!(behavior,Behavior::AvalancheHeader) {probe_tests::avalanche_source_header()} else {probe_tests::source_header()};
+                    let mut header=probe_tests::source_header();
                     header["number"]=json!(number);
                     if number=="0xb" {
                         header["hash"]=json!(hash("23"));
@@ -113,7 +112,6 @@ async fn independent_fact_state_requires_actual_chain_code_result_and_stable_con
     let certs = Certificates::new();
     for (index, behavior) in [
         Behavior::Exact,
-        Behavior::AvalancheHeader,
         Behavior::Late,
         Behavior::WrongChain,
         Behavior::WrongGenesis,
@@ -172,7 +170,7 @@ async fn independent_fact_state_requires_actual_chain_code_result_and_stable_con
             &revalidate,
         )
         .await;
-        if matches!(behavior, Behavior::Exact | Behavior::AvalancheHeader) {
+        if matches!(behavior, Behavior::Exact) {
             let observation = result.unwrap();
             assert_eq!(peer.contacts(), 8);
             assert_eq!(observation.result(), [0x12, 0x34]);

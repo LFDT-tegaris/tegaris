@@ -30,8 +30,8 @@ const identity = z.looseObject({
 const rejected = () => new ContractError('PC-MODULE-7008');
 
 /** Canonical signed preimage, not full manifest validation or UI admission.
- * The schema owner first validates the complete document. All of its final
- * fields, including the publisher key ID and built module digest, are
+ * The schema owner validates the complete C17 document first. All of its final
+ * fields, including the ACTUAL publisher key ID and built module digest, are
  * preserved under semantic-map key 5; only the signature envelope is omitted.
  * Keys 1..4 bind purpose, numeric schema, version and the registered schema
  * digest. Archived conformance placeholder keys/digests are never normalized.

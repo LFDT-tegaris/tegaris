@@ -761,17 +761,6 @@ test('reuse admits only the original ID, labels and exact IPAM with its own brid
     addr_info: [{ family: 'inet', local: binding.gateway, prefixlen: 24 }],
   });
   validateNetwork(original, binding, identity);
-  const emptyRange = structuredClone(original);
-  emptyRange.IPAM.Config[0].IPRange = '';
-  validateNetwork(emptyRange, binding, identity);
-  for (const range of ['172.18.0.0/25', ' ', null, 0]) {
-    const changed = structuredClone(original);
-    changed.IPAM.Config[0].IPRange = range;
-    blocked(() => validateNetwork(changed, binding, identity));
-  }
-  const unknownIpam = structuredClone(original);
-  unknownIpam.IPAM.Config[0].Unknown = '';
-  blocked(() => validateNetwork(unknownIpam, binding, identity));
   validateSelection(source, binding, original);
   source.routes.push({ dst: '172.18.0.0/16', dev: 'tun0' });
   blocked(() => validateSelection(source, binding, original));

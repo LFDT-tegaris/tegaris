@@ -878,7 +878,7 @@ impl CandidateStore {
             return Err(CandidateStoreError::InvalidBinding);
         }
         // The generation root serializes append and reorg. This is an observation,
-        // not a checkpoint lock: acquire child locks before checkpoint locks.
+        // not a checkpoint lock: C17 requires child locks before checkpoint locks.
         let observed_head_rows = sqlx::query(
             r#"SELECT batch_sequence::text,state::text,range_end::text
                FROM candidate.checkpoint c

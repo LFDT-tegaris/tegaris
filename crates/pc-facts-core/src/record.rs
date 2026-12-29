@@ -220,7 +220,8 @@ impl FactRecord {
         }
         Ok(value)
     }
-    pub(crate) fn temporal_millis(&self) -> Result<(i64, i64), AdmissionError> {
+    /// Original signed validity interval; reading it never renews the record.
+    pub fn temporal_millis(&self) -> Result<(i64, i64), AdmissionError> {
         let millis = |value: &str| {
             i64::try_from(time(value)?.unix_timestamp_nanos() / 1_000_000)
                 .map_err(|_| AdmissionError::SchemaOrEncoding)

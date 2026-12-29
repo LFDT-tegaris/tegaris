@@ -1,14 +1,11 @@
-import { readActivatedPlatformRecoveryPreparation } from './platform-recovery-activated-handoff.js';
 import { createHash } from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { decodeIdentityAuthContextAssertionPayload } from '@openpc/security-kernel';
 import {
   platformRecoveryIntent,
-  platformRecoveryContinuation,
   type PendingPlatformRecoveryEnrollment,
   type PendingExpiryPlatformRecoveryEnrollment,
   type PlatformRecoveryIntent,
-  type RootExpiryPlatformRecoveryEnrollment,
 } from '../contracts/platform-recovery.js';
 import {
   canonicalAuthorizationDigest,
@@ -18,10 +15,6 @@ import type { IdentityRuntimeAssertionVerifier } from '../domain/identity-kernel
 import type { PlatformRecoveryProof } from '../domain/platform-recovery-ceremony.js';
 import { PlatformRecoveryError } from '../domain/platform-recovery-policy.js';
 import { readStoredPlatformRecoveryReceipt } from './platform-recovery-readback.js';
-import {
-  assertUneffectedEnrollmentPermissions,
-  type UneffectedRootBridge,
-} from '../domain/platform-recovery-uneffected.js';
 
 const deny = () => new PlatformRecoveryError();
 
@@ -29,30 +22,18 @@ const deny = () => new PlatformRecoveryError();
  * new independently proven case can authorize its still-unconsumed suffix. */
 async function readPendingPlatformRecoveryPreparation(
   client: PoolClient,
-  enrollment:
-    | PendingPlatformRecoveryEnrollment
-    | PendingExpiryPlatformRecoveryEnrollment
-    | (RootExpiryPlatformRecoveryEnrollment & {
-        uneffectedPredecessor: NonNullable<
-          RootExpiryPlatformRecoveryEnrollment['uneffectedPredecessor']
-        >;
-      }),
+  enrollment: PendingPlatformRecoveryEnrollment | PendingExpiryPlatformRecoveryEnrollment,
   verifier: IdentityRuntimeAssertionVerifier | undefined,
-  rootBridge?: UneffectedRootBridge,
 ) {
   if (!verifier) throw deny();
   const link =
-    enrollment.schemaVersion === 2
-      ? enrollment.uneffectedPredecessor
-      : enrollment.schemaVersion === 3
-        ? enrollment.source.continuation
-        : enrollment.source.pendingExpiry.preparation;
+    enrollment.schemaVersion === 3
+      ? enrollment.source.continuation
+      : enrollment.source.pendingExpiry.preparation;
   const currentPredicate =
-    enrollment.schemaVersion === 2
-      ? 'platform_recovery_uneffected_source_current'
-      : enrollment.schemaVersion === 3
-        ? 'platform_recovery_continuation_current'
-        : 'platform_recovery_pending_expiry_source_current';
+    enrollment.schemaVersion === 3
+      ? 'platform_recovery_continuation_current'
+      : 'platform_recovery_pending_expiry_source_current';
   const historical = await readStoredPlatformRecoveryReceipt(
     client,
     enrollment,
@@ -61,56 +42,8 @@ async function readPendingPlatformRecoveryPreparation(
     verifier,
   );
   const original = platformRecoveryIntent.parse(historical.receipt.intent);
-  const completion =
-    enrollment.schemaVersion === 3 ? enrollment.source.activatedHandoff : undefined;
-  if (completion && enrollment.schemaVersion === 3) {
-    const predecessor = historical.enrollment;
-    if (predecessor.schemaVersion !== 4) throw deny();
-    const {
-      continuation: _continuation,
-      activatedHandoff: _handoff,
-      ...currentRootSource
-    } = enrollment.source;
-    void _continuation;
-    void _handoff;
-    const predecessorRootSource = { ...predecessor.source } as Record<string, unknown>;
-    delete predecessorRootSource.pendingExpiry;
-    if (
-      predecessor.schemaVersion !== 4 ||
-      predecessor.source.pendingExpiry.schemaVersion !== 2 ||
-      predecessor.source.closedApproval ||
-      canonicalAuthorizationDigest(currentRootSource) !==
-        canonicalAuthorizationDigest(predecessorRootSource) ||
-      original.completionSourceDigest ||
-      original.approvalContinuation ||
-      original.closedApprovalSourceDigest ||
-      original.pendingExpiry?.schemaVersion !== 2 ||
-      canonicalAuthorizationDigest(predecessor) !== completion.predecessorEnrollmentDigest ||
-      canonicalAuthorizationDigest(original.pendingExpiry) !==
-        canonicalAuthorizationDigest(predecessor.source.pendingExpiry) ||
-      canonicalAuthorizationDigest(predecessor.recoveryPrincipal) !==
-        canonicalAuthorizationDigest(enrollment.recoveryPrincipal) ||
-      canonicalAuthorizationDigest(predecessor.custodians) !==
-        canonicalAuthorizationDigest(enrollment.custodians) ||
-      original.preparation.supersedes?.replacementId !==
-        predecessor.source.pendingExpiry.preparation.replacementId ||
-      original.preparation.supersedes?.expectedRevision !== '1' ||
-      original.preparation.supersedes?.successorDigest !==
-        predecessor.source.pendingExpiry.preparation.successorDigest ||
-      completion.administrators.some((item, index) => {
-        const planned = original.preparation.administrators[index];
-        return (
-          !planned ||
-          item.principalId !== planned.principalId ||
-          item.envelopeId !== planned.envelopeId ||
-          item.assignmentId !== planned.assignmentId
-        );
-      })
-    )
-      throw deny();
-  }
   let exactRootBridge = false;
-  if (enrollment.schemaVersion === 4 || (enrollment.schemaVersion === 2 && rootBridge)) {
+  if (enrollment.schemaVersion === 4) {
     const bridge = await client.query<{ current: boolean }>(
       `select openpc.platform_scope_pending_root_bridge_current(r,$4::numeric,$5::numeric,$6::bytea) as current
        from control.platform_scope_replacement r where r.participant_id=$1 and r.privacy_domain_id=$2 and r.replacement_id=$3`,
@@ -125,16 +58,8 @@ async function readPendingPlatformRecoveryPreparation(
     );
     exactRootBridge = bridge.rowCount === 1 && bridge.rows[0]?.current === true;
   }
-  if (enrollment.schemaVersion === 2) {
-    if (historical.enrollment.schemaVersion !== 2 || (rootBridge && !exactRootBridge)) throw deny();
-    try {
-      assertUneffectedEnrollmentPermissions(enrollment, historical.enrollment, rootBridge);
-    } catch {
-      throw deny();
-    }
-  }
   if (
-    (!completion && historical.enrollment.schemaVersion !== 2) ||
+    historical.enrollment.schemaVersion !== 2 ||
     historical.receipt.state !== 'EXPIRED' ||
     historical.receipt.authority !== 'NONE' ||
     !historical.receipt.activation ||
@@ -145,7 +70,7 @@ async function readPendingPlatformRecoveryPreparation(
     historical.receipt.intentDigest !== link.intentDigest ||
     original.continuation ||
     original.supersession ||
-    (!completion && original.preparation.supersedes) ||
+    original.preparation.supersedes ||
     canonicalAuthorizationDigest(original.preparation) !== link.preparationDigest ||
     original.preparation.replacementId !== link.replacementId ||
     historical.enrollment.platformContextId !== enrollment.platformContextId ||
@@ -341,22 +266,6 @@ async function readPendingPlatformRecoveryPreparation(
   };
 }
 
-export async function readUneffectedPlatformRecoveryPredecessor(
-  client: PoolClient,
-  enrollment: RootExpiryPlatformRecoveryEnrollment,
-  verifier: IdentityRuntimeAssertionVerifier | undefined,
-  rootBridge?: UneffectedRootBridge,
-) {
-  if (!enrollment.uneffectedPredecessor) throw deny();
-  const original = await readPendingPlatformRecoveryPreparation(
-    client,
-    { ...enrollment, uneffectedPredecessor: enrollment.uneffectedPredecessor },
-    verifier,
-    rootBridge,
-  );
-  return { uneffectedPreparation: original.preparation };
-}
-
 export async function readPendingPlatformRecoveryContinuation(
   client: PoolClient,
   enrollment: PendingPlatformRecoveryEnrollment,
@@ -367,11 +276,7 @@ export async function readPendingPlatformRecoveryContinuation(
     enrollment,
     verifier,
   );
-  return {
-    ...original,
-    recoveryContinuation: platformRecoveryContinuation.parse(link),
-    continuationPreparation: original.preparation,
-  };
+  return { ...original, recoveryContinuation: link, continuationPreparation: original.preparation };
 }
 
 /** Distinct terminal-expiry purpose; no old signed lease or effect is renewed. */
@@ -380,10 +285,7 @@ export async function readPendingPlatformRecoveryExpiry(
   enrollment: PendingExpiryPlatformRecoveryEnrollment,
   verifier: IdentityRuntimeAssertionVerifier | undefined,
 ) {
-  const original =
-    enrollment.source.pendingExpiry.schemaVersion === 2
-      ? await readActivatedPlatformRecoveryPreparation(client, enrollment, verifier)
-      : await readPendingPlatformRecoveryPreparation(client, enrollment, verifier);
+  const original = await readPendingPlatformRecoveryPreparation(client, enrollment, verifier);
   return {
     pendingExpiry: enrollment.source.pendingExpiry,
     expiryPreparation: original.preparation,

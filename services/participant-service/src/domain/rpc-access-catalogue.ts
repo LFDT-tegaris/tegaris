@@ -43,9 +43,7 @@ export async function participantCatalogueCandidates(
   if (!actor.platform) throw new ParticipantKernelError('PC-IDENTITY-1008');
   const discovered = await client.query<{ participant_id: string }>(
     `select participant_id::text from (
-       select $1::uuid participant_id
-       union
-       select resource_id from control.mutation_candidate
+       select resource_id participant_id from control.mutation_candidate
         where participant_id=$1 and privacy_domain_id=$2
           and catalog_operation_id='ID-OP-PARTICIPANT-CREATE' and state='CONSUMED'
        union
@@ -64,7 +62,11 @@ export async function participantCatalogueCandidates(
   };
   const items: ParticipantRecord[] = [];
   for (const candidate of discovered.rows) {
-    if (query.after && candidate.participant_id <= query.after) continue;
+    if (
+      candidate.participant_id === actor.participantId ||
+      (query.after && candidate.participant_id <= query.after)
+    )
+      continue;
     const selected = await inEnvelopeParticipantScope(client, owner, candidate.participant_id, () =>
       client.query<{
         participant_id: string;
@@ -83,7 +85,12 @@ export async function participantCatalogueCandidates(
     if (
       !row ||
       (query.state !== 'ALL' && row.state !== query.state) ||
-      !row.display_name.toLocaleLowerCase('en-US').includes(query.search.toLocaleLowerCase('en-US'))
+      !(
+        row.display_name
+          .toLocaleLowerCase('en-US')
+          .includes(query.search.toLocaleLowerCase('en-US')) ||
+        row.participant_id.includes(query.search.toLowerCase())
+      )
     )
       continue;
     items.push({

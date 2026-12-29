@@ -378,10 +378,17 @@ mod tests {
             pc_facts_core::encode_pc_cbor(ciborium::Value::Text("changed delivery".into()))
                 .unwrap();
         assert!(restarted.replay_feed_batch(&wrong, &closing).await.is_err());
-        let artifact_root = std::env::var_os("OPENPC_TEST_ROOT")
-            .or_else(|| std::env::var_os("OPENPC_TEST_TMP_ROOT"))
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
+        let artifact_root =
+            std::path::PathBuf::from(std::env::var("OPENPC_TEST_ROOT").unwrap_or_else(|_| {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .ancestors()
+                    .nth(3)
+                    .unwrap()
+                    .join("Agents/tmp")
+                    .to_str()
+                    .unwrap()
+                    .into()
+            }))
             .join(format!("relationship-shard-{}", Uuid::now_v7()));
         store
             .publish_candidate(
@@ -548,10 +555,17 @@ mod tests {
                 .await
                 .unwrap();
             tx.commit().await.unwrap();
-            let root = std::env::var_os("OPENPC_TEST_ROOT")
-                .or_else(|| std::env::var_os("OPENPC_TEST_TMP_ROOT"))
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(std::env::temp_dir)
+            let root =
+                std::path::PathBuf::from(std::env::var("OPENPC_TEST_ROOT").unwrap_or_else(|_| {
+                    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .ancestors()
+                        .nth(3)
+                        .unwrap()
+                        .join("Agents/tmp")
+                        .to_str()
+                        .unwrap()
+                        .into()
+                }))
                 .join(format!("relationship-empty-{}", Uuid::now_v7()));
             store
                 .publish_candidate(

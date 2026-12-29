@@ -18,12 +18,12 @@ import { identityEnvelopeProviderDescriptorSchema } from '../../services/identit
 import {
   createFixtureSigningProvider,
   type FixtureSigningClient,
-} from '../../tests/integration/local-runtime/signing-provider-fixture.js';
+} from '../../deploy/local/providers/signing-provider-fixture.js';
 import {
   rpcRetirementSigningWorkload,
   rpcRetirementSigningFamilies,
   rpcRetirementSigningProfiles,
-} from '../../tests/integration/local-runtime/rpc-retirement-signing.js';
+} from '../../deploy/local/providers/rpc-retirement-signing.js';
 import { createLocalIdentityEnvelopeRotationStore } from './local-identity-envelope-rotation-store.js';
 
 const secretName = z.string().regex(/^[a-zA-Z0-9_-]{1,96}$/u);
@@ -73,91 +73,26 @@ export function localSigningProviderCredentialBindings(environment: NodeJS.Proce
   }
 }
 
-/** Shared first-party transport for the installed envelope store. The store
- * owns the exact certificate/scope bindings; this adapter never grants control
- * authority or publishes a rotation phase. */
-export function registerLocalIdentityEnvelopeProviderRoutes(
-  server: Awaited<ReturnType<typeof createFixtureSigningProvider>>['server'],
-  envelope: Awaited<ReturnType<typeof createLocalIdentityEnvelopeRotationStore>>,
-) {
-  const previous = server.listeners('request');
-  server.removeAllListeners('request');
-  const send = (response: ServerResponse, status: number, value: unknown) => {
-    if (response.destroyed || response.headersSent) return;
-    response.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-    response.end(canonicalDefinitionJson(value));
-  };
-  const handle = async (request: IncomingMessage, response: ServerResponse, url: URL) => {
-    const socket = request.socket as TLSSocket;
-    const raw = socket.getPeerCertificate(true).raw;
-    const peer =
-      raw === undefined ? '' : 'sha256:' + createHash('sha256').update(raw).digest('hex');
-    const routes = [
-      '/v1/identity-envelope-signing/perform',
-      '/v1/identity-envelope-signing/lookup',
-      '/v1/identity-envelope-signing/rotation/perform',
-      '/v1/identity-envelope-signing/rotation/lookup',
-    ];
-    if (
-      !socket.authorized ||
-      socket.getProtocol() !== 'TLSv1.3' ||
-      !envelope.hasClient(peer) ||
-      request.method !== 'POST' ||
-      url.search ||
-      url.hash ||
-      !routes.includes(url.pathname)
-    ) {
-      send(response, 403, { code: 'DENIED' });
-      return;
-    }
-    const chunks: Buffer[] = [];
-    let length = 0;
-    for await (const chunk of request) {
-      const bytes = Buffer.from(chunk);
-      length += bytes.length;
-      if (length > 196608) {
-        send(response, 413, { code: 'TOO_LARGE' });
-        return;
-      }
-      chunks.push(bytes);
-    }
-    const text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks));
-    const body: unknown = JSON.parse(text);
-    if (canonicalDefinitionJson(body) !== text) {
-      send(response, 400, { code: 'INVALID_REQUEST' });
-      return;
-    }
-    let result: unknown;
-    if (url.pathname.includes('/rotation/'))
-      result = url.pathname.endsWith('/perform')
-        ? await envelope.perform(body, peer)
-        : await envelope.lookup(body, peer);
-    else if (url.pathname.endsWith('/perform')) {
-      const signed = await envelope.normalPerform(body, peer);
-      if (signed.drop) {
-        response.destroy();
-        return;
-      }
-      result = signed.observation;
-    } else result = await envelope.normalLookup(body, peer);
-    send(response, 200, result);
-  };
-  server.on('request', (request, response) => {
-    let url: URL;
-    try {
-      url = new URL(request.url ?? '/', 'https://local-provider.invalid');
-    } catch {
-      send(response, 400, { code: 'INVALID_REQUEST' });
-      return;
-    }
-    if (!url.pathname.startsWith('/v1/identity-envelope-signing/')) {
-      for (const listener of previous) listener.call(server, request, response);
-      return;
-    }
-    void handle(request, response, url).catch(() => send(response, 403, { code: 'DENIED' }));
-  });
-  server.requestTimeout = 5000;
-  server.headersTimeout = 5000;
+/** External adapter transport configuration only. A separate current caller
+ * for purpose371 does not gain the normal business-receipt client's methods.
+ * Every product key/custody/lease admission remains in its native owner. */
+export function localEnvelopeSigningCallerBinding(environment: NodeJS.ProcessEnv) {
+  const values = [
+    environment.OPENPC_SIGNING_PROVIDER_ENVELOPE_API_CREDENTIAL_ID,
+    environment.OPENPC_SIGNING_PROVIDER_ENVELOPE_API_WORKLOAD_ID,
+    environment.OPENPC_SIGNING_PROVIDER_ENVELOPE_API_CERTIFICATE_FILE,
+  ];
+  if (values.every((value) => value === undefined)) return undefined;
+  try {
+    if (values.some((value) => value === undefined)) throw Error();
+    return {
+      credentialId: z.uuidv7().parse(values[0]),
+      workloadId: z.uuidv7().parse(values[1]),
+      certificateFile: secretName.parse(values[2]),
+    };
+  } catch {
+    throw Error('LOCAL_PROVIDER_CONFIGURATION_INVALID');
+  }
 }
 
 export async function startLocalSigningProviderRuntime(
@@ -184,6 +119,10 @@ export async function startLocalSigningProviderRuntime(
   const runtimePrivacy = environment.OPENPC_LOCAL_BOOTSTRAP_PRIVACY_DOMAIN_ID;
   if (runtimePrivacy !== undefined) z.uuidv7().parse(runtimePrivacy);
   const apiCertificate = await read('business_api_cert');
+  const envelopeCaller = localEnvelopeSigningCallerBinding(environment);
+  const envelopeCertificate = envelopeCaller
+    ? await read(envelopeCaller.certificateFile)
+    : apiCertificate;
   const clients: FixtureSigningClient[] = [
     {
       ...scope,
@@ -274,19 +213,21 @@ export async function startLocalSigningProviderRuntime(
     keyValiditySeconds: keyValidity,
     clients: [
       {
-        certificate: apiCertificate,
+        certificate: envelopeCertificate,
         credentialId:
-          environment.OPENPC_SIGNING_PROVIDER_API_CREDENTIAL_ID === undefined
+          envelopeCaller?.credentialId ??
+          (environment.OPENPC_SIGNING_PROVIDER_API_CREDENTIAL_ID === undefined
             ? '018f0000-0000-7000-8000-000000000195'
-            : apiCredential,
-        workloadId: '018f0000-0000-7000-8000-000000000196',
+            : apiCredential),
+        workloadId: envelopeCaller?.workloadId ?? '018f0000-0000-7000-8000-000000000196',
         participantId: scope.participantId,
         privacyDomainId: scope.privacyDomainId,
         environmentId: scope.environmentId,
         keyOwnerCredentialId:
-          environment.OPENPC_SIGNING_PROVIDER_API_CREDENTIAL_ID === undefined
+          envelopeCaller?.credentialId ??
+          (environment.OPENPC_SIGNING_PROVIDER_API_CREDENTIAL_ID === undefined
             ? legacy.workloadCredentialId
-            : apiCredential,
+            : apiCredential),
         methods: ['SIGN_AUTHORITY_ENVELOPE', 'ORIGINAL_LOOKUP'],
       },
     ],
@@ -300,7 +241,84 @@ export async function startLocalSigningProviderRuntime(
     ca: await read('business_provider_ca'),
     ...(qualification ? { qualification } : {}),
   });
-  registerLocalIdentityEnvelopeProviderRoutes(fixture.server, envelope);
+  const previous = fixture.server.listeners('request');
+  fixture.server.removeAllListeners('request');
+  const send = (response: ServerResponse, status: number, value: unknown) => {
+    if (response.destroyed || response.headersSent) return;
+    response.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+    response.end(canonicalDefinitionJson(value));
+  };
+  const handle = async (request: IncomingMessage, response: ServerResponse, url: URL) => {
+    const socket = request.socket as TLSSocket;
+    const raw = socket.getPeerCertificate(true).raw;
+    const peer =
+      raw === undefined ? '' : 'sha256:' + createHash('sha256').update(raw).digest('hex');
+    const routes = [
+      '/v1/identity-envelope-signing/perform',
+      '/v1/identity-envelope-signing/lookup',
+      '/v1/identity-envelope-signing/rotation/perform',
+      '/v1/identity-envelope-signing/rotation/lookup',
+    ];
+    if (
+      !socket.authorized ||
+      socket.getProtocol() !== 'TLSv1.3' ||
+      !envelope.hasClient(peer) ||
+      request.method !== 'POST' ||
+      url.search ||
+      url.hash ||
+      !routes.includes(url.pathname)
+    ) {
+      send(response, 403, { code: 'DENIED' });
+      return;
+    }
+    const chunks: Buffer[] = [];
+    let length = 0;
+    for await (const chunk of request) {
+      const bytes = Buffer.from(chunk);
+      length += bytes.length;
+      if (length > 196608) {
+        send(response, 413, { code: 'TOO_LARGE' });
+        return;
+      }
+      chunks.push(bytes);
+    }
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks));
+    const body: unknown = JSON.parse(text);
+    if (canonicalDefinitionJson(body) !== text) {
+      send(response, 400, { code: 'INVALID_REQUEST' });
+      return;
+    }
+    let result: unknown;
+    if (url.pathname.includes('/rotation/'))
+      result = url.pathname.endsWith('/perform')
+        ? await envelope.perform(body, peer)
+        : await envelope.lookup(body, peer);
+    else if (url.pathname.endsWith('/perform')) {
+      const signed = await envelope.normalPerform(body, peer);
+      if (signed.drop) {
+        response.destroy();
+        return;
+      }
+      result = signed.observation;
+    } else result = await envelope.normalLookup(body, peer);
+    send(response, 200, result);
+  };
+  fixture.server.on('request', (request, response) => {
+    let url: URL;
+    try {
+      url = new URL(request.url ?? '/', 'https://local-provider.invalid');
+    } catch {
+      send(response, 400, { code: 'INVALID_REQUEST' });
+      return;
+    }
+    if (!url.pathname.startsWith('/v1/identity-envelope-signing/')) {
+      for (const listener of previous) listener.call(fixture.server, request, response);
+      return;
+    }
+    void handle(request, response, url).catch(() => send(response, 403, { code: 'DENIED' }));
+  });
+  fixture.server.requestTimeout = 5000;
+  fixture.server.headersTimeout = 5000;
   await new Promise<void>((resolve, reject) => {
     fixture.server.once('error', reject);
     fixture.server.listen(3007, '0.0.0.0', () => {

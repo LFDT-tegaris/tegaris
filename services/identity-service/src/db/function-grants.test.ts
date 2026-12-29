@@ -1,9 +1,6 @@
 import { expect, it } from 'vitest';
-import {
-  workloadSigningHandoverAdmissionGuardsSql,
-  workloadSigningHandoverAdmissionGrantsSql,
-} from './workload-signing-handover-admission-guards.mjs';
-import { readFile, readdir } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
+import { compactControlSql } from '../../../../tests/fixtures/installation/migration-sources.js';
 import { businessTransitionProfiles } from '../../../../packages/security-kernel/src/business-transition/profiles.generated.js';
 import { signingRoleProfiles } from '../../../../packages/security-kernel/src/signing-roles.js';
 import { governedReceiptOperationIds } from './governed-receipt-inputs.js';
@@ -131,14 +128,6 @@ async function sqlOwner(path: string, name: string): Promise<string> {
   if (typeof sql !== 'string') throw new Error(`Missing SQL owner: ${path}:${name}`);
   return sql;
 }
-const identityEnvelopeRotationGuardsSql = await sqlOwner(
-  './identity-envelope-rotation-guards.mjs',
-  'identityEnvelopeRotationGuardsSql',
-);
-const identityEnvelopeRotationGrantsSql = await sqlOwner(
-  './identity-envelope-rotation-guards.mjs',
-  'identityEnvelopeRotationGrantsSql',
-);
 const businessReceiptGuardsSql = await sqlOwner(
   './business-receipt-guards.mjs',
   'businessReceiptGuardsSql',
@@ -583,14 +572,8 @@ it('admits only notification create and user acknowledgement with one authority 
   expect(sql).toContain('DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION');
 });
 
-it('carries every admitted business profile into the actual generated Identity migration before allocation', async () => {
-  const directory = new URL('../../../../migrations/postgres/identity/', import.meta.url);
-  const latest = (await readdir(directory))
-    .filter((name) => /^[0-9]{4}_.*\.sql$/u.test(name))
-    .sort()
-    .at(-1);
-  expect(latest).toBeDefined();
-  const sql = await readFile(new URL(latest!, directory), 'utf8');
+it('carries every admitted business profile into the compact installation SQL', async () => {
+  const sql = await readFile(compactControlSql(), 'utf8');
   for (const profile of businessTransitionProfiles) {
     expect(
       sql,
@@ -683,142 +666,4 @@ it('preserves the closed Discovery continuation role contract through resets', (
   expect(
     verifyFunctionGrants(definitions, restoreFunctionGrantsAfterReset(exact + reset)),
   ).toContain('openpc_control_platform_runtime');
-});
-
-it('requires the handover assertion grant only for its existing mutation runtime roles', () => {
-  const definition = workloadSigningHandoverAdmissionGuardsSql;
-  const generated = definition + workloadSigningHandoverAdmissionGrantsSql;
-  expect(() => verifyFunctionGrants(definition, generated)).not.toThrow();
-  expect(() => verifyFunctionGrants(definition, definition)).toThrow(
-    'Function grant role mismatch',
-  );
-  for (const role of [
-    'openpc_control_worker',
-    'openpc_control_reader',
-    'openpc_control_maintenance',
-    'openpc_backup_operator',
-    'openpc_control_key_governor',
-  ]) {
-    expect(() =>
-      verifyFunctionGrants(
-        definition,
-        generated +
-          `\nGRANT EXECUTE ON FUNCTION openpc.assert_handover_admission_candidate(control.mutation_candidate) TO ${role};`,
-      ),
-    ).toThrow('Function grant role mismatch');
-  }
-  expect(() =>
-    verifyFunctionGrants(
-      definition,
-      generated +
-        '\nGRANT EXECUTE ON FUNCTION openpc.assert_handover_admission_candidate(control.mutation_candidate) TO PUBLIC;',
-    ),
-  ).toThrow('Unexpected function grantee: public');
-});
-
-it('keeps envelope rotation definitions out of the post-reset ACL fragment', () => {
-  const statements = identityEnvelopeRotationGrantsSql
-    .split(';')
-    .map((value) => value.trim())
-    .filter(Boolean);
-  expect(statements).toHaveLength(4);
-  expect(statements.every((value) => /^(GRANT|REVOKE)\b/u.test(value))).toBe(true);
-  expect(identityEnvelopeRotationGrantsSql).not.toMatch(
-    /\b(CREATE|ALTER|DROP|DO|FUNCTION|TRIGGER)\b/u,
-  );
-  expect(identityEnvelopeRotationGrantsSql).not.toMatch(
-    /GRANT[^;]*(?:DELETE|TO PUBLIC|UPDATE ON)/u,
-  );
-  expect(identityEnvelopeRotationGuardsSql).toContain(
-    'CREATE OR REPLACE FUNCTION openpc.revoke_identity_envelope_recovery_trust()',
-  );
-  expect(identityEnvelopeRotationGuardsSql).toContain(
-    'CREATE CONSTRAINT TRIGGER identity_envelope_rotation_step_effect',
-  );
-  expect(identityEnvelopeRotationGuardsSql).not.toContain(
-    'GRANT INSERT ON control.identity_envelope_rotation_step',
-  );
-  for (const statement of statements.filter((value) => value.startsWith('GRANT'))) {
-    expect(statement).toMatch(/TO openpc_control_runtime,openpc_control_platform_runtime$/u);
-    expect(statement).not.toMatch(
-      /openpc_control_worker|openpc_control_reader|openpc_backup_operator/u,
-    );
-  }
-});
-function assertEnvelopeRotationGrantOrder(sql: string, grants: string) {
-  const resets = [
-    ...sql.matchAll(
-      /REVOKE ALL ON "control"\.[^;]+ FROM "openpc_control_runtime", "openpc_control_worker", "openpc_control_platform_runtime", "openpc_control_reader", "openpc_control_maintenance", "openpc_backup_operator";/gu,
-    ),
-  ].filter(
-    (match) =>
-      match[0].includes('"identity_envelope_rotation_step"') &&
-      match[0].includes('"identity_envelope_rotation_attempt"'),
-  );
-  if (resets.length !== 1) throw new Error('Missing or ambiguous runtime table reset');
-  const reset = resets[0]!;
-  const end = reset.index! + reset[0].length;
-  const definition = sql.indexOf(
-    'CREATE OR REPLACE FUNCTION openpc.revoke_identity_envelope_recovery_trust()',
-  );
-  if (definition < 0 || definition >= reset.index!)
-    throw new Error('Retirement definition must precede normalization/reset');
-  for (const statement of grants
-    .split(';')
-    .map((value) => value.trim())
-    .filter(Boolean)) {
-    const at = sql.lastIndexOf(statement + ';');
-    if (at < end) throw new Error('Envelope ACL precedes runtime table reset');
-    if (!statement.startsWith('GRANT')) continue;
-    for (const revoke of sql
-      .slice(at + statement.length + 1)
-      .matchAll(/(?:^|\n)(REVOKE [^;]+;)/gu)) {
-      const value = revoke[1]!.replaceAll('"', '');
-      if (/\bON FUNCTION\b/u.test(value)) continue;
-      const privileges = value.split(/\bON\b/u)[0]!;
-      const roles = value.split(/\bFROM\b/u)[1] ?? '';
-      if (
-        /\b(ALL|INSERT|UPDATE)\b/u.test(privileges) &&
-        /\bopenpc_control_(?:platform_runtime|runtime)\b/u.test(roles) &&
-        /\bidentity_envelope_rotation_(?:step|attempt)\b/u.test(value)
-      )
-        throw new Error('Later runtime revoke cancels envelope ACL');
-    }
-  }
-}
-it('places exact constrained envelope step/attempt writes after the complete runtime-role table reset', async () => {
-  const directory = new URL('../../../../migrations/postgres/identity/', import.meta.url);
-  const latest = (await readdir(directory))
-    .filter((name) => /^\d{4}_[a-z0-9_]+\.sql$/u.test(name))
-    .sort()
-    .at(-1);
-  expect(latest).toBeDefined();
-  const sql = await readFile(new URL(latest!, directory), 'utf8');
-  expect(() =>
-    assertEnvelopeRotationGrantOrder(sql, identityEnvelopeRotationGrantsSql),
-  ).not.toThrow();
-});
-it('rejects grants before the runtime reset, missing retirement definitions and later cancelling revokes', () => {
-  const definition =
-    'CREATE OR REPLACE FUNCTION openpc.revoke_identity_envelope_recovery_trust() RETURNS void AS $$ SELECT NULL $$;\n';
-  const tables =
-    '"control"."identity_envelope_rotation_step", "control"."identity_envelope_rotation_attempt"';
-  const publicReset = 'REVOKE ALL ON ' + tables + ' FROM PUBLIC;\n';
-  const runtimeReset =
-    'REVOKE ALL ON ' +
-    tables +
-    ' FROM "openpc_control_runtime", "openpc_control_worker", "openpc_control_platform_runtime", "openpc_control_reader", "openpc_control_maintenance", "openpc_backup_operator";\n';
-  const valid = definition + publicReset + runtimeReset + identityEnvelopeRotationGrantsSql;
-  expect(() =>
-    assertEnvelopeRotationGrantOrder(valid, identityEnvelopeRotationGrantsSql),
-  ).not.toThrow();
-  for (const invalid of [
-    definition + publicReset + identityEnvelopeRotationGrantsSql + runtimeReset,
-    publicReset + runtimeReset + identityEnvelopeRotationGrantsSql,
-    valid +
-      '\nREVOKE UPDATE(state) ON control.identity_envelope_rotation_step FROM openpc_control_runtime;',
-  ])
-    expect(() =>
-      assertEnvelopeRotationGrantOrder(invalid, identityEnvelopeRotationGrantsSql),
-    ).toThrow();
 });

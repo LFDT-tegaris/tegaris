@@ -29,7 +29,6 @@ import {
   readPendingPlatformRecoveryContinuation,
   readPendingPlatformRecoveryExpiry,
   readPendingPlatformRecoveryExpirySuccessor,
-  readUneffectedPlatformRecoveryPredecessor,
 } from './platform-recovery-continuation.js';
 import { readPlatformRecoveryApprovalContinuation } from './platform-recovery-approval-continuation.js';
 import { readExpiredRecoverySupersession } from './platform-recovery-supersession.js';
@@ -68,11 +67,10 @@ export async function readPlatformRecoverySource(
   )
     throw deny();
   if (enrollment.schemaVersion !== 1 && !localQaEnabled) throw deny();
-  const recovered =
+  const current =
     enrollment.schemaVersion !== 1
       ? await readRootExpiryPlatformAdministration(client, enrollment, verifier)
-      : undefined;
-  const current = recovered ?? (await readExpiredPlatformAdministration(client, enrollment));
+      : await readExpiredPlatformAdministration(client, enrollment);
   const continuation =
     enrollment.schemaVersion === 3
       ? await readPendingPlatformRecoveryContinuation(client, enrollment, verifier)
@@ -85,22 +83,11 @@ export async function readPlatformRecoverySource(
     enrollment.schemaVersion === 4
       ? await readPlatformRecoveryApprovalContinuation(client, enrollment, verifier)
       : undefined;
-  const uneffected =
-    enrollment.schemaVersion === 2 && enrollment.uneffectedPredecessor
-      ? await readUneffectedPlatformRecoveryPredecessor(
-          client,
-          enrollment,
-          verifier,
-          recovered?.rootExpiryPendingBridge,
-        )
-      : undefined;
   const source = {
     ...current,
     ...continuation,
     ...expiry,
     ...approval,
-    ...uneffected,
-    ...(uneffected ? { preparation: uneffected.uneffectedPreparation } : {}),
     enrollment,
     enrollmentRevision: row.row_version,
     enrollmentState: row.state,
@@ -226,35 +213,23 @@ export async function createPlatformRecoveryCase(
         source.now.getTime() + lifetimes.leaseMs,
         Date.parse(source.enrollment.validUntil),
         Number(BigInt(source.root.grantable.validUntilNs) / 1000000n),
-        // SOURCE and CREATE read different clocks. A new case must fit the
-        // already prepared scopes, even when both configured lifetimes match.
-        Number(BigInt(preparation.successorScope.validUntilNs) / 1000000n),
-        ...preparation.administrators.flatMap((a) => [
-          Number(BigInt(a.usable.validUntilNs) / 1000000n),
-          Number(BigInt(a.grantable.validUntilNs) / 1000000n),
-        ]),
+        ...(preservePreparation
+          ? [
+              Number(BigInt(preparation.successorScope.validUntilNs) / 1000000n),
+              ...preparation.administrators.flatMap((a) => [
+                Number(BigInt(a.usable.validUntilNs) / 1000000n),
+                Number(BigInt(a.grantable.validUntilNs) / 1000000n),
+              ]),
+            ]
+          : []),
       ),
     ).toISOString(),
     administratorEpochs: source.administratorEpochs,
     lifetimes,
     ...(supersession ? { supersession } : {}),
     ...(source.recoveryContinuation ? { continuation: source.recoveryContinuation } : {}),
-    ...(source.enrollment.schemaVersion === 3 && source.enrollment.source.activatedHandoff
-      ? {
-          completionSourceDigest: canonicalAuthorizationDigest(
-            source.enrollment.source.activatedHandoff,
-          ),
-        }
-      : {}),
     ...(source.pendingExpiry ? { pendingExpiry: source.pendingExpiry } : {}),
     ...(source.approvalContinuation ? { approvalContinuation: source.approvalContinuation } : {}),
-    ...(source.enrollment.schemaVersion === 4 && source.enrollment.source.closedApproval
-      ? {
-          closedApprovalSourceDigest: canonicalAuthorizationDigest(
-            source.enrollment.source.closedApproval,
-          ),
-        }
-      : {}),
     preparation,
   });
   assertPlatformRecoveryIntent(intent, {
@@ -262,12 +237,6 @@ export async function createPlatformRecoveryCase(
     plannedRecordIds,
     recoverySupersession: supersession,
   });
-  await assertPlatformRecoveryRoles(
-    client,
-    source.enrollment.participantId,
-    intent.preparation,
-    intent.preparation.successorScope.administration.actionIntentIds,
-  );
   const intentDigest = canonicalAuthorizationDigest(intent);
   await client.query(
     `insert into control.platform_recovery_case(recovery_id,participant_id,privacy_domain_id,enrollment_id,
@@ -354,12 +323,6 @@ export async function readPlatformRecoveryCeremony(
     recoverySupersession: supersession,
     expiryPendingSuccessor,
   });
-  await assertPlatformRecoveryRoles(
-    client,
-    enrollment.participantId,
-    intent.preparation,
-    intent.preparation.successorScope.administration.actionIntentIds,
-  );
   const proofs = await readRecoveryCeremonyProofs(client, enrollment, recoveryId);
   return { enrollment, intent, state: row.state, proofs, now: source.now };
 }

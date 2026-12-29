@@ -666,7 +666,7 @@ export async function prepareNotificationKeyRouting(input: {
     cleanup.push(() => installationPool.end());
     // Existing JavaScript root has no declaration module. Keep this consumer's
     // structural boundary explicit; the root independently validates all inputs.
-    const bootstrapModule = '../local-runtime/notification-runtime-bootstrap.mjs';
+    const bootstrapModule = '../runtime-fixtures/notification-runtime-bootstrap.mjs';
     const {
       prepareNotificationRuntimeFixtures,
       notificationRuntimeDeliveryStats,

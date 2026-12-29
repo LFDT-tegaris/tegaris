@@ -7,6 +7,8 @@ license.workspace = true
 publish = false
 
 [dependencies]
+futures.workspace = true
+time = { workspace = true, features = ["parsing"] }
 axum.workspace = true
 base64ct = { workspace = true, features = ["alloc"] }
 ciborium.workspace = true

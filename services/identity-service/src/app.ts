@@ -1,4 +1,8 @@
+import { sessionTokenFromCookie, sameOrigin } from './identity-http-session.js';
+import { boundedReadMap } from './bounded-read-map.js';
 import { oidcCustodyCookie, oidcCustodyFromCookie } from './oidc-cookies.js';
+import { oidcLoginIdentityDigest } from './domain/oidc-login-contexts.js';
+import type { InitialPlatformOidcInput } from './domain/platform-initial-oidc.js';
 import { createPublicKey } from 'node:crypto';
 import Fastify, { LogController, type FastifyInstance, type FastifyReply } from 'fastify';
 import type { Pool } from 'pg';
@@ -16,8 +20,14 @@ import { principalOperations } from './contracts/principal-operations.js';
 import { directoryOperations } from './contracts/directory-operations.js';
 import { DirectoryProfileRegistry } from './domain/directory-profiles.js';
 import { registerDirectoryRoutes } from './directory-app.js';
+import { registerExplorerWalletAdminRoutes } from './explorer/wallet-admin-routes.js';
+import type { ExplorerWalletAdminSettings } from './explorer/wallet-admin-service.js';
 import { registerWalletBindingRoutes } from './wallet-binding-routes.js';
 import { registerInvitationRoutes } from './invitation-app.js';
+import type {
+  IdentityRouteHelpers,
+  ParticipantIdentityReadScope,
+} from './identity-route-helpers.js';
 import { registerInvitationRedemptionRoutes } from './invitation-redemption-app.js';
 import { registerBootstrapAcceptanceRoutes } from './bootstrap-acceptance-app.js';
 import { registerPlatformRecoveryRoutes } from './platform-recovery-app.js';
@@ -90,6 +100,11 @@ const stepUpChallengeSchema = z.strictObject({
 });
 const stepUpAssertionChallengeSchema = stepUpChallengeSchema.extend({
   resourceId: z.string().min(1).max(512),
+});
+const reconciliationSchema = stepUpAssertionChallengeSchema.extend({
+  actionIntentId: z.literal('ACT-POLICY_APPROVE_REQUEST-V1'),
+  resourceId: uuid,
+  challengeDigest: sha256,
 });
 const stepUpVerifySchema = stepUpChallengeSchema.extend({
   challenge: z.string().min(32).max(256),
@@ -167,10 +182,17 @@ const recoveryApproveSchema = z.strictObject({ purposeDigest: sha256 });
 export type { OidcClientConfiguration } from './domain/identity-kernel.js';
 
 export interface IdentityAuthorizationAdapter {
+  authorizeReadBound?(input: {
+    readonly actor: AuthenticatedIdentityActor;
+    readonly actionIntentId: string;
+    readonly participantReadScope: ParticipantIdentityReadScope;
+    readonly resourceId: string;
+  }): Promise<MutationCandidateAuthority | undefined>;
   propose?(input: {
     readonly catalogOperationId?: string;
     readonly actor: AuthenticatedIdentityActor;
     readonly actionIntentId: string;
+    readonly participantReadScope?: ParticipantIdentityReadScope;
     readonly resourceId: string;
     readonly candidate?: unknown;
     readonly expectedRevision?: string;
@@ -178,6 +200,7 @@ export interface IdentityAuthorizationAdapter {
   authorize(input: {
     readonly actor: AuthenticatedIdentityActor;
     readonly actionIntentId: string;
+    readonly participantReadScope?: ParticipantIdentityReadScope;
     readonly catalogOperationId?: string;
     readonly resourceId: string;
     readonly makerCheckerRequired: boolean;
@@ -225,30 +248,8 @@ const rejectingCandidateStager: IdentityMutationCandidateStager = {
   },
 };
 
-function sessionTokenFromCookie(cookie: string | undefined): string | undefined {
-  if (cookie === undefined) return undefined;
-  return cookie
-    .split(';')
-    .map((part) => part.trim())
-    .find((part) => part.startsWith('__Host-openpc_session='))
-    ?.slice('__Host-openpc_session='.length);
-}
-
 function sessionCookie(sessionToken: string): string {
   return `__Host-openpc_session=${sessionToken}; Secure; HttpOnly; SameSite=Strict; Path=/`;
-}
-
-function sameOrigin(
-  headers: Record<string, string | string[] | undefined>,
-): { readonly origin: string; readonly host: string } | undefined {
-  const origin = headers.origin;
-  const host = headers.host;
-  if (typeof origin !== 'string' || typeof host !== 'string') return undefined;
-  try {
-    return new URL(origin).host === host ? { origin, host } : undefined;
-  } catch {
-    return undefined;
-  }
 }
 
 function sendProblem(reply: FastifyReply, error: unknown) {
@@ -272,6 +273,14 @@ export function buildIdentityService(
   candidateStager: IdentityMutationCandidateStager = rejectingCandidateStager,
   directoryProfiles: DirectoryProfileRegistry = new DirectoryProfileRegistry(),
   workloadRenewalPolicies?: WorkloadRenewalPolicyApiOptions,
+  initialPlatform?: {
+    prove(
+      input: InitialPlatformOidcInput,
+    ): Promise<
+      { sessionToken: string; participantId: string; state: 'PROVED' | 'ENROLLED' } | undefined
+    >;
+  },
+  readExplorerWalletAdminSettings?: () => Promise<ExplorerWalletAdminSettings | undefined>,
 ): FastifyInstance {
   const configuredOidcClient = oidcClientSchema.safeParse(oidcClient);
   const app = Fastify({
@@ -483,12 +492,27 @@ export function buildIdentityService(
   };
 
   const beginOidc = async (request: { body: unknown }, reply: FastifyReply) => {
-    const parsed = z.strictObject({ participantId: z.uuid().optional() }).safeParse(request.body);
+    const parsed = z
+      .strictObject({
+        participantId: z.uuid().optional(),
+        expectedIdentityDigest: z
+          .string()
+          .regex(/^sha256:[0-9a-f]{64}$/u)
+          .optional(),
+      })
+      .refine(
+        (value) => value.expectedIdentityDigest === undefined || value.participantId !== undefined,
+      )
+      .safeParse(request.body);
     if (!parsed.success || !configuredOidcClient.success) {
       return reply.code(401).send({ error: problemFor('PC-AUTH-0002') });
     }
     try {
-      const started = await kernel.beginOidc(configuredOidcClient.data, parsed.data.participantId);
+      const started = await kernel.beginOidc(
+        configuredOidcClient.data,
+        parsed.data.participantId,
+        parsed.data.expectedIdentityDigest,
+      );
       reply.header(
         'set-cookie',
         oidcCustodyCookie(
@@ -526,15 +550,60 @@ export function buildIdentityService(
       );
       if (exchange === undefined) throw new IdentityKernelError('PC-AUTH-0002');
       const input = { authorizationCode: parsed.data.authorizationCode, ...exchange };
-      const claims =
-        exchange.selectedParticipantId === undefined
-          ? await trustAdapter.exchangeAuthorizationCode(input)
-          : await trustAdapter.exchangeIdentityProof?.(input);
+      const claims = await trustAdapter.exchangeIdentityProof?.(input);
       if (claims === undefined) throw new IdentityKernelError('PC-AUTH-0002');
-      const participantId =
-        exchange.selectedParticipantId ??
-        ('participantId' in claims ? claims.participantId : undefined);
-      if (typeof participantId !== 'string') throw new IdentityKernelError('PC-AUTH-0002');
+      let participantId = exchange.selectedParticipantId;
+      let principalId: string | undefined;
+      if (participantId === undefined) {
+        const contexts = await kernel.discoverOidcLoginContexts(
+          parsed.data.transactionId,
+          initiatingSession.custody,
+          parsed.data.state,
+          claims,
+        );
+        if (contexts.length === 0) {
+          const initial = await initialPlatform?.prove({
+            transactionId: parsed.data.transactionId,
+            custody: initiatingSession.custody,
+            state: parsed.data.state,
+            identity: claims,
+          });
+          if (initial) {
+            reply.header(
+              'set-cookie',
+              '__Host-openpc_oidc=; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=0',
+            );
+            return reply
+              .code(202)
+              .send({ status: 'initial_platform_enrollment_required' as const, ...initial });
+          }
+          process.stderr.write('OPENPC_OIDC_LOGIN_REJECT|stage=no_bound_context\n');
+          throw new IdentityKernelError('PC-AUTH-0002');
+        }
+        if (contexts.length > 1) {
+          await kernel.consumeOidcContextDiscovery(
+            parsed.data.transactionId,
+            initiatingSession.custody,
+            parsed.data.state,
+            claims,
+          );
+          reply.header(
+            'set-cookie',
+            '__Host-openpc_oidc=; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=0',
+          );
+          return reply.code(202).send({
+            status: 'context_selection_required' as const,
+            identityDigest: oidcLoginIdentityDigest(claims),
+            contexts: contexts.map(({ participantId: id, label, kind }) => ({
+              participantId: id,
+              label,
+              kind,
+            })),
+          });
+        }
+        participantId = contexts[0]!.participantId;
+        principalId = contexts[0]!.principalId;
+      }
       const session = await kernel.completeOidc(
         parsed.data.transactionId,
         initiatingSession.custody,
@@ -542,6 +611,7 @@ export function buildIdentityService(
           state: parsed.data.state,
           ...claims,
           participantId,
+          ...(principalId === undefined ? {} : { principalId }),
         },
       );
       reply.header('set-cookie', [
@@ -833,6 +903,8 @@ export function buildIdentityService(
         actor,
         uuid.parse(privacy.slice(-36)),
         actor.principalId,
+        undefined,
+        'SELF',
       );
       return await kernel.webAuthnCredentials(actor, authority, query.cursor);
     } catch (error) {
@@ -854,7 +926,10 @@ export function buildIdentityService(
 
   app.post('/v1/identity/webauthn/initial-registration/options', async (request, reply) => {
     const body = z
-      .strictObject({ hardwareAttestation: z.boolean().optional() })
+      .strictObject({
+        hardwareAttestation: z.boolean().optional(),
+        privacyDomainId: z.uuidv7().optional(),
+      })
       .safeParse(request.body ?? {});
     if (!body.success) return reply.code(422).send({ error: problemFor('PC-AUTH-0006') });
     const requestOrigin = sameOrigin(request.headers);
@@ -874,19 +949,12 @@ export function buildIdentityService(
         requestOrigin.host,
         csrf,
       );
-      const enrollment =
-        body.data.hardwareAttestation === undefined
-          ? await kernel.beginInitialWebAuthnEnrollment(
-              actor.sessionToken,
-              new URL(ceremonyOrigin).hostname,
-              ceremonyOrigin,
-            )
-          : await kernel.beginInitialWebAuthnEnrollment(
-              actor.sessionToken,
-              new URL(ceremonyOrigin).hostname,
-              ceremonyOrigin,
-              body.data.hardwareAttestation,
-            );
+      const enrollment = await kernel.beginInitialWebAuthnEnrollment(
+        actor.sessionToken,
+        new URL(ceremonyOrigin).hostname,
+        ceremonyOrigin,
+        body.data.privacyDomainId,
+      );
       const publicKey = await webAuthnRegistration.options({
         challenge: enrollment.challenge,
         rpId: enrollment.rpId,
@@ -1096,10 +1164,6 @@ export function buildIdentityService(
       actor,
       actionIntentId: target.actionIntentId,
       resourceId: target.resourceId,
-      ...(target.actionIntentId === 'ACT-IDENTITY_CREATE_SESSION-V1' &&
-      target.resourceId === actor.participantId
-        ? { catalogOperationId: 'ID-OP-SESSION-CONTEXT-SELECT' }
-        : {}),
       stepUpCandidateDigest: target.resourceDigest,
       makerCheckerRequired: false,
       stepUpRequired: false,
@@ -1132,6 +1196,45 @@ export function buildIdentityService(
         parsed.data.resourceId,
       );
     } catch (error) {
+      return sendProblem(reply, error);
+    }
+  });
+
+  app.post('/v1/identity/webauthn/assertion/reconcile', async (request, reply) => {
+    const parsed = reconciliationSchema.safeParse(request.body);
+    const requestOrigin = sameOrigin(request.headers);
+    const csrf = request.headers['x-csrf-token'];
+    if (!parsed.success || requestOrigin === undefined || typeof csrf !== 'string') {
+      const stage = !parsed.success
+        ? 'request_shape'
+        : requestOrigin === undefined
+          ? 'origin'
+          : 'csrf_header';
+      process.stderr.write(
+        `${JSON.stringify({ boundary: 'webauthn_assertion_reconciliation', stage, code: 'PC-AUTH-0001' })}\n`,
+      );
+      return reply.code(401).send({ error: problemFor('PC-AUTH-0001') });
+    }
+    let stage = 'session';
+    try {
+      const actor = await authenticate(request.headers.cookie);
+      stage = 'csrf';
+      await kernel.verifyCsrf(
+        actor.sessionToken,
+        parsed.data.actionIntentId,
+        requestOrigin.origin,
+        requestOrigin.host,
+        csrf,
+      );
+      stage = 'authorization';
+      await authorizeStepUpTarget(actor, parsed.data);
+      stage = 'challenge_retirement';
+      return await kernel.reconcileStepUpAssertion(actor, parsed.data);
+    } catch (error) {
+      const code = error instanceof IdentityKernelError ? error.code : 'PC-IDENTITY-1004';
+      process.stderr.write(
+        `${JSON.stringify({ boundary: 'webauthn_assertion_reconciliation', stage, code })}\n`,
+      );
       return sendProblem(reply, error);
     }
   });
@@ -1197,8 +1300,10 @@ export function buildIdentityService(
     if (!parsed.success || requestOrigin === undefined || typeof csrf !== 'string') {
       return reply.code(401).send({ error: problemFor('PC-AUTH-0001') });
     }
+    let stage = 'authentication';
     try {
       const actor = await authenticate(request.headers.cookie);
+      stage = 'csrf';
       await kernel.verifyCsrf(
         actor.sessionToken,
         parsed.data.actionIntentId,
@@ -1206,10 +1311,12 @@ export function buildIdentityService(
         requestOrigin.host,
         csrf,
       );
+      stage = 'target_authorization';
       await authorizeStepUpTarget(actor, parsed.data);
       const sessionId = actor.sessionToken.split('.')[1] ?? '';
       const resolvedOrigin = webAuthnAllowedOrigin?.(request.headers);
       if (resolvedOrigin === null) throw new IdentityKernelError('PC-AUTH-0001');
+      stage = 'authenticator_signature';
       const verified = await trustAdapter.verifyWebAuthnAssertion({
         participantId: actor.participantId,
         assertion: parsed.data.assertion,
@@ -1232,6 +1339,7 @@ export function buildIdentityService(
         resourceId: parsed.data.resourceId,
       };
       const candidate = stepUpAuthorizationCandidate(proof);
+      stage = 'mutation_authorization';
       const authorized = await authorizeMutation(
         actor,
         request.headers,
@@ -1247,9 +1355,22 @@ export function buildIdentityService(
           resourceId: parsed.data.resourceId,
         },
       );
+      stage = 'assertion_consumption';
       await kernel.verifyStepUp(authorized, proof);
       return { status: 'verified' as const };
     } catch (error) {
+      const code = error instanceof IdentityKernelError ? error.code : 'UNCLASSIFIED';
+      const origin =
+        error instanceof Error
+          ? error.stack
+              ?.split('\n')
+              .slice(1, 7)
+              .map((frame) => frame.match(/^\s*at (?:async )?([A-Za-z0-9_.$<>]+)\s*\(/u)?.[1])
+              .filter((name): name is string => name !== undefined)
+          : undefined;
+      process.stderr.write(
+        `${JSON.stringify({ boundary: 'webauthn_assertion_verification', stage, code, origin, actionIntentId: parsed.data.actionIntentId })}\n`,
+      );
       return sendProblem(reply, error);
     }
   });
@@ -1304,16 +1425,38 @@ export function buildIdentityService(
     privacyDomainId: string,
     resourceId: string,
     actionIntentId = 'ACT-PARTICIPANTS_READ_RESOURCE-V1',
+    participantReadScope: ParticipantIdentityReadScope = 'OTHER',
   ) {
+    if (authorization.authorizeReadBound) {
+      const bound = await authorization.authorizeReadBound({
+        actor,
+        actionIntentId,
+        participantReadScope,
+        resourceId,
+      });
+      if (
+        !bound ||
+        bound.participantId !== actor.participantId ||
+        bound.privacyDomainId !== privacyDomainId
+      )
+        throw new IdentityKernelError('PC-IDENTITY-1008');
+      return { ...bound, actionIntentId, resourceId };
+    }
     const decision = await authorization.authorize({
       actor,
       actionIntentId,
+      participantReadScope,
       resourceId,
       makerCheckerRequired: false,
       stepUpRequired: false,
     });
     if (!decision.allowed) throw new IdentityKernelError('PC-IDENTITY-1008');
-    const bound = await authorization.propose?.({ actor, actionIntentId, resourceId });
+    const bound = await authorization.propose?.({
+      actor,
+      actionIntentId,
+      resourceId,
+      participantReadScope,
+    });
     if (
       !bound ||
       bound.participantId !== actor.participantId ||
@@ -1325,6 +1468,7 @@ export function buildIdentityService(
 
   app.get('/v1/identity/principals', async (request, reply) => {
     reply.header('Cache-Control', 'no-store');
+    let stage = 'query';
     const query = z
       .strictObject({
         search: z.string().trim().max(160).default(''),
@@ -1332,6 +1476,7 @@ export function buildIdentityService(
           .enum(['ALL', 'PROVISIONED', 'ACTIVE', 'SUSPENDED', 'REVOKED', 'OFFBOARDED'])
           .default('ALL'),
         kind: z.enum(['ALL', 'USER', 'WALLET', 'WORKLOAD', 'PLATFORM_OPERATOR']).default('ALL'),
+        view: z.enum(['full', 'summary']).default('full'),
         after: uuid.optional(),
         limit: z.coerce.number().int().min(1).max(50).default(25),
       })
@@ -1339,24 +1484,66 @@ export function buildIdentityService(
     if (!query.success)
       return reply.code(400).send({ error: { code: 'PC-DATA-6004', status: 400 } });
     try {
+      stage = 'authenticate';
       const actor = await authenticate(request.headers.cookie);
       const header = z
         .string()
         .regex(/^urn:openpc:privacy-domain:[0-9a-f-]{36}$/u)
         .parse(request.headers['openpc-privacy-domain-id']);
       const privacyDomainId = uuid.parse(header.slice(-36));
+      stage = 'collection-authority';
       const collection = await authorizeIdentityRead(
         actor,
         privacyDomainId,
         actor.participantId,
         'ACT-PARTICIPANTS_READ_COLLECTION-V1',
+        'MEMBERS',
       );
-      const candidates = await kernel.principalCatalogueCandidates(actor, collection, query.data);
-      const checked = [];
-      for (const id of candidates.ids.slice(0, query.data.limit + 1)) {
-        const authority = await authorizeIdentityRead(actor, privacyDomainId, id);
-        checked.push(await kernel.principalReadback(actor, id, authority));
-      }
+      const fullRead = await authorizeIdentityRead(
+        actor,
+        privacyDomainId,
+        actor.participantId,
+        'ACT-PARTICIPANTS_READ_COLLECTION-V1',
+        'OTHER',
+      ).then(
+        () => true,
+        () => false,
+      );
+      if (!fullRead && query.data.kind !== 'ALL' && query.data.kind !== 'USER')
+        throw new IdentityKernelError('PC-IDENTITY-1008');
+      stage = 'candidates';
+      const candidates = await kernel.principalCatalogueCandidates(
+        actor,
+        collection,
+        fullRead ? query.data : { ...query.data, kind: 'USER' },
+      );
+      stage = 'resource-authority';
+      const candidateIds = candidates.ids.slice(0, query.data.limit + 1);
+      const checked =
+        query.data.view === 'summary'
+          ? await kernel.principalSummaries(
+              actor,
+              await boundedReadMap(candidateIds, async (id) => ({
+                principalId: id,
+                authority: await authorizeIdentityRead(
+                  actor,
+                  privacyDomainId,
+                  id,
+                  undefined,
+                  'MEMBERS',
+                ),
+              })),
+            )
+          : await boundedReadMap(candidateIds, async (id) => {
+              const authority = await authorizeIdentityRead(
+                actor,
+                privacyDomainId,
+                id,
+                undefined,
+                'MEMBERS',
+              );
+              return await kernel.principalReadback(actor, id, authority);
+            });
       await kernel.fencePrincipalCatalogue(actor, collection);
       const items = checked.slice(0, query.data.limit);
       return {
@@ -1366,8 +1553,126 @@ export function buildIdentityService(
         authorizedEmpty: items.length === 0,
         observedAt: candidates.observedAt,
       };
-    } catch {
+    } catch (error) {
+      process.stderr.write(
+        `${JSON.stringify({
+          boundary: 'principal_catalogue',
+          stage,
+          code: error instanceof IdentityKernelError ? error.code : 'UNAVAILABLE',
+          errorName: error instanceof Error ? error.name : 'UnknownError',
+        })}\n`,
+      );
       return reply.code(404).send({ error: problemFor('PC-IDENTITY-1008') });
+    }
+  });
+
+  app.get('/v1/identity/principal-proposal-summaries', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    try {
+      const query = z.strictObject({ digests: z.string().min(1).max(3600) }).parse(request.query);
+      const digests = query.digests.split(',');
+      if (
+        digests.length > 50 ||
+        new Set(digests).size !== digests.length ||
+        digests.some((digest) => !sha256.safeParse(digest).success)
+      )
+        throw new IdentityKernelError('PC-IDENTITY-1009');
+      const actor = await authenticate(request.headers.cookie);
+      const privacy = z
+        .string()
+        .regex(/^urn:openpc:privacy-domain:[0-9a-f-]{36}$/u)
+        .parse(request.headers['openpc-privacy-domain-id']);
+      const privacyDomainId = uuid.parse(privacy.slice(-36));
+      const results = await boundedReadMap(digests, async (candidateDigest) => {
+        try {
+          const resourceId = await kernel.resolvePrincipalProposalResource(
+            actor,
+            privacyDomainId,
+            candidateDigest,
+          );
+          const authority = await authorizeIdentityRead(
+            actor,
+            privacyDomainId,
+            resourceId,
+            undefined,
+            'MEMBERS',
+          );
+          const summary = await kernel.principalProposalSummary(
+            actor,
+            resourceId,
+            authority,
+            candidateDigest,
+          );
+          if (summary.mutation !== 'REMOVE' || summary.kind !== 'USER')
+            await authorizeIdentityRead(actor, privacyDomainId, resourceId, undefined, 'OTHER');
+          return summary;
+        } catch (error) {
+          if (error instanceof IdentityKernelError && problemFor(error.code).status === 404)
+            return undefined;
+          throw error;
+        }
+      });
+      const items = results.filter((item) => item !== undefined);
+      return { items };
+    } catch (error) {
+      return sendProblem(reply, error);
+    }
+  });
+
+  app.get('/v1/identity/workload-proposal-summaries', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    try {
+      const query = z
+        .strictObject({
+          digests: z.string().min(1).max(3600),
+          approvalRequestIds: z.string().min(1).max(1900),
+        })
+        .parse(request.query);
+      const digests = query.digests.split(','),
+        ids = query.approvalRequestIds.split(',');
+      if (
+        digests.length > 50 ||
+        ids.length !== digests.length ||
+        new Set(ids).size !== ids.length ||
+        digests.some((v) => !sha256.safeParse(v).success) ||
+        ids.some((v) => !uuid.safeParse(v).success)
+      )
+        throw new IdentityKernelError('PC-IDENTITY-1009');
+      const actor = await authenticate(request.headers.cookie);
+      const privacy = z
+        .string()
+        .regex(/^urn:openpc:privacy-domain:[0-9a-f-]{36}$/u)
+        .parse(request.headers['openpc-privacy-domain-id']);
+      const privacyDomainId = uuid.parse(privacy.slice(-36));
+      const results = await boundedReadMap(
+        digests.map((candidateDigest, i) => ({ candidateDigest, approvalRequestId: ids[i]! })),
+        async ({ candidateDigest, approvalRequestId }) => {
+          try {
+            const resourceId = await kernel.resolveWorkloadProposalResource(
+              actor,
+              privacyDomainId,
+              candidateDigest,
+              { approvalRequestId },
+            );
+            const authority = await authorizeIdentityRead(actor, privacyDomainId, resourceId);
+            return await kernel.workloadProposalSummary(
+              actor,
+              resourceId,
+              authority,
+              candidateDigest,
+              approvalRequestId,
+            );
+          } catch (error) {
+            if (error instanceof IdentityKernelError && problemFor(error.code).status === 404)
+              return undefined;
+            throw error;
+          }
+        },
+      );
+      const items = results.filter((item) => item !== undefined);
+      return { items };
+    } catch (error) {
+      return sendProblem(reply, error);
     }
   });
 
@@ -1478,7 +1783,18 @@ export function buildIdentityService(
                         params.resourceId,
                       )
                     : params.resourceId;
-        const authority = await authorizeIdentityRead(actor, privacyDomainId, resourceId);
+        const authority = await authorizeIdentityRead(
+          actor,
+          privacyDomainId,
+          resourceId,
+          undefined,
+          resource === 'principals' ||
+            resource === 'principal-proposals' ||
+            resource === 'memberships' ||
+            resource === 'identity-subjects'
+            ? 'MEMBERS'
+            : 'OTHER',
+        );
         if (resource === 'workload-proposals')
           return await kernel.workloadProposal(
             actor,
@@ -1508,8 +1824,17 @@ export function buildIdentityService(
           return await kernel.recoveryPrincipalReadback(actor, resourceId, authority);
         if (resource === 'recoveries')
           return await kernel.recoveryReadback(actor, resourceId, authority);
-        if (resource === 'principal-proposals')
-          return await kernel.principalProposal(actor, resourceId, authority, params.resourceId);
+        if (resource === 'principal-proposals') {
+          const proposal = await kernel.principalProposal(
+            actor,
+            resourceId,
+            authority,
+            params.resourceId,
+          );
+          if (proposal.mutation !== 'REMOVE' || proposal.proposedPrincipal.kind !== 'USER')
+            await authorizeIdentityRead(actor, privacyDomainId, resourceId, undefined, 'OTHER');
+          return proposal;
+        }
         if (resource === 'identity-subjects')
           return await kernel.identitySubjectReadback(
             actor,
@@ -1518,6 +1843,8 @@ export function buildIdentityService(
             authority,
           );
         const principal = await kernel.principalReadback(actor, resourceId, authority);
+        if (principal.effect.kind !== 'USER')
+          await authorizeIdentityRead(actor, privacyDomainId, resourceId, undefined, 'OTHER');
         if (resource === 'principals') return principal;
         if (!principal.effect.membershipId || !principal.effect.identitySubjectId)
           throw new IdentityKernelError('PC-IDENTITY-1008');
@@ -1928,9 +2255,18 @@ export function buildIdentityService(
     }
   });
 
-  const governanceRoutes = {
+  const governanceRoutes: IdentityRouteHelpers = {
     authenticate,
-    authorizeRead: authorizeIdentityRead,
+    authorizeCollectionRead: (actor, privacyDomainId, scope = 'MEMBERS') =>
+      authorizeIdentityRead(
+        actor,
+        privacyDomainId,
+        actor.participantId,
+        'ACT-PARTICIPANTS_READ_COLLECTION-V1',
+        scope,
+      ),
+    authorizeRead: (actor, privacyDomainId, resourceId, scope) =>
+      authorizeIdentityRead(actor, privacyDomainId, resourceId, undefined, scope),
     prepare: prepareMutation,
     authorize: authorizeMutation,
     problem: sendProblem,
@@ -1938,6 +2274,12 @@ export function buildIdentityService(
   registerDirectoryRoutes(app, kernel, directoryProfiles, governanceRoutes);
   registerPlatformRecoveryRoutes(app, kernel, webAuthnAllowedOrigin, sendProblem);
   registerWalletBindingRoutes(app, kernel, governanceRoutes);
+  if (readExplorerWalletAdminSettings) {
+    registerExplorerWalletAdminRoutes(app, kernel, governanceRoutes, {
+      readSettings: readExplorerWalletAdminSettings,
+      sameOrigin,
+    });
+  }
   registerBootstrapAcceptanceRoutes(
     app,
     kernel,

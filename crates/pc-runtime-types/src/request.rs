@@ -72,6 +72,15 @@ pub enum VisibilityReadQuery {
         event_signature: String,
         topics: Vec<String>,
     },
+    /// Role/event successor. Positions are conjunctions, inner lists are OR and
+    /// None is a wildcard. The decoder resolves the exact bound contract/ABI.
+    Events {
+        operation: crate::event::EventOperation,
+        topics: Vec<Option<Vec<String>>>,
+        to_block_number: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        record: Option<crate::event::EventRecordReference>,
+    },
 }
 
 impl VisibilityReadQuery {
@@ -80,6 +89,7 @@ impl VisibilityReadQuery {
             Self::Transaction { .. } => "eth_getTransactionByHash",
             Self::Receipt { .. } => "eth_getTransactionReceipt",
             Self::Logs { .. } => "eth_getLogs",
+            Self::Events { operation, .. } => operation.method(),
         }
     }
 }
@@ -120,9 +130,33 @@ impl RuntimeRequest {
             &self.invocation,
         ))?);
         if let Some(read) = &self.visibility {
+            if let VisibilityReadQuery::Events {
+                operation,
+                to_block_number,
+                ..
+            } = &read.query
+            {
+                if *to_block_number < read.block_number
+                    || match operation {
+                        crate::event::EventOperation::Read => self.transport != Transport::Http,
+                        _ => self.transport != Transport::WebSocket,
+                    }
+                {
+                    return Err(crate::RuntimeError::InvalidInput);
+                }
+            }
             if self.invocation.is_some()
                 || self.deployment.is_some()
-                || self.class != RequestClass::Read
+                || self.class
+                    != match &read.query {
+                        VisibilityReadQuery::Events {
+                            operation:
+                                crate::event::EventOperation::Subscribe
+                                | crate::event::EventOperation::Unsubscribe,
+                            ..
+                        } => RequestClass::Subscription,
+                        _ => RequestClass::Read,
+                    }
                 || self.method != read.query.method()
                 || read.runtime_binding_id.is_empty()
                 || read.binding_digest == Digest::of([])
@@ -130,7 +164,11 @@ impl RuntimeRequest {
                 return Err(crate::RuntimeError::InvalidInput);
             }
             return Ok(Digest::of(crate::canonical_bytes(&(
-                "openpc:visibility-read:v1",
+                if matches!(read.query, VisibilityReadQuery::Events { .. }) {
+                    "openpc:visibility-read:v2"
+                } else {
+                    "openpc:visibility-read:v1"
+                },
                 legacy,
                 read,
             ))?));

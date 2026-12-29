@@ -5,9 +5,9 @@ import {
   credentialInventory,
   credentialProposal,
   credentialReview,
-} from '../../../../lib/credential-workflow';
-import { enrollmentReadbackSchema } from '../../../../lib/authenticator-enrollment';
-import { recoveryActor } from '../../../../lib/recovery-workflow';
+} from '../../../../lib/workbench-shared/lib/credential-workflow';
+import { enrollmentReadbackSchema } from '../../../../lib/workbench-shared/lib/authenticator-enrollment';
+import { recoveryActor } from '../../../../lib/workbench-shared/lib/recovery-workflow';
 import { registrationOptionsSchema, registrationResponseSchema } from './local-bootstrap-runtime';
 import { actorBinding } from './local-recovery-model';
 import {
@@ -400,6 +400,7 @@ export async function readCredentialWorkbench(request: NextRequest) {
       lane: z.enum(['maker', 'checker']).default('checker'),
       cursor: z.string().max(8192).optional(),
       credentialCursor: uuid.optional(),
+      read: z.literal('inventory').optional(),
     })
     .safeParse(Object.fromEntries(request.nextUrl.searchParams));
   if (
@@ -425,6 +426,13 @@ export async function readCredentialWorkbench(request: NextRequest) {
     inventory.participantId !== actor.participantId
   )
     return safeProblem('PC-INTEGRATION-5001', request);
+  if (query.data.read === 'inventory') {
+    if (query.data.cursor) return safeProblem('PC-DATA-6004', request);
+    const current = await authenticated(request, runtime);
+    if (!current || digest(actorBinding(current)) !== digest(actor))
+      return safeProblem('PC-AUTH-0005', request);
+    return NextResponse.json({ actor, inventory }, { headers: noStore });
+  }
   const params = new URLSearchParams({
     limit: '50',
     sort: '-updatedAt',

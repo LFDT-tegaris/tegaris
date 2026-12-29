@@ -1,4 +1,3 @@
-import { tmpdir } from 'node:os';
 import { expect, it } from 'vitest';
 import { createHttpQualificationKeyProvider } from './http-qualification-key-provider.js';
 import {
@@ -28,7 +27,7 @@ it('uses only observer TLS for v2, recovers the original proof after lost reply 
   const { runtimeSnapshotTlsFixture } =
     await import('../../../../tests/integration/identity/runtime-snapshot-tls-fixture.js');
   const { createFixtureSigningProvider } =
-    await import('../../../../tests/integration/local-runtime/signing-provider-fixture.js');
+    await import('../../../../deploy/local/providers/signing-provider-fixture.js');
   const { qualificationDigest: hash } =
     await import('../../../../packages/security-kernel/src/operations-configuration/provider-retry-qualification.js');
   const {
@@ -41,7 +40,11 @@ it('uses only observer TLS for v2, recovers the original proof after lost reply 
     privacyDomainId = id(),
     environmentId = 'observer-test';
   const root = await mkdtemp(
-    join(process.env.OPENPC_TEST_TMP_ROOT ?? tmpdir(), 'qualification-observer-transport-'),
+    join(
+      process.env.OPENPC_TEST_TMP_ROOT ??
+        join(import.meta.dirname, '../../../../../Agents/tmp'),
+      'qualification-observer-transport-',
+    ),
   );
   const actors = [];
   let server: Awaited<ReturnType<typeof createFixtureSigningProvider>> | undefined;
@@ -253,9 +256,9 @@ it('signs only closed 369/370 payloads under a separate exact observer-to-subjec
   const { runtimeSnapshotTlsFixture } =
     await import('../../../../tests/integration/identity/runtime-snapshot-tls-fixture.js');
   const { createQualificationFixtureStore } =
-    await import('../../../../tests/integration/local-runtime/signing-provider-qualification-store.js');
+    await import('../../../../deploy/local/providers/signing-provider-qualification-store.js');
   const { qualificationSigningWireFixture } =
-    await import('../../../../tests/integration/local-runtime/qualification-signing-cases.js');
+    await import('../../../../tests/integration/runtime-fixtures/qualification-signing-cases.js');
   const { qualificationDigest: hash } =
     await import('../../../../packages/security-kernel/src/operations-configuration/provider-retry-qualification.js');
   const { encodeNotificationAsync } =
@@ -267,7 +270,11 @@ it('signs only closed 369/370 payloads under a separate exact observer-to-subjec
   const sample = qualificationSigningWireFixture();
   const participantId = sample.trust.participantId;
   const root = await mkdtemp(
-    join(process.env.OPENPC_TEST_TMP_ROOT ?? tmpdir(), 'qualification-key-signing-'),
+    join(
+      process.env.OPENPC_TEST_TMP_ROOT ??
+        join(import.meta.dirname, '../../../../../Agents/tmp'),
+      'qualification-key-signing-',
+    ),
   );
   const actors = [];
   try {

@@ -5,7 +5,7 @@ const version = z
   .string()
   .regex(/^[1-9][0-9]*$/u)
   .refine((v) => /^[1-9][0-9]{0,19}$/u.test(v) && BigInt(v) <= 18446744073709551615n);
-/** Archival is distinct from the persisted authority state. */
+/** C17 PQ-000066/67/70/72: archival is distinct from the frozen authority state. */
 const lifecycleBase = z.strictObject({
   participantId: z.uuid(),
   privacyDomainId: z.uuid(),

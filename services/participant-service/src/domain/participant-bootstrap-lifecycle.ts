@@ -1,4 +1,5 @@
 import type { PoolClient } from 'pg';
+import { onboardingOperations } from '../../../../packages/security-kernel/src/onboarding-identifiers.js';
 import {
   firstAdministratorProposal,
   type ParticipantBootstrapChange,
@@ -13,9 +14,9 @@ const denied = () => new ParticipantKernelError('PC-IDENTITY-1005');
 export async function bootstrapSourceProposal(client: PoolClient, source: string, target: string) {
   const rows = await client.query<{ proposal: unknown }>(
     `select candidate_document->'firstAdministrator' proposal from control.mutation_candidate
-     where participant_id=$1 and resource_id=$2 and catalog_operation_id='ID-OP-PARTICIPANT-CREATE' and state='CONSUMED'
+     where participant_id=$1 and resource_id=$2 and catalog_operation_id=$3 and state='CONSUMED'
        and candidate_document->>'participantId'=$2::text`,
-    [source, target],
+    [source, target, onboardingOperations.createParticipant],
   );
   if (rows.rowCount !== 1) throw denied();
   return firstAdministratorProposal.parse(rows.rows[0]!.proposal);

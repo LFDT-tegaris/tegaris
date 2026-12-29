@@ -157,6 +157,50 @@ impl Receipt<'_> {
 }
 
 impl FactStore {
+    /// Reuse receipt/inbox custody for a distinct authenticated Broker source.
+    /// Each PTV partition covers exactly its independently observed transaction;
+    /// it does not claim a contiguous scan of unrelated chain blocks.
+    pub(super) async fn record_ptv_source_receipts(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        admission: &ValidatedAdmission,
+        event: &FactFeedEvent,
+        closing: &FactFeedEvent,
+        provenance: &[u8],
+    ) -> Result<(), FactStoreError> {
+        event.validate()?;
+        closing.validate()?;
+        if admission.schema_id() != pc_facts_core::PTV_FACT_SCHEMA_ID
+            || event.candidate_id.as_deref() != Some(admission.candidate_id())
+            || event.batch != closing.batch
+            || event.batch.record_count != 1
+            || event.sequence != 1
+            || event.record_ordinal != 1
+            || closing.sequence != 2
+            || closing.record_ordinal != 2
+            || closing.candidate_id.is_some()
+        {
+            return Err(FactStoreError::Feed);
+        }
+        self.record_feed_receipt(
+            tx,
+            Receipt {
+                event,
+                fact_digest: Some(admission.canonical_fact_digest()),
+                canonical_provenance: Some(provenance),
+            },
+        )
+        .await?;
+        self.record_feed_receipt(
+            tx,
+            Receipt {
+                event: closing,
+                fact_digest: None,
+                canonical_provenance: None,
+            },
+        )
+        .await
+    }
     pub(crate) async fn replay_feed_batch(
         &self,
         events: &[FactFeedEvent],

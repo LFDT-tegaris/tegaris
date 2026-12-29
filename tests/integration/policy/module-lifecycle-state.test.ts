@@ -8,7 +8,7 @@ import {
   moduleDisableReplacementDigest,
 } from '../../../services/module-registry/src/module-command-contract.js';
 
-describe('DISABLE transport binding and semantic state', () => {
+describe('C17 DISABLE transport binding, distinct from semantic state', () => {
   const descriptor = {
     operation: 'MOD-OP-DISABLE',
     targetRef: 'urn:openpc:resource:018f0000-0000-7000-8000-000000000301',

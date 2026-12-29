@@ -7,11 +7,12 @@ use openpc_runtime_agent::{
     ext_proc_server::serve_ext_proc,
     fact_lease::FactLease,
     identity_custody::IdentityArtifactAdmission,
-    indexer_custody::{IndexerArtifactAdmission, InstalledIndexerPolicies},
+    indexer_custody::{
+        IndexerArtifactAdmission, InstalledIndexerPolicies, NonInvocationPolicyCustody,
+    },
 };
 
 mod dispatch;
-mod dispatch_read;
 
 #[derive(Clone)]
 struct SourceTransportOwner {
@@ -40,8 +41,13 @@ impl SourcePolicyOwner {
     ) -> RuntimeResult<(InstalledIndexerPolicies, Option<FactLease>)> {
         match self {
             Self::SourceOnly(owner) => {
-                let (policies, _) = owner.admit_policies(active.capsule(), active.artifacts()?)?;
-                Ok((policies, None))
+                match owner
+                    .admit_custody(active.capsule(), active.artifacts()?)?
+                    .0
+                {
+                    NonInvocationPolicyCustody::Restrictions(policies) => Ok((policies, None)),
+                    NonInvocationPolicyCustody::ClosedParticipant => Err(RuntimeError::Denied),
+                }
             }
             Self::Mixed(owner) => {
                 let (policies, facts) = owner.acquire_source_policies(active, peer, 1_000)?;
@@ -72,15 +78,27 @@ impl MixedTransportOwner {
 }
 
 impl ExtProcRequestOwner for MixedTransportOwner {
-    fn prepare_begin<'a>(
-        &'a self,
-        peer: &'a WorkloadPeer,
-        generation: &'a EnvoyGeneration,
-        headers: &'a [(String, Vec<u8>)],
-        trace: &'a RequestTraceId,
-    ) -> openpc_runtime_agent::ext_proc::RequestBeginFuture<'a> {
-        self.select(headers)
-            .prepare_begin(peer, generation, headers, trace)
+    fn begin_socket_upgrade(
+        &self,
+        generation: &EnvoyGeneration,
+        headers: &[(String, Vec<u8>)],
+        trace: &RequestTraceId,
+    ) -> RuntimeResult<String> {
+        // Socket admission belongs to the same protected owner as wallet HTTP;
+        // the source-only branch cannot grant event transport authority.
+        self.invocation
+            .begin_socket_upgrade(generation, headers, trace)
+    }
+
+    fn begin_wallet(
+        &self,
+        generation: &EnvoyGeneration,
+        headers: &[(String, Vec<u8>)],
+        trace: &RequestTraceId,
+    ) -> RuntimeResult<Box<dyn ProtectedRequest>> {
+        // Wallet callers use the protected invocation owner. The source-read
+        // branch remains restricted to authenticated workload requests.
+        self.invocation.begin_wallet(generation, headers, trace)
     }
 
     fn begin(
@@ -144,12 +162,12 @@ impl ExtProcRequestOwner for SourceTransportOwner {
         _headers: &[(String, Vec<u8>)],
         trace: &RequestTraceId,
     ) -> RuntimeResult<Box<dyn ProtectedRequest>> {
-        Ok(Box::new(dispatch::SourceRequest::new(
+        Ok(Box::new(dispatch::SourceRequest::capture(
             self.clone(),
             peer,
             generation,
             trace,
-        )))
+        )?))
     }
     fn record_transport_denial(
         &self,
@@ -189,11 +207,14 @@ pub(super) async fn run(
         },
         passthrough_admission,
     )?;
-    agent
+    let closed = agent
         .with_active_capsule(|capsule, artifacts| {
-            owners.indexer.admit_policies(capsule, artifacts)?;
+            let custody = owners.indexer.admit_custody(capsule, artifacts)?.0;
             owners.identity.admit_identity(capsule, artifacts)?;
-            Ok(())
+            Ok(matches!(
+                custody,
+                NonInvocationPolicyCustody::ClosedParticipant
+            ))
         })
         .map_err(|_| "active source custody rejected")?;
     let evidence_directory = config.runtime_root.join("evidence").join(&config.target_id);
@@ -211,7 +232,11 @@ pub(super) async fn run(
         )
         .map_err(|_| "source PDS rejected")?,
     );
-    let control = dispatch::control_reader().await?;
+    let control = if closed {
+        None
+    } else {
+        dispatch::control_reader().await?
+    };
     let decisions = Arc::new(
         open_decision_evidence(
             &config,

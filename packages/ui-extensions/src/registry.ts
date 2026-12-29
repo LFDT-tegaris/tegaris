@@ -34,7 +34,7 @@ export function registeredContributions(
   return contributions.filter((contribution) => allowed.has(contribution.extensionId));
 }
 
-/** Presentation contract. Parsing and ordering do not admit a module or authorize access. */
+/** C17 presentation contract. Parsing/ordering is not runtime admission or authorization. */
 export const moduleUiContributionSchema = z.strictObject({
   contributionId: z.string().regex(/^UICONTRIB-[A-Z0-9_-]+$/u),
   slotId: z.enum(extensionSlots),
@@ -121,7 +121,7 @@ export function assertModuleSlot(contribution: ModuleUiContribution): void {
     throw new ModuleContributionError('PC-MODULE-7002');
 }
 
-/** Deterministic ordering by phase, anchor, priority, module and contribution.
+/** Deterministic C17 phase/anchor/priority/module/contribution ordering.
  * Unknown anchors (including contribution-to-contribution cycles) fail closed.
  * This does not select enabled modules or grant route/object/field/action access. */
 export function orderModuleContributions<T extends ModuleContributionEntry>(

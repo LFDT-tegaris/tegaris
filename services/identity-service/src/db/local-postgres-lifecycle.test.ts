@@ -7,7 +7,7 @@ import { afterEach, expect, it } from 'vitest';
 
 const roots: string[] = [];
 const health = await readFile(
-  new URL('../../../../deploy/compose/local/postgres-final-healthcheck.sh', import.meta.url),
+  new URL('../../../../tests/fixtures/installation/postgres-final-healthcheck.sh', import.meta.url),
   'utf8',
 );
 
@@ -106,7 +106,7 @@ exit "$MOCK_EXIT"
 
 it('reaps PostgreSQL container orphans outside the database server', async () => {
   const compose = await readFile(
-    new URL('../../../../deploy/compose/local/compose.yaml', import.meta.url),
+    new URL('../../../../tests/fixtures/installation/compose.render.yaml', import.meta.url),
     'utf8',
   );
   const defaults = compose.slice(

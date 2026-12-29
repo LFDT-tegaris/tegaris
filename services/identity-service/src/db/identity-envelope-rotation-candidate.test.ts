@@ -34,7 +34,7 @@ const key = generateKeyPairSync('ec', { namedCurve: 'P-256' }).publicKey.export(
   type: 'spki',
   format: 'der',
 });
-const trust: IdentityEnvelopeSigningTrust = {
+const trust = {
   participantId: id(1),
   privacyDomainId: id(2),
   environmentId: 'retained-qa',
@@ -57,7 +57,7 @@ const trust: IdentityEnvelopeSigningTrust = {
   profileId: 'pc.identity.authority-envelope.v1',
   profileVersion: 1,
   profileDigest: identityEnvelopeSigningProfileDigest,
-};
+} satisfies IdentityEnvelopeSigningTrust;
 const issuer: IdentityEnvelopeRotationIssuer = {
   participantId: id(1),
   privacyDomainId: id(2),

@@ -664,6 +664,7 @@ it('keeps all new-write gates after an unconsumed original COMMIT read', async (
     updatedAt: '2026-09-16T12:00:00.000Z',
   };
   for (const wrong of [
+    { ...approval, approvalRequestId: `urn:openpc:resource:${id(901)}` },
     { ...approval, state: 'REQUESTED' },
     { ...approval, candidateDigest: digest('different-candidate') },
     { ...approval, makerSubjectRef: `urn:openpc:resource:${id(999)}` },

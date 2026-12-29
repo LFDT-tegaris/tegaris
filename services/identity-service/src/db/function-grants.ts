@@ -20,8 +20,7 @@ const normalize = (value: string) =>
   value.replaceAll('"', '').replace(/\s+/gu, ' ').trim().toLowerCase();
 const literal = (value: string) => `'${value.replaceAll("'", "''")}'`;
 const intendedRoles: Record<string, readonly string[]> = {
-  'openpc.platform_context_scoped_read_current(uuid,uuid)': [
-    'openpc_control_owner',
+  'openpc.identity_envelope_scope_valid(bytea)': [
     'openpc_control_runtime',
     'openpc_control_platform_runtime',
     'openpc_control_reader',
@@ -42,10 +41,6 @@ const intendedRoles: Record<string, readonly string[]> = {
     'openpc_control_platform_runtime',
   ],
   'openpc.assert_platform_recovery_approval_resume(control.mutation_candidate)': [
-    'openpc_control_runtime',
-    'openpc_control_platform_runtime',
-  ],
-  'openpc.assert_handover_admission_candidate(control.mutation_candidate)': [
     'openpc_control_runtime',
     'openpc_control_platform_runtime',
   ],

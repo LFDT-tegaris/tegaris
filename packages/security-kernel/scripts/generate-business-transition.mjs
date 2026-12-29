@@ -7,9 +7,9 @@ import { registerOperationsConfigurationProfiles } from './operations-configurat
 import { registerEvidenceExportProfile } from './evidence-export-profile.mjs';
 import { registerEvidenceKmsProfiles } from './generate-evidence-kms.mjs';
 import { registerIdentityEnvelopeProfile } from './identity-envelope-profile.mjs';
+import { registerParticipantEnvelopeProfile } from './participant-envelope-profile.mjs';
 import { registerWorkloadRenewalProfiles } from './workload-renewal-profile.mjs';
 import { registerWorkloadRenewalSigningProfile } from './workload-renewal-signing-profile.mjs';
-import { registerHandoverAdmissionProfile } from './handover-admission-profile.mjs';
 import {
   registerConsumerProfile,
   registerConsumerFailure,
@@ -133,9 +133,9 @@ await registerOperationsConfigurationProfiles(registry, root, emit);
 await registerEvidenceExportProfile(registry, root, emit);
 await registerEvidenceKmsProfiles(registry, root, emit);
 await registerIdentityEnvelopeProfile(registry, root, emit);
+await registerParticipantEnvelopeProfile(registry, root, emit);
 await registerWorkloadRenewalProfiles(registry, root, emit);
 await registerWorkloadRenewalSigningProfile(root, emit);
-await registerHandoverAdmissionProfile(registry, root, emit);
 await emit(registryPath, JSON.stringify(registry, null, 2) + '\n');
 
 // Explicit admission list: adding a file alone never enrolls a transition profile.
@@ -178,6 +178,8 @@ const admittedProfileFiles = [
   'module-install-v1.json',
   'module-enable-v1.json',
   'module-disable-v1.json',
+  'module-upgrade-v1.json',
+  'runtime-ceiling-admit-v1.json',
   'signing-rotation-advance-v1.json',
   'signing-rotation-recover-v1.json',
 ];

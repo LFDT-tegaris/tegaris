@@ -159,6 +159,64 @@ export async function readWorkloadProposal(
   return preapproval ? { preapprovalState: 'PRESENT' as const, proposal } : proposal;
 }
 
+/** Approval-list projection, retaining resource, operation and signed-candidate checks. */
+export async function readWorkloadProposalSummary(
+  client: PoolClient,
+  participantId: string,
+  privacyDomainId: string,
+  resourceId: string,
+  candidateDigest: string,
+  approvalRequestId: string,
+) {
+  const result = await client.query<{
+    maker_principal_id: string;
+    state: string;
+    expires_at: Date;
+    candidate_document: unknown;
+    catalog_operation_id: string;
+  }>(
+    `select m.maker_principal_id,m.state,m.expires_at,m.candidate_document,m.catalog_operation_id
+     from control.mutation_candidate m join control.approval_request a
+       on a.participant_id=m.participant_id and a.privacy_domain_id=m.privacy_domain_id and a.subject_id=m.mutation_candidate_id
+     where m.participant_id=$1 and m.privacy_domain_id=$2 and m.candidate_digest=$3 and a.approval_request_id=$4
+       and m.resource_id=$5 and m.catalog_operation_id in ('ID-OP-WORKLOAD-ISSUE','ID-OP-WORKLOAD-ROTATE','ID-OP-WORKLOAD-REVOKE')
+     for share of m`,
+    [
+      participantId,
+      privacyDomainId,
+      Buffer.from(candidateDigest.slice(7), 'hex'),
+      approvalRequestId,
+      resourceId,
+    ],
+  );
+  const row = result.rows[0],
+    parsed = candidate.safeParse(row?.candidate_document);
+  if (
+    result.rowCount !== 1 ||
+    !row ||
+    !parsed.success ||
+    ('replacedCredentialId' in parsed.data
+      ? parsed.data.replacedCredentialId
+      : parsed.data.credentialId) !== resourceId ||
+    (row.catalog_operation_id === 'ID-OP-WORKLOAD-ISSUE'
+      ? !issueCandidate.safeParse(row.candidate_document).success
+      : row.catalog_operation_id === 'ID-OP-WORKLOAD-ROTATE'
+        ? !rotateCandidate.safeParse(row.candidate_document).success
+        : !revokeCandidate.safeParse(row.candidate_document).success) ||
+    canonicalAuthorizationDigest(parsed.data) !== candidateDigest
+  )
+    throw new IdentityKernelError('PC-IDENTITY-1008');
+  return {
+    candidateDigest,
+    approvalRequestId,
+    makerPrincipalId: row.maker_principal_id,
+    resourceId,
+    catalogOperationId: row.catalog_operation_id,
+    state: row.state,
+    expiresAt: row.expires_at.toISOString(),
+  };
+}
+
 /** Public certificate bytes are delivered only after the caller fences exact resource authority. */
 export async function readWorkloadCertificate(
   client: PoolClient,

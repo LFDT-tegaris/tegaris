@@ -44,7 +44,13 @@ BEGIN
    AND w.runtime_target_id=o.runtime_target_id AND w.runtime_configuration_generation_id=o.runtime_configuration_generation_id
    AND w.operation_id=o.operation_id AND w.execution_attempt_id=o.execution_attempt_id AND w.generation_digest=o.generation_digest AND w.state='COMPLETED'
   WHERE o.participant_id=NEW.participant_id AND o.privacy_domain_id=NEW.privacy_domain_id
-   AND o.runtime_target_id::text=p->>'targetRuntimeId' AND o.capsule_digest=p->>'capsuleDigest'
+   AND o.runtime_target_id::text=p->>'targetRuntimeId'
+   AND (o.capsule_digest=p->>'capsuleDigest' OR EXISTS(
+    SELECT 1 FROM control.runtime_data_refresh_observation r
+    WHERE r.participant_id=o.participant_id AND r.privacy_domain_id=o.privacy_domain_id
+     AND r.runtime_target_id=o.runtime_target_id AND r.original_work_id=o.configuration_work_id
+     AND r.capsule_digest=p->>'capsuleDigest'
+     AND 'sha256:'||(r.source_proof->'source'->>'capsule_digest')=o.capsule_digest))
    AND o.operation_id::text=a->>'operationId' AND o.execution_attempt_id::text=a->>'attemptId'
    AND o.configuration_work_id::text=a->>'configurationWorkId' AND o.runtime_configuration_generation_id::text=a->>'generationId'
    AND o.generation_digest=a->>'generationDigest'

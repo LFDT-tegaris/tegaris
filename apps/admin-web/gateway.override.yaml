@@ -1,0 +1,7 @@
+services:
+  envoy:
+    volumes:
+      - type: bind
+        source: ./apps/admin-web/gateway.yaml
+        target: /etc/envoy/envoy.yaml
+        read_only: true

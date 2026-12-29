@@ -1,7 +1,7 @@
 //! Exclusive target-local connection generations. Installation is durable, but
 //! never establishes provider certification or routing authority. A restart
 //! loses prepared connections and requires fresh preparation before dispatch.
-use super::{ConnectionError, ProviderConnection};
+use super::{ConnectionError, PreparedEndpoint, ProviderConnection, websocket::PreparedWebsocket};
 use pc_runtime_types::{Digest, LocalJournal};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
@@ -42,14 +42,19 @@ struct Journal {
 }
 struct State {
     journal: LocalJournal<Journal>,
-    connections: BTreeMap<String, ProviderConnection>,
+    connections: BTreeMap<String, Arc<ProviderConnection>>,
+    websockets: BTreeMap<String, Arc<PreparedWebsocket>>,
 }
 pub struct ConnectionRegistry {
     state: Arc<RwLock<State>>,
     capacity: usize,
 }
+enum LeaseState {
+    Pinned(OwnedRwLockReadGuard<State>),
+    Current(HttpConnectionSnapshot),
+}
 pub struct ConnectionLease {
-    guard: OwnedRwLockReadGuard<State>,
+    state: LeaseState,
     endpoint_id: String,
 }
 fn opaque(value: &str) -> bool {
@@ -59,8 +64,11 @@ fn opaque(value: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._:@/-".contains(&b))
 }
-fn follows(previous: &ConnectionRecord, connection: &ProviderConnection) -> bool {
-    let endpoint = &connection.endpoint;
+fn follows(
+    previous: &ConnectionRecord,
+    endpoint: &PreparedEndpoint,
+    configuration_digest: &Digest,
+) -> bool {
     if endpoint.endpoint_generation != previous.endpoint_generation {
         return endpoint.endpoint_generation > previous.endpoint_generation;
     }
@@ -74,7 +82,7 @@ fn follows(previous: &ConnectionRecord, connection: &ProviderConnection) -> bool
     // Restart recovery cannot reuse it as a fresh readiness observation.
     previous.status != ConnectionStatus::PreparationLost
         && endpoint.resolution_digest == previous.resolution_content_digest
-        && connection.configuration_digest != previous.configuration_digest
+        && configuration_digest != &previous.configuration_digest
 }
 impl ConnectionRegistry {
     pub fn open(
@@ -128,6 +136,7 @@ impl ConnectionRegistry {
             state: Arc::new(RwLock::new(State {
                 journal,
                 connections: BTreeMap::new(),
+                websockets: BTreeMap::new(),
             })),
             capacity,
         })
@@ -141,52 +150,80 @@ impl ConnectionRegistry {
         expected_generation: u64,
         connection: ProviderConnection,
     ) -> Result<ConnectionRecord, ConnectionError> {
-        if !opaque(provider_id) {
-            return Err(ConnectionError::Endpoint);
-        }
         connection.check_time()?;
         let mut state = self.state.write().await;
         connection.check_time()?;
-        let mut next = state
+        let record = commit_install(
+            &mut state,
+            provider_id,
+            expected_generation,
+            &connection.endpoint,
+            &connection.configuration_digest,
+            self.capacity,
+        )?;
+        state.websockets.remove(&record.endpoint_id);
+        state
+            .connections
+            .insert(record.endpoint_id.clone(), Arc::new(connection));
+        Ok(record)
+    }
+
+    /// Prepared WSS uses the same durable endpoint-generation owner. Its
+    /// snapshots release registry guards before network I/O and socket lifetime.
+    pub async fn install_websocket(
+        &self,
+        provider_id: &str,
+        expected_generation: u64,
+        connection: PreparedWebsocket,
+    ) -> Result<ConnectionRecord, ConnectionError> {
+        connection.check_time()?;
+        let mut state = self.state.write().await;
+        connection.check_time()?;
+        let record = commit_install(
+            &mut state,
+            provider_id,
+            expected_generation,
+            &connection.endpoint,
+            &connection.configuration_digest,
+            self.capacity,
+        )?;
+        state.connections.remove(&record.endpoint_id);
+        state
+            .websockets
+            .insert(record.endpoint_id.clone(), Arc::new(connection));
+        Ok(record)
+    }
+
+    pub fn websocket(
+        &self,
+        provider_id: &str,
+        endpoint_id: &str,
+        configuration_digest: &Digest,
+    ) -> Result<WebsocketConnectionSnapshot, ConnectionError> {
+        let state = self.state.try_read().map_err(|_| ConnectionError::Owner)?;
+        let record = state
             .journal
             .state()
             .map_err(|_| ConnectionError::Owner)?
-            .clone();
-        let id = &connection.endpoint.endpoint_id;
-        if !opaque(id) {
-            return Err(ConnectionError::Endpoint);
+            .records
+            .get(endpoint_id)
+            .ok_or(ConnectionError::NotInstalled)?;
+        if record.provider_id != provider_id
+            || &record.configuration_digest != configuration_digest
+            || record.status != ConnectionStatus::Prepared
+        {
+            return Err(ConnectionError::Generation);
         }
-        match next.records.get(id) {
-            Some(previous)
-                if previous.dispatcher_generation == expected_generation
-                    && follows(previous, &connection) => {}
-            None if expected_generation == 0 && next.records.len() < self.capacity => {}
-            None if next.records.len() >= self.capacity => return Err(ConnectionError::Capacity),
-            _ => return Err(ConnectionError::Generation),
-        }
-        next.sequence = next
-            .sequence
-            .checked_add(1)
-            .ok_or(ConnectionError::Capacity)?;
-        let record = ConnectionRecord {
-            provider_id: provider_id.into(),
-            endpoint_id: id.clone(),
-            endpoint_generation: connection.endpoint.endpoint_generation,
-            resolution_generation: connection.endpoint.resolution_generation,
-            endpoint_content_digest: connection.endpoint.descriptor_digest.clone(),
-            resolution_content_digest: connection.endpoint.resolution_digest.clone(),
-            dispatcher_generation: next.sequence,
-            configuration_digest: connection.configuration_digest.clone(),
-            valid_until_ms: connection.endpoint.valid_until_ms,
-            status: ConnectionStatus::Prepared,
-        };
-        next.records.insert(id.clone(), record.clone());
-        state
-            .journal
-            .commit(next)
-            .map_err(|_| ConnectionError::Owner)?;
-        state.connections.insert(id.clone(), connection);
-        Ok(record)
+        let connection = state
+            .websockets
+            .get(endpoint_id)
+            .ok_or(ConnectionError::NotInstalled)?;
+        connection.check_time()?;
+        Ok(WebsocketConnectionSnapshot {
+            state: Arc::clone(&self.state),
+            record: record.clone(),
+            connection: Arc::clone(connection),
+        })
     }
 
     /// Retirement waits for retained request leases. Once it returns, no old
@@ -218,6 +255,7 @@ impl ConnectionRegistry {
             .commit(next)
             .map_err(|_| ConnectionError::Owner)?;
         state.connections.remove(endpoint_id);
+        state.websockets.remove(endpoint_id);
         Ok(())
     }
 
@@ -232,6 +270,39 @@ impl ConnectionRegistry {
             .get(endpoint_id)
             .cloned()
             .ok_or(ConnectionError::NotInstalled)
+    }
+
+    /// Capture for provider I/O without pinning registry mutation for a session.
+    pub fn http_snapshot(
+        &self,
+        provider_id: &str,
+        endpoint_id: &str,
+        configuration_digest: &Digest,
+    ) -> Result<HttpConnectionSnapshot, ConnectionError> {
+        let state = self.state.try_read().map_err(|_| ConnectionError::Owner)?;
+        let record = state
+            .journal
+            .state()
+            .map_err(|_| ConnectionError::Owner)?
+            .records
+            .get(endpoint_id)
+            .ok_or(ConnectionError::NotInstalled)?;
+        let connection = state
+            .connections
+            .get(endpoint_id)
+            .ok_or(ConnectionError::NotInstalled)?;
+        if record.provider_id != provider_id
+            || &record.configuration_digest != configuration_digest
+            || record.status != ConnectionStatus::Prepared
+        {
+            return Err(ConnectionError::Generation);
+        }
+        connection.check_time()?;
+        Ok(HttpConnectionSnapshot {
+            state: Arc::clone(&self.state),
+            record: record.clone(),
+            connection: Arc::clone(connection),
+        })
     }
 
     /// Hold this lease through response validation, evidence commit and release.
@@ -269,7 +340,7 @@ impl ConnectionRegistry {
             .ok_or(ConnectionError::NotInstalled)?
             .check_time()?;
         Ok(ConnectionLease {
-            guard,
+            state: LeaseState::Pinned(guard),
             endpoint_id: endpoint_id.into(),
         })
     }
@@ -294,25 +365,187 @@ impl ConnectionLease {
     }
     pub fn record(&self) -> Result<&ConnectionRecord, ConnectionError> {
         self.connection()?;
-        self.guard
+        match &self.state {
+            LeaseState::Pinned(guard) => guard
+                .journal
+                .state()
+                .map_err(|_| ConnectionError::Owner)?
+                .records
+                .get(&self.endpoint_id)
+                .ok_or(ConnectionError::NotInstalled),
+            LeaseState::Current(snapshot) => snapshot.record(),
+        }
+    }
+    pub fn connection(&self) -> Result<&ProviderConnection, ConnectionError> {
+        match &self.state {
+            LeaseState::Pinned(guard) => {
+                guard.journal.state().map_err(|_| ConnectionError::Owner)?;
+                let connection = guard
+                    .connections
+                    .get(&self.endpoint_id)
+                    .ok_or(ConnectionError::NotInstalled)?;
+                connection.check_time()?;
+                Ok(connection)
+            }
+            LeaseState::Current(snapshot) => snapshot.connection(),
+        }
+    }
+}
+
+fn commit_install(
+    state: &mut State,
+    provider_id: &str,
+    expected_generation: u64,
+    endpoint: &PreparedEndpoint,
+    configuration_digest: &Digest,
+    capacity: usize,
+) -> Result<ConnectionRecord, ConnectionError> {
+    if !opaque(provider_id) {
+        return Err(ConnectionError::Endpoint);
+    }
+    let mut next = state
+        .journal
+        .state()
+        .map_err(|_| ConnectionError::Owner)?
+        .clone();
+    let id = &endpoint.endpoint_id;
+    if !opaque(id) {
+        return Err(ConnectionError::Endpoint);
+    }
+    match next.records.get(id) {
+        Some(previous)
+            if previous.dispatcher_generation == expected_generation
+                && follows(previous, endpoint, configuration_digest) => {}
+        None if expected_generation == 0 && next.records.len() < capacity => {}
+        None if next.records.len() >= capacity => return Err(ConnectionError::Capacity),
+        _ => return Err(ConnectionError::Generation),
+    }
+    next.sequence = next
+        .sequence
+        .checked_add(1)
+        .ok_or(ConnectionError::Capacity)?;
+    let record = ConnectionRecord {
+        provider_id: provider_id.into(),
+        endpoint_id: id.clone(),
+        endpoint_generation: endpoint.endpoint_generation,
+        resolution_generation: endpoint.resolution_generation,
+        endpoint_content_digest: endpoint.descriptor_digest.clone(),
+        resolution_content_digest: endpoint.resolution_digest.clone(),
+        dispatcher_generation: next.sequence,
+        configuration_digest: configuration_digest.clone(),
+        valid_until_ms: endpoint.valid_until_ms,
+        status: ConnectionStatus::Prepared,
+    };
+    next.records.insert(id.clone(), record.clone());
+    state
+        .journal
+        .commit(next)
+        .map_err(|_| ConnectionError::Owner)?;
+    Ok(record)
+}
+
+/// Non-locking connection capture. Recheck before contact and record release;
+/// it cannot hold a registry read guard and block source retirement indefinitely.
+#[derive(Clone)]
+pub struct WebsocketConnectionSnapshot {
+    state: Arc<RwLock<State>>,
+    record: ConnectionRecord,
+    connection: Arc<PreparedWebsocket>,
+}
+impl WebsocketConnectionSnapshot {
+    pub fn record(&self) -> &ConnectionRecord {
+        &self.record
+    }
+    pub fn prepared(&self) -> &Arc<PreparedWebsocket> {
+        &self.connection
+    }
+    pub fn require_current(&self) -> Result<(), ConnectionError> {
+        self.connection.check_time()?;
+        let state = self.state.try_read().map_err(|_| ConnectionError::Owner)?;
+        if state
             .journal
             .state()
             .map_err(|_| ConnectionError::Owner)?
             .records
-            .get(&self.endpoint_id)
-            .ok_or(ConnectionError::NotInstalled)
+            .get(&self.record.endpoint_id)
+            != Some(&self.record)
+            || !state
+                .websockets
+                .get(&self.record.endpoint_id)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.connection))
+        {
+            return Err(ConnectionError::Generation);
+        }
+        Ok(())
     }
-    pub fn connection(&self) -> Result<&ProviderConnection, ConnectionError> {
-        self.guard
+    pub fn binding_digest(&self, routing_snapshot: &Digest) -> Result<Digest, ConnectionError> {
+        self.require_current()?;
+        pc_runtime_types::canonical_bytes(&(
+            "openpc:pinned-wss-dispatcher-binding:v1",
+            routing_snapshot,
+            &self.record,
+        ))
+        .map(Digest::of)
+        .map_err(|_| ConnectionError::Owner)
+    }
+}
+
+/// Immutable HTTP transport capture. Revalidate around I/O; acquire a short
+/// ordinary lease only where existing request evidence/release needs its guard.
+#[derive(Clone)]
+pub struct HttpConnectionSnapshot {
+    state: Arc<RwLock<State>>,
+    record: ConnectionRecord,
+    connection: Arc<ProviderConnection>,
+}
+impl HttpConnectionSnapshot {
+    fn validate(&self, state: &State) -> Result<(), ConnectionError> {
+        self.connection.check_time()?;
+        if state
             .journal
             .state()
+            .map_err(|_| ConnectionError::Owner)?
+            .records
+            .get(&self.record.endpoint_id)
+            != Some(&self.record)
+            || !state
+                .connections
+                .get(&self.record.endpoint_id)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.connection))
+        {
+            return Err(ConnectionError::Generation);
+        }
+        Ok(())
+    }
+    pub fn require_current(&self) -> Result<(), ConnectionError> {
+        let state = self.state.try_read().map_err(|_| ConnectionError::Owner)?;
+        self.validate(&state)
+    }
+    pub fn record(&self) -> Result<&ConnectionRecord, ConnectionError> {
+        self.require_current()?;
+        Ok(&self.record)
+    }
+    pub fn connection(&self) -> Result<&ProviderConnection, ConnectionError> {
+        self.require_current()?;
+        Ok(&self.connection)
+    }
+    /// Current-source capture for event HTTP dispatch. No registry guard is
+    /// retained during provider I/O; existing final owner checks revalidate it.
+    pub fn capture_lease(&self) -> Result<Arc<ConnectionLease>, ConnectionError> {
+        self.require_current()?;
+        Ok(Arc::new(ConnectionLease {
+            state: LeaseState::Current(self.clone()),
+            endpoint_id: self.record.endpoint_id.clone(),
+        }))
+    }
+    pub fn acquire_lease(&self) -> Result<Arc<ConnectionLease>, ConnectionError> {
+        let guard = Arc::clone(&self.state)
+            .try_read_owned()
             .map_err(|_| ConnectionError::Owner)?;
-        let connection = self
-            .guard
-            .connections
-            .get(&self.endpoint_id)
-            .ok_or(ConnectionError::NotInstalled)?;
-        connection.check_time()?;
-        Ok(connection)
+        self.validate(&guard)?;
+        Ok(Arc::new(ConnectionLease {
+            state: LeaseState::Pinned(guard),
+            endpoint_id: self.record.endpoint_id.clone(),
+        }))
     }
 }

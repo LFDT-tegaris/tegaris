@@ -1,3 +1,4 @@
+import { participantEnvelopeContext, participantEnvelopeSigningProfileDigest } from '../../../../packages/security-kernel/src/identity-envelope/participant-generated.ts';
 import { platformScopeRowsSql } from './current-platform-envelope.ts';
 import {
   identityEnvelopeContext,
@@ -15,6 +16,8 @@ DECLARE p control.identity_envelope_proposal%ROWTYPE; c control.mutation_candida
  i control.idempotency_record%ROWTYPE; k control.business_signing_key%ROWTYPE;
  payload jsonb; proposal jsonb; maker jsonb; checker jsonb; expected jsonb;
  submission_digest bytea; outer_cose jsonb; header jsonb; source_envelope uuid; now_ns numeric;
+ selected_profile_digest text; definition_digest text; purpose_code integer; schema_id integer; profile_id text; purpose_name text;
+ original_mode text; signing_privacy uuid; signing_current boolean; target_current boolean;
 BEGIN
  IF TG_OP='DELETE' THEN RAISE EXCEPTION 'PC-AUTH-0005-ENVELOPE-ACTIVATION-HISTORY'; END IF;
  IF NEW.participant_id IS DISTINCT FROM openpc.current_participant_id()
@@ -40,9 +43,18 @@ BEGIN
  SELECT * INTO STRICT p FROM control.identity_envelope_proposal WHERE participant_id=NEW.participant_id
   AND privacy_domain_id=NEW.privacy_domain_id AND envelope_id=NEW.envelope_id;
  proposal:=openpc.business_cbor(p.proposal_cbor);
- IF p.state<>'APPROVED' OR p.row_version<>3 OR p.target_participant_id<>NEW.participant_id
-  OR p.proposal_digest<>NEW.proposal_digest OR proposal->>'7'<>'1'
-  OR payload->'0' IS DISTINCT FROM openpc.business_bytes(decode('${identityEnvelopeContext.definitionDigest.slice(7)}','hex'))
+ IF proposal->>'7'='4' THEN
+  selected_profile_digest:='${participantEnvelopeSigningProfileDigest.slice(7)}'; definition_digest:='${participantEnvelopeContext.definitionDigest.slice(7)}';
+  purpose_code:=377; schema_id:=24040; profile_id:='pc.identity.participant-authority-envelope.v1'; purpose_name:='pc.cose.participant-authority-envelope.v1';
+  IF p.participant_id<>p.target_participant_id OR proposal#>>'{10,1}' IS DISTINCT FROM '2' OR proposal#>'{10,6}' IS DISTINCT FROM '{}'::jsonb THEN
+   RAISE EXCEPTION 'PC-AUTH-0005-ENVELOPE-ACTIVATION-PROPOSAL'; END IF;
+ ELSE
+  selected_profile_digest:='${identityEnvelopeSigningProfileDigest.slice(7)}'; definition_digest:='${identityEnvelopeContext.definitionDigest.slice(7)}';
+  purpose_code:=371; schema_id:=24034; profile_id:='pc.identity.authority-envelope.v1'; purpose_name:='pc.cose.identity-authority-envelope.v1';
+ END IF;
+ IF p.state<>'APPROVED' OR p.row_version<>3 OR proposal->'3' IS DISTINCT FROM openpc.business_uuid(p.target_participant_id)
+  OR p.proposal_digest<>NEW.proposal_digest OR proposal->>'7' NOT IN ('1','4')
+  OR payload->'0' IS DISTINCT FROM openpc.business_bytes(decode(definition_digest,'hex'))
   OR payload->'1' IS DISTINCT FROM openpc.business_bytes(p.proposal_cbor)
   OR payload->'2' IS DISTINCT FROM openpc.business_bytes(p.proposal_digest)
   OR payload->>'6' IS DISTINCT FROM NEW.reserved_at_ns::text
@@ -93,7 +105,7 @@ BEGIN
   AND challenge.resource_digest=NEW.candidate_digest AND challenge.action_intent_id=c.action_intent_id
   AND challenge.session_id=c.maker_session_id AND challenge.used_operation_id=NEW.operation_id
   AND challenge.used_at IS NOT NULL AND challenge.used_at>=challenge.consumed_at
-  AND challenge.used_at<challenge.expires_at AND challenge.used_at<challenge.consumed_at+interval '5 minutes';
+  AND challenge.used_at<challenge.expires_at AND challenge.used_at<challenge.consumed_at+make_interval(secs=>challenge.verified_proof_max_age_ms::double precision/1000);
  checker:=jsonb_build_object('authority',NEW.checker_authority->'binding','stepUpChallengeId',d.mfa_challenge_id::text,
   'stepUpEvidenceDigest','sha256:'||encode(sha256(d.evidence_cbor),'hex'),'signerCredentialId',d.signer_credential_id::text,
   'signerCredentialEpoch',d.signer_credential_epoch::text);
@@ -141,12 +153,65 @@ BEGIN
  THEN RAISE EXCEPTION 'PC-AUTH-0005-ENVELOPE-ACTIVATION-INTENT'; END IF;
  -- Observation resolves the immutable original key, even after selection or
  -- lifecycle changes. Current selection is a separate pre-dispatch fence.
+ original_mode:=current_setting('openpc.context_mode');
+ signing_privacy:=NEW.privacy_domain_id;
+ IF p.target_participant_id<>NEW.participant_id THEN
+  IF proposal#>'{8,2,2}'='[]'::jsonb AND proposal#>'{9,2,2}'='[]'::jsonb THEN
+   IF jsonb_array_length(proposal#>'{8,1,2}')<>1
+    OR proposal#>'{8,1,2}' IS DISTINCT FROM proposal#>'{9,1,2}'
+    OR EXISTS(SELECT 1 FROM jsonb_each(proposal#>'{8,2}') d WHERE d.value<>'[]'::jsonb)
+    OR EXISTS(SELECT 1 FROM jsonb_each(proposal#>'{9,2}') d WHERE d.value<>'[]'::jsonb)
+    OR jsonb_array_length(proposal#>'{8,1,3}')=0 OR jsonb_array_length(proposal#>'{9,1,3}')=0
+   THEN RAISE EXCEPTION 'PC-AUTH-0005-ENVELOPE-ACTIVATION-SERVICE-TARGET'; END IF;
+   signing_privacy:=(proposal#>>'{8,1,2,0,bytes}')::uuid;
+   IF NOT openpc.fact_producer_ceiling_facet_valid(proposal#>'{8,1}',p.target_participant_id,signing_privacy)
+    OR NOT openpc.fact_producer_ceiling_facet_valid(proposal#>'{9,1}',p.target_participant_id,signing_privacy)
+   THEN RAISE EXCEPTION 'PC-AUTH-0005-ENVELOPE-ACTIVATION-SERVICE-SCOPE'; END IF;
+  ELSE
+   IF jsonb_array_length(proposal#>'{8,2,2}')<>1
+    OR proposal#>'{8,2,2}' IS DISTINCT FROM proposal#>'{9,2,2}'
+   THEN RAISE EXCEPTION 'PC-AUTH-0005-ENVELOPE-ACTIVATION-TARGET'; END IF;
+   signing_privacy:=(proposal#>>'{8,2,2,0,bytes}')::uuid;
+  END IF;
+  IF NEW.state IN ('PREPARED','DISPATCHED','COMMITTED')
+   AND NOT openpc.runtime_proposal_ceiling_current(proposal,p.target_participant_id)
+  THEN RAISE EXCEPTION 'PC-AUTH-0005-ENVELOPE-ACTIVATION-TARGET'; END IF;
+ END IF;
+ PERFORM openpc.set_request_context('PARTICIPANT',p.target_participant_id,signing_privacy,NEW.operation_id,
+  'ACT-PARTICIPANT_ACTIVATE_CONTEXT-V1',true);
+ SELECT EXISTS(SELECT 1 FROM control.participant target JOIN control.privacy_domain privacy USING(participant_id)
+  WHERE target.participant_id=p.target_participant_id AND target.state='ACTIVE'
+   AND target.authority_epoch=(proposal->>'4')::numeric AND target.authority_epoch=(proposal->>'5')::numeric
+   AND privacy.privacy_domain_id=signing_privacy AND privacy.state='ACTIVE') INTO target_current;
  SELECT key.* INTO STRICT k FROM control.business_signing_key key
-  WHERE key.participant_id=NEW.participant_id AND key.privacy_domain_id=NEW.privacy_domain_id
+  WHERE key.participant_id=p.target_participant_id AND key.privacy_domain_id=signing_privacy
    AND key.environment_id=NEW.request->>'environmentId' AND key.signer_id=NEW.request->>'expectedFingerprint'
-   AND key.signing_purpose_code=371;
+   AND key.signing_purpose_code=purpose_code;
+ now_ns:=floor(extract(epoch FROM clock_timestamp())*1000000)*1000;
+ signing_current:=NOT (k.valid_from_ns>now_ns OR k.valid_until_ns<=now_ns
+   OR NOT EXISTS(SELECT 1 FROM control.identity_envelope_signing_selection selection
+     JOIN control.identity_envelope_signing_grant grant_row ON grant_row.participant_id=selection.participant_id
+      AND grant_row.privacy_domain_id=selection.privacy_domain_id AND grant_row.signer_id=selection.signer_id
+      AND grant_row.profile_digest=selection.profile_digest AND grant_row.signing_purpose_code=purpose_code
+     WHERE selection.participant_id=k.participant_id AND selection.privacy_domain_id=k.privacy_domain_id
+      AND selection.environment_id=k.environment_id AND selection.signer_id=k.signer_id AND selection.admission_version>0
+      AND selection.profile_digest=decode(selected_profile_digest,'hex'))
+   OR NOT EXISTS(SELECT 1 FROM control.business_signing_key_state lifecycle
+     JOIN control.credential credential ON credential.participant_id=lifecycle.participant_id
+      AND credential.credential_id=k.workload_credential_id AND credential.kind='WORKLOAD_MTLS'
+      AND credential.credential_epoch=k.workload_credential_epoch AND credential.state='ACTIVE'
+      AND credential.valid_from<=clock_timestamp() AND (credential.valid_until IS NULL OR credential.valid_until>clock_timestamp())
+     JOIN control.principal principal ON principal.participant_id=credential.participant_id
+      AND principal.principal_id=credential.principal_id AND principal.kind='WORKLOAD' AND principal.state='ACTIVE'
+      AND principal.authority_epoch=k.envelope_workload_principal_epoch
+     JOIN control.participant participant ON participant.participant_id=principal.participant_id
+      AND participant.state='ACTIVE' AND participant.authority_epoch=k.envelope_workload_participant_epoch
+     WHERE lifecycle.participant_id=k.participant_id AND lifecycle.privacy_domain_id=k.privacy_domain_id
+      AND lifecycle.signer_id=k.signer_id AND lifecycle.state='ACTIVE'));
+ PERFORM openpc.set_request_context(original_mode,NEW.participant_id,NEW.privacy_domain_id,NEW.operation_id,
+  'ACT-PARTICIPANT_ACTIVATE_CONTEXT-V1',true);
  expected:=jsonb_build_object('1',k.environment_id,'2',openpc.business_uuid(k.participant_id),'3',openpc.business_uuid(k.privacy_domain_id),
-  '4','pc.identity.authority-envelope.v1','5',1,'6',openpc.business_bytes(decode('${identityEnvelopeSigningProfileDigest.slice(7)}','hex')),
+  '4',profile_id,'5',1,'6',openpc.business_bytes(decode(selected_profile_digest,'hex')),
   '7',openpc.business_bytes(decode(substr(k.signer_id,8),'hex')),'8',k.secret_version,
   '9',openpc.business_uuid(k.workload_credential_id),'10',k.workload_credential_epoch,'11',openpc.business_bytes(k.trust_digest));
  IF payload->'5' IS DISTINCT FROM expected OR payload IS DISTINCT FROM jsonb_build_object('0',payload->'0','1',payload->'1',
@@ -155,25 +220,24 @@ BEGIN
  expected:=jsonb_build_object('participantId',k.participant_id::text,'privacyDomainId',k.privacy_domain_id::text,
   'environmentId',k.environment_id,'workloadCredentialId',k.workload_credential_id::text,
   'workloadCredentialEpoch',k.workload_credential_epoch::text,'secretClass','SECRET-SIGNING-KEY','reference',k.secret_reference,
-  'version',k.secret_version,'purpose','pc.cose.identity-authority-envelope.v1','purposeCode',371,'schemaId',24034,
-  'schemaVersion',1,'schemaDefinitionDigest','${identityEnvelopeContext.definitionDigest}',
-  'profileId','pc.identity.authority-envelope.v1','profileVersion',1,'profileDigest','${identityEnvelopeSigningProfileDigest}',
+  'version',k.secret_version,'purpose',purpose_name,'purposeCode',purpose_code,'schemaId',schema_id,
+  'schemaVersion',1,'schemaDefinitionDigest','sha256:'||definition_digest,
+  'profileId',profile_id,'profileVersion',1,'profileDigest','sha256:'||selected_profile_digest,
   'trustContextDigest','sha256:'||encode(k.trust_digest,'hex'),'method','SIGN_AUTHORITY_ENVELOPE',
   'callerWorkloadCredentialId',NEW.request->'callerWorkloadCredentialId','attemptId',NEW.attempt_id::text,
   'operationId',NEW.operation_id::text,'expectedFingerprint',k.signer_id,'payloadHex',encode(NEW.payload_cbor,'hex'));
  IF NEW.request IS DISTINCT FROM expected OR NEW.request_digest<>sha256(convert_to('pc.identity.authority-envelope-provider-request.v1','UTF8')
   ||decode('00','hex')||convert_to(openpc.signing_canonical_json(expected),'UTF8'))
  THEN RAISE EXCEPTION 'PC-AUTH-0005-ENVELOPE-ACTIVATION-REQUEST'; END IF;
- IF NEW.state IN ('PREPARED','DISPATCHED') THEN
+ IF NEW.state IN ('PREPARED','DISPATCHED','COMMITTED') THEN
   now_ns:=floor(extract(epoch FROM clock_timestamp())*1000000)*1000;
   IF (NEW.state='PREPARED' AND i.expires_at<=clock_timestamp())
    OR NOT openpc.identity_envelope_activation_intent_current(NEW.participant_id,NEW.privacy_domain_id,
     NEW.candidate_id,NEW.approval_request_id)
    OR (proposal#>>'{8,3}')::numeric>now_ns OR (proposal#>>'{8,4}')::numeric<=now_ns
    OR (proposal#>>'{9,3}')::numeric>now_ns OR (proposal#>>'{9,4}')::numeric<=now_ns
-   OR NOT EXISTS(SELECT 1 FROM control.participant target WHERE target.participant_id=NEW.participant_id
-     AND target.state='ACTIVE' AND target.authority_epoch=(proposal->>'4')::numeric
-     AND target.authority_epoch=(proposal->>'5')::numeric)
+   OR NOT coalesce(target_current,false)
+   OR NOT openpc.runtime_proposal_ceiling_current(proposal,p.target_participant_id)
    OR NOT openpc.identity_envelope_activation_authority_current(NEW.participant_id,NEW.privacy_domain_id,
     NEW.maker_authority,c.action_intent_id,NEW.envelope_id,NEW.state='PREPARED')
    OR NOT openpc.identity_envelope_activation_authority_current(NEW.participant_id,NEW.privacy_domain_id,
@@ -194,6 +258,15 @@ BEGIN
    (p.submission_checker_authority#>>'{binding,authorityEnvelopeId}')::uuid,
    (NEW.maker_authority#>>'{binding,authorityEnvelopeId}')::uuid,
    (NEW.checker_authority#>>'{binding,authorityEnvelopeId}')::uuid] LOOP
+   IF proposal->>'7'='4' THEN
+    IF NOT EXISTS(SELECT 1 FROM control.authority_envelope source JOIN control.platform_context platform
+      ON platform.platform_context_id=source.platform_context_id AND platform.authority_epoch=source.platform_authority_epoch AND platform.state='ACTIVE'
+      WHERE source.participant_id=NEW.participant_id AND source.authority_envelope_id=source_envelope AND source.state='ACTIVE'
+       AND openpc.business_uuid(platform.platform_context_id)=proposal#>'{10,3}' AND to_jsonb(platform.authority_epoch)=proposal#>'{10,4}')
+      OR NOT openpc.runtime_proposal_ceiling_current(proposal,p.target_participant_id) THEN
+     RAISE EXCEPTION 'PC-AUTH-0005-ENVELOPE-ACTIVATION-ROOT'; END IF;
+    CONTINUE;
+   END IF;
    IF NOT EXISTS(SELECT 1 FROM control.authority_envelope source
      JOIN control.platform_context platform ON platform.platform_context_id=source.platform_context_id
       AND platform.authority_epoch=source.platform_authority_epoch AND platform.state='ACTIVE'
@@ -203,7 +276,9 @@ BEGIN
       AND source.state='ACTIVE' AND platform.owner_participant_id=NEW.participant_id
       AND openpc.business_uuid(platform.platform_context_id)=proposal#>'{10,3}'
       AND ((to_jsonb(platform.authority_epoch)=proposal#>'{10,4}'
-         AND openpc.business_bytes(root.admission_digest)=proposal#>'{10,5}')
+         AND (openpc.business_bytes(root.admission_digest)=proposal#>'{10,5}'
+          OR (jsonb_array_length(proposal#>'{8,2,7}')>0
+           AND openpc.runtime_proposal_ceiling_current(proposal,p.target_participant_id))))
         OR EXISTS(SELECT 1 FROM control.platform_scope_replacement pending
           JOIN control.mutation_candidate create_intent ON create_intent.participant_id=pending.participant_id
             AND create_intent.mutation_candidate_id=p.create_candidate_id AND create_intent.state='CONSUMED'
@@ -222,27 +297,7 @@ BEGIN
 
    THEN RAISE EXCEPTION 'PC-AUTH-0005-ENVELOPE-ACTIVATION-ROOT'; END IF;
   END LOOP;
-  IF k.valid_from_ns>now_ns OR k.valid_until_ns<=now_ns
-   OR NOT EXISTS(SELECT 1 FROM control.identity_envelope_signing_selection selection
-     JOIN control.identity_envelope_signing_grant grant_row ON grant_row.participant_id=selection.participant_id
-      AND grant_row.privacy_domain_id=selection.privacy_domain_id AND grant_row.signer_id=selection.signer_id
-      AND grant_row.profile_digest=selection.profile_digest AND grant_row.signing_purpose_code=371
-     WHERE selection.participant_id=k.participant_id AND selection.privacy_domain_id=k.privacy_domain_id
-      AND selection.environment_id=k.environment_id AND selection.signer_id=k.signer_id AND selection.admission_version>0
-      AND selection.profile_digest=decode('${identityEnvelopeSigningProfileDigest.slice(7)}','hex'))
-   OR NOT EXISTS(SELECT 1 FROM control.business_signing_key_state lifecycle
-     JOIN control.credential credential ON credential.participant_id=lifecycle.participant_id
-      AND credential.credential_id=k.workload_credential_id AND credential.kind='WORKLOAD_MTLS'
-      AND credential.credential_epoch=k.workload_credential_epoch AND credential.state='ACTIVE'
-      AND credential.valid_from<=clock_timestamp() AND (credential.valid_until IS NULL OR credential.valid_until>clock_timestamp())
-     JOIN control.principal principal ON principal.participant_id=credential.participant_id
-      AND principal.principal_id=credential.principal_id AND principal.kind='WORKLOAD' AND principal.state='ACTIVE'
-      AND principal.authority_epoch=k.envelope_workload_principal_epoch
-     JOIN control.participant participant ON participant.participant_id=principal.participant_id
-      AND participant.state='ACTIVE' AND participant.authority_epoch=k.envelope_workload_participant_epoch
-     WHERE lifecycle.participant_id=k.participant_id AND lifecycle.privacy_domain_id=k.privacy_domain_id
-      AND lifecycle.signer_id=k.signer_id AND lifecycle.state='ACTIVE')
-  THEN RAISE EXCEPTION 'PC-AUTH-0005-ENVELOPE-ACTIVATION-CURRENT-KEY'; END IF;
+  IF NOT coalesce(signing_current,false)  THEN RAISE EXCEPTION 'PC-AUTH-0005-ENVELOPE-ACTIVATION-CURRENT-KEY'; END IF;
  END IF;
  IF NEW.state='DISPATCHED' AND (NEW.dispatched_at<NEW.created_at OR NEW.dispatched_at>clock_timestamp())
  THEN RAISE EXCEPTION 'PC-AUTH-0005-ENVELOPE-ACTIVATION-DISPATCH'; END IF;
@@ -275,17 +330,21 @@ BEGIN
   THEN RAISE EXCEPTION 'PC-AUTH-0005-ENVELOPE-ACTIVATION-COSE'; END IF;
   header:=openpc.business_cbor(decode(outer_cose->0->>'bytes','hex'));
   IF header IS DISTINCT FROM jsonb_build_object('1',-7,'2',jsonb_build_array(100,101,102,103),
-   '3','application/pc+cbor','4',openpc.business_bytes(convert_to(k.signer_id,'UTF8')),'100',24034,'101',1,'102',371,'103',2)
+   '3','application/pc+cbor','4',openpc.business_bytes(convert_to(k.signer_id,'UTF8')),'100',schema_id,'101',1,'102',purpose_code,'103',2)
   THEN RAISE EXCEPTION 'PC-AUTH-0005-ENVELOPE-ACTIVATION-COSE-CONTEXT'; END IF;
  END IF;
- IF NEW.state='COMMITTED' AND NOT EXISTS(
-  SELECT 1 FROM control.authority_envelope envelope
-   WHERE envelope.participant_id=NEW.participant_id
-    AND envelope.authority_envelope_id=NEW.envelope_id
-    AND envelope.state='ACTIVE' AND envelope.row_version=4
-    AND envelope.last_mutation_operation_id=NEW.operation_id
-    AND envelope.cose_sign1=NEW.cose_sign1)
- THEN RAISE EXCEPTION 'PC-AUTH-0005-ENVELOPE-SEALED-ACTIVATION-REQUIRED'; END IF;
+ IF NEW.state='COMMITTED' THEN
+  PERFORM openpc.set_request_context('PARTICIPANT',p.target_participant_id,signing_privacy,NEW.operation_id,
+   'ACT-PARTICIPANT_ACTIVATE_CONTEXT-V1',true);
+  IF NOT EXISTS(SELECT 1 FROM control.authority_envelope envelope
+   WHERE envelope.participant_id=p.target_participant_id AND envelope.authority_envelope_id=NEW.envelope_id
+    AND envelope.issuer_participant_id=NEW.participant_id AND envelope.issuer_privacy_domain_id=NEW.privacy_domain_id
+    AND envelope.semantic_digest=p.proposal_digest AND envelope.state='ACTIVE' AND envelope.row_version=4
+    AND envelope.last_mutation_operation_id=NEW.operation_id AND envelope.cose_sign1=NEW.cose_sign1)
+  THEN RAISE EXCEPTION 'PC-AUTH-0005-ENVELOPE-SEALED-ACTIVATION-REQUIRED'; END IF;
+  PERFORM openpc.set_request_context(original_mode,NEW.participant_id,NEW.privacy_domain_id,NEW.operation_id,
+   'ACT-PARTICIPANT_ACTIVATE_CONTEXT-V1',true);
+ END IF;
  RETURN NEW;
 END $$;
 DROP TRIGGER IF EXISTS identity_envelope_activation_guard ON control.identity_envelope_activation;

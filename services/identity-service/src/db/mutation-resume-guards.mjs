@@ -1,8 +1,14 @@
+import { foundationReviewRenewalGuardsSql } from './foundation-review-renewal-guards.mjs';
+import {
+  setupSessionChangeSql,
+  setupRenewalOperationSql,
+} from '../../../module-registry/src/db/setup-approval-renewal.ts';
 // Supported owners commit effects atomically in the control store. Each exact
 // operation has an explicit effect check; absence of a receipt is never sufficient.
 // Projection deletion is an atomic local effect. Native retirement can resume
 // only BEFORE its atomic Control admission: no dispatch authority may exist.
 export const mutationResumeGuardsSql = `
+${foundationReviewRenewalGuardsSql}
 CREATE OR REPLACE FUNCTION openpc.assert_mutation_resume_no_effect(candidate_id uuid)
 RETURNS void LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $$
 DECLARE c control.mutation_candidate%ROWTYPE; selected jsonb; retirement_selection jsonb; source record; projection jsonb; resource_registration boolean;
@@ -52,6 +58,42 @@ BEGIN
    OR EXISTS(SELECT 1 FROM control.outbox_event e WHERE e.participant_id=c.participant_id
     AND e.privacy_domain_id=c.privacy_domain_id AND e.aggregate_type='platform-scope-replacement' AND e.aggregate_id=c.resource_id
     AND c.catalog_operation_id='ID-OP-PLATFORM-SCOPE-COMMIT' AND e.aggregate_sequence>1)
+  THEN RAISE EXCEPTION 'PC-POLICY-2004'; END IF;
+  RETURN;
+ END IF;
+ IF c.catalog_operation_id='CFG-OP-UPDATE-PROVIDER-PROFILE' THEN
+  IF c.action_intent_id<>'ACT-PROVIDER_PROFILES_UPDATE_RESOURCE-V1'
+   OR c.resource_type<>'provider-profiles' OR c.operation_class<>'UPDATE'
+   OR c.state NOT IN ('PROPOSED','APPROVAL_REQUESTED','APPROVED')
+   OR c.consumed_operation_id IS NOT NULL OR c.expected_revision<1
+   OR c.candidate_document->>'expectedRevision' IS DISTINCT FROM c.expected_revision::text
+   OR coalesce(c.candidate_document->>'replacementDigest','') !~ '^sha256:[0-9a-f]{64}$'
+   OR current_setting('transaction_isolation')<>'serializable'
+  THEN RAISE EXCEPTION 'PC-POLICY-2004'; END IF;
+  IF NOT pg_try_advisory_xact_lock(hashtextextended(openpc.signing_canonical_json(jsonb_build_array(
+    'mutation-intent',c.participant_id::text,c.privacy_domain_id::text,c.maker_principal_id::text,
+    c.action_intent_id,c.catalog_operation_id,c.idempotency_key)),0))
+  THEN RAISE EXCEPTION USING ERRCODE='40001',MESSAGE='PC-DATA-6007'; END IF;
+  BEGIN
+   SELECT p.* INTO source FROM control.provider_profile p
+    WHERE p.participant_id=c.participant_id AND p.privacy_domain_id=c.privacy_domain_id
+     AND p.provider_profile_id=c.resource_id FOR UPDATE NOWAIT;
+  EXCEPTION WHEN lock_not_available THEN
+   RAISE EXCEPTION USING ERRCODE='40001',MESSAGE='PC-DATA-6007';
+  END;
+  IF source.provider_profile_id IS NULL OR source.revision<>c.expected_revision OR source.state='RETIRED'
+   OR EXISTS(SELECT 1 FROM control.idempotency_record r WHERE r.participant_id=c.participant_id
+    AND r.privacy_domain_id=c.privacy_domain_id AND r.principal_id=c.maker_principal_id
+    AND r.action_intent_id=c.action_intent_id AND r.catalog_operation_id=c.catalog_operation_id
+    AND r.idempotency_key=c.idempotency_key)
+   OR EXISTS(SELECT 1 FROM control.mutation_evidence e WHERE e.participant_id=c.participant_id
+    AND e.privacy_domain_id=c.privacy_domain_id AND e.aggregate_id=c.resource_id
+    AND (e.aggregate_version>c.expected_revision OR e.candidate_digest=c.candidate_digest))
+   OR EXISTS(SELECT 1 FROM control.audit_occurrence a WHERE a.participant_id=c.participant_id
+    AND a.privacy_domain_id=c.privacy_domain_id AND a.aggregate_id=c.resource_id
+    AND (a.after_revision>c.expected_revision OR a.candidate_digest=c.candidate_digest))
+   OR EXISTS(SELECT 1 FROM control.outbox_event e WHERE e.participant_id=c.participant_id
+    AND e.privacy_domain_id=c.privacy_domain_id AND e.aggregate_id=c.resource_id AND e.created_at>=c.created_at)
   THEN RAISE EXCEPTION 'PC-POLICY-2004'; END IF;
   RETURN;
  END IF;
@@ -279,7 +321,6 @@ BEGIN
   RETURN;
  END IF;
  resource_registration:=(c.catalog_operation_id,c.action_intent_id,c.resource_type,c.operation_class) IN (
-  ('CFG-OP-CREATE-RUNTIME-TARGET-PROFILE','ACT-RUNTIME_TARGET_PROFILES_CREATE_RESOURCE-V1','runtime-target-profile-binding','CREATE'),
   ('CFG-OP-CREATE-PROVIDER-PROFILE','ACT-PROVIDER_PROFILES_CREATE_RESOURCE-V1','provider-profiles','CREATE'),
   ('CFG-OP-CREATE-ABI-ARTIFACT','ACT-ABI_ARTIFACTS_CREATE_RESOURCE-V1','abi-artifact','CREATE'),
   ('CFG-OP-CREATE-LOGICAL-CONTRACT','ACT-LOGICAL_CONTRACT_ASSETS_CREATE_RESOURCE-V1','logical-contract-asset','CREATE'),
@@ -313,38 +354,10 @@ BEGIN
  IF resource_registration THEN
   IF current_setting('transaction_isolation')<>'serializable'
   THEN RAISE EXCEPTION 'PC-POLICY-2004'; END IF;
-  IF c.catalog_operation_id='CFG-OP-CREATE-RUNTIME-TARGET-PROFILE' THEN
-   -- Match the binding owner's lock order. The target cannot change between
-   -- checking its revision and committing this continuation.
-   IF (c.candidate_document->>'runtimeTargetRef' ~ '^urn:openpc:resource:[0-9a-f-]{36}$'
-       AND c.candidate_document->>'targetRevision' ~ '^[1-9][0-9]{0,18}$'
-       AND c.candidate_document->>'targetProfileId' ~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$') IS NOT TRUE
-   THEN RAISE EXCEPTION 'PC-POLICY-2004'; END IF;
-   BEGIN
-    PERFORM 1 FROM control.participant WHERE participant_id=c.participant_id FOR SHARE NOWAIT;
-    IF NOT FOUND THEN RAISE EXCEPTION 'PC-POLICY-2004'; END IF;
-    PERFORM 1 FROM control.runtime_target
-     WHERE participant_id=c.participant_id AND privacy_domain_id=c.privacy_domain_id
-      AND runtime_target_id=substring(c.candidate_document->>'runtimeTargetRef' from 21)::uuid
-      AND revision::text=c.candidate_document->>'targetRevision'
-      AND state IN ('OFFLINE','DISCOVERED')
-      AND desired_generation_digest IS NULL AND active_generation_digest IS NULL
-     FOR SHARE NOWAIT;
-    IF NOT FOUND THEN RAISE EXCEPTION 'PC-POLICY-2004'; END IF;
-   EXCEPTION WHEN lock_not_available THEN
-    RAISE EXCEPTION USING ERRCODE='40001',MESSAGE='PC-DATA-6007';
-   END;
-  END IF;
   -- These creators commit only their own row and the common atomic
   -- evidence/outbox. Referenced ABI, logical, binding and rule rows are inputs.
   -- Preserve both the original resource identity and its actual unique key.
-  IF (c.catalog_operation_id='CFG-OP-CREATE-RUNTIME-TARGET-PROFILE' AND EXISTS (
-       SELECT 1 FROM control.runtime_target_profile_binding b WHERE b.participant_id=c.participant_id
-        AND (b.binding_id=c.resource_id
-         OR b.runtime_target_id=substring(c.candidate_document->>'runtimeTargetRef' from 21)::uuid
-         OR (b.privacy_domain_id=c.privacy_domain_id
-          AND b.target_profile_id=c.candidate_document->>'targetProfileId'))))
-   OR (c.catalog_operation_id='CFG-OP-CREATE-PROVIDER-PROFILE' AND EXISTS (
+  IF (c.catalog_operation_id='CFG-OP-CREATE-PROVIDER-PROFILE' AND EXISTS (
        SELECT 1 FROM control.provider_profile p WHERE p.participant_id=c.participant_id
         AND p.privacy_domain_id=c.privacy_domain_id AND (p.provider_profile_id=c.resource_id
          OR (p.chain_id=c.candidate_document->>'chainId'
@@ -783,6 +796,9 @@ BEGIN
  END IF;
  SELECT * INTO STRICT prior FROM control.approval_request
   WHERE approval_request_id=NEW.predecessor_approval_id FOR UPDATE;
+ IF NEW.resume_request ? 'foundationReview' THEN
+  PERFORM openpc.assert_foundation_review_renewal(NEW);
+ END IF;
  IF row(NEW.participant_id,NEW.privacy_domain_id,NEW.action_intent_id,NEW.catalog_operation_id,
         NEW.resource_type,NEW.operation_class,NEW.resource_id,NEW.candidate_digest,NEW.candidate_document,
         NEW.expected_revision,NEW.idempotency_key,NEW.maker_principal_id)
@@ -791,14 +807,19 @@ BEGIN
         old_attempt.candidate_digest,old_attempt.candidate_document,old_attempt.expected_revision,
         old_attempt.idempotency_key,old_attempt.maker_principal_id)
    OR NEW.attempt<>old_attempt.attempt+1 OR NEW.expires_at<=clock_timestamp()
-   OR NEW.expires_at>clock_timestamp()+interval '30 minutes'
+   OR NEW.expires_at>clock_timestamp()+(CASE WHEN ${setupRenewalOperationSql('NEW')} AND NEW.duration_policy_digest IS NOT NULL
+     AND NEW.duration_policy_digest=current_setting('openpc.test_ttl_digest',true)
+     AND current_setting('openpc.test_ttl_profile',true)='LOCAL_TEST'
+     THEN least(current_setting('openpc.test_candidate_ttl_ms',true)::bigint,current_setting('openpc.test_approval_ttl_ms',true)::bigint)
+     ELSE 1800000 END)*interval '1 millisecond'
    OR prior.participant_id<>NEW.participant_id OR prior.privacy_domain_id<>NEW.privacy_domain_id
    OR prior.subject_type<>'CONFIGURATION_CANDIDATE' OR prior.subject_id<>old_attempt.mutation_candidate_id
    OR prior.subject_digest<>NEW.candidate_digest OR prior.subject_version<>NEW.expected_revision
-   OR prior.maker_principal_id<>NEW.maker_principal_id OR prior.checker_principal_id IS NULL
+   OR prior.maker_principal_id<>NEW.maker_principal_id
+   OR (prior.checker_principal_id IS NULL AND NOT (NEW.resume_request ? 'foundationReview'))
    OR prior.checker_principal_id=NEW.maker_principal_id
-   OR NOT EXISTS(SELECT 1 FROM control.principal checker WHERE checker.participant_id=NEW.participant_id
-      AND checker.principal_id=prior.checker_principal_id AND checker.state='ACTIVE') OR prior.state NOT IN ('OPEN','APPROVED','EXPIRED')
+   OR (prior.checker_principal_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM control.principal checker WHERE checker.participant_id=NEW.participant_id
+      AND checker.principal_id=prior.checker_principal_id AND checker.state='ACTIVE')) OR prior.state NOT IN ('OPEN','APPROVED','EXPIRED')
    OR EXISTS (SELECT 1 FROM control.mutation_candidate s WHERE s.predecessor_candidate_id=old_attempt.mutation_candidate_id)
  THEN RAISE EXCEPTION 'PC-POLICY-2004'; END IF;
  -- The database independently clips CREATE continuation to both original scope deadlines.
@@ -807,8 +828,10 @@ BEGIN
     to_timestamp((old_attempt.candidate_document#>>'{grantable,validUntilNs}')::numeric/1000000000))
  THEN RAISE EXCEPTION 'PC-POLICY-2004'; END IF;
  -- A still-live approval cannot be replaced merely to obtain another authorization.
- IF NOT (NEW.catalog_operation_id='ID-OP-WORKLOAD-ROTATE' AND NEW.resume_request ? 'discoveryReceivingProof')
+ IF NOT (NEW.resume_request ? 'foundationReview')
+  AND NOT (NEW.catalog_operation_id='ID-OP-WORKLOAD-ROTATE' AND NEW.resume_request ? 'discoveryReceivingProof')
   AND NOT (NEW.catalog_operation_id='ID-OP-ENVELOPE-ACTIVATE' AND NEW.resume_request ? 'platformReceivingProof')
+  AND NOT ${setupSessionChangeSql('INSERT')}
   AND old_attempt.expires_at>clock_timestamp() AND prior.expires_at>clock_timestamp() AND
     (prior.state='OPEN' OR EXISTS (SELECT 1 FROM control.approval_decision_record d
       JOIN control.mfa_challenge m ON m.participant_id=d.participant_id AND m.mfa_challenge_id=d.mfa_challenge_id
@@ -857,6 +880,10 @@ CREATE OR REPLACE FUNCTION openpc.require_completed_mutation_resume()
 RETURNS trigger LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path=pg_catalog AS $$
 DECLARE stored control.mutation_candidate;
 BEGIN
+ IF NEW.resume_request ? 'foundationReview' THEN
+  SELECT * INTO STRICT stored FROM control.mutation_candidate WHERE mutation_candidate_id=NEW.mutation_candidate_id;
+  PERFORM openpc.assert_foundation_review_renewal(stored);
+ END IF;
  IF NEW.resume_request->>'command'='DISCOVERY_PREAPPROVAL_CONTINUE' THEN
   PERFORM openpc.assert_discovery_preapproval_continuation(NEW);
   RETURN NULL;
@@ -883,7 +910,7 @@ BEGIN
          THEN NEW.resume_request-'platformReceivingProof' ELSE NEW.resume_request END),'UTF8'))
      AND r.result_payload->>'resourceRef'='urn:openpc:resource:'||a.approval_request_id::text
      AND a.subject_digest=NEW.candidate_digest AND a.subject_version=NEW.expected_revision
-     AND a.maker_principal_id=NEW.maker_principal_id AND a.checker_principal_id=prior.checker_principal_id
+     AND a.maker_principal_id=NEW.maker_principal_id AND a.checker_principal_id IS NOT DISTINCT FROM prior.checker_principal_id
      AND a.state='OPEN' AND a.expires_at=NEW.expires_at
  ) THEN RAISE EXCEPTION 'PC-POLICY-2004'; END IF;
  RETURN NULL;
@@ -893,7 +920,10 @@ CREATE CONSTRAINT TRIGGER mutation_resume_completed AFTER INSERT ON control.muta
  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION openpc.require_completed_mutation_resume();
 `;
 
-export const mutationResumeGrantsSql = `GRANT EXECUTE ON FUNCTION openpc.assert_mutation_resume_no_effect(uuid)
+export const mutationResumeGrantsSql = `REVOKE ALL ON FUNCTION openpc.assert_foundation_review_renewal(control.mutation_candidate) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION openpc.assert_foundation_review_renewal(control.mutation_candidate)
+ TO openpc_control_runtime,openpc_control_platform_runtime;
+GRANT EXECUTE ON FUNCTION openpc.assert_mutation_resume_no_effect(uuid)
  TO openpc_control_runtime, openpc_control_platform_runtime;
 GRANT EXECUTE ON FUNCTION openpc.assert_discovery_preapproval_continuation(control.mutation_candidate)
  TO openpc_control_runtime,openpc_control_platform_runtime;`;

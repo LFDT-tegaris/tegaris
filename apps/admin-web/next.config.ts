@@ -1,18 +1,11 @@
 import type { NextConfig } from 'next';
-
-const nextConfig: NextConfig = {
+import path from 'node:path';
+const config: NextConfig = {
   output: 'standalone',
-  reactStrictMode: true,
-  // Match the bounded build's two-CPU budget during page data generation.
-  experimental: {
-    cpus: process.env.OPENPC_BUILD_PROFILE === 'retained-qa-serial' ? 1 : 2,
-    // The BFF reuses NodeNext service contracts, whose source imports name the
-    // emitted .js paths. Resolve their TypeScript sources without duplicating
-    // schemas or rewriting the service's production module convention.
-    extensionAlias: { '.js': ['.ts', '.tsx', '.js'] },
-  },
-  transpilePackages: ['@openpc/ui-shell', '@openpc/ui-extensions'],
+  outputFileTracingRoot: path.resolve(process.cwd(), '../..'),
+  basePath: process.env.NEXT_PUBLIC_BASE_PATH || '',
   poweredByHeader: false,
+  transpilePackages: ['@openpc/ui-shell', '@openpc/ui-extensions'],
   async headers() {
     return [
       {
@@ -25,6 +18,10 @@ const nextConfig: NextConfig = {
       },
     ];
   },
+  experimental: { cpus: 2 },
+  webpack(config) {
+    config.resolve.extensionAlias = { '.js': ['.ts', '.tsx', '.js'] };
+    return config;
+  },
 };
-
-export default nextConfig;
+export default config;

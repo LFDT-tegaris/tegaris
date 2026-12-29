@@ -1,0 +1,182 @@
+'use client';
+import { BackLink } from './back-link';
+import { Box, Button, Flex, Text } from '@chakra-ui/react';
+import { useQuery } from '@tanstack/react-query';
+import { z } from 'zod';
+import {
+  invitationApproval,
+  invitationActor,
+} from '../lib/workbench-shared/lib/invitation-workflow';
+import { simulationActor, sameSimulationActor } from '../lib/event-simulation';
+import { actorKey, useSession } from './session';
+import { DetailsSkeleton } from './details-skeleton';
+import { DetailRow } from './info';
+import { StatusBadge } from './status-badge';
+import { CopyValue } from './copy-value';
+import { ParticipantApprovalDecision } from './participant-approval-decision';
+const envelope = z.object({ actor: invitationActor, approval: invitationApproval });
+export function InvitationReviewDetail({ id }: { id: string }) {
+  const session = useSession();
+  const actor = simulationActor.safeParse(session.data);
+  return (
+    <Box className="max-w-[1100px]">
+      <BackLink href="/invitations/reviews">Invitation approvals</BackLink>
+      {session.isLoading ? (
+        <DetailsSkeleton labels={['Status', 'Change', 'Expires']} status="Loading approval…" />
+      ) : !actor.success ? (
+        <Box className="state">Approval context is unavailable.</Box>
+      ) : (
+        <Scoped key={`${actorKey(session.data).join(':')}:${id}`} actor={actor.data} id={id} />
+      )}
+    </Box>
+  );
+}
+function Scoped({ id, actor }: { id: string; actor: ReturnType<typeof simulationActor.parse> }) {
+  const query = useQuery({
+    queryKey: [
+      'invitation-review-detail',
+      actor.sessionId,
+      actor.principalId,
+      actor.participantId,
+      actor.privacyDomainId,
+      actor.contextEpoch,
+      id,
+    ],
+    queryFn: async ({ signal }) => {
+      const params = new URLSearchParams({ detailApprovalId: id });
+      const response = await fetch(`/api/v1/ui/invitation-workbench?${params}`, {
+        cache: 'no-store',
+        signal,
+      });
+      if (!response.ok) throw Error('Approval unavailable');
+      const data = envelope.parse(await response.json());
+      if (
+        !sameSimulationActor(actor, data.actor) ||
+        data.approval.approvalRequestId !== `urn:openpc:resource:${id}` ||
+        data.approval.candidateDigest !== data.approval.proposal.candidateDigest
+      )
+        throw Error('Approval scope changed');
+      const current = await fetch('/api/v1/ui/local-session', { cache: 'no-store', signal });
+      if (!current.ok) throw Error('Session unavailable');
+      const checked = z
+        .object({ authenticated: z.literal(true), contextMode: z.literal('PARTICIPANT') })
+        .and(simulationActor)
+        .parse(await current.json());
+      if (!sameSimulationActor(actor, checked)) throw Error('Context changed');
+      return data.approval;
+    },
+    refetchOnWindowFocus: false,
+  });
+  const item = query.isError ? undefined : query.data;
+  return (
+    <>
+      <Flex className="page-head flex-wrap items-start justify-between gap-4">
+        <Box>
+          <h1>Invitation approval</h1>
+          <Text className="mt-2 text-sm text-[var(--ui-muted)]">
+            Exact request and proposal from the invitation owner.
+          </Text>
+        </Box>
+      </Flex>
+      {query.isLoading ? (
+        <DetailsSkeleton labels={['Status', 'Change', 'Expires']} status="Loading approval…" />
+      ) : query.isError || !item ? (
+        <Box className="state">
+          <h2>Approval unavailable</h2>
+          <p>The owner could not provide this approval for the current workspace.</p>
+          <Button className="secondary cursor-pointer" onClick={() => void query.refetch()}>
+            Try again
+          </Button>
+        </Box>
+      ) : (
+        <>
+          <dl className="m-0 max-w-[1000px]">
+            <DetailRow label="Status" help="The approval owner’s recorded state.">
+              <StatusBadge label={item.state} />
+            </DetailRow>
+            <DetailRow label="Change" help="The proposed invitation operation.">
+              {item.proposal.candidate.change.mutation}
+            </DetailRow>
+            {'displayName' in item.proposal.candidate.change && (
+              <DetailRow
+                label="Recipient name"
+                help="The name recorded in the proposed invitation."
+              >
+                {item.proposal.candidate.change.displayName}
+              </DetailRow>
+            )}
+            {'recipientEmail' in item.proposal.candidate.change &&
+              item.proposal.candidate.change.recipientEmail && (
+                <DetailRow label="Recipient email" help="The email selected for this invitation.">
+                  {item.proposal.candidate.change.recipientEmail}
+                </DetailRow>
+              )}
+            {'recipientSubject' in item.proposal.candidate.change &&
+              item.proposal.candidate.change.recipientSubject && (
+                <DetailRow
+                  label="Identity subject"
+                  help="The subject selected for this invitation."
+                >
+                  {item.proposal.candidate.change.recipientSubject}
+                </DetailRow>
+              )}
+            {item.proposal.candidate.roleSnapshot && (
+              <DetailRow
+                label="Initial role"
+                help="The exact role snapshot selected for this proposal."
+              >
+                {item.proposal.candidate.roleSnapshot.roleName}
+              </DetailRow>
+            )}
+            <DetailRow
+              label="Proposal state"
+              help="The invitation owner’s recorded proposal state."
+            >
+              <StatusBadge label={item.proposal.state} />
+            </DetailRow>
+            <DetailRow label="Reason" help="The reason recorded with the approval request.">
+              {item.proposal.approval?.reason ?? 'Not provided'}
+            </DetailRow>
+            <DetailRow label="Expires" help="The proposal's recorded expiration.">
+              {new Date(item.proposal.expiresAt).toLocaleString()}
+            </DetailRow>
+            <DetailRow label="Maker" help="The principal that prepared the request.">
+              <CopyValue value={item.makerSubjectRef} label="maker" />
+            </DetailRow>
+          </dl>
+          <details className="mt-6 text-sm">
+            <summary className="w-fit cursor-pointer text-[var(--ui-link)] underline decoration-dashed underline-offset-4">
+              View technical details
+            </summary>
+            <dl className="mt-4">
+              <DetailRow label="Approval ID" help="The exact owner approval identifier.">
+                <CopyValue value={item.approvalRequestId} label="approval ID" />
+              </DetailRow>
+              <DetailRow label="Candidate digest" help="The immutable reviewed candidate.">
+                <CopyValue value={item.candidateDigest} label="candidate digest" />
+              </DetailRow>
+              <DetailRow label="Invitation ID" help="The invitation targeted by this proposal.">
+                <CopyValue
+                  value={item.proposal.candidate.change.invitationId}
+                  label="invitation ID"
+                />
+              </DetailRow>
+            </dl>
+          </details>
+          <ParticipantApprovalDecision
+            family="invitation"
+            actor={actor}
+            selected={item}
+            refresh={async () => {
+              const refreshed = await query.refetch();
+              return {
+                data: refreshed.data ? { approval: refreshed.data } : undefined,
+                isError: refreshed.isError,
+              };
+            }}
+          />
+        </>
+      )}
+    </>
+  );
+}

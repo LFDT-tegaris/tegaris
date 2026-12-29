@@ -1,10 +1,27 @@
 import { createHash } from 'node:crypto';
+import { authorityRoleClasses } from '../../../../packages/security-kernel/src/authority-role-classes.js';
+import {
+  runtimeInvocationCapabilities,
+  type RuntimeInvocationCapability,
+} from '../../../../packages/security-kernel/src/runtime-invocation-capabilities.js';
+import { insertAuthorityRole } from '../db/authority-role-writes.js';
 import type { PoolClient } from 'pg';
+import {
+  onboardingErrors,
+  onboardingActions,
+} from '../../../../packages/security-kernel/src/onboarding-identifiers.js';
+import { participantRoleActionIntents } from '../../../../packages/security-kernel/src/participant-administration-permissions.js';
 import { z } from 'zod';
 import { canonicalAuthorizationJson } from '../../../identity-service/src/contracts/authorization.js';
 import { verifyStoredStepUpEvidence } from '../../../identity-service/src/db/verified-step-up-evidence.js';
 import type { IdentityRuntimeVerifier } from '../../../identity-service/src/domain/identity-runtime-crypto.js';
+import type { InitialParticipantGrantVerifier } from '../../../identity-service/src/domain/initial-participant-authority-verifier.js';
+import type { BoundAuthority } from '../../../identity-service/src/db/authority-fence.js';
+import { assertRoleGrantBounds } from '../../../identity-service/src/domain/role-grant-bounds.js';
+import { participantAdministrationRootSchema } from '../../../identity-service/src/domain/participant-administration-root.js';
 import { ParticipantKernelError } from './participant-errors.js';
+import { isProtectedAdministratorRole } from '../../../identity-service/src/domain/protected-administrators.js';
+import { affectedHumanRoleMembers, revokeAffectedHumanSessions } from './human-role-revocation.js';
 
 export interface RoleDefinition {
   readonly id: string;
@@ -12,6 +29,10 @@ export interface RoleDefinition {
   readonly roleId: string;
   readonly displayName: string;
   readonly actionIntentIds: readonly string[];
+  /** Absent only on historical role evidence issued before exact permissions existed. */
+  readonly permissionOperationIds?: readonly string[];
+  readonly roleClass?: typeof authorityRoleClasses.runtime;
+  readonly runtimeCapabilityIds?: readonly RuntimeInvocationCapability[];
   readonly state: 'ACTIVE' | 'ARCHIVED';
 }
 export interface RoleRecord extends RoleDefinition {
@@ -22,6 +43,10 @@ export interface RoleReadback {
   readonly effect: RoleRecord;
   readonly operationId: string | null;
 }
+export type RoleSummary = Pick<
+  RoleDefinition,
+  'id' | 'participantId' | 'roleId' | 'displayName' | 'state' | 'roleClass'
+>;
 export interface RoleArchiveResult {
   readonly effect: RoleRecord;
   readonly newEpoch: string;
@@ -50,9 +75,22 @@ const definition = z
       .array(z.string().regex(/^ACT-[A-Z0-9_]+-V[1-9][0-9]*$/u))
       .max(256)
       .refine((items) => new Set(items).size === items.length),
+    permissionOperationIds: z.array(z.string().min(1).max(256)).max(256).optional(),
+    roleClass: z.literal(authorityRoleClasses.runtime).optional(),
+    runtimeCapabilityIds: z.array(z.enum(runtimeInvocationCapabilities)).max(7).optional(),
     state: z.enum(['ACTIVE', 'ARCHIVED']),
   })
-  .refine((value) => value.roleId === `urn:openpc:role:${value.id}`);
+  .refine((value) => value.roleId === `urn:openpc:role:${value.id}`)
+  .refine(
+    (value) =>
+      value.roleClass === authorityRoleClasses.runtime
+        ? value.actionIntentIds.length === 0 &&
+          value.permissionOperationIds?.length === 0 &&
+          value.runtimeCapabilityIds !== undefined &&
+          new Set(value.runtimeCapabilityIds).size === value.runtimeCapabilityIds.length
+        : value.runtimeCapabilityIds === undefined,
+    'Role classes must keep administration and runtime scope separate',
+  );
 const historicalRecord = definition.safeExtend({
   revision,
   origin: z.enum(['GOVERNED', 'MIGRATED_ASSIGNMENT', 'BOOTSTRAP']),
@@ -221,6 +259,12 @@ async function readRoleConsumption(
           roleId: effect.roleId,
           displayName: effect.displayName,
           actionIntentIds: effect.actionIntentIds,
+          ...(effect.roleClass === authorityRoleClasses.runtime
+            ? { roleClass: effect.roleClass, runtimeCapabilityIds: effect.runtimeCapabilityIds }
+            : {}),
+          ...(effect.permissionOperationIds === undefined
+            ? {}
+            : { permissionOperationIds: effect.permissionOperationIds }),
           state: effect.state,
         })
       : (proposed.data as z.infer<typeof archiveCandidate>).roleId !== resourceId)
@@ -346,6 +390,12 @@ export async function readRoleProposal(
       roleId: role.roleId,
       displayName: role.displayName,
       actionIntentIds: role.actionIntentIds,
+      ...(role.roleClass === authorityRoleClasses.runtime
+        ? { roleClass: role.roleClass, runtimeCapabilityIds: role.runtimeCapabilityIds }
+        : {}),
+      ...(role.permissionOperationIds === undefined
+        ? {}
+        : { permissionOperationIds: role.permissionOperationIds }),
       state: mutation === 'CREATE' ? 'ACTIVE' : 'ARCHIVED',
     },
   };
@@ -356,6 +406,9 @@ interface RoleRow {
   role_id: string;
   display_name: string;
   action_intent_ids: string[];
+  permission_operation_ids: string[];
+  role_class: typeof authorityRoleClasses.administrative | typeof authorityRoleClasses.runtime;
+  runtime_capability_ids: RuntimeInvocationCapability[];
   state: RoleRecord['state'];
   origin: RoleRecord['origin'];
   row_version: string;
@@ -368,9 +421,46 @@ function record(row: RoleRow | undefined): RoleRecord {
     roleId: row.role_id,
     displayName: row.display_name,
     actionIntentIds: row.action_intent_ids,
+    permissionOperationIds: row.permission_operation_ids,
+    ...(row.role_class === authorityRoleClasses.runtime
+      ? {
+          roleClass: authorityRoleClasses.runtime,
+          runtimeCapabilityIds: row.runtime_capability_ids,
+        }
+      : {}),
     state: row.state,
     origin: row.origin,
     revision: String(row.row_version),
+  };
+}
+
+/** Caller owns the live authorization fence and scoped transaction. */
+export async function readRoleSummary(
+  client: PoolClient,
+  participantId: string,
+  roleId: string,
+): Promise<RoleSummary> {
+  const result = await client.query<
+    Pick<
+      RoleRow,
+      'authority_role_id' | 'participant_id' | 'role_id' | 'display_name' | 'state' | 'role_class'
+    >
+  >(
+    `select authority_role_id,participant_id,role_id,display_name,state,role_class
+     from control.authority_role where participant_id=$1 and authority_role_id=$2`,
+    [participantId, roleId],
+  );
+  const row = result.rows[0];
+  if (!row) throw new ParticipantKernelError('PC-IDENTITY-1008');
+  return {
+    id: row.authority_role_id,
+    participantId: row.participant_id,
+    roleId: row.role_id,
+    displayName: row.display_name,
+    state: row.state,
+    ...(row.role_class === authorityRoleClasses.runtime
+      ? { roleClass: authorityRoleClasses.runtime }
+      : {}),
   };
 }
 
@@ -400,37 +490,63 @@ export async function createRole(
   principalId: string,
   envelopeId: string,
   value: RoleDefinition,
+  maker: BoundAuthority,
+  verifier: InitialParticipantGrantVerifier | undefined,
 ): Promise<RoleRecord> {
-  const envelope = await client.query<{ action_intent_ids: string[] }>(
-    `select action_intent_ids from control.authority_envelope
-      where participant_id=$1 and authority_envelope_id=$2 and state='ACTIVE'`,
-    [value.participantId, envelopeId],
-  );
+  // Generic mutation authority independently approves creation. A runtime role
+  // is limiting metadata; the assignment owner checks its actual terminal bound.
+  if (value.roleClass === authorityRoleClasses.runtime) {
+    if (
+      !definition.safeParse(value).success ||
+      value.state !== 'ACTIVE' ||
+      maker.principalId !== principalId ||
+      maker.authorityEnvelopeId !== envelopeId ||
+      maker.resourceId !== value.id ||
+      maker.actionIntentId !== onboardingActions.updateParticipant
+    )
+      throw new ParticipantKernelError(onboardingErrors.invalidAssignment);
+    return record(await insertAuthorityRole<RoleRow>(client, principalId, value));
+  }
+  if (!verifier) throw new ParticipantKernelError(onboardingErrors.unavailableAuthority);
   if (
     value.state !== 'ACTIVE' ||
     value.roleId !== `urn:openpc:role:${value.id}` ||
-    envelope.rowCount !== 1 ||
-    !value.actionIntentIds.every((action) => envelope.rows[0]!.action_intent_ids.includes(action))
+    value.permissionOperationIds === undefined ||
+    JSON.stringify(participantRoleActionIntents(value.permissionOperationIds)) !==
+      JSON.stringify(value.actionIntentIds) ||
+    maker.principalId !== principalId ||
+    maker.authorityEnvelopeId !== envelopeId
   ) {
     throw new ParticipantKernelError('PC-IDENTITY-1002');
   }
-  const result = await client.query<RoleRow>(
-    `insert into control.authority_role
-      (authority_role_id,participant_id,role_id,display_name,action_intent_ids,created_by_principal_id)
-     values ($1,$2,$3,$4,$5,$6) returning *`,
-    [
-      value.id,
-      value.participantId,
-      value.roleId,
-      value.displayName,
-      value.actionIntentIds,
-      principalId,
-    ],
+  const roots = await client.query<{ root_id: string; semantic_digest: Buffer; document: unknown }>(
+    `select root_id,semantic_digest,document from control.participant_administration_root
+     where participant_id=$1 and privacy_domain_id=$2`,
+    [value.participantId, maker.privacyDomainId],
   );
-  return record(result.rows[0]);
+  if (roots.rowCount !== 1 || !roots.rows[0]) throw new ParticipantKernelError('PC-IDENTITY-1002');
+  const root = participantAdministrationRootSchema.parse(roots.rows[0].document);
+  await assertRoleGrantBounds(
+    client,
+    value.participantId,
+    maker,
+    {
+      roleId: value.id,
+      roleName: value.displayName,
+      roleRevision: '1',
+      actionIntentIds: [...value.actionIntentIds],
+      permissionOperationIds: [...value.permissionOperationIds],
+      administrationRootId: roots.rows[0].root_id,
+      administrationRootDigest: `sha256:${roots.rows[0].semantic_digest.toString('hex')}`,
+      privacyDomainId: maker.privacyDomainId,
+      validUntil: new Date(root.validUntilMs).toISOString(),
+    },
+    verifier,
+  );
+  return record(await insertAuthorityRole<RoleRow>(client, principalId, value));
 }
 
-/** Archive is deny-first: revoke grants and descendants, advance the root epoch, retain tombstones. */
+/** Archive supported human grants deny-first and retain revocation tombstones. */
 export async function archiveRole(
   client: PoolClient,
   participantId: string,
@@ -438,11 +554,23 @@ export async function archiveRole(
   roleId: string,
   operationId: string,
 ): Promise<RoleArchiveResult> {
+  if (await isProtectedAdministratorRole(client, participantId, roleId))
+    throw new ParticipantKernelError(onboardingErrors.unavailableAuthority);
   const role = await client.query<RoleRow>(
     `select * from control.authority_role where participant_id=$1 and authority_role_id=$2 and state='ACTIVE' for update`,
     [participantId, roleId],
   );
   const value = record(role.rows[0]);
+  const existing = await client.query<{ assignment_id: string }>(
+    `select assignment_id from control.assignment where participant_id=$1 and role_id=$2
+       and state in ('ACTIVE','SUSPENDED') order by assignment_id`,
+    [participantId, value.roleId],
+  );
+  const members = await affectedHumanRoleMembers(
+    client,
+    participantId,
+    existing.rows.map((row) => row.assignment_id),
+  );
   const assignments = await client.query<{ assignment_id: string }>(
     `update control.assignment set state='REVOKED',row_version=row_version+1,updated_at=clock_timestamp(),last_mutation_operation_id=$3
       where participant_id=$1 and role_id=$2 and state in ('ACTIVE','SUSPENDED') returning assignment_id`,
@@ -457,9 +585,9 @@ export async function archiveRole(
       where participant_id=$1 and delegation_id in (select delegation_id from descendants) and state in ('ACTIVE','SUSPENDED')`,
     [participantId, assignments.rows.map((row) => row.assignment_id), operationId],
   );
+  await revokeAffectedHumanSessions(client, participantId, members);
   const epoch = await client.query<{ authority_epoch: string }>(
-    `update control.participant set authority_epoch=authority_epoch+1,row_version=row_version+1,updated_at=clock_timestamp()
-      where participant_id=$1 returning authority_epoch::text`,
+    `select authority_epoch::text from control.participant where participant_id=$1`,
     [participantId],
   );
   const newEpoch = epoch.rows[0]!.authority_epoch;

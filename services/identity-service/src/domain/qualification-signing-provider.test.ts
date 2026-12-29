@@ -17,7 +17,7 @@ import {
 import {
   qualificationSigningWireFixture as fixture,
   qualificationSigningTestId as id,
-} from '../../../../tests/integration/local-runtime/qualification-signing-cases.js';
+} from '../../../../tests/integration/runtime-fixtures/qualification-signing-cases.js';
 const digest = (s: string) => hash(Buffer.from(s));
 for (const family of ['input', 'capacity'] as const) {
   it(`validates exact ${family} canonical receipt bytes without granting native readiness`, () => {

@@ -22,6 +22,8 @@ mod broker;
 mod cigl;
 #[path = "request_decision.rs"]
 mod decision;
+#[path = "request_route/ptv.rs"]
+mod ptv;
 #[path = "request_write.rs"]
 mod write;
 
@@ -44,6 +46,12 @@ pub struct RouteEvidenceTrust {
     witness_signer_id: String,
 }
 impl RouteEvidenceTrust {
+    pub(crate) fn validate_event_anchor(&self, anchor: &VerifiedChainAnchor) -> RuntimeResult<()> {
+        if anchor.verification_key_digest() != &self.anchor_key {
+            return Err(RuntimeError::InvalidAuthorization);
+        }
+        Ok(())
+    }
     pub fn new(
         anchor: &pc_policy_core::runtime_wire::Verifier,
         witness: &pc_policy_core::runtime_wire::Verifier,
@@ -77,8 +85,48 @@ pub struct CapturedRequestRoute {
     request: Arc<CapturedTargetRequest>,
     evidence: RequestRouteEvidence,
     preflight: Option<openpc_multi_rpc::write_preflight::WritePreflight>,
+    ptv_read_observation: Option<openpc_multi_rpc::ptv_read::ObservedPtvReadAnchor>,
     deployment_preflight: Option<openpc_multi_rpc::deployment::DeploymentPreflight>,
     cigl_preflight: Option<openpc_multi_rpc::cigl::observer::ObservedCiglTrace>,
+    read_cigl: Option<openpc_multi_rpc::cigl::read_observer::ObservedReadCiglTrace>,
+    read_response_anchor:
+        std::sync::Mutex<Option<openpc_multi_rpc::cigl::read_observer::ObservedReadResponseAnchor>>,
+    read_purpose: Option<ReadObservationPurpose>,
+    read_source_digest: Option<Digest>,
+    committed_read_witness: std::sync::Mutex<Option<ReadDecisionWitness>>,
+}
+
+#[derive(Clone)]
+struct ReadDecisionWitness {
+    decision_id: String,
+    decision_digest: Digest,
+    decision_input_digest: Digest,
+    witness_digest: Digest,
+}
+
+impl ReadDecisionWitness {
+    fn validate_binding(
+        &self,
+        witness: Option<&Digest>,
+        decision: Option<&pc_runtime_types::RuntimeDecision>,
+    ) -> RuntimeResult<()> {
+        if witness != Some(&self.witness_digest)
+            || decision.is_some_and(|decision| {
+                decision.decision_id != self.decision_id
+                    || decision.decision_digest != self.decision_digest
+                    || decision.decision_input_digest != self.decision_input_digest
+            })
+        {
+            return Err(RuntimeError::GenerationMismatch);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ReadObservationPurpose {
+    Serving,
+    Analysis,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -88,6 +136,116 @@ enum ObservationPurpose {
 }
 
 impl CapturedTargetRequest {
+    pub(crate) fn requires_read_cigl(&self) -> RuntimeResult<bool> {
+        let request = self.decoded().request();
+        if request.method != "eth_call"
+            || request.visibility.is_some()
+            || request.invocation.is_none()
+        {
+            return Ok(false);
+        }
+        Ok(self.acquire()?.selected_cigl_profile()?.is_some())
+    }
+
+    pub async fn prepare_read_route(
+        self: Arc<Self>,
+        connection: Arc<ConnectionLease>,
+        sign_route: impl FnOnce(
+            &openpc_multi_rpc::cigl::read_observer::ObservedReadAnchor,
+        ) -> RuntimeResult<RequestRouteEvidence>
+        + Send,
+    ) -> RuntimeResult<CapturedRequestRoute> {
+        let route = self
+            .observe_read_route(connection, sign_route, ReadObservationPurpose::Serving)
+            .await?;
+        {
+            let captured = route.acquire()?;
+            let facts = captured.acquire_required_facts()?;
+            route.validate_read_cigl(&captured, &facts)?;
+        }
+        Ok(route)
+    }
+
+    pub async fn analyze_unsigned_method(
+        self: Arc<Self>,
+        connection: Arc<ConnectionLease>,
+        sign_route: impl FnOnce(
+            &openpc_multi_rpc::cigl::read_observer::ObservedReadAnchor,
+        ) -> RuntimeResult<RequestRouteEvidence>
+        + Send,
+    ) -> RuntimeResult<openpc_multi_rpc::cigl::analysis::ObservedReadMethodAnalysis> {
+        self.observe_read_route(connection, sign_route, ReadObservationPurpose::Analysis)
+            .await?
+            .analyze_observed_read_method()
+    }
+
+    async fn observe_read_route(
+        self: Arc<Self>,
+        connection: Arc<ConnectionLease>,
+        sign_route: impl FnOnce(
+            &openpc_multi_rpc::cigl::read_observer::ObservedReadAnchor,
+        ) -> RuntimeResult<RequestRouteEvidence>
+        + Send,
+        purpose: ReadObservationPurpose,
+    ) -> RuntimeResult<CapturedRequestRoute> {
+        let request = self.decoded().request();
+        let params = self.decoded().unsigned_call_params()?;
+        let (trace, until_ns) = self.read_observation_inputs(purpose)?;
+        let remaining = (until_ns / 1_000_000)
+            .checked_sub(wall_clock_ns()? / 1_000_000)
+            .filter(|value| *value > 0)
+            .ok_or(RuntimeError::BudgetExhausted)?;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(remaining);
+        let revalidate = || {
+            let (current, _) = self.read_observation_inputs(purpose)?;
+            if current != trace {
+                return Err(RuntimeError::GenerationMismatch);
+            }
+            self.acquire()?
+                .state()
+                .route_for_request(request)?
+                .validate_connection(
+                    connection
+                        .record()
+                        .map_err(|_| RuntimeError::GenerationMismatch)?,
+                    wall_clock_ns()?,
+                )
+        };
+        let head = openpc_multi_rpc::cigl::read_observer::select_unsigned_anchor(
+            &connection,
+            request,
+            &params,
+            trace.as_ref().map(|(_, limits)| *limits),
+            deadline,
+            &revalidate,
+        )
+        .await?;
+        let evidence = sign_route(&head)?;
+        let mut route = self.clone().bind_route_evidence(evidence)?;
+        let Some((source, limits)) = trace else {
+            return Ok(route);
+        };
+        route.read_purpose = Some(purpose);
+        route.read_source_digest = Some(source.clone());
+        let route_digest = route.evidence.witness_set.material().semantic_digest()?;
+        let proof = openpc_multi_rpc::cigl::read_observer::observe_unsigned(
+            &route.evidence.connection,
+            request,
+            head,
+            &route.evidence.anchor,
+            &openpc_multi_rpc::cigl::observer::ObservationScope {
+                profile_digest: &source,
+                route_witness_set_digest: &route_digest,
+            },
+            limits,
+            deadline,
+            &|| route.revalidate_read_observation(purpose),
+        )
+        .await?;
+        route.read_cigl = Some(proof);
+        Ok(route)
+    }
+
     /// The route signer receives only an actually observed head. Discovery
     /// checks current route/identity/policy/fact authority before every call.
     pub async fn prepare_submission_route(
@@ -199,8 +357,9 @@ impl CapturedTargetRequest {
         let evidence = sign_route(&head)?;
         let mut route = self.clone().bind_route_evidence(evidence)?;
         if let (Some(deployment), Some(genesis)) = (self.decoded().deployment(), genesis) {
+            let constructor = self.acquire()?.constructor_cigl_selection()?;
             route.deployment_preflight = Some(
-                openpc_multi_rpc::deployment::observe_preflight(
+                openpc_multi_rpc::deployment::observe_preflight_with_constructor(
                     &route.evidence.connection,
                     request,
                     &deployment.handoff().submission().constraints,
@@ -210,10 +369,12 @@ impl CapturedTargetRequest {
                     &route.evidence.witness_set.material().semantic_digest()?,
                     deadline,
                     &|| route.revalidate_observation(purpose),
+                    constructor.as_ref(),
                 )
                 .await?,
             );
         } else {
+            let cigl = route.method_cigl_context(purpose)?;
             let proof = head
                 .complete(
                     &route.evidence.connection,
@@ -221,12 +382,16 @@ impl CapturedTargetRequest {
                     transaction,
                     &route.evidence.anchor,
                     &route.evidence.witness_set.material().semantic_digest()?,
+                    cigl.is_some(),
                     deadline,
                     &|| route.revalidate_observation(purpose),
                 )
                 .await?;
-            route.preflight = Some(proof);
-            route.observe_method_cigl(deadline, purpose).await?;
+            if let Some((profile_digest, limits)) = cigl {
+                route.observe_method_cigl(proof, profile_digest, limits, deadline, purpose).await?;
+            } else {
+                route.preflight = Some(proof);
+            }
         }
         Ok(route)
     }
@@ -235,13 +400,26 @@ impl CapturedTargetRequest {
         self: Arc<Self>,
         evidence: RequestRouteEvidence,
     ) -> RuntimeResult<CapturedRequestRoute> {
+        self.bind_route_evidence_inner(evidence, None)
+    }
+    fn bind_route_evidence_inner(
+        self: Arc<Self>,
+        evidence: RequestRouteEvidence,
+        ptv_read_observation: Option<openpc_multi_rpc::ptv_read::ObservedPtvReadAnchor>,
+    ) -> RuntimeResult<CapturedRequestRoute> {
         let captured = CapturedRequestRoute {
             validated_response: std::sync::Mutex::new(None),
             request: self,
             evidence,
             preflight: None,
+            ptv_read_observation,
             deployment_preflight: None,
             cigl_preflight: None,
+            read_cigl: None,
+            read_response_anchor: std::sync::Mutex::new(None),
+            read_purpose: None,
+            read_source_digest: None,
+            committed_read_witness: std::sync::Mutex::new(None),
         };
         captured.acquire()?;
         // Also check the exact decoder-owned height and chain against the
@@ -256,6 +434,23 @@ impl CapturedTargetRequest {
 }
 
 impl CapturedRequestRoute {
+    fn validate_required_preflight(
+        &self,
+        captured: &CapturedRequestLease<'_>,
+        facts: &crate::fact_lease::FactLease,
+    ) -> RuntimeResult<Option<Digest>> {
+        if let Some(observed) = &self.ptv_read_observation {
+            return Ok(Some(observed.digest().clone()));
+        }
+        if self.request.decoded().request().method == "eth_call"
+            && self.request.decoded().request().visibility.is_none()
+        {
+            self.validate_read_cigl(captured, facts)
+        } else {
+            self.validate_write_preflight(captured, facts)
+        }
+    }
+
     fn validate_write_preflight(
         &self,
         captured: &CapturedRequestLease<'_>,
@@ -283,6 +478,7 @@ impl CapturedRequestRoute {
                 &self.evidence.witness_set.material().semantic_digest()?,
                 wall_clock_ns()? / 1_000_000,
             )?;
+            proof.validate_constructor(captured.constructor_cigl_selection()?.as_ref())?;
             return Ok(Some(Digest::of(pc_runtime_types::canonical_bytes(&(
                 proof.digest()?,
                 deployment.handoff().claims(),
@@ -328,6 +524,16 @@ impl CapturedRequestRoute {
                     .as_ref()
                     .map_or(u64::MAX, |proof| proof.valid_until_ms()),
             )
+            .min(
+                self.read_cigl
+                    .as_ref()
+                    .map_or(u64::MAX, |proof| proof.valid_until_ms()),
+            )
+            .min(
+                self.ptv_read_observation
+                    .as_ref()
+                    .map_or(u64::MAX, |proof| proof.valid_until_ms()),
+            )
     }
 
     pub fn request(&self) -> &CapturedTargetRequest {
@@ -350,6 +556,24 @@ impl CapturedRequestRoute {
             .connection
             .record()
             .map_err(|_| RuntimeError::RuntimeUnavailable)?;
+        let request = self.request.decoded().request();
+        if state.ptv_read_record(request)?.is_some() {
+            let observed = self
+                .ptv_read_observation
+                .as_ref()
+                .ok_or(RuntimeError::InvalidAuthorization)?;
+            observed.validate(record, request, wall_clock_ns()? / 1_000_000)?;
+            let route = state.route_for_request(request)?;
+            if observed.chain_anchor(
+                &route.assignment.chain_environment_id,
+                route.assignment.canonical_generation,
+            )? != *self.evidence.anchor.anchor()
+            {
+                return Err(RuntimeError::GenerationMismatch);
+            }
+        } else if self.ptv_read_observation.is_some() {
+            return Err(RuntimeError::InvalidAuthorization);
+        }
         validate_material(
             &self.evidence.anchor,
             &self.evidence.witness,
@@ -372,6 +596,8 @@ impl CapturedRequestRoute {
         let request = self.acquire()?;
         let authorization = request.authorize_invocation()?;
         let facts = request.acquire_required_facts()?;
+        let preflight = self.validate_required_preflight(&request, &facts)?;
+        self.validate_read_commit(preflight.as_ref(), None)?;
         if self.request.decoded().request().visibility.is_some() {
             request.state().authorize_visibility_read(
                 self.request.decoded().request(),
@@ -403,21 +629,11 @@ impl CapturedRequestRoute {
     }
 
     fn filter_response(&self, body: &[u8], release: bool) -> RuntimeResult<Vec<u8>> {
-        let failure = |stage: &'static str, error: &RuntimeError| {
-            eprintln!(
-                "{}",
-                serde_json::json!({"event":"protected_response_rejected","stage":stage,"release":release,"pcCode":error.pc_code(),"traceId":self.request.trace().as_str()})
-            );
-        };
-        let request = self
-            .acquire()
-            .inspect_err(|error| failure("current_state", error))?;
-        let authorization = request
-            .authorize_invocation()
-            .inspect_err(|error| failure("authorization", error))?;
-        let facts = request
-            .acquire_required_facts()
-            .inspect_err(|error| failure("fact_acquisition", error))?;
+        let request = self.acquire()?;
+        let authorization = request.authorize_invocation()?;
+        let facts = request.acquire_required_facts()?;
+        let preflight = self.validate_required_preflight(&request, &facts)?;
+        self.validate_read_commit(preflight.as_ref(), None)?;
         let route = request
             .state()
             .route_for_request(self.request.decoded().request())?;
@@ -429,6 +645,25 @@ impl CapturedRequestRoute {
             return Err(RuntimeError::ExpiredAuthorization);
         }
         let decoded = self.request.decoded().request();
+        if let Some(observation) = &self.read_cigl {
+            self.read_response_anchor
+                .lock()
+                .map_err(|_| RuntimeError::RuntimeUnavailable)?
+                .as_ref()
+                .ok_or(RuntimeError::ResponseWithheld)?
+                .validate(observation, wall_clock_ns()? / 1_000_000)?;
+            if release {
+                let custody = self.read_release_custody(body, &authorization, &facts)?;
+                if *self
+                    .validated_response
+                    .lock()
+                    .map_err(|_| RuntimeError::RuntimeUnavailable)?
+                    != Some(custody)
+                {
+                    return Err(RuntimeError::ResponseWithheld);
+                }
+            }
+        }
         let response = if decoded.visibility.is_some() {
             let proof = request.state().authorize_visibility_read(
                 decoded,
@@ -467,11 +702,13 @@ impl CapturedRequestRoute {
                             decoded,
                         )?,
                         resources: &request.state().visibility_resources,
+                        receipt_event_descriptors: &request.state().receipt_event_descriptors,
                         policies: &request.state().visibility_policies,
                         required_facts: &request.state().required_facts,
                         authorization: authorization.authorization.facts(),
                         anchor: self.evidence.anchor.anchor(),
                         decision: proof.decision(),
+                        ptv_transaction: request.state().ptv_read_record(decoded)?,
                     },
                     body,
                     |condition, transaction, log| {
@@ -494,8 +731,13 @@ impl CapturedRequestRoute {
                 *admitted = Some(digest);
                 filtered
             }
+        } else if self.read_cigl.is_some() && release {
+            // Already filtered under the exact same authority, Fact sources and
+            // request capture. The custody check rejects any relevant change;
+            // applying filters to an already filtered result is not equivalent.
+            body.to_vec()
         } else {
-            let response = crate::provider_response::filter_call_success(
+            let response = crate::provider_response::checked_call_success(
                 self.request.decoded().request(),
                 body,
                 &request
@@ -504,6 +746,7 @@ impl CapturedRequestRoute {
                     .disclosure_policy_digest,
                 &profile.response_schema_digest,
                 &profile.normalization_rule_digest,
+                self.read_cigl.as_ref(),
             )?;
             crate::protected_target::visibility::filter(
                 &request,
@@ -517,6 +760,20 @@ impl CapturedRequestRoute {
                 },
             )?
         };
+        if self.read_cigl.is_some() && !release {
+            let custody = self.read_release_custody(&response, &authorization, &facts)?;
+            let mut admitted = self
+                .validated_response
+                .lock()
+                .map_err(|_| RuntimeError::RuntimeUnavailable)?;
+            if admitted
+                .as_ref()
+                .is_some_and(|previous| previous != &custody)
+            {
+                return Err(RuntimeError::ResponseWithheld);
+            }
+            *admitted = Some(custody);
+        }
         facts
             .revalidate()
             .map_err(|_| RuntimeError::GenerationMismatch)?;
@@ -525,10 +782,11 @@ impl CapturedRequestRoute {
             return Err(RuntimeError::ExpiredAuthorization);
         }
         if release {
-            self.request
-                .evidence()
-                .release_for_trace(self.request.trace(), &response, wall_clock_ns()?)
-                .inspect_err(|error| failure("evidence_release", error))?;
+            self.request.evidence().release_for_trace(
+                self.request.trace(),
+                &response,
+                wall_clock_ns()?,
+            )?;
         }
         Ok(response)
     }
@@ -540,6 +798,7 @@ impl CapturedRequestRoute {
             self.evidence.connection.clone(),
             self.request.decoded().clone(),
             &self.evidence.anchor,
+            &lease,
         )?
         .limit_validity(
             self.evidence

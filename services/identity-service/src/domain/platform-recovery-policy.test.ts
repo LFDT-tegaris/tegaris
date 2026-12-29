@@ -607,3 +607,87 @@ it('permits an owner-verified expired supersession only with exact immutable his
   source.recoverySupersession = undefined;
   expect(() => assertPlatformRecoveryIntent(intent, source)).toThrow();
 });
+
+function multiRootBridgeFixture() {
+  const v = rootExpiryPendingBridgeFixture();
+  const b = v.source.rootExpiryPendingBridge!;
+  const anchor = b.pending;
+  const first = {
+    enrollmentId: id(910),
+    recoveryId: id(911),
+    activationOperationId: id(912),
+    enrollmentDigest: digest(910),
+    intentDigest: digest(911),
+    receiptDigest: digest(912),
+    predecessorEpoch: anchor.predecessorEpoch,
+    predecessorRevision: anchor.expectedRootRevision,
+    predecessorDigest: anchor.predecessorDigest,
+    rootEpoch: b.rootEpoch,
+    rootRevision: b.rootRevision,
+    rootDigest: b.rootDigest,
+  };
+  const second = {
+    enrollmentId: id(913),
+    recoveryId: id(914),
+    activationOperationId: id(915),
+    enrollmentDigest: digest(913),
+    intentDigest: digest(914),
+    receiptDigest: digest(915),
+    predecessorEpoch: first.rootEpoch,
+    predecessorRevision: first.rootRevision,
+    predecessorDigest: first.rootDigest,
+    rootEpoch: (BigInt(first.rootEpoch) + 1n).toString(),
+    rootRevision: (BigInt(first.rootRevision) + 1n).toString(),
+    rootDigest: digest(916),
+  };
+  Object.assign(b, {
+    rootEpoch: second.rootEpoch,
+    rootRevision: second.rootRevision,
+    rootDigest: second.rootDigest,
+    rootAncestry: {
+      schema: 'pc.identity.local-root-expiry-pending-ancestry',
+      schemaVersion: 1,
+      rootEpoch: second.rootEpoch,
+      rootRevision: second.rootRevision,
+      rootDigest: second.rootDigest,
+      receipts: [first, second],
+    },
+  });
+  Object.assign(v.source.root, { platformAuthorityEpoch: second.rootEpoch });
+  Object.assign(v.source, { rootRevision: second.rootRevision, rootDigest: second.rootDigest });
+  Object.assign(v.source.enrollment, {
+    rootEpoch: second.rootEpoch,
+    rootRevision: second.rootRevision,
+    rootDigest: second.rootDigest,
+  });
+  Object.assign(v.intent.preparation, {
+    predecessorEpoch: second.rootEpoch,
+    expectedRootRevision: second.rootRevision,
+    predecessorDigest: second.rootDigest,
+  });
+  v.intent.enrollmentDigest = canonicalAuthorizationDigest(v.source.enrollment);
+  return v;
+}
+it('consumes a complete independently authenticated multi-Root history while preserving the expired original', () => {
+  const v = multiRootBridgeFixture();
+  const original = structuredClone(v.source.expiryPreparation);
+  expect(() => assertPlatformRecoveryIntent(v.intent, v.source)).not.toThrow();
+  expect(v.source.expiryPreparation).toEqual(original);
+  const { rootAncestry: history, ...directBridge } = v.source.rootExpiryPendingBridge!;
+  void history;
+  v.source.rootExpiryPendingBridge = directBridge;
+  expect(() => assertPlatformRecoveryIntent(v.intent, v.source)).toThrow();
+});
+it.each(['partial', 'gap', 'cycle', 'head', 'anchor'])(
+  'denies %s Core history rather than trusting a numerical epoch difference',
+  (failure) => {
+    const v = multiRootBridgeFixture();
+    const a = v.source.rootExpiryPendingBridge!.rootAncestry!;
+    if (failure === 'partial') a.receipts.shift();
+    if (failure === 'gap') a.receipts[1]!.predecessorRevision = '99';
+    if (failure === 'cycle') a.receipts[1]!.enrollmentId = a.receipts[0]!.enrollmentId;
+    if (failure === 'head') a.rootDigest = digest(999);
+    if (failure === 'anchor') a.receipts[0]!.predecessorDigest = digest(999);
+    expect(() => assertPlatformRecoveryIntent(v.intent, v.source)).toThrow();
+  },
+);

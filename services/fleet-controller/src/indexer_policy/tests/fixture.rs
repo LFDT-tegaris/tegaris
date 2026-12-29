@@ -71,6 +71,7 @@ pub(super) fn source_input() -> (PolicySemanticDocument, Vec<u8>) {
             .unwrap();
     let plan_artifact = artifact(ConfigurationArtifactKind::ProjectionPlan);
     let rpc = RpcSurfacePolicy {
+        event_scope: None,
         schema_version: "1.0.0".into(),
         participant_id: participant.into(),
         privacy_domain_id: privacy.into(),
@@ -84,6 +85,7 @@ pub(super) fn source_input() -> (PolicySemanticDocument, Vec<u8>) {
     let source_digest = tag(&profile_artifact.artifact_digest);
     let plan_digest = tag(&plan_artifact.artifact_digest);
     let document = PolicySemanticDocument {
+        event_composition: None,
         visibility_policies: Vec::new(),
         fact_conditions: Vec::new(),
         schema_version: "1.0.0".into(),

@@ -1,0 +1,20 @@
+{
+  "name": "pc.foundation.policy-signing-authorization",
+  "typeName": "FoundationPolicySigningAuthorizationV1",
+  "ownerLane": "LANE-IDENTITY",
+  "version": 1,
+  "schemaVersion": "1.0.0",
+  "schemaId": 22511,
+  "purpose": "pc.foundation.policy-signing-authorization.v1",
+  "purposeCode": 1013,
+  "fields": [
+    "installationId",
+    "policyId",
+    "predecessorDigest",
+    "candidateDigest",
+    "approvalRequestId",
+    "makerPrincipalId",
+    "checkerPrincipalId",
+    "expiresAtMs"
+  ]
+}

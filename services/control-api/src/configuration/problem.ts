@@ -30,6 +30,24 @@ function traceId(request: FastifyRequest): string {
 }
 
 export function configurationProblem(reply: FastifyReply, request: FastifyRequest, error: unknown) {
+  if (
+    error instanceof ConfigurationRepositoryError &&
+    error.code === 'PC-DATA-6001' &&
+    error.diagnosticBoundary === 'CIGL_POLICY_RENEWAL_INCOMPATIBLE'
+  ) {
+    return reply
+      .code(409)
+      .type('application/problem+json')
+      .send({
+        type: 'https://errors.openpc.local/conflict',
+        title: 'Selected CIGL profiles are incompatible with the proposed policy',
+        status: 409,
+        code: error.code,
+        truthState: 'CONFLICTING',
+        retryable: false,
+        traceId: traceId(request),
+      });
+  }
   if (error instanceof ConfigurationRepositoryError && error.code === 'PC-OPS-9002') {
     return reply
       .code(503)

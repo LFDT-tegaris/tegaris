@@ -7,6 +7,7 @@ import { ScopedConfigurationRead, type ReadContext } from '../persistence/scoped
 import { ConfigurationRepositoryError, type MutationContext } from '../persistence/types.js';
 import {
   deploymentDefinitionDigests,
+  deploymentPolicyAuthoringSchema,
   deploymentPolicyDefinitionSchema,
   deploymentPolicyResponseSchema,
   type DeploymentPolicyDefinition,
@@ -23,7 +24,7 @@ export class DeploymentPolicyRepository {
   }
 
   create(context: MutationContext, input: DeploymentPolicyDefinition) {
-    const definition = deploymentPolicyDefinitionSchema.parse(input);
+    const definition = deploymentPolicyAuthoringSchema.parse(input);
     const digests = deploymentDefinitionDigests(definition);
     return this.mutations.execute(context, async (client, deploymentPolicyId, operationId) => {
       const abi = await client.query<{ abiDigest: string; canonicalAbi: unknown[] }>(

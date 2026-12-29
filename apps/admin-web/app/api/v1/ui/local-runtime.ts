@@ -1,3 +1,5 @@
+import { runtimeTestTtlPolicy } from '../../../../../../packages/security-kernel/src/test-ttl-policy';
+import { readLocalSession } from './local-session-validation';
 import { localQaExecutionTimeoutMs } from '../../../../../../packages/security-kernel/src/local-qa-duration-profile';
 import {
   createCipheriv,
@@ -8,23 +10,9 @@ import {
   timingSafeEqual,
 } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { setTimeout as delay } from 'node:timers/promises';
 
 import { NextResponse, type NextRequest } from 'next/server';
-import { validOidcAuthorizationEndpoint } from '../../../../lib/oidc-provider-response';
-import {
-  IdentitySessionUnavailable,
-  readIdentitySessionResponse,
-} from '../../../../lib/identity-session-read';
 import { z } from 'zod';
-import {
-  functionalActor,
-  functionalActorCookie,
-  functionalContext,
-  functionalContextCookie,
-  readFunctionalTestProfile,
-  type FunctionalTestProfile,
-} from './functional-test-profile';
 
 import {
   localFactAction,
@@ -44,74 +32,21 @@ import {
 export function localOwnerFetch(input: RequestInfo | URL, init: RequestInit = {}) {
   const budgetMs = localQaExecutionTimeoutMs(120_000);
   const timeout = AbortSignal.timeout(budgetMs);
-  const supplied = { ...init };
-  const callerSignal =
-    supplied.signal === undefined && input instanceof Request ? input.signal : supplied.signal;
-  const signal = callerSignal ? AbortSignal.any([callerSignal, timeout]) : timeout;
+  const signal = init.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
   const started = performance.now();
-  // Request objects carry their own method. An omitted override must never
-  // turn a mutation into a retryable read.
-  const method =
-    supplied.method ??
-    (typeof input === 'string' || input instanceof URL
-      ? 'GET'
-      : input instanceof Request
-        ? input.method
-        : undefined);
-  const retryableRead =
-    method?.toUpperCase() === 'GET' &&
-    (typeof input === 'string' || input instanceof URL || input instanceof Request);
-  const requestInput = retryableRead
-    ? input instanceof URL
-      ? input.href
-      : input instanceof Request
-        ? new Request(input)
-        : input
-    : input;
-  const options = {
-    ...supplied,
-    ...(retryableRead && supplied.headers ? { headers: new Headers(supplied.headers) } : {}),
-    signal,
-  };
-  const data = (value: unknown, key: string): unknown => {
-    if ((typeof value !== 'object' && typeof value !== 'function') || value === null)
-      return undefined;
-    try {
-      const descriptor = Object.getOwnPropertyDescriptor(value, key);
-      return descriptor && 'value' in descriptor ? descriptor.value : undefined;
-    } catch {
-      return undefined;
-    }
-  };
-  async function read() {
-    try {
-      return await fetch(requestInput, options);
-    } catch (error: unknown) {
-      const code = data(data(error, 'cause'), 'code') ?? data(error, 'code');
-      if (
-        !retryableRead ||
-        signal.aborted ||
-        !['EAI_AGAIN', 'ECONNREFUSED'].includes(typeof code === 'string' ? code : '')
-      )
-        throw error;
-      try {
-        process.stderr.write(
-          `${JSON.stringify({ boundary: 'local_owner_read_retry', failure: code })}\n`,
-        );
-      } catch {
-        // The diagnostic sink cannot decide whether a read proceeds.
-      }
-      // One connection-establishment retry shares the original deadline.
-      // Mutations, received HTTP failures and lost responses are never retried.
-      await delay(250, undefined, { signal }).catch((cause: unknown) => {
-        throw signal.aborted ? signal.reason : cause;
-      });
-      return fetch(requestInput, options);
-    }
-  }
-  return read().catch((error: unknown) => {
+  return fetch(input, { ...init, signal }).catch((error: unknown) => {
     // Only fixed transport categories are logged. Never inspect messages,
     // URLs, headers or accessor properties from an error or its cause.
+    const data = (value: unknown, key: string): unknown => {
+      if ((typeof value !== 'object' && typeof value !== 'function') || value === null)
+        return undefined;
+      try {
+        const descriptor = Object.getOwnPropertyDescriptor(value, key);
+        return descriptor && 'value' in descriptor ? descriptor.value : undefined;
+      } catch {
+        return undefined;
+      }
+    };
     const code = data(data(error, 'cause'), 'code') ?? data(error, 'code');
     const known = [
       'UND_ERR_HEADERS_TIMEOUT',
@@ -124,7 +59,7 @@ export function localOwnerFetch(input: RequestInfo | URL, init: RequestInit = {}
       'EAI_AGAIN',
     ];
     const failure = signal.aborted
-      ? timeout.aborted && callerSignal?.aborted
+      ? timeout.aborted && init.signal?.aborted
         ? 'CALLER_AND_DEADLINE_ABORTED'
         : timeout.aborted
           ? 'REQUEST_DEADLINE'
@@ -148,10 +83,11 @@ export function localOwnerFetch(input: RequestInfo | URL, init: RequestInit = {}
   });
 }
 
-const sessionCookie = 'openpc_local_runtime_session';
+export const sessionCookie = '__Host-openpc_session';
 const domain = 'fact-source-projection-bridge';
 const { actionIntentId, actionIntentDigest, idempotencyKey } = localFactAction;
-const stepUpMaximumAgeMs = 5 * 60 * 1000;
+const localPrivacyDomainId = localFactAction.privacyDomainRef.split(':').at(-1)!;
+export const stepUpMaximumAgeMs = 5 * 60 * 1000;
 const noStoreHeaders = { 'Cache-Control': 'no-store' } as const;
 const actionPath = `/api/v1/ui/process-domains/${domain}/actions/qualify-admit`;
 const uuidV7Pattern = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
@@ -189,18 +125,28 @@ const identityOperationSchema = z
     revision: z.string().regex(/^(?:0|[1-9][0-9]*)$/u),
   })
   .strict();
+export const explorerWalletRequestCursorPurpose = 'explorer-wallet-request-cursor';
 const sealedPayloadAad = {
+  [explorerWalletRequestCursorPurpose]: Buffer.from(
+    `openpc:bff-${explorerWalletRequestCursorPurpose}:v1`,
+    'utf8',
+  ),
   'session': Buffer.from('openpc:bff-session:v1', 'utf8'),
   'oidc-custody': Buffer.from('openpc:bff-oidc-custody:v1', 'utf8'),
   'webauthn-custody': Buffer.from('openpc:bff-webauthn-custody:v1', 'utf8'),
   'grant-review': Buffer.from('openpc:bff-grant-review:v1', 'utf8'),
+  'grant-renewal': Buffer.from('openpc:bff-grant-renewal:v1', 'utf8'),
   'role-review': Buffer.from('openpc:bff-role-review:v1', 'utf8'),
   'principal-review': Buffer.from('openpc:bff-principal-review:v1', 'utf8'),
   'group-review': Buffer.from('openpc:bff-group-review:v1', 'utf8'),
   'directory-review': Buffer.from('openpc:bff-directory-review:v1', 'utf8'),
+  'platform-participant-page:v1': Buffer.from('openpc:bff-platform-participant-page:v1', 'utf8'),
+  'invitation-catalogue-cursor': Buffer.from('openpc:bff-invitation-catalogue-cursor:v1', 'utf8'),
   'invitation-review': Buffer.from('openpc:bff-invitation-review:v1', 'utf8'),
   'participant-bootstrap-review': Buffer.from('openpc:bff-participant-bootstrap-review:v1', 'utf8'),
   'invitation-custody': Buffer.from('openpc:bff-invitation-custody:v1', 'utf8'),
+  'oidc-contexts': Buffer.from('openpc:bff-oidc-contexts:v1', 'utf8'),
+  'initial-platform': Buffer.from('openpc:bff-initial-platform:v1', 'utf8'),
   'invitation-result': Buffer.from('openpc:bff-invitation-result:v1', 'utf8'),
   'workload-review': Buffer.from('openpc:bff-workload-review:v1', 'utf8'),
   'credential-review': Buffer.from('openpc:bff-credential-review:v1', 'utf8'),
@@ -212,6 +158,7 @@ const sealedPayloadAad = {
   'transaction-review': Buffer.from('openpc:bff-transaction-review:v1', 'utf8'),
   'rpc-access-review': Buffer.from('openpc:bff-rpc-access-review:v1', 'utf8'),
   'platform-ceiling-review': Buffer.from('openpc:bff-platform-ceiling-review:v1', 'utf8'),
+  'platform-catalogue-review': Buffer.from('openpc:bff-platform-catalogue-review:v1', 'utf8'),
   'policy-activation-stage-review': Buffer.from(
     'openpc:bff-policy-activation-stage-review:v1',
     'utf8',
@@ -220,13 +167,11 @@ const sealedPayloadAad = {
 export type SealedPayloadPurpose = keyof typeof sealedPayloadAad;
 
 export interface LocalConfig {
-  readonly functionalTest?: FunctionalTestProfile;
   readonly publicApiUrl: string;
   readonly identityUrl: string;
   readonly factUrl: string;
   readonly policyUrl: string;
   readonly oidcAuthorizationUrl: string;
-  readonly oidcParticipantId?: string;
   readonly identityToken: string;
   readonly factToken: string;
   readonly policyToken: string;
@@ -238,6 +183,14 @@ export interface IdentitySession {
   readonly role: 'operator' | 'viewer';
   readonly sessionId: string;
   readonly principalId: string;
+  readonly presentation?: {
+    readonly principalName: string;
+    readonly principalKind: 'USER' | 'WALLET' | 'WORKLOAD' | 'PLATFORM_OPERATOR';
+    readonly participantName: string;
+    readonly privacyDomainName: string | null;
+    readonly authenticatorStatus: 'READY' | 'RECOVERY_REQUIRED' | 'SETUP_REQUIRED';
+    readonly oidcAuthenticationFresh: boolean;
+  };
   readonly participantId: string;
   readonly contextMode: 'PLATFORM' | 'PARTICIPANT';
   readonly platformBootstrapEligible?: boolean;
@@ -253,6 +206,41 @@ export interface IdentitySession {
   readonly authorityEpoch?: string;
   readonly delegationEpoch?: string;
   readonly stepUpVerifiedAt: string | null;
+  readonly absoluteExpiresAt?: string;
+  readonly stepUpValidUntil?: string | null;
+}
+
+/** Use the actual issued expiry. Legacy owner responses retain their old bound. */
+export function sessionCookieExpiry(session: Pick<IdentitySession, 'absoluteExpiresAt'>) {
+  const expiresAt =
+    session.absoluteExpiresAt === undefined
+      ? Date.now() + 43_200_000
+      : Date.parse(session.absoluteExpiresAt);
+  if (!Number.isFinite(expiresAt) || expiresAt <= Date.now())
+    throw new Error('Invalid owner session expiry');
+  return {
+    expires: new Date(expiresAt),
+    maxAge: Math.max(0, Math.floor((expiresAt - Date.now()) / 1000)),
+  };
+}
+
+export function hasCurrentStepUp(
+  session: Pick<IdentitySession, 'stepUpVerifiedAt' | 'stepUpValidUntil'>,
+  now = Date.now(),
+): boolean {
+  const verifiedAt = session.stepUpVerifiedAt ? Date.parse(session.stepUpVerifiedAt) : Number.NaN;
+  const validUntil =
+    session.stepUpValidUntil === undefined
+      ? verifiedAt + stepUpMaximumAgeMs
+      : session.stepUpValidUntil === null
+        ? Number.NaN
+        : Date.parse(session.stepUpValidUntil);
+  return (
+    Number.isFinite(verifiedAt) &&
+    Number.isFinite(validUntil) &&
+    verifiedAt <= now &&
+    now < validUntil
+  );
 }
 
 async function fileSecret(path: string | undefined): Promise<string> {
@@ -264,17 +252,28 @@ async function fileSecret(path: string | undefined): Promise<string> {
   return value;
 }
 
+let testTtlReported = false;
+
 export async function readLocalRuntimeConfig(
   environment: NodeJS.ProcessEnv,
 ): Promise<LocalConfig | undefined> {
   if (environment.OPENPC_LOCAL_RUNTIME !== '1') return undefined;
+  const testTtlPolicy = runtimeTestTtlPolicy();
+  if (testTtlPolicy && !testTtlReported) {
+    process.stdout.write(
+      `${JSON.stringify({ boundary: 'test_ttl_configuration', ...testTtlPolicy })}\n`,
+    );
+    testTtlReported = true;
+  }
   const allowed = new Set([
     'OPENPC_PUBLIC_API_INTERNAL_URL',
     'OPENPC_IDENTITY_INTERNAL_URL',
     'OPENPC_FACT_INTERNAL_URL',
     'OPENPC_POLICY_INTERNAL_URL',
+    // Public policy owners share the native canonical-byte verifier. This is
+    // server configuration, never a browser-supplied execution path or grant.
+    'OPENPC_POLICY_CORE_BIN',
     'OPENPC_OIDC_PUBLIC_AUTHORIZATION_URL',
-    'OPENPC_OIDC_PARTICIPANT_ID',
     'OPENPC_IDENTITY_INTERNAL_TOKEN_FILE',
     'OPENPC_FACT_INTERNAL_TOKEN_FILE',
     'OPENPC_POLICY_INTERNAL_TOKEN_FILE',
@@ -290,10 +289,6 @@ export async function readLocalRuntimeConfig(
   const policyUrl = environment.OPENPC_POLICY_INTERNAL_URL;
   const publicApiUrl = environment.OPENPC_PUBLIC_API_INTERNAL_URL;
   const oidcAuthorizationUrl = environment.OPENPC_OIDC_PUBLIC_AUTHORIZATION_URL;
-  const oidcParticipantId = environment.OPENPC_OIDC_PARTICIPANT_ID;
-  if (oidcParticipantId !== undefined && !z.uuid().safeParse(oidcParticipantId).success) {
-    throw new Error('OIDC organization configuration invalid');
-  }
   const validOwnerUrl = (value: string | undefined) => {
     try {
       const parsed = new URL(value ?? '');
@@ -312,18 +307,32 @@ export async function readLocalRuntimeConfig(
     !validOwnerUrl(identityUrl) ||
     !validOwnerUrl(factUrl) ||
     !validOwnerUrl(policyUrl) ||
-    !validOidcAuthorizationEndpoint(oidcAuthorizationUrl)
+    (() => {
+      try {
+        const parsed = new URL(oidcAuthorizationUrl ?? '');
+        return (
+          !['http:', 'https:'].includes(parsed.protocol) ||
+          Boolean(parsed.username) ||
+          Boolean(parsed.password) ||
+          !['/authorize', '/realms/openpc/protocol/openid-connect/auth'].includes(
+            parsed.pathname,
+          ) ||
+          Boolean(parsed.search) ||
+          Boolean(parsed.hash)
+        );
+      } catch {
+        return true;
+      }
+    })()
   ) {
     throw new Error('local runtime owner URL invalid');
   }
   return {
-    functionalTest: await readFunctionalTestProfile(environment),
     publicApiUrl: publicApiUrl!,
     identityUrl: identityUrl!,
     factUrl: factUrl!,
     policyUrl: policyUrl!,
     oidcAuthorizationUrl: oidcAuthorizationUrl!,
-    ...(oidcParticipantId === undefined ? {} : { oidcParticipantId }),
     identityToken: await fileSecret(environment.OPENPC_IDENTITY_INTERNAL_TOKEN_FILE),
     factToken: await fileSecret(environment.OPENPC_FACT_INTERNAL_TOKEN_FILE),
     policyToken: await fileSecret(environment.OPENPC_POLICY_INTERNAL_TOKEN_FILE),
@@ -696,11 +705,11 @@ export function identityOwnerHeaders(
   };
 }
 
-export async function identityCsrf(
+export async function identityCsrfResult(
   runtime: LocalConfig,
   session: IdentitySession,
   actionIntentId: string,
-): Promise<string | undefined> {
+): Promise<{ status: 'ready'; csrfToken: string } | { status: 'denied' | 'unavailable' }> {
   const response = await localOwnerFetch(`${runtime.identityUrl}/api/v1/session/csrf`, {
     method: 'POST',
     cache: 'no-store',
@@ -725,90 +734,46 @@ export async function identityCsrf(
     process.stderr.write(
       `OPENPC_LOCAL_CSRF_FAILURE|status=${response?.status ?? 0}|code=${problem?.success ? problem.data.error.code : 'unclassified'}\n`,
     );
-    return undefined;
+    return { status: response && [401, 403].includes(response.status) ? 'denied' : 'unavailable' };
   }
   const parsed = z
     .object({ csrfToken: z.string().min(32).max(256) })
     .strict()
-    .safeParse(await response.json());
-  return parsed.success ? parsed.data.csrfToken : undefined;
+    .safeParse(await response.json().catch(() => undefined));
+  return parsed.success
+    ? { status: 'ready', csrfToken: parsed.data.csrfToken }
+    : { status: 'unavailable' };
 }
 
-function readIdentitySessionToken(runtime: LocalConfig, sessionToken: string) {
-  return readIdentitySessionResponse(
-    localOwnerFetch(`${runtime.identityUrl}/internal/v1/local/session/validate`, {
-      method: 'POST',
-      cache: 'no-store',
-      headers: {
-        'Authorization': `Bearer ${runtime.identityToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ sessionToken }),
-    }),
-  );
+export async function identityCsrf(
+  runtime: LocalConfig,
+  session: IdentitySession,
+  actionIntentId: string,
+): Promise<string | undefined> {
+  const result = await identityCsrfResult(runtime, session, actionIntentId);
+  return result.status === 'ready' ? result.csrfToken : undefined;
 }
 
-export async function validateIdentitySessionToken(
+export function validateIdentitySessionToken(
   runtime: LocalConfig,
   sessionToken: string,
 ): Promise<Omit<IdentitySession, 'sessionToken'> | undefined> {
-  const result = await readIdentitySessionToken(runtime, sessionToken);
-  return result.state === 'AUTHENTICATED' ? result.session : undefined;
+  return identityCall<Omit<IdentitySession, 'sessionToken'>>(
+    runtime,
+    '/internal/v1/local/session/validate',
+    { sessionToken },
+  );
 }
 
-async function requiredIdentitySessionToken(runtime: LocalConfig, sessionToken: string) {
-  const result = await readIdentitySessionToken(runtime, sessionToken);
-  if (result.state === 'UNAVAILABLE') throw new IdentitySessionUnavailable();
-  return result.state === 'AUTHENTICATED' ? result.session : undefined;
-}
-
-export async function authenticated(
-  request: NextRequest,
-  runtime: LocalConfig,
-  readSession = validateIdentitySessionToken,
-) {
-  if (runtime.functionalTest)
-    return functionalIdentitySession(
-      runtime,
-      request.cookies.get(functionalActorCookie)?.value,
-      request.cookies.get(functionalContextCookie)?.value,
-      readSession,
-    );
-  const local = decodeBffSession(request.cookies.get(sessionCookie)?.value, runtime.cookieKey);
-  if (!local) return undefined;
-  const session = await readSession(runtime, local.sessionToken);
-  return session && session.role === local.role
-    ? { ...session, sessionToken: local.sessionToken }
-    : undefined;
-}
-
-export async function functionalIdentitySession(
-  runtime: LocalConfig,
-  selected?: string,
-  selectedContext?: string,
-  readSession = validateIdentitySessionToken,
-) {
-  const role = functionalActor(selected);
-  const context = functionalContext(selectedContext);
-  const actor = role && runtime.functionalTest?.actors[role];
-  const sessionToken =
-    context === 'PARTICIPANT'
-      ? actor?.sessionToken
-      : context === 'PLATFORM'
-        ? actor?.platformSessionToken
-        : undefined;
-  if (!actor || !sessionToken) return undefined;
-  const session = await readSession(runtime, sessionToken);
-  return session &&
-    session.role === role &&
-    session.principalId === actor.principalId &&
-    session.participantId === actor.participantId &&
-    session.contextMode === context &&
-    (context === 'PARTICIPANT'
-      ? session.privacyDomainId === actor.privacyDomainId
-      : session.privacyDomainId === undefined && session.platformBootstrapEligible === true)
-    ? { ...session, sessionToken }
-    : undefined;
+// This records activity once per incoming request; validation results are never cached.
+const activityRecordedRequests = new WeakSet<NextRequest>();
+export async function authenticated(request: NextRequest, runtime: LocalConfig) {
+  const result = await readLocalSession(request, runtime, {
+    view: 'actor',
+    recordActivity: !activityRecordedRequests.has(request),
+  });
+  if (result.status === 'authenticated') activityRecordedRequests.add(request);
+  return result.status === 'authenticated' ? result.session : undefined;
 }
 
 export function sameOrigin(request: NextRequest): boolean {
@@ -816,12 +781,7 @@ export function sameOrigin(request: NextRequest): boolean {
   const host = request.headers.get('host');
   if (!origin || !host) return false;
   try {
-    const source = new URL(origin);
-    return (
-      source.origin === origin &&
-      source.protocol === request.nextUrl.protocol &&
-      source.host === host
-    );
+    return new URL(origin).host === host;
   } catch {
     return false;
   }
@@ -832,21 +792,12 @@ export function hasJsonContentType(value: string | null): boolean {
 }
 
 export async function localRuntimeStatus(request: NextRequest) {
-  let runtime: LocalConfig | undefined;
-  try {
-    runtime = await localRuntimeConfig();
-  } catch {
-    return safeProblem('PC-INTEGRATION-5001', request);
-  }
+  const runtime = await localRuntimeConfig().catch(() => undefined);
   if (!runtime) return NextResponse.json({ enabled: false }, { headers: noStoreHeaders });
-  let session: IdentitySession | undefined;
-  try {
-    session = await authenticated(request, runtime, requiredIdentitySessionToken);
-  } catch (error) {
-    if (error instanceof IdentitySessionUnavailable)
-      return safeProblem('PC-INTEGRATION-5001', request);
-    throw error;
-  }
+  const result = await readLocalSession(request, runtime);
+  if (result.status === 'unavailable')
+    return NextResponse.json({ enabled: false }, { headers: noStoreHeaders, status: 503 });
+  const session = result.status === 'authenticated' ? result.session : undefined;
   return NextResponse.json(
     session
       ? {
@@ -855,6 +806,7 @@ export async function localRuntimeStatus(request: NextRequest) {
           role: session.role,
           sessionId: session.sessionId,
           principalId: session.principalId,
+          ...(session.presentation ? { presentation: session.presentation } : {}),
           participantId: session.participantId,
           contextMode: session.contextMode,
           ...(session.privacyDomainId === undefined
@@ -863,14 +815,6 @@ export async function localRuntimeStatus(request: NextRequest) {
           contextEpoch: session.contextEpoch,
           stepUpVerifiedAt: session.stepUpVerifiedAt,
           availableContexts: session.availableContexts ?? [],
-          ...(runtime.functionalTest
-            ? {
-                functionalTest: true,
-                ...(runtime.functionalTest.actors[session.role].platformSessionToken
-                  ? { functionalPlatformConfigured: true }
-                  : {}),
-              }
-            : {}),
         }
       : { enabled: true, authenticated: false },
     { headers: noStoreHeaders },
@@ -904,10 +848,10 @@ export async function localLogin(request: NextRequest) {
   );
   response.cookies.set(sessionCookie, encodeBffSession(session, runtime.cookieKey), {
     httpOnly: true,
-    secure: request.nextUrl.protocol === 'https:',
+    secure: true,
     sameSite: 'strict',
     path: '/',
-    maxAge: 12 * 60 * 60,
+    ...sessionCookieExpiry(session),
   });
   return response;
 }
@@ -949,6 +893,8 @@ async function localSessionMutation(
   ) {
     return safeProblem('PC-AUTH-0005', request);
   }
+  const expectedSessionId = request.headers.get('x-openpc-expected-session-id');
+  if (expectedSessionId !== sessionId) return safeProblem('PC-AUTH-0005', request);
   const mutationCandidate: Readonly<Record<string, string>> =
     input.path === '/api/v1/session/refresh'
       ? { sessionId, operation: 'REFRESH', reason: input.reason }
@@ -974,6 +920,7 @@ async function localSessionMutation(
       },
       body: JSON.stringify({
         sessionToken: local.sessionToken,
+        privacyDomainId: localPrivacyDomainId,
         actionIntentId: input.actionIntentId,
         catalogOperationId,
         idempotencyKey,
@@ -1000,7 +947,11 @@ async function localSessionMutation(
       contextResponse.status,
     );
   }
-  if (context.data.participantId !== participantId || context.data.role !== local.role) {
+  if (
+    context.data.participantId !== participantId ||
+    context.data.privacyDomainId !== localPrivacyDomainId ||
+    context.data.role !== local.role
+  ) {
     return safeProblem('PC-AUTH-0005', request);
   }
   let csrfToken = context.data.replayCsrfToken;
@@ -1109,7 +1060,7 @@ async function localSessionMutation(
   if (input.path === '/api/v1/session/logout') {
     response.cookies.set(sessionCookie, '', {
       httpOnly: true,
-      secure: request.nextUrl.protocol === 'https:',
+      secure: true,
       sameSite: 'strict',
       path: '/',
       maxAge: 0,
@@ -1137,10 +1088,10 @@ async function localSessionMutation(
       encodeBffSession({ ...next, sessionToken: nextToken }, runtime.cookieKey),
       {
         httpOnly: true,
-        secure: request.nextUrl.protocol === 'https:',
+        secure: true,
         sameSite: 'strict',
         path: '/',
-        maxAge: 12 * 60 * 60,
+        ...sessionCookieExpiry(next),
       },
     );
   }
@@ -1166,7 +1117,9 @@ export function localRefreshSession(request: NextRequest) {
 export async function localBootstrap(request: NextRequest) {
   const runtime = await localRuntimeConfig().catch(() => undefined);
   if (!runtime) return undefined;
-  const session = await authenticated(request, runtime);
+  const result = await readLocalSession(request, runtime);
+  if (result.status === 'unavailable') return safeProblem('PC-INTEGRATION-5001', request);
+  const session = result.status === 'authenticated' ? result.session : undefined;
   if (!session) return safeProblem('PC-AUTH-0005', request);
   return NextResponse.json(
     {
@@ -1322,12 +1275,7 @@ export async function localAction(request: NextRequest, requestedDomain: string,
   if (!runtime || requestedDomain !== domain) return undefined;
   const session = await authenticated(request, runtime);
   if (!session || session.role !== 'operator') return safeProblem('PC-AUTH-0005', request);
-  const stepUpAt = session.stepUpVerifiedAt ? Date.parse(session.stepUpVerifiedAt) : Number.NaN;
-  if (
-    !Number.isFinite(stepUpAt) ||
-    stepUpAt > Date.now() ||
-    Date.now() - stepUpAt > stepUpMaximumAgeMs
-  ) {
+  if (!hasCurrentStepUp(session)) {
     return safeProblem('PC-AUTH-0003', request);
   }
   if (!sameOrigin(request)) return safeProblem('PC-AUTH-0002', request);

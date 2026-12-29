@@ -203,11 +203,6 @@ fn governed_wallet_publication_binds_recovered_signer_without_granting_permissio
     let empty = admit_context(context.clone(), &fixture.empty, &verifier);
     assert!(
         empty
-            .validate_call_sender(&peer, transaction.chain_id(), transaction.signer(), now)
-            .is_err()
-    );
-    assert!(
-        empty
             .wallet_association_for_transaction(&peer, &transaction, now)
             .is_err()
     );
@@ -217,32 +212,6 @@ fn governed_wallet_publication_binds_recovered_signer_without_granting_permissio
         .unwrap();
     assert_eq!(binding.id(), fixture.wallet_binding_id);
     assert_eq!(binding.epoch(), 1);
-    active
-        .validate_call_sender(&peer, transaction.chain_id(), transaction.signer(), now)
-        .unwrap();
-    assert!(
-        active
-            .validate_call_sender(&peer, transaction.chain_id() + 1, transaction.signer(), now)
-            .is_err()
-    );
-    assert!(
-        active
-            .validate_call_sender(&peer, transaction.chain_id(), &[0x35; 20], now)
-            .is_err()
-    );
-    assert!(
-        active
-            .authorize_runtime(
-                &peer,
-                &RuntimeInvocationAuthorityRequest {
-                    capability: InvocationCapability::CallResultDisclosure,
-                    resource_id: &fixture.runtime_binding_id,
-                    risk_class: "LOW",
-                },
-                now
-            )
-            .is_err()
-    );
     let (active_identity, principal) = active.identity_for_peer(&peer, now).unwrap();
     assert_eq!(principal, fixture.principal_id);
     verifier
@@ -361,16 +330,6 @@ fn governed_wallet_publication_binds_recovered_signer_without_granting_permissio
     }
     let revoked = admit_context(context, &fixture.revoked, &verifier);
     let revoked_now = fixture.revoked.verification_time_ns.parse::<u64>().unwrap();
-    assert!(
-        revoked
-            .validate_call_sender(
-                &peer,
-                transaction.chain_id(),
-                transaction.signer(),
-                revoked_now
-            )
-            .is_err()
-    );
     assert!(
         revoked
             .wallet_association_for_transaction(&peer, &transaction, revoked_now)

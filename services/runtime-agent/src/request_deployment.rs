@@ -132,8 +132,6 @@ impl DecodedProtectedRequest {
             body: openpc_multi_rpc::rfc8785_canonical_bytes(&provider_body)
                 .map_err(|_| RuntimeError::InvalidInput)?,
             signed_transaction: Some(transaction),
-            call_sender: None,
-            call_block_selector: None,
             deployment: Some(DecodedDeployment {
                 preparation,
                 handoff,

@@ -40,22 +40,22 @@ export class NotificationAsyncOwnerUnavailable extends Error {
   }
 }
 
-/** Declaration checkpoint only: future native owner derives original custody
- * from immutable admitted execution/consumer records on this exact scoped client.
- * No caller documents, readiness flag, raw binding write or injected verifier. */
+/** Derive custody only from immutable, admitted execution and consumer records
+ * on this scoped client. Never rely on caller documents, readiness flags,
+ * direct binding writes or injected verifiers. */
 export async function readNotificationAsyncOriginal(
   _client: PoolClient,
   _selector: NotificationAsyncSelector,
 ): Promise<NotificationAsyncOriginal> {
   throw new NotificationAsyncOwnerUnavailable();
 }
-/** Fail closed until the real native owner is bound. Future implementation must
- * check actual role/request/READ COMMITTED scope, installed qualification/reviewer
- * eligibility and fresh root/revocation/source fences independently of signatures;
- * actual paused mounted consumer custody, same-environment committed generation,
- * store/provider/rate bounds and original expiry precede and follow consumption.
- * It must preserve the same client/transaction and originals on any uncertainty.
- * STAGED/EFFECTIVE process evidence alone never releases external dispatch. */
+/** Fail closed without a native owner. Beyond signatures, check role, request,
+ * READ COMMITTED scope, installed qualification, reviewer eligibility and
+ * freshness of trust roots, revocations and sources.
+ * Before and after consumption, check custody of the paused, mounted consumer,
+ * this environment's committed generation, store/provider/rate limits and original
+ * expiry. Keep one client and transaction. Preserve originals if uncertain.
+ * STAGED or EFFECTIVE alone never authorizes external dispatch. */
 export async function withCurrentNotificationAsync<T>(
   _client: PoolClient,
   _selector: NotificationAsyncSelector,

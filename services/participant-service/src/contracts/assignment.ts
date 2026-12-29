@@ -45,3 +45,21 @@ export const assignmentCreateCandidate = assignmentCreate
     validUntil: z.iso.datetime(),
   })
   .refine((value) => value.id === value.assignmentId, 'assignment identity mismatch');
+
+export const assignmentScopeNarrowing = z.strictObject({
+  assignmentId: uuid,
+  expectedRevision: z.string().regex(/^[1-9][0-9]{0,18}$/u),
+  previousScopeDigest: digest,
+  resourceIds: z
+    .array(
+      z
+        .string()
+        .regex(
+          /^urn:openpc:resource:[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u,
+        ),
+    )
+    .min(1)
+    .max(256)
+    .refine((ids) => new Set(ids).size === ids.length, 'duplicate binding'),
+});
+export type AssignmentScopeNarrowing = z.infer<typeof assignmentScopeNarrowing>;

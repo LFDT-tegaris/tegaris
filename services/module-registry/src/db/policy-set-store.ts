@@ -1,4 +1,5 @@
 import type { Pool } from 'pg';
+import { policyLifecycleModuleId } from '@openpc/security-kernel';
 import type { IdentityRuntimeVerifier } from '../../../identity-service/src/domain/identity-runtime-crypto.js';
 import { AtomicConfigurationMutation } from '../../../control-api/src/configuration/persistence/atomic-mutation.js';
 import {
@@ -11,6 +12,8 @@ import {
 } from '../../../control-api/src/configuration/persistence/types.js';
 import { selectPage, type ListRequest } from '../../../control-api/src/configuration/pagination.js';
 import type { PolicySetView } from '../policy-set-contract.js';
+import { requireParticipantModule } from './module-lifecycle-store.js';
+import type { RetainedModuleReleaseVerifier } from './module-release-store.js';
 
 interface Row {
   policySetId: string;
@@ -61,7 +64,11 @@ export class PolicySetRepository {
   private readonly mutations: AtomicConfigurationMutation;
   private readonly reads: ScopedConfigurationRead;
 
-  constructor(pool: Pool, verifier?: IdentityRuntimeVerifier) {
+  constructor(
+    pool: Pool,
+    verifier?: IdentityRuntimeVerifier,
+    private readonly moduleVerifier?: RetainedModuleReleaseVerifier,
+  ) {
     this.mutations = new AtomicConfigurationMutation(pool, verifier);
     this.reads = new ScopedConfigurationRead(pool);
   }
@@ -73,6 +80,14 @@ export class PolicySetRepository {
     if (input.activeVersionDigest !== null) throw new ConfigurationRepositoryError('PC-DATA-6001');
     try {
       return await this.mutations.execute(context, async (client, resourceId) => {
+        await requireParticipantModule(
+          client,
+          context.authorization.participantId,
+          context.authorization.privacyDomainId,
+          policyLifecycleModuleId,
+          this.moduleVerifier,
+          true,
+        );
         const inserted = await client.query<{ revision: string }>(
           `insert into control.policy(policy_id,participant_id,privacy_domain_id,policy_name)
            values($1,$2,$3,$4) returning row_version::text as revision`,
@@ -98,7 +113,14 @@ export class PolicySetRepository {
   }
 
   get(context: ReadContext) {
-    return this.reads.execute(context, async (client) => {
+    return this.reads.executeModuleRead(context, async (client) => {
+      await requireParticipantModule(
+        client,
+        context.authorization.participantId,
+        context.authorization.privacyDomainId,
+        policyLifecycleModuleId,
+        this.moduleVerifier,
+      );
       const selected = await client.query<Row>(
         `select ${projection} from ${table} where policy_id=$1`,
         [context.resourceId],
@@ -109,8 +131,15 @@ export class PolicySetRepository {
   }
 
   list(context: ReadContext, request: ListRequest) {
-    return this.reads.execute(context, (client) =>
-      selectPage(client, request, {
+    return this.reads.executeModuleRead(context, async (client) => {
+      await requireParticipantModule(
+        client,
+        context.authorization.participantId,
+        context.authorization.privacyDomainId,
+        policyLifecycleModuleId,
+        this.moduleVerifier,
+      );
+      return selectPage(client, request, {
         table,
         visibilityAlias: 'policy_sets',
         idColumn: 'policy_id',
@@ -119,7 +148,7 @@ export class PolicySetRepository {
         rowId: (row: Row) => row.policySetId,
         rowUpdatedAt: (row: Row) => row.updatedAt,
         map: view,
-      }),
-    );
+      });
+    });
   }
 }

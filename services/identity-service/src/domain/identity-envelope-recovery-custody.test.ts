@@ -1,14 +1,20 @@
 import { generateKeyPairSync, sign } from 'node:crypto';
+import { identityEnvelopeIssuerReplacementReviewFields } from './identity-envelope-recovery-evidence.js';
 import { describe, expect, it } from 'vitest';
 import {
   identityEnvelopeRecoveryEnrollment,
   identityEnvelopeRecoveryIntent,
   identityEnvelopeRecoveryLeasePurpose,
   identityEnvelopeRecoveryReceivingTrust,
+  identityEnvelopeRecoverySourceView,
 } from '../contracts/identity-envelope-recovery.js';
-import { canonicalAuthorizationJson } from '../contracts/authorization.js';
+import {
+  canonicalAuthorizationJson,
+  canonicalAuthorizationDigest,
+} from '../contracts/authorization.js';
 import {
   identityEnvelopeRecoveryFixture,
+  identityEnvelopeIssuerReplacementFixture,
   recoveryFixtureId as id,
 } from './identity-envelope-recovery.test-fixture.js';
 import {
@@ -185,4 +191,107 @@ describe('closed signer repair proposal', () => {
       false,
     );
   });
+});
+
+it('authenticates V2 replacement custody without changing the V1 protocol bytes', () => {
+  const legacy = identityEnvelopeRecoveryFixture();
+  expect(identityEnvelopeRecoveryCustodyPreimage(legacy.enrollment)).toEqual(
+    Buffer.from(
+      `pc.installation.identity-envelope-repair-custody.v1\0${canonicalAuthorizationJson(legacy.enrollment)}`,
+    ),
+  );
+  const f = identityEnvelopeIssuerReplacementFixture();
+  expect(verifyIdentityEnvelopeRecoveryCustody(f.trust, f.signed, f.now, true)).toEqual(
+    f.enrollment,
+  );
+  expect(
+    identityEnvelopeRecoveryCustodyPreimage(f.enrollment).subarray(0, 63).toString(),
+  ).toContain('issuer-replacement-custody.v2');
+});
+it.each([
+  'legacy trust',
+  'legacy purpose',
+  'changed pending preparation',
+  'missing pin',
+  'unsigned issuer',
+  'foreign scope',
+  'expired',
+  'QA disabled',
+])('rejects V2 substitution: %s', (failure) => {
+  const f = identityEnvelopeIssuerReplacementFixture();
+  let trust: unknown = f.trust,
+    signed: unknown = f.signed;
+  let now = f.now,
+    qa = true;
+  if (failure === 'legacy trust') trust = identityEnvelopeRecoveryFixture().trust;
+  if (failure === 'legacy purpose')
+    signed = {
+      ...f.signed,
+      document: { ...f.enrollment, purpose: 'pc.installation.identity-envelope-repair-custody.v1' },
+    };
+  if (failure === 'changed pending preparation' || failure === 'missing pin') {
+    const document = {
+      ...f.enrollment,
+      ...(failure === 'missing pin'
+        ? { pendingReplacement: undefined }
+        : {
+            pendingReplacement: {
+              ...f.enrollment.pendingReplacement!,
+              preparationDigest: 'sha256:' + 'ab'.repeat(32),
+            },
+          }),
+    };
+    const signedDocument = Object.fromEntries(
+      Object.entries(document).filter(([, value]) => value !== undefined),
+    );
+    signed = {
+      document: signedDocument,
+      signature: sign(
+        'sha256',
+        Buffer.from(`${document.purpose}\0${canonicalAuthorizationJson(signedDocument)}`),
+        { key: f.key.privateKey, dsaEncoding: 'ieee-p1363' },
+      ).toString('base64url'),
+    };
+  }
+  if (failure === 'unsigned issuer')
+    signed = { ...f.signed, document: { ...f.enrollment, issuerPrincipalId: id(999) } };
+  if (failure === 'foreign scope') trust = { ...f.trust, participantId: id(999) };
+  if (failure === 'expired') now = new Date(f.enrollment.validUntil);
+  if (failure === 'QA disabled') qa = false;
+  expect(() => verifyIdentityEnvelopeRecoveryCustody(trust, signed, now, qa)).toThrow();
+  expect(canonicalAuthorizationDigest(f.trust)).toBe(f.enrollment.custodyTrustDigest);
+});
+
+it('exposes authenticated replacement and pending preparation bindings while preserving V1 views', () => {
+  const legacy = identityEnvelopeRecoveryFixture();
+  expect(identityEnvelopeIssuerReplacementReviewFields(legacy.enrollment)).toEqual({});
+  const f = identityEnvelopeIssuerReplacementFixture();
+  const view = {
+    enrollmentId: f.enrollment.enrollmentId,
+    purpose: 'IDENTITY_ENVELOPE_SIGNER_REPAIR_ONLY',
+    authority: 'NONE',
+    request: f.enrollment.request,
+    source: {
+      rootEpoch: f.enrollment.rootEpoch,
+      rootDigest: f.enrollment.rootDigest,
+      oldTrustDigest: f.enrollment.oldTrustDigest,
+      issuerPrincipalId: f.enrollment.issuerPrincipalId,
+      executorPrincipalId: f.enrollment.recoveryPrincipal.principalId,
+      custodianPrincipalIds: f.enrollment.custodians.map((c) => c.principalId),
+    },
+    liveCase: null,
+    ...identityEnvelopeIssuerReplacementReviewFields(f.enrollment),
+  };
+  expect(identityEnvelopeRecoverySourceView.parse(view).issuerReplacement).toMatchObject({
+    enrollmentDigest: canonicalAuthorizationDigest(f.enrollment),
+    pendingReplacement: f.enrollment.pendingReplacement,
+    signerEnvironmentId: 'local',
+    installationEnvironmentId: 'qa-rpc-platform-a',
+  });
+  expect(
+    identityEnvelopeRecoverySourceView.safeParse({
+      ...view,
+      issuerReplacement: { ...view.issuerReplacement, replacementCredentialId: id(999) },
+    }).success,
+  ).toBe(false);
 });

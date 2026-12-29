@@ -1,0 +1,25 @@
+{
+  "typeName": "ParticipantProvisioningPolicyV3",
+  "ownerLane": "LANE-IDENTITY",
+  "purpose": "openpc:participant-provisioning-policy:v3",
+  "purposeCode": 1009,
+  "schemaId": 22507,
+  "schemaVersion": "3.0.0",
+  "encoding": "PC-CBOR-1 deterministic map with all listed keys required and no other keys",
+  "fields": [
+    [1, "purpose", "purpose text"],
+    [2, "schemaId", "unsigned integer"],
+    [3, "schemaVersion", "semantic version text"],
+    [4, "schemaDigest", "32-byte SHA-256 of this canonical definition"],
+    [5, "installationId", "UUID bytes"],
+    [6, "installationDigest", "32-byte SHA-256"],
+    [7, "platformContextId", "UUID bytes"],
+    [8, "actionIntentIds", "initial Participant administration action projection"],
+    [9, "targetRule", "approved-participant-root-only"],
+    [10, "authorityValidUntilMs", "unsigned milliseconds"],
+    [11, "signerKeyId", "32-byte SHA-256"],
+    [12, "administratorClass", "PARTICIPANT_SUPER_ADMIN"],
+    [13, "administrationModel", "REGISTERED_PARTICIPANT_ADMIN_V1"]
+  ],
+  "scope": "Only approved Participant administration roots may receive the registered Participant administration class within their Participant, privacy and current Platform bounds. It conveys no Platform, runtime or blockchain permission."
+}

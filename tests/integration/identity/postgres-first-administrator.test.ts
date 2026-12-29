@@ -782,7 +782,7 @@ integration(
         },
       );
       expect(read.status, await read.text()).toBe(200);
-      // Participant lifecycle is distinct from member offboarding.
+      // C17 PQ-000066/67/70/72: Participant lifecycle, not member offboarding.
       const participantLifecycleRead = async () => {
         const response = await fetch(
           `${service.participantUrl()}/v1/participants/${target}/lifecycle?privacyDomainId=${privacy}`,

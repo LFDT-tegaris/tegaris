@@ -1,0 +1,25 @@
+{
+  "name": "pc.foundation.control-policy",
+  "typeName": "FoundationControlPolicyV3",
+  "ownerLane": "LANE-IDENTITY",
+  "version": 3,
+  "schemaVersion": "3.0.0",
+  "schemaId": 22510,
+  "purpose": "pc.foundation.control-policy.v3",
+  "purposeCode": 1012,
+  "fields": [
+    "installationId",
+    "installationDigest",
+    "platformContextId",
+    "validFromMs",
+    "validUntilMs",
+    "readActions",
+    "mutations",
+    "approvalActions",
+    "factRequirement",
+    "signerKeyId",
+    "provisioningPolicyDigest",
+    "revision",
+    "predecessorDigest"
+  ]
+}

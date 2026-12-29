@@ -34,6 +34,19 @@ const command = {
     postMine: { enabled: false, freezeOnDivergence: false },
   },
 };
+it('binds an optional planned settings identity without changing legacy commands', () => {
+  expect(createCiglSettingsSchema.parse(command)).toEqual(command);
+  const resourceId = '01a14ab0-0000-7000-8000-000000000001';
+  expect(createCiglSettingsSchema.parse({ ...command, resourceId })).toEqual({
+    ...command,
+    resourceId,
+  });
+  for (const invalid of [null, '', '018f0000-0000-4000-8000-000000000001', 'other']) {
+    expect(createCiglSettingsSchema.safeParse({ ...command, resourceId: invalid }).success).toBe(
+      false,
+    );
+  }
+});
 it('keeps public settings closed and prevents callers supplying readiness or actor claims', () => {
   expect(createCiglSettingsSchema.safeParse(command).success).toBe(true);
   for (const field of ['participantId', 'actorPrincipalId', 'active', 'ready', 'analysisDigest']) {

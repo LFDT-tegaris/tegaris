@@ -7,7 +7,7 @@ import { PlatformRecoveryError } from '../domain/platform-recovery-policy.js';
 import { readCurrentPlatformScope } from './platform-envelope-scope.js';
 import { assertPlatformRecoverySigners } from './platform-recovery-enrollment.js';
 import { readPlatformRecoverySession } from './platform-recovery-proof.js';
-import { captureIdentityEnvelopeRotationSource } from './identity-envelope-rotation-candidate.js';
+import { captureIdentityEnvelopeRecoveryIssuerSource } from './identity-envelope-recovery-issuer-source.js';
 
 /** Live source facts under the Participant write fence. Installed custody alone
  * creates no lease: the fixed actor and every current source are revalidated. */
@@ -90,12 +90,7 @@ export async function readIdentityEnvelopeRecoverySource(
     deny();
   await readPlatformRecoverySession(client, actor, enrollment);
   await assertPlatformRecoverySigners(client, enrollment, localQaEnabled);
-  const current = await captureIdentityEnvelopeRotationSource(
-    client,
-    enrollment,
-    enrollment.request,
-    verifier,
-  );
+  const current = await captureIdentityEnvelopeRecoveryIssuerSource(client, enrollment, verifier);
   if (
     current.issuer.workloadPrincipalId !== enrollment.issuerPrincipalId ||
     current.issuer.workloadParticipantEpoch !== enrollment.issuerParticipantEpoch ||

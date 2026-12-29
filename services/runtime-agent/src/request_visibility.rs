@@ -1,4 +1,4 @@
-//! Closed standard visibility requests, bound to installed resource identities.
+//! Bind transaction, receipt and log queries to installed visibility resources.
 use super::*;
 use pc_policy_core::visibility_policy::{AdmittedVisibilityResource, VisibilitySelector};
 use pc_runtime_types::{RequestClass, VisibilityRead, VisibilityReadQuery};
@@ -9,6 +9,7 @@ impl DecodedProtectedRequest {
         resources: &[AdmittedVisibilityResource],
         limits: RequestDecodeLimits<'_>,
         received_at_ms: u64,
+        ptv: Option<&openpc_fact_service::VerifiedPtvIndex>,
     ) -> RuntimeResult<Option<Self>> {
         let value = strict_json_rpc_envelope(body, limits.maximum_request_bytes)?;
         let method = value["method"].as_str().ok_or(RuntimeError::InvalidInput)?;
@@ -21,21 +22,80 @@ impl DecodedProtectedRequest {
         if received_at_ms == 0
             || !(1..=60_000).contains(&limits.timeout_ms)
             || !(1..=16 * 1024 * 1024).contains(&limits.maximum_response_bytes)
-            || !valid_block_selector(limits.block_selector)
         {
             return Err(RuntimeError::InvalidInput);
         }
-        let height = u64::from_str_radix(&limits.block_selector[2..], 16)
-            .map_err(|_| RuntimeError::InvalidInput)?;
         let params = value["params"]
             .as_array()
             .filter(|p| p.len() == 1)
             .ok_or(RuntimeError::InvalidInput)?;
+        let transaction = if matches!(
+            method,
+            "eth_getTransactionByHash" | "eth_getTransactionReceipt"
+        ) {
+            ptv.map(|index| {
+                index
+                    .lookup(&hash(&params[0])?, received_at_ms)
+                    .ok_or(RuntimeError::Denied)
+            })
+            .transpose()?
+        } else {
+            None
+        };
+        let height = if let Some(record) = transaction {
+            record.identity.chain_anchor.block_height
+        } else {
+            if !valid_block_selector(limits.block_selector) {
+                return Err(RuntimeError::InvalidInput);
+            }
+            u64::from_str_radix(&limits.block_selector[2..], 16)
+                .map_err(|_| RuntimeError::InvalidInput)?
+        };
         let mut choices = Vec::new();
         for resource in resources {
             let Some(binding) = &resource.contract_binding else {
                 continue;
             };
+            if let Some(record) = transaction {
+                let openpc_fact_service::facts::FactSubject::TransactionVisibility {
+                    runtime_binding_id,
+                    runtime_binding_revision,
+                    ..
+                } = &record.identity.typed_subject
+                else {
+                    return Err(RuntimeError::InvalidAuthorization);
+                };
+                let matches = match &resource.selector {
+                    VisibilitySelector::Transaction {
+                        runtime_binding_id: id,
+                        binding_revision,
+                    } if method == "eth_getTransactionByHash" => {
+                        id == runtime_binding_id
+                            && binding_revision == &runtime_binding_revision.to_string()
+                    }
+                    VisibilitySelector::Receipt {
+                        runtime_binding_id: id,
+                        binding_revision,
+                    } if method == "eth_getTransactionReceipt" => {
+                        id == runtime_binding_id
+                            && binding_revision == &runtime_binding_revision.to_string()
+                    }
+                    _ => false,
+                };
+                let anchor = &record.identity.chain_anchor;
+                if !matches
+                    || binding.chain_id != anchor.chain_id
+                    || binding.network_id != anchor.network_id
+                    || binding
+                        .genesis_digest
+                        .strip_prefix("sha256:")
+                        .map(|value| format!("0x{value}"))
+                        .as_deref()
+                        != Some(anchor.genesis_hash.as_str())
+                {
+                    continue;
+                }
+            }
             let query = match (&resource.selector, method) {
                 (VisibilitySelector::Transaction { .. }, "eth_getTransactionByHash") => {
                     VisibilityReadQuery::Transaction {
@@ -131,8 +191,6 @@ impl DecodedProtectedRequest {
             body: body.to_vec(),
             signed_transaction: None,
             deployment: None,
-            call_sender: None,
-            call_block_selector: None,
         }))
     }
 }

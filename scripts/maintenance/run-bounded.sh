@@ -1,12 +1,6 @@
 #!/usr/bin/env bash
 # Local foreground build/test wrapper; Docker daemon workloads need their own limits.
 set -euo pipefail
-source "$(dirname -- "${BASH_SOURCE[0]}")/server-capacity.sh"
-openpc_capacity_settings
-if [[ -n ${OPENPC_OWNED_QA_ROOT:-} ]]; then
-  echo 'Retained-environment overrides are unsupported by this runner.' >&2
-  exit 64
-fi
 
 usage() {
   echo 'Usage: run-bounded.sh [--profile focused|database|governance|image-build|runtime-target|runtime] [--system] [--reuse] [--memory-gib N] [--external-memory-gib N] [--cpu-percent N] [--peak-disk-gib N] [--reserve-disk-gib N] -- COMMAND [ARG...]'
@@ -60,18 +54,6 @@ if [[ ${1:-} == --profile ]]; then
   profile_peak_gib=$peak_disk_gib
   shift 2
 fi
-if [[ ${OPENPC_SERVER_CAPACITY:-0} == 1 ]]; then
-  cpu_percent=$openpc_capacity_cpu
-  case $profile in
-    image-build|runtime-target|runtime)
-      # Leave four GiB of the aggregate envelope for retained tmpfs fixtures.
-      memory_gib=12; memory_kib=12582912
-      external_memory_gib=$openpc_capacity_builder_gib
-      external_memory_kib=$((openpc_capacity_builder_gib * 1048576))
-      ;;
-    custom) memory_gib=16; memory_kib=16777216 ;;
-  esac
-fi
 while [[ $# -gt 0 && $1 != -- ]]; do
   case "$1" in
     --reuse) reuse=1; shift ;;
@@ -121,30 +103,12 @@ done
 [[ ${1:-} == -- ]] && shift
 [[ $# -gt 0 ]] || { usage >&2; exit 64; }
 [[ $cpu_percent -le 10000 && $peak_disk_gib -le 100000 && $reserve_disk_gib -le 100000 ]] || exit 64
-if [[ ${OPENPC_SERVER_CAPACITY:-0} == 1 ]]; then
-  case $profile in
-    image-build)
-      profile_external_kib=$((openpc_capacity_builder_gib * 1048576)) ;;
-    runtime-target|runtime)
-      if [[ $reuse == 0 ]]; then
-        profile_external_kib=$((openpc_capacity_builder_gib * 1048576))
-      fi ;;
-  esac
-fi
 if (( memory_kib < profile_memory_kib || external_memory_kib < profile_external_kib || peak_disk_gib < profile_peak_gib || reserve_disk_gib < 50 )); then
   echo 'Resource overrides must preserve the execution profile and 50 GiB disk reserve.' >&2
   exit 64
 fi
-cargo_jobs=${CARGO_BUILD_JOBS:-$openpc_capacity_jobs}
-if [[ ! $cargo_jobs =~ ^[1-8]$ ]] || (( cargo_jobs > openpc_capacity_jobs )); then
-  printf 'CARGO_BUILD_JOBS must be between 1 and %s.\n' "$openpc_capacity_jobs" >&2; exit 64
-fi
-if [[ ${OPENPC_SERVER_CAPACITY:-0} == 1 ]]; then
-  (( cpu_percent <= openpc_capacity_cpu && memory_kib + external_memory_kib <= 56 * 1048576 )) || exit 64
-fi
+case ${CARGO_BUILD_JOBS:-2} in 1|2) ;; *) echo 'CARGO_BUILD_JOBS must be 1 or 2.' >&2; exit 64 ;; esac
 
-# The read-only retained fixture owner uses the canonical Node runtime even
-# when the requested workload is native Rust; it has no package dependencies.
 source "$(dirname -- "${BASH_SOURCE[0]}")/project-toolchain.sh"
 openpc_use_project_toolchain || exit $?
 
@@ -157,14 +121,19 @@ mkdir -p "$scratch_parent"
 }
 lock="$common_dir/openpc-heavy.lock"
 [[ ! -L $lock ]] || { echo 'Refusing symlink lock.' >&2; exit 73; }
+# Host commands do not use Docker. Nested commands inherit their owner's external budget.
+external_workload=0
+if (( external_memory_kib > 0 )); then external_workload=1; fi
+
 # Account for retained tmpfs keepers independently of the next phase. This is
 # resource inventory only; the fixture owner still verifies full custody before
 # reuse. Inspect both labels and names so missing ownership labels cannot hide a
 # running reservation. Never start, stop or repair a keeper during admission.
 openpc_retained_keeper_memory_kib() {
-  local value
+  local value project_root
   command -v docker >/dev/null || return 74
-  value=$(timeout 30s node "$canonical_root/tests/integration/local-runtime/rpc-journal-enospc-runtime.mjs" reservation) || return 74
+  project_root=$(git rev-parse --show-toplevel) || return 74
+  value=$(timeout 30s node "$project_root/tests/integration/runtime-fixtures/rpc-journal-enospc-runtime.mjs" reservation) || return 74
   [[ $value =~ ^[0-9]{1,12}$ ]] || return 74
   echo "$value"
 }
@@ -181,7 +150,7 @@ openpc_admit_retained_keepers() {
   fi
 }
 if [[ $reuse == 1 ]]; then
-  source "$canonical_root/scripts/maintenance/local-runtime-images.sh"
+  source "$(dirname -- "${BASH_SOURCE[0]}")/heavy-lock.sh"
   openpc_require_heavy_lock || { echo 'A live canonical execution owner is required.' >&2; exit 96; }
   for claim in OPENPC_ADMITTED_HOST_MEMORY_KIB OPENPC_ADMITTED_EXTERNAL_MEMORY_KIB OPENPC_ADMITTED_PHASE_EXTERNAL_MEMORY_KIB OPENPC_ADMITTED_CPU_PERCENT OPENPC_ADMITTED_PEAK_DISK_GIB OPENPC_ADMITTED_RESERVE_DISK_GIB; do
     [[ ${!claim:-} =~ ^[0-9]+$ ]] || { echo 'Missing execution resource admission.' >&2; exit 96; }
@@ -198,15 +167,17 @@ if [[ $reuse == 1 ]]; then
   }
   # CPU is a ceiling: a stricter inherited throttle is safe; a looser one is not.
   (( actual_memory == OPENPC_ADMITTED_HOST_MEMORY_KIB * 1024 && actual_quota * 100 == OPENPC_ADMITTED_CPU_PERCENT * actual_period && OPENPC_ADMITTED_CPU_PERCENT <= cpu_percent )) || exit 96
-  retained_keeper_kib=$(openpc_retained_keeper_memory_kib) || {
-    echo 'OPENPC_RETAINED_MEMORY|FAIL|reason=unverifiable-running-keeper-inventory|mutation=none' >&2
-    exit 74
-  }
-  # The inherited total already includes its reservation. Verify today's caps
-  # fit that same total; do not count the retained reservation twice.
-  phase_floor_kib=$OPENPC_ADMITTED_PHASE_EXTERNAL_MEMORY_KIB
-  (( phase_floor_kib >= profile_external_kib )) || phase_floor_kib=$profile_external_kib
-  openpc_admit_retained_keepers "$OPENPC_ADMITTED_EXTERNAL_MEMORY_KIB" "$phase_floor_kib" "$retained_keeper_kib" || exit $?
+  if (( external_workload || OPENPC_ADMITTED_EXTERNAL_MEMORY_KIB > 0 )); then
+    retained_keeper_kib=$(openpc_retained_keeper_memory_kib) || {
+      echo 'OPENPC_RETAINED_MEMORY|FAIL|reason=unverifiable-running-keeper-inventory|mutation=none' >&2
+      exit 74
+    }
+    # The inherited total already includes its reservation. Verify today's caps
+    # fit that same total; do not count the retained reservation twice.
+    phase_floor_kib=$OPENPC_ADMITTED_PHASE_EXTERNAL_MEMORY_KIB
+    (( phase_floor_kib >= profile_external_kib )) || phase_floor_kib=$profile_external_kib
+    openpc_admit_retained_keepers "$OPENPC_ADMITTED_EXTERNAL_MEMORY_KIB" "$phase_floor_kib" "$retained_keeper_kib" || exit $?
+  fi
   free_kib=$(df -Pk "$scratch_parent" | awk 'END {print $4}')
   [[ $free_kib =~ ^[0-9]+$ ]] || exit 70
   (( free_kib >= (peak_disk_gib + reserve_disk_gib) * 1024 * 1024 )) || {
@@ -215,17 +186,14 @@ if [[ $reuse == 1 ]]; then
   exec "$@"
 fi
 exec 9>"$lock"
-flock -n 9 || { echo 'Another bounded OpenPC job owns the heavy-job lock.' >&2; exit 75; }
+flock -n 9 || { echo 'Another bounded Tegaris job owns the heavy-job lock.' >&2; exit 75; }
 
-retained_keeper_kib=$(openpc_retained_keeper_memory_kib) || {
-  echo 'OPENPC_RETAINED_MEMORY|FAIL|reason=unverifiable-running-keeper-inventory|mutation=none' >&2
-  exit 74
-}
-openpc_admit_retained_keepers "$external_memory_kib" "$profile_external_kib" "$retained_keeper_kib" || exit $?
-if [[ ${OPENPC_SERVER_CAPACITY:-0} == 1 ]]; then
-  openpc_admit_server_capacity "$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)" \
-    "$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)" "$(nproc)" \
-    "$memory_kib" "$external_memory_kib" || exit $?
+if (( external_workload )); then
+  retained_keeper_kib=$(openpc_retained_keeper_memory_kib) || {
+    echo 'OPENPC_RETAINED_MEMORY|FAIL|reason=unverifiable-running-keeper-inventory|mutation=none' >&2
+    exit 74
+  }
+  openpc_admit_retained_keepers "$external_memory_kib" "$profile_external_kib" "$retained_keeper_kib" || exit $?
 fi
 free_kib=$(df -Pk "$scratch_parent" | awk 'END {print $4}')
 [[ $free_kib =~ ^[0-9]+$ ]] || exit 70
@@ -287,7 +255,7 @@ cleanup() {
     exit "$status"
   fi
   # Container processes live outside the user scope. Never remove their bind data.
-  if command -v docker >/dev/null; then
+  if (( external_workload )) && command -v docker >/dev/null; then
     local containers sources source
     local -a container_ids
     if ! containers=$(timeout 5s docker ps -aq); then
@@ -325,12 +293,12 @@ export OPENPC_ADMITTED_EXTERNAL_MEMORY_KIB="$external_memory_kib"
 export OPENPC_ADMITTED_CPU_PERCENT="$cpu_percent"
 export OPENPC_ADMITTED_PEAK_DISK_GIB="$peak_disk_gib"
 export OPENPC_ADMITTED_RESERVE_DISK_GIB="$reserve_disk_gib"
-export CARGO_BUILD_JOBS="$cargo_jobs"
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 export OPENPC_ADMITTED_PHASE_EXTERNAL_MEMORY_KIB=$profile_external_kib
 export OPENPC_PNC_TMP_ROOT="${OPENPC_PNC_TMP_ROOT:-$run_root}"
 export OPENPC_TEST_TMP_ROOT="${OPENPC_TEST_TMP_ROOT:-$run_root}"
 export OPENPC_LOCAL_RUNTIME_TMP_ROOT="${OPENPC_LOCAL_RUNTIME_TMP_ROOT:-$run_root}"
-echo "OpenPC bounded run: CPU=${cpu_percent}% RAM=${memory_gib}GiB external=${external_memory_gib}GiB scratch=$run_root" >&2
+echo "Tegaris bounded run: CPU=${cpu_percent}% RAM=${memory_gib}GiB external=${external_memory_gib}GiB scratch=$run_root" >&2
 "${scope[@]}" --scope --quiet --unit="$unit" \
   -p "CPUQuota=${cpu_percent}%" -p "MemoryMax=${memory_kib}K" \
   -p MemorySwapMax=0 -p OOMPolicy=kill \

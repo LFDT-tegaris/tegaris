@@ -6,7 +6,7 @@ import {
   policyArtifactCoseContext,
 } from './policy-artifact.js';
 import { pcCbor1 } from './digest.js';
-import { ContractError } from './errors.js';
+import { ContractError, policyErrors } from './errors.js';
 import { policySemanticSchemaDigest, validatePolicySemantics } from './policy-semantics.js';
 
 /** Compiler integrity only. Versions still need independent approval, release
@@ -64,11 +64,10 @@ export function compilePolicyArtifact(
     semantic.document.participantId !== input.participantId ||
     semantic.document.privacyDomainId !== input.privacyDomainId
   )
-    throw new ContractError('PC-POLICY-2004');
+    throw new ContractError(policyErrors.unavailableAuthority);
   const dependencyClosureDigest = pcCbor1(semantic.document.moduleBindings).digest;
-  // Preserve the deployed v1 schema identity; the optional typed families are
-  // additive. Admission still checks their closed Rust types and real inputs.
-  const policySchemaDigest = policySemanticSchemaDigest();
+  // The versioned semantic identity is distinct from artifact integrity signing.
+  const policySchemaDigest = policySemanticSchemaDigest(semantic.document.schemaVersion);
   const payloadCbor = encodePolicyArtifactPayload({
     participantId: `urn:openpc:participant:${input.participantId}`,
     privacyDomainId: `urn:openpc:privacy-domain:${input.privacyDomainId}`,

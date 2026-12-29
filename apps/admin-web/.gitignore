@@ -1,0 +1,5 @@
+node_modules
+.next
+.openpc-contracts
+.env*
+!.env.example

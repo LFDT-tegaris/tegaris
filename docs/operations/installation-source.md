@@ -1,12 +1,40 @@
 # Installation configuration sources
 
-This guide explains how a new installation authenticates the configuration schema and named profiles distributed with Tegaris. It is for platform engineers preparing an installation, developers integrating the installation helpers, and reviewers assessing configuration provenance.
+Use the schema, profiles, compact migrations and installer from the same
+tag. Keep original filenames and line endings. [Git attributes](../../.gitattributes)
+preserve exact bytes for inputs that contribute to a digest.
 
-Use the source, documentation and migrations from the same release. Complete the [setup prerequisites](../getting-started.md), then read the [configuration reference](../reference/configuration.md) and [operations guide](README.md). Source authentication is one installation requirement; it does not establish that services are configured, authorized or ready to accept application traffic.
+For offline review, use the [compact migration guide](../../migrations/postgres/compact-v1/README.md).
+It explains how to inspect the package and expand the historical inputs
+without applying SQL. The historical files are for review. A fresh install
+uses the compact package and an empty control database.
 
-## Files supplied with the release
+The [source distribution guide](../source-distribution.md#source-qualification)
+distinguishes verification of shipped content from full qualification of
+the original delivery. The latter requires privately held evidence outside
+this repository. Do not invent a receipt or replace a missing signed file.
 
-The public source profile is `PUBLIC_OPERATIONS_SOURCE_V1`. Its inventory pins the exact bytes of one schema and five named profiles:
+## Verify the public files
+
+With the pinned Node.js toolchain and workspace dependencies installed,
+run this command from the source root.
+
+```sh
+node --import tsx scripts/operations/installation-config.mjs --verify-public-sources
+```
+
+Expect `SOURCE_AUTHENTICATED` and five profile identities. A changed byte,
+a profile under the wrong name or a missing file fails the check. Restore
+the file from a trusted copy of the same release. Do not update the pins
+to match a local edit. The verifier relies on the integrity of the release
+you obtained. It cannot verify its own origin.
+
+`startupAllowed` stays false. This command checks files without writing
+to a database or approving a site configuration.
+
+## Files supplied with the candidate
+
+The schema and five files below are present. The public inventory and its separate public verifier from the earlier distribution are absent. A profile named `production` makes no statement about deployment readiness.
 
 | File                                                                                                           | Purpose                                          |
 | -------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ |
@@ -17,11 +45,14 @@ The public source profile is `PUBLIC_OPERATIONS_SOURCE_V1`. Its inventory pins t
 | [`config/profiles/staging.yaml`](../../config/profiles/staging.yaml)                                           | Staging profile                                  |
 | [`config/profiles/production.yaml`](../../config/profiles/production.yaml)                                     | Production profile definition                    |
 
-The inventory is [`config/source-authentication/public-operations-source-v1.json`](../../config/source-authentication/public-operations-source-v1.json). The verifier also pins the inventory itself. These inputs are available in the source checkout; a separate source package is not needed for public installation.
+To record the file identities for comparison, run the following in the source root. Compare against a separately authenticated inventory before relying on any digest.
 
-A profile's name selects its configuration requirements. Selecting `production` does not certify an installation for production or supply the institution's identity provider, PKI, secret custody, service topology or operating procedures. Qualify those dependencies for the intended deployment.
-
-Keep all six input files together even when selecting only one profile. The loader authenticates every distributed input before returning the selected profile. A changed unselected profile therefore causes authentication to fail too.
+```sh
+sha256sum config/schema/effective-configuration.schema.json \
+  config/profiles/local.yaml config/profiles/development.yaml \
+  config/profiles/test.yaml config/profiles/staging.yaml \
+  config/profiles/production.yaml
+```
 
 ## Understand the trust boundaries
 
@@ -34,52 +65,20 @@ Keep all six input files together even when selecting only one profile. The load
 | Staged generation            | The generation was accepted for staging                                              | Qualifications, consumers, units, secrets and other reported missing bindings |
 | Effective generation         | The generation has completed its owning commit requirements                          | Actual service behavior and complete deployment acceptance                    |
 
-The inventory is not a signature over the entire repository or a replacement for release verification. Its digest identifies these configuration inputs. Installation and generation records have their own identity, scope and signed-content checks.
+### What the implementation checks
 
-## Authenticate a selected profile
-
-Run this read-only example from the release checkout, with its pinned Node.js and pnpm versions and locked dependencies installed:
-
-```sh
-pnpm exec node --import tsx --input-type=module <<'JS'
-import { readPublicOperationsSources } from './scripts/operations/read-public-installation-sources.mjs';
-
-const { identity } = await readPublicOperationsSources({
-  sourceProfile: 'PUBLIC_OPERATIONS_SOURCE_V1',
-  profile: 'local',
-});
-console.log(JSON.stringify(identity, null, 2));
-JS
-```
-
-Replace `local` with one of `development`, `test`, `staging` or `production` when appropriate. The loader uses the checkout containing its own module by default. A caller may provide `root` as an absolute path to a release tree containing the expected files; that tree must match the same pinned inventory.
-
-The result contains two different objects:
-
-- `identity` identifies the selected public source profile, inventory digest, named profile, schema digest and profile digest. It is suitable for a configuration-provenance record, subject to the institution's disclosure rules.
-- `custody` contains the authenticated bytes needed by the installation owner. Treat it as private installation data. Do not return it from public status endpoints, paste it into issues or substitute it with an operator-written `verified: true` flag.
-
-For this public profile, identity fields are `sourceProfile`, `inventoryDigest`, `profile`, `configurationSchemaDigest` and `namedProfileDigest`. They describe the public inventory actually checked. The public verifier does not claim that an installation came from a different delivery archive.
-
-The loader requires regular input files and reads each within its pinned size bound. It rejects unknown profiles, unexpected input fields, mixed source formats, malformed content and changed bytes. It does not fall back to another source when authentication fails.
+1. The [source authenticator](../../scripts/operations/installation-source-authentication.mjs) compares the exact schema and selected profile bytes with the release pins. It also checks the parsed profile.
+2. For a fresh installation, the privileged [generation store](../../scripts/operations/installation-generation-store.mjs) function `installPublicOperationsEnvironment` takes the issuer pins, initial generation ID and source bytes for the selected scope. It constructs `PUBLIC_OPERATIONS_SOURCE_V1` evidence. The [database guard](../../services/control-api/src/configuration/operations/source-authentication-guards.mjs) checks those bytes, pins and parsed values again before storage. Repeating the same installation returns its existing digest.
+3. The original delivery path still requires its own receipt and archive manifest. Missing or invalid private evidence never selects the public path. Retain the matching installer for any previous installation.
+4. [Local onboarding](../../deploy/local/onboarding.md) separately requires two Platform operators to confirm the same intent.
 
 ## Supply institution-specific configuration
 
-Leave the distributed schema, inventory and named profiles unchanged. Put deployment-specific values into the supported signed site configuration and its approved secret references. The named profile and schema constrain those values; they are not templates to edit in place until verification passes.
+Leave the distributed schema and named profiles unchanged. Put deployment-specific values into the supported signed site configuration and its approved secret references. The named profile and schema constrain those values. They are not templates to edit in place until verification passes.
 
 The signed site document binds the environment, generation and base generation, selected profile, site digest, schema/profile digests, declared content digest, issuer identity/epoch and signature validity. Use the installation issuer and custody procedure selected for that deployment. Do not reuse synthetic test signer material.
 
-The installation helpers are in [`scripts/operations/installation-generation-store.mjs`](../../scripts/operations/installation-generation-store.mjs). Their connected responsibilities are:
-
-| Helper                                                             | Inputs and responsibility                                                                                                 |
-| ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
-| `installInitialOperationsEnvironment(pool, scope, input)`          | Installs initial issuer/environment pins, base-generation identity, schema/profile bytes and authenticated source custody |
-| `stageInitialOperationsGeneration(pool, scope, sources, signed)`   | Validates the site sources and actual signed document, then stages the generation through the owning database transaction |
-| `readOperationsGeneration(pool, scope, environment, generationId)` | Reads authoritative generation state and missing bindings in the requested scope                                          |
-
-Use the loader's `custody` as `sourceAuthentication` in the installation input. The `schemaBytes` and `profileBytes` supplied to the installation owner must be the same authenticated files, and the pins must identify that schema and selected profile. The signing and candidate helpers in [`installation-config-signature.mjs`](../../scripts/operations/installation-config-signature.mjs) retain their signature and content validation responsibilities.
-
-An installation connection must be authorized to enter the installation owner's role. Running application connections must retain their normal restricted privileges. Do not grant an application database-owner membership merely to make installation succeed. The [database installation guidance](README.md#database-installation-and-upgrades) explains this separation.
+Use the [configuration validator](../../scripts/operations/installation-config-validation.mjs), [signature checks](../../scripts/operations/installation-config-signature.mjs) and [generation store](../../scripts/operations/installation-generation-store.mjs) for the selected deployment contract. Check that the signing issuer and key epoch remain valid in that environment. Store only approved secret references in configuration.
 
 ## Read staging and activation results
 
@@ -93,40 +92,16 @@ Keep credentials and custody out of the readback shown to application users. Pub
 
 ## Offline and controlled environments
 
-For an offline installation, transfer the reviewed release tree or approved artifacts, all six configuration files and their public inventory through the institution's existing artifact process. Obtain dependencies through its approved registry or prepared dependency cache. The source loader itself does not retrieve files from the network.
-
-Verify the release before installation, then run the same source-authentication check inside the destination environment. Retain the release identity and selected public provenance fields in the private installation record. Avoid copying a live environment's database, authenticator material or installer credentials to demonstrate a fresh installation.
-
-## Upgrades and retained installations
-
-The source-authentication database functions are installed through the release's ordered migrations. Apply the supported installer for the selected release and verify its migration ledger. Previously applied SQL remains immutable; a source-verification change belongs in a new migration.
-
-An existing installation retains the source custody and provenance originally admitted for it. Introducing the public profile does not rewrite earlier installation records, extend a certificate or replace a signed generation. The verifier retains explicit format handling for supported historical records; that compatibility is independent of the source format selected for a new installation.
-
-Before an upgrade, retain the current migration identities/digests, installation bytes/digest and representative signed-operation readback. Afterward verify that the original records still authenticate and have unchanged bytes, then exercise the new public installation path separately. Follow the supported continuation for any unfinished operation rather than creating a replacement intent around a recorded effect.
+Transfer the reviewed release tree and required evidence through an approved artifact process. Retain exact filenames and bytes, compare digests at the destination and use authorized dependency mirrors. Keep live data, operator credentials and signing keys out of the transfer.
 
 ## Diagnose source failures
 
-| Observation                                            | Check                                                                                       | Supported response                                                                            |
-| ------------------------------------------------------ | ------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| `C17_SOURCE_AUTHENTICATION_FAILED`                     | Exact release tree, source-profile selection, inventory and all six input files             | Restore the reviewed release files and repeat the read-only verification                      |
-| Selected profile exists but authentication fails       | Other distributed profiles and the inventory, including size/byte changes                   | Check the complete input set; selecting a different profile does not repair a changed release |
-| Read-only loader succeeds but installation is rejected | Installation pins, scope, schema/profile bytes, supplied custody and installation authority | Preserve the failure and correct the specific mismatched input or authority                   |
-| Source is accepted but staging rejects the site        | Site schema, signed content, issuer, signature and validity                                 | Prepare the correct signed document through its owning process                                |
-| Generation is staged but ineffective                   | Authoritative `missingBindings`                                                             | Complete the named dependency; retain the source binding                                      |
-| Retained installation fails after an upgrade           | Applied migration bytes, stored installation bytes and historical verifier compatibility    | Stop further mutations and investigate the original record; do not edit its custody or ledger |
+| Symptom                                       | What to compare                                                                |
+| --------------------------------------------- | ------------------------------------------------------------------------------ |
+| File missing or digest differs                | Revision, filename, raw bytes, line endings and origin of the reference digest |
+| Original receipt or manifest unavailable      | Selected installation format and the release owner’s custody record            |
+| Site signature invalid                        | Issuer, epoch, validity, scope and signed bytes                                |
+| Generation staged with missing bindings       | Required consumer, qualification, secret and unit readiness records            |
+| Existing installation has a different history | Migration ledger and documented compatibility before any attempted upgrade     |
 
-Restore the configuration files and inventory from the selected release when verification fails. Do not change verifier constants or reduce validation to accept altered files.
-
-## Contributor verification
-
-Pure source checks run without a database:
-
-```sh
-bash scripts/maintenance/run-bounded.sh --profile focused -- \
-  node --test scripts/operations/public-operations-source.test.mjs
-```
-
-The focused native fixture is [`postgres-public-operations-source.test.ts`](../../tests/integration/identity/postgres-public-operations-source.test.ts). It uses the integration runner's isolated admin/runtime database configuration, creates an installation-only restricted login, and exercises actual signed staging, rejection without effects, scope isolation, tamper handling and reconnect readback. Its private temporary material must remain outside the checkout. It is installation-owner acceptance; it does not demonstrate ordinary application authority or effective-generation readiness.
-
-Use the standard [testing and resource guidance](../development/testing.md) when running it. A test skipped because database inputs are absent is not a native acceptance pass. Record the selected test names and actual results, including failed and unrun checks.
+After reconnecting, read back the original installation and generation. Record authorization failures separately from source mismatches. Share only redacted identifiers through [support](../../SUPPORT.md).

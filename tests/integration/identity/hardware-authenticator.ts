@@ -1,5 +1,4 @@
 /** External authenticator emulator. Generated keys are disposable test trust, never device qualification. */
-import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import {
   createHash,
@@ -61,7 +60,11 @@ export function attestHardwareRegistration(
 
 export function createHardwareAuthenticatorEmulator() {
   const directory = mkdtempSync(
-    join(process.env.OPENPC_LOCAL_RUNTIME_TMP_ROOT ?? tmpdir(), 'hardware-authenticator-'),
+    join(
+      process.env.OPENPC_LOCAL_RUNTIME_TMP_ROOT ??
+        join(import.meta.dirname, '../../../../Agents/tmp'),
+      'hardware-authenticator-',
+    ),
   );
   const openssl = (...args: string[]) =>
     execFileSync('openssl', args, { cwd: directory, stdio: 'pipe' });

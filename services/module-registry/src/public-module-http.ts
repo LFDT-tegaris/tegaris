@@ -1,4 +1,7 @@
-import { moduleMutationOperation } from '@openpc/security-kernel';
+import {
+  moduleMutationOperation,
+  participantAdministrativeReadActions,
+} from '@openpc/security-kernel';
 import { configurationProblem } from '../../control-api/src/configuration/problem.js';
 import {
   governedResourceMutation,
@@ -11,12 +14,19 @@ import { z } from 'zod';
 import {
   readModuleRelease,
   registerModuleRelease,
-  type ModuleReleaseVerifier,
+  type RetainedModuleReleaseVerifier,
 } from './db/module-release-store.js';
-import { ContractError } from './domain/errors.js';
+import { ContractError, moduleErrors } from './domain/errors.js';
 import { mutateModuleLifecycle } from './db/module-lifecycle-store.js';
-import { sha256 } from './domain/digest.js';
-import type { ModuleReleaseBundle } from './domain/module-release.js';
+import { mutateModuleSuccessor } from './db/module-successor-store.js';
+import {
+  moduleSuccessorOperation,
+  moduleSuccessorSchema,
+  moduleSuccessorSelectionSchema,
+} from './module-successor-contract.js';
+import { previewModuleSuccessor } from './db/module-successor-preview.js';
+import { canonicalJson, sha256 } from './domain/digest.js';
+import type { ModuleReleaseBundle, RetainedModuleRelease } from './domain/module-release.js';
 import {
   createModuleReleaseSchema,
   disableModuleSchema,
@@ -32,8 +42,13 @@ import {
 } from './public-approval-http.js';
 
 export interface ModuleReleaseCatalog {
-  readonly verify: ModuleReleaseVerifier;
+  readonly verify: import('./db/module-release-store.js').ModuleReleaseVerifier;
+  readonly verifyRetained: RetainedModuleReleaseVerifier;
   lookup(manifestDigest: string): Promise<ModuleReleaseBundle | undefined>;
+  /** Request-local artifact preparation; never establishes admission authority. */
+  prepare(manifestDigests: readonly string[]): Promise<ReadonlyMap<string, RetainedModuleRelease>>;
+  /** Protected deployment evidence; request callers cannot provide paths or observations. */
+  lookupSuccessorComparison?(comparisonDigest: string): Promise<Buffer | undefined>;
 }
 const trace = (h: Record<string, unknown>) =>
   String(h['x-request-id'] ?? '00000000-0000-7000-8000-000000000000');
@@ -42,6 +57,35 @@ export function registerPublicModuleMutationRoute(
   app: FastifyInstance,
   options: ResourceApiOptions & { readonly catalog: ModuleReleaseCatalog },
 ): void {
+  app.post(
+    '/api/v1/modules/:id/upgrade/proposals',
+    governedResourceProposal(
+      options,
+      moduleSuccessorOperation.catalogOperationId,
+      moduleSuccessorSchema,
+    ),
+  );
+  app.post(
+    '/api/v1/modules/:id/upgrade',
+    governedResourceMutation(
+      options,
+      moduleSuccessorOperation.catalogOperationId,
+      moduleSuccessorSchema,
+      (context, body) =>
+        mutateModuleSuccessor(
+          options.pool,
+          context,
+          body,
+          options.catalog,
+          options.identityRuntimeVerifier,
+          options.businessEvidence,
+        ),
+      (reply, request, error) =>
+        error instanceof ContractError
+          ? problem(reply, error, trace(request.headers))
+          : configurationProblem(reply, request, error),
+    ),
+  );
   app.post(
     '/api/v1/modules/proposals',
     governedResourceProposal(options, 'MOD-OP-REGISTER', createModuleReleaseSchema),
@@ -65,7 +109,7 @@ export function registerPublicModuleMutationRoute(
             options.pool,
             context,
             body,
-            options.catalog.verify,
+            options.catalog.verifyRetained,
             options.identityRuntimeVerifier,
             options.businessEvidence,
           ),
@@ -87,7 +131,11 @@ export function registerPublicModuleMutationRoute(
       !operation.stepUpRequired ||
       operation.actionIntentId !== 'ACT-MODULES_UPDATE_RESOURCE-V1'
     )
-      return problem(reply, new ContractError('PC-MODULE-7008'), trace(request.headers));
+      return problem(
+        reply,
+        new ContractError(moduleErrors.untrustedEvidence),
+        trace(request.headers),
+      );
     return governedResourceMutation(
       options,
       operation.catalogOperationId,
@@ -97,7 +145,7 @@ export function registerPublicModuleMutationRoute(
           options.pool,
           context,
           body,
-          options.catalog.verify,
+          options.catalog.verifyRetained,
           options.identityRuntimeVerifier,
           options.businessEvidence,
         ),
@@ -113,19 +161,15 @@ export function registerPublicModuleMutationRoute(
       options,
       'MOD-OP-REGISTER',
       createModuleReleaseSchema,
-      async (context, body) => {
-        const bundle = await options.catalog.lookup(body.manifestDigest);
-        if (bundle === undefined) throw new ContractError('PC-MODULE-7008');
-        return registerModuleRelease(
+      (context, body) =>
+        registerModuleRelease(
           options.pool,
           context,
           body,
-          bundle,
-          options.catalog.verify,
+          options.catalog,
           options.identityRuntimeVerifier,
           options.businessEvidence,
-        );
-      },
+        ),
       (reply, request, error) =>
         error instanceof ContractError
           ? problem(reply, error, trace(request.headers))
@@ -138,24 +182,64 @@ export function registerPublicModuleRoutes(
   app: FastifyInstance,
   options: PublicApprovalRouteOptions & { readonly catalog?: ModuleReleaseCatalog },
 ): void {
+  app.get('/api/v1/modules/:moduleId/upgrade-candidate', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    try {
+      const h = headers(request, false);
+      const parsedParams = z.strictObject({ moduleId: resource }).safeParse(request.params);
+      const parsedQuery = moduleSuccessorSelectionSchema
+        .omit({ targetRef: true })
+        .safeParse(request.query);
+      if (!parsedParams.success || !parsedQuery.success)
+        throw new ContractError(moduleErrors.invalidInput);
+      const params = parsedParams.data;
+      const query = parsedQuery.data;
+      const moduleId = params.moduleId.slice('urn:openpc:resource:'.length);
+      const input = {
+        actionIntentId: participantAdministrativeReadActions.module,
+        resourceId: moduleId,
+        stepUpRequired: false,
+      };
+      const authorized = await options.authorize(request.headers, input);
+      if (!options.catalog) throw new ContractError(moduleErrors.untrustedEvidence);
+      const result = await previewModuleSuccessor(
+        options.pool,
+        scope(authorized.actor, authorized.privacyDomainId, h, input.actionIntentId, moduleId),
+        { targetRef: params.moduleId, ...query },
+        options.catalog,
+      );
+      const fresh = await options.authorize(request.headers, input);
+      if (
+        fresh.sessionToken !== authorized.sessionToken ||
+        fresh.privacyDomainId !== authorized.privacyDomainId ||
+        canonicalJson(fresh.actor) !== canonicalJson(authorized.actor)
+      )
+        throw new ContractError(moduleErrors.untrustedEvidence);
+      return responseHeaders(reply, h, sha256(result)).send(result);
+    } catch (error) {
+      return error instanceof ContractError
+        ? problem(reply, error, trace(request.headers))
+        : configurationProblem(reply, request, error);
+    }
+  });
   app.get('/api/v1/modules/:moduleId', async (request, reply) => {
     try {
       const h = headers(request, false);
       const params = z.strictObject({ moduleId: resource }).safeParse(request.params);
-      if (!params.success) throw new ContractError('PC-MODULE-7000');
+      if (!params.success) throw new ContractError(moduleErrors.invalidInput);
       const moduleId = params.data.moduleId.slice('urn:openpc:resource:'.length);
-      const actionIntentId = 'ACT-MODULES_READ_RESOURCE-V1';
+      const actionIntentId = participantAdministrativeReadActions.module;
       const authorized = await options.authorize(request.headers, {
         actionIntentId,
         resourceId: moduleId,
         stepUpRequired: false,
       });
-      if (options.catalog === undefined) throw new ContractError('PC-MODULE-7008');
+      if (options.catalog === undefined) throw new ContractError(moduleErrors.untrustedEvidence);
       const result = await readModuleRelease(
         options.pool,
         scope(authorized.actor, authorized.privacyDomainId, h, actionIntentId, moduleId),
         moduleId,
-        options.catalog.verify,
+        options.catalog.verifyRetained,
       );
       return responseHeaders(
         reply,

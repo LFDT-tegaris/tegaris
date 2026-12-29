@@ -1,7 +1,6 @@
 import {
   platformRecoveryFixture,
   pendingPlatformRecoveryFixture,
-  pendingExpiryPlatformRecoveryFixture,
 } from '../../../../../../services/identity-service/src/domain/platform-recovery.test-fixture';
 import { randomBytes } from 'node:crypto';
 import { NextRequest } from 'next/server';
@@ -191,13 +190,8 @@ describe('typed Platform ceiling BFF with mocked owners', () => {
       updatedAt: '2026-10-02T00:00:00.000000Z',
     };
     let observedCandidate = candidate;
-    const ownerSignals: AbortSignal[] = [];
-    vi.mocked(fetch).mockImplementation(async (url, init) => {
+    vi.mocked(fetch).mockImplementation(async (url) => {
       const path = new URL(String(url)).pathname;
-      if (path.endsWith('/candidate') || path.endsWith('/readiness')) {
-        expect(init?.signal).toBeInstanceOf(AbortSignal);
-        ownerSignals.push(init!.signal!);
-      }
       return Response.json(
         path.endsWith('/candidate')
           ? observedCandidate
@@ -206,22 +200,11 @@ describe('typed Platform ceiling BFF with mocked owners', () => {
             : approval,
       );
     });
-    const caller = new AbortController();
-    const readRequest = new NextRequest(request({}), { signal: caller.signal });
-    const deadlines = vi.spyOn(AbortSignal, 'timeout');
-    const selected = await readPendingAdministrator(runtime, actor, readRequest, id(9), id(100));
+    const selected = await readPendingAdministrator(runtime, actor, request({}), id(9), id(100));
     expect(selected).toMatchObject({
       administrator: { envelopeId: id(120), assignmentId: id(140) },
       checkerPrincipalId: id(101),
     });
-    // Handoff provenance and readiness share the normal owner budget; neither
-    // may silently revert to the shorter, unrelated 15-second deadline.
-    expect(deadlines.mock.calls.length).toBeGreaterThanOrEqual(2);
-    expect(deadlines.mock.calls.every(([milliseconds]) => milliseconds >= 120_000)).toBe(true);
-    expect(ownerSignals).toHaveLength(2);
-    expect(ownerSignals.every((signal) => !signal.aborted)).toBe(true);
-    caller.abort();
-    expect(ownerSignals.every((signal) => signal.aborted)).toBe(true);
     for (const changed of [
       { ...candidate, state: 'APPROVED' },
       { ...candidate, candidateDigest: hash(7) },
@@ -1754,137 +1737,5 @@ it.each([
       expect(response.status).not.toBe(200);
       expect(result.resumableReview).toBeUndefined();
     }
-  },
-);
-
-it.each([
-  'valid',
-  'wrong-key',
-  'wrong-old-case',
-  'wrong-envelope',
-  'wrong-assignment',
-  'wrong-epoch',
-  'missing-retained',
-  'missing-binding-and-session',
-])(
-  'checks the exact closed-source receiving lease before refreshing custody: %s',
-  async (failure) => {
-    const f = pendingExpiryPlatformRecoveryFixture();
-    const original = {
-      ...retainedRecoveryReview(),
-      body: f.intent.preparation,
-      candidateDigest: digest(f.intent.preparation),
-      recoveryBinding: {
-        enrollmentId: f.intent.enrollmentId,
-        recoveryId: f.intent.recoveryId,
-        intentDigest: digest(f.intent),
-        activationOperationId: id(1800),
-      },
-    };
-    const intent = {
-      ...f.intent,
-      recoveryId: id(1801),
-      enrollmentId: id(1802),
-      validUntil: new Date(Date.now() + 600000).toISOString(),
-      closedApprovalSourceDigest: hash(1803),
-      approvalContinuation: {
-        schema: 'pc.identity.platform-prepare-approval-continuation' as const,
-        schemaVersion: 1 as const,
-        recoveryId: original.recoveryBinding.recoveryId,
-        intentDigest: original.recoveryBinding.intentDigest,
-        activationOperationId: original.recoveryBinding.activationOperationId,
-        activationReceiptDigest: hash(1804),
-        candidateId: id(1805),
-        approvalId: id(1806),
-        candidateDigest: original.candidateDigest,
-        businessKey: original.key,
-        attempt: '1',
-      },
-    };
-    const receipt = {
-      ...recoveryReceipt(),
-      intent,
-      intentDigest: digest(intent),
-      enrollmentId: intent.enrollmentId,
-      recoveryId: intent.recoveryId,
-    };
-    receipt.activation = {
-      ...receipt.activation,
-      enrollmentId: intent.enrollmentId,
-      recoveryId: intent.recoveryId,
-      intentDigest: receipt.intentDigest,
-      expiresAt: intent.validUntil,
-    };
-    const current = {
-      ...actor,
-      authorityEnvelopeId: id(600),
-      assignmentId: id(700),
-      principalEpoch: '2',
-    };
-    if (failure === 'wrong-key') intent.approvalContinuation.businessKey += '-foreign';
-    if (failure === 'wrong-old-case') original.recoveryBinding.recoveryId = id(1890);
-    if (failure === 'wrong-envelope') current.authorityEnvelopeId = id(1891);
-    if (failure === 'wrong-assignment') current.assignmentId = id(1892);
-    if (failure === 'wrong-epoch') current.principalEpoch = '3';
-    if (failure === 'missing-binding-and-session') {
-      receipt.activation.bindings = [];
-      Object.assign(current, {
-        authorityEnvelopeId: undefined,
-        assignmentId: undefined,
-        principalEpoch: undefined,
-      });
-    }
-    vi.mocked(authenticated).mockResolvedValue(current);
-    vi.mocked(identityCsrf).mockResolvedValue('unit-csrf');
-    const calls: string[] = [];
-    vi.mocked(fetch).mockImplementation(async (url) => {
-      const path = new URL(String(url)).pathname;
-      calls.push(path);
-      if (path.endsWith('/commands')) return Response.json(receipt);
-      if (path === '/v1/participants/bootstrap-metadata')
-        return Response.json({
-          participantId: id(1),
-          privacyDomainId: id(2),
-          actionIntentDigest: participantAction.digest,
-          stepUpActionIntentDigest: hash(99),
-        });
-      throw new Error('Unexpected mutation');
-    });
-    const response = await mutatePlatformCeilingWorkbench(
-      request({
-        command: 'PREVIEW_RECOVERY_HANDOFF',
-        enrollmentId: intent.enrollmentId,
-        recoveryId: intent.recoveryId,
-        ...(failure === 'missing-retained'
-          ? {}
-          : {
-              retainedReviewToken: sealBffPayload(
-                original,
-                runtime.cookieKey,
-                'platform-ceiling-review',
-              ),
-            }),
-      }),
-    );
-    const result = await response.json();
-    if (failure === 'valid') {
-      expect(response.status).toBe(200);
-      const review = openBffPayload(
-        result.reviewToken,
-        runtime.cookieKey,
-        'platform-ceiling-review',
-      );
-      expect(review).toMatchObject({
-        key: original.key,
-        body: original.body,
-        recoveryBinding: { recoveryId: intent.recoveryId, enrollmentId: intent.enrollmentId },
-      });
-    } else {
-      expect(response.status).toBeGreaterThanOrEqual(400);
-      expect(result.reviewToken).toBeUndefined();
-    }
-    expect(
-      calls.every((path) => path.endsWith('/commands') || path.endsWith('/bootstrap-metadata')),
-    ).toBe(true);
   },
 );

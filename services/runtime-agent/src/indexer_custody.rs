@@ -23,6 +23,9 @@ use std::{
     sync::Arc,
 };
 
+mod closed;
+pub use closed::NonInvocationPolicyCustody;
+
 pub const CONFIGURATION_ARTIFACT_ID: &str = "openpc.indexer.configuration";
 pub const CONFIGURATION_DEFINITION: &[u8] = b"openpc.indexer.configuration-source.v1";
 pub const POLICY_ARTIFACT_ID: &str = "openpc.indexer.policy";
@@ -65,11 +68,6 @@ pub struct IndexerRestrictions<'a> {
 }
 
 impl InstalledIndexerPolicies {
-    /// Workload bound by the authenticated configuration and policy sources.
-    pub fn workload_id(&self) -> &str {
-        &self.workload_id
-    }
-
     /// Intersect the actual workload's scoped source-read grant with the
     /// installed restrictions. Identity is re-derived from this same capsule,
     /// never supplied as caller roles or a prior authorization result. The
@@ -258,7 +256,7 @@ impl ArtifactAdmission for IndexerArtifactAdmission {
         if component.component_id == self.configuration.artifact_id
             || component.component_id == self.policy.artifact_id
         {
-            self.admit_policies(capsule, artifacts)
+            self.admit_custody(capsule, artifacts)
                 .map(|(_, closure)| closure)
         } else {
             self.remaining
@@ -288,6 +286,7 @@ mod tests {
             "purpose":"AUDIT", "requiredRoles":["reader"], "dimensions":["EXISTENCE","PAYLOAD"], "fields":["from"], "conditions":[]
         })).unwrap();
         let configuration = ActiveInvocationConfigurationV1 {
+            participant_scope: None,
             workload_scope: Some(pc_policy_core::invocation::InvocationConfigurationScope {
                 participant_id: participant.into(),
                 privacy_domain_id: privacy.into(),
